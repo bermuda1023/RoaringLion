@@ -701,6 +701,12 @@ def _full_events(entry, ev_map: dict[str, np.ndarray], n_events: int) -> np.ndar
     raw = ev_map[node_id]
     if len(raw) != n_events:
         return None
+    scale_1x = getattr(entry, "event_scale_1x", None)
+    if scale_1x is not None:
+        s1x = float(scale_1x)
+        if s1x <= 1e-12:
+            return None
+        return raw if abs(s1x - 1.0) < 1e-12 else raw * s1x
     share = float(entry.signed_line)
     scale = float(getattr(entry, "event_scale", 1.0))
     if share <= 1e-8 or abs(scale) <= 1e-12:

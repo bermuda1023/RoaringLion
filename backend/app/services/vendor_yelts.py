@@ -28,6 +28,8 @@ from typing import Any
 
 import numpy as np
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.db.database import get_session
 from app.db.models import CatModelRunRecord, LineageManifestRecord, SimSetRecord
 from app.engine.sim_generator import REGION_PERILS, YeltTable, rp_keys_for
@@ -233,7 +235,7 @@ def collect_ticked_runs(c: Any) -> ExplicitVendorSelection:
                 for srec in db.query(SimSetRecord).filter(SimSetRecord.sim_set_id.in_(list(candidate_sim_ids))).all():
                     sim_rec_by_id[srec.sim_set_id] = srec
             db.expunge_all()
-    except Exception:
+    except SQLAlchemyError:
         pass
 
     runs_by_vendor: dict[str, list[TickedRunSpec]] = {}
@@ -335,7 +337,10 @@ def collect_ticked_runs(c: Any) -> ExplicitVendorSelection:
             )
             continue
 
-        # Direct in-memory / test fallback when `tid` is a simSetId not stored in CatModelRunRecord
+        # Direct in-memory / test fallback when `tid` is a simSetId not stored in CatModelRunRecord.
+        # Never let a deleted or unknown job/run id fall through as an unmasked sim_set_id.
+        if tid.startswith("job-") or tid.startswith("run-"):
+            continue
         cand_sid = tid[4:] if (tid.startswith("sim-sim-")) else tid
         node_v = ""
         node_perils: set[str] = set()

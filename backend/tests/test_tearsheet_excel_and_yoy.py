@@ -30,6 +30,7 @@ def _create_deal(name: str, year: int, limit: float = 50.0, attachment: float = 
             "depositPremium": 12.0,
             "signedLine": 0.5,
             "writtenLine": 0.5,
+            "simSetId": "sim-synth-cat-v1-100k",
             "perils": ["WS", "EQ"],
             "regionPerils": ["US-FL-WS", "US-CA-EQ"],
         },
@@ -57,7 +58,8 @@ def test_html_and_formula_driven_excel_tearsheet_include_high_to_low_yoy_ep():
         html_body = html_res.text
         assert "Model Comparison" in html_body
         assert f"/api/exports/programme-tearsheet/{cur_id}/excel" in html_body
-        assert html_body.index("10,000 yr") < html_body.index("5 yr")
+        yoy_html = html_body[html_body.index("Model Comparison") :]
+        assert yoy_html.index(">10,000 yr<") < yoy_html.index(">5 yr<")
 
         # 2. Excel Tear-Sheet returns valid .xlsx workbook with live formulas across all tabs
         xls_res = client.get(f"/api/exports/programme-tearsheet/{cur_id}/excel")
@@ -130,3 +132,110 @@ def test_html_and_formula_driven_excel_tearsheet_include_high_to_low_yoy_ep():
     finally:
         client.delete(f"/api/contracts/{cur_id}", params={"purgeCompletely": True, "forceBound": True})
         client.delete(f"/api/contracts/{prior_id}", params={"purgeCompletely": True, "forceBound": True})
+
+
+def test_quoted_estimated_line_deal_analytics_and_excel_rp_override_no_double_count():
+    from app.db.database import get_session
+    from app.db.models import LayerPerilElFitRecord
+    from app.services.deal_analytics_cache import clear_deal_analytics_cache
+
+    clear_deal_analytics_cache()
+    res = client.post(
+        "/api/contracts",
+        json={
+            "cedentName": "Quoted Est Line Mutual",
+            "programmeName": "Quoted Est Line Wind XL",
+            "treatyYear": 2027,
+            "renewalPeriod": "J27",
+            "office": "BDA",
+            "underwriter": "UW",
+            "broker": "Broker A",
+            "status": "QUOTED",
+            "structure": "OCC_XL",
+            "limit": 40.0,
+            "attachment": 60.0,
+            "depositPremium": 8.0,
+            "signedLine": 0.0,
+            "estimatedSignedLine": 0.1,
+            "writtenLine": 0.1,
+            "simSetId": "sim-synth-cat-v1-100k",
+            "perils": ["WS"],
+            "regionPerils": ["US-FL-WS"],
+        },
+    )
+    assert res.status_code == 200, res.text
+    deal = res.json()
+    pid = deal["programmeId"]
+    layer_id = next(
+        n["nodeId"] for n in deal["graph"]["nodes"] if n["nodeType"] in {"OCC_XL", "AGG_XL", "QUOTA_SHARE"}
+    )
+
+    try:
+        # 1. Quoted deal with signedLine=0.0 and estimatedSignedLine=0.1 must NOT zero out in Deal Analytics
+        da0 = client.get(f"/api/programmes/{pid}/deal-analytics").json()
+        base_full_el = float(da0["views"]["ADJUSTED"]["programmeFull"]["expectedLoss"])
+        base_line_el = float(da0["views"]["ADJUSTED"]["programmeLine"]["expectedLoss"])
+        assert base_full_el > 0.01
+        assert abs(base_line_el - base_full_el * 0.1) < 1e-3
+
+        # 2. Save BOTH parent WS (100% Adjusted) and child US-FL-WS (100% Burn = FL base + 2.0)
+        el_rows = client.get(f"/api/programmes/{pid}/layer-peril-el").json()
+        lrow = next(r for r in el_rows if r["layerId"] == layer_id)
+        ws_adj = float(lrow.get("byPeril", {}).get("WS", base_full_el))
+        fl_adj = float(lrow.get("byRegionPeril", {}).get("US-FL-WS", ws_adj))
+
+        put_res = client.put(
+            f"/api/programmes/{pid}/peril-el-fits",
+            json={
+                "fits": [
+                    {
+                        "layerId": layer_id,
+                        "peril": "WS",
+                        "unadjustedEl100M": ws_adj,
+                        "catModelEl100M": ws_adj,
+                        "unadjustedWeight": 0.0,
+                        "catModelWeight": 1.0,
+                        "histBurnWeight": 0.0,
+                        "paretoWeight": 0.0,
+                    },
+                    {
+                        "layerId": layer_id,
+                        "peril": "US-FL-WS",
+                        "unadjustedEl100M": fl_adj,
+                        "catModelEl100M": fl_adj,
+                        "histBurnEl100M": round(fl_adj + 2.0, 4),
+                        "unadjustedWeight": 0.0,
+                        "catModelWeight": 0.0,
+                        "histBurnWeight": 1.0,
+                        "paretoWeight": 0.0,
+                    },
+                ]
+            },
+        )
+        assert put_res.status_code == 200, put_res.text
+
+        da1 = client.get(f"/api/programmes/{pid}/deal-analytics").json()
+        shifted_full_el = float(da1["views"]["ADJUSTED"]["programmeFull"]["expectedLoss"])
+        shifted_line_el = float(da1["views"]["ADJUSTED"]["programmeLine"]["expectedLoss"])
+        assert abs(shifted_full_el - (base_full_el + 2.0)) < 0.05
+        assert abs(shifted_line_el - (base_line_el + 0.2)) < 0.01
+
+        # 3. Excel Experience Mix tab must mark parent WS with RP OVERRIDE and use SUMIF so WS is not double-counted
+        xls_res = client.get(f"/api/exports/programme-tearsheet/{pid}/excel")
+        assert xls_res.status_code == 200, xls_res.text
+        wb = openpyxl.load_workbook(io.BytesIO(xls_res.content), data_only=False)
+        ws_mix = wb["Experience Mix"]
+        mix_formulas = [
+            v
+            for row in ws_mix.iter_rows(values_only=True)
+            for v in row
+            if isinstance(v, str) and v.startswith("=")
+        ]
+        assert any('"RP OVERRIDE"' in f for f in mix_formulas)
+        assert any('SUMIF(' in f and '"<>RP OVERRIDE"' in f for f in mix_formulas)
+    finally:
+        clear_deal_analytics_cache()
+        with get_session() as db:
+            db.query(LayerPerilElFitRecord).filter(LayerPerilElFitRecord.programme_id == pid).delete()
+            db.commit()
+        client.delete(f"/api/contracts/{pid}", params={"purgeCompletely": True, "forceBound": True})

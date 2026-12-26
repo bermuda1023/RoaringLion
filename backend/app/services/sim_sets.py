@@ -227,12 +227,24 @@ class SimSetStore:
 
     def __init__(self) -> None:
         self._cache: OrderedDict[str, YeltTable] = OrderedDict()
-        self._aal_cache: dict[str, float] = {}
+        self._aal_cache: OrderedDict[tuple[str, str], float] = OrderedDict()
+
+    def _remember_aal(self, sim_set_id: str, content_hash: str, aal: float) -> None:
+        key = (sim_set_id, content_hash or "")
+        if key in self._aal_cache:
+            self._aal_cache.move_to_end(key)
+        self._aal_cache[key] = aal
+        while len(self._aal_cache) > 256:
+            self._aal_cache.popitem(last=False)
 
     def remember_yelt(self, table: YeltTable) -> None:
         """Keep a loaded table, dropping the least recently used past the cap."""
         sid = table.sim_set_id
-        self._aal_cache[sid] = round(float(table.losses.sum()) / max(table.num_trials, 1), 4)
+        self._remember_aal(
+            sid,
+            getattr(table, "content_hash", "") or "",
+            round(float(table.losses.sum()) / max(table.num_trials, 1), 4),
+        )
         if sid in self._cache:
             self._cache.move_to_end(sid)
         self._cache[sid] = table
@@ -497,11 +509,12 @@ class SimSetStore:
             for r in recs:
                 if is_book_sim_set_id(r.sim_set_id) or str(r.sim_set_id or "").startswith("sim-vmerge-"):
                     continue
-                aal = self._aal_cache.get(r.sim_set_id)
+                aal = self._aal_cache.get((r.sim_set_id, r.content_hash or ""))
                 if aal is None and r.sim_set_id in self._cache:
                     t = self._cache[r.sim_set_id]
-                    aal = round(float(t.losses.sum()) / max(t.num_trials, 1), 4)
-                    self._aal_cache[r.sim_set_id] = aal
+                    if (getattr(t, "content_hash", "") or "") == (r.content_hash or ""):
+                        aal = round(float(t.losses.sum()) / max(t.num_trials, 1), 4)
+                        self._remember_aal(r.sim_set_id, r.content_hash or "", aal)
                 out.append(
                     SimSetDetail(
                         sim_set_id=r.sim_set_id,

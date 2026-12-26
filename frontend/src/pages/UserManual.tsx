@@ -951,7 +951,28 @@ const MANUAL_SECTIONS: ManualSection[] = [
                 Profit, and RoC in milliseconds—even across 500-programme books—without re-evaluating the entire book or
                 waking Modal.
               </li>
+              <li>
+                <strong>Region-Peril Experience Mix &amp; Loss-on-Line (<code>% Limit</code>) View:</strong> Expand any
+                peril row (<code>▸</code>) or switch between <code>Matrix</code>, <code>By layer</code>,{' '}
+                <code>By peril</code>, and <code>By region-peril</code> views to weight individual Region-Perils (e.g.{' '}
+                <code>US-FL-WS</code> vs. <code>US-TX-WS</code>), and toggle between <code>$M</code> and{' '}
+                <code>% Limit</code> (EL ÷ Layer Limit). When Region-Peril overrides are active, the parent peril row is
+                marked overridden so losses are never double-counted; editing the parent peril automatically prunes stale
+                child Region-Peril overrides.
+              </li>
             </ol>
+          </li>
+          <li>
+            <strong>Model Comparison · Year-over-Year EP &amp; Formula-Driven Excel Tear-Sheet:</strong> At the bottom of
+            Structuring Studio, <em>Model Comparison · Year-over-Year EP</em> evaluates raw 100%-basis <code>OEP</code> /{' '}
+            <code>AEP</code> <code>VaR</code> and <code>TVaR</code> curves out of any DAG node (defaulting to{' '}
+            <code>LOSS_SOURCE</code>, Unadjusted, VaR, High → Low return periods with click-to-reverse sorting and
+            inline-editable / custom return periods) across all active vendors and the linked prior-year programme, broken
+            down by <em>All Perils</em>, <em>By Peril</em>, and <em>By Region-Peril</em>. Both the printable{' '}
+            <strong>Deal Tear-Sheet (PDF)</strong> and the 6-tab <strong>Formula-Driven Excel Tear-Sheet (<code>.xlsx</code>)</strong>{' '}
+            include these High → Low YoY EP tables alongside live Excel formulas (<code>SUM</code>, <code>SUMIF</code>,{' '}
+            <code>IF</code>, and cross-sheet links) for every ROL, ELR, Profit, Experience Mix blend, Marginal Tail Δ, and
+            Portfolio RoC metric.
           </li>
         </ul>
 

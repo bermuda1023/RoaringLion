@@ -28,6 +28,7 @@ def _create_deal(name: str, year: int, limit: float = 50.0, attachment: float = 
             "depositPremium": 12.0,
             "signedLine": 0.5,
             "writtenLine": 0.5,
+            "simSetId": "sim-synth-cat-v1-100k",
             "perils": ["WS", "EQ"],
             "regionPerils": ["US-FL-WS", "US-CA-EQ"],
         },

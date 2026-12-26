@@ -95,3 +95,25 @@ Stored on `ProgrammeProfile.rate_change_model_vendor` (`"PRIMARY"` | `"RMS"` | `
    - **Active `Map DB:` & Single-DB Deduplication**: When no explicit `LOSS_SOURCE` run is saved yet, `_filter_rollup_rows_by_contract` selects the single preferred stored database (avoiding summing `DEMO_*` + `RMS EDM` + `AIR CEDE` together) and displays the active database on both the programme card (`Database`) and the `Loss → Exposure Lineage` bar (`Map DB:`).
    - **Per-County & Per-State `YoY` Map (`yoy_geographies`)**: Joins current-year geographies with `prior_contract_id` geographies by `(geography_id, peril)`, including dropped prior-year counties (`tiv_m = 0, yoy_pct = -100%`) without polluting normal TIV mode, and exposes prior-year linkage metadata (`priorProgrammeId`, `priorTreatyYear`, `priorUniqueCode`, `yoyTivDeltaM`) on the active programme card.
    - **Map-Driven `Compare EDM vs CEDE`**: `compare_programme_exposure_sources` returns full map-ready county geometries (`geographies`) so differences (`Right − Left`) render directly on the Mapbox diverging choropleth / 3D-bar layer with `Δ $M` | `Δ %` toggle and `⇄` database swap.
+
+---
+
+## 6. Region-Peril Experience Mix & Quoted Estimated-Line Scaling
+
+- **Expandable Peril → Region-Peril Blending (`experience_blend.py`, `pareto_burn.py`, `LayerElBlendMatrix.tsx`)**:
+  - `LayerPerilElFitRecord.peril` stores either a canonical parent peril code (`WS`, `EQ`, `CS`, `WF`, `CY`) or a hyphenated Region-Peril key (`US-FL-WS`, `US-TX-WS`, etc.).
+  - When any child Region-Peril fit for `(layer_id, parent_peril)` sums to `100% ± 0.5%`, `_experience_delta` adds `parent_peril` to `rp_covered_perils` and skips the parent row so losses are never double-counted.
+  - Full weight saves (`save_layer_peril_fits(..., losses_only=False)`) automatically prune omitted hyphenated Region-Peril rows for the saved layers so switching back to a parent peril takes effect immediately.
+- **Quoted Estimated-Line `1x` Event Scaling (`pricing_link.py`, `deal_analytics.py`)**:
+  - `RollupLayerEntry.event_scale_1x` carries the direct `1.0 / kernel_share` multiplier separately from `event_scale` (`book_share / kernel_share`), ensuring `_full_events` in `deal_analytics.py` preserves exact `100%` and `estimated_signed_line` curves even when `signed_line == 0.0` on a `QUOTED` deal.
+
+---
+
+## 7. Model Comparison YoY EP & Formula-Driven Excel Tear-Sheet
+
+- **Model Comparison · Year-over-Year EP (`backend/app/services/model_yoy_ep.py`, `ModelYoyComparison.tsx`)**:
+  - `POST /api/programmes/{programme_id}/model-yoy-ep` evaluates any DAG node (defaulting to `LOSS_SOURCE`, rescaling Layer nodes to `100%` basis for like-for-like YoY comparison across changing shares) through the Rust `portfolio_ep_splits` kernel at user-editable return periods (`[5, 10, 25, 50, 100, 200, 250, 500, 1000, 10000]` by default, displayed High → Low with header click-to-reverse sorting).
+  - Resolves `prior_contract_id`, auto-matches the equivalent prior-year node, normalizes cross-vendor peril codes (`SCS` → `CS`, `FR` → `WF`), and aligns active vendors strictly without leaking unticked models.
+- **Formula-Driven 6-Tab Excel Deal Tear-Sheet (`backend/app/services/tearsheet_excel.py`)**:
+  - `GET /api/exports/programme-tearsheet/{programme_id}/excel` produces a color-coded `.xlsx` workbook (`Executive Summary`, `Layer Structure`, `Experience Mix`, `Marginal & RoC`, `Model EP YoY (Unadj)`, `Model EP YoY (Adj)`) using live Excel formulas (`SUM`, `SUMIF`, `IF`, and cross-sheet references).
+  - `Layer Structure` separates Active/Bound rollup layers from excluded/unplaced/foreign-linked canvas layers; `Experience Mix` marks overridden parent rows `"RP OVERRIDE"` and totals with `=SUMIF(..., "<>RP OVERRIDE", ...)` to prevent double-counting; `Marginal & RoC` emits a single `Deployed Collateral` row and links High → Low tail RoC capital directly to the Marginal Tail Impact table.

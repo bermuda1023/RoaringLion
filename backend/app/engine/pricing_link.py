@@ -72,6 +72,7 @@ class RollupLayerEntry:
     expected_rip_1x: float = 0.0
     event_node_id: str | None = None
     event_scale: float = 1.0
+    event_scale_1x: float | None = None
     source_programme_id: str = ""
     layer_structure: str = "OCCURRENCE"
     attachment_1x_m: float | None = None
@@ -783,6 +784,7 @@ def extract_rollup_layers(
                     expected_rip_1x=exp_rip_1x,
                     event_node_id=px.node_id,
                     event_scale=loss_scale_placed,
+                    event_scale_1x=inv_up,
                     source_programme_id=prog.programme_id,
                     layer_structure=target_struct,
                     attachment_1x_m=target_att_1x,
@@ -819,8 +821,8 @@ def extract_rollup_layers(
             placed = book_share
             _, att_1x = _layer_limit_attachment(node)
             node_struct = _layer_structure_type(node)
-            inv_placed = 1.0 / max(kernel_share, 1e-6)
-            book_over_kernel = book_share / max(kernel_share, 1e-6)
+            inv_placed = (1.0 / kernel_share) if kernel_share > 1e-8 else 0.0
+            book_over_kernel = (book_share / kernel_share) if kernel_share > 1e-8 else 0.0
             raw_loss = ann_map[node.node_id]
             raw_rip = rip_map[node.node_id]
             raw_occ = None
@@ -883,6 +885,7 @@ def extract_rollup_layers(
                     expected_rip_1x=exp_rip_1x,
                     event_node_id=node.node_id,
                     event_scale=book_over_kernel,
+                    event_scale_1x=inv_placed,
                     source_programme_id=prog.programme_id,
                     layer_structure=node_struct,
                     attachment_1x_m=att_1x,

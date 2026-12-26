@@ -36,6 +36,7 @@ def test_deal_analytics_cache_reprojects_experience_mix_with_exact_parity():
             "depositPremium": 10.0,
             "signedLine": 0.5,
             "writtenLine": 0.5,
+            "simSetId": "sim-synth-cat-v1-100k",
             "perils": ["WS"],
             "regionPerils": ["US-FL-WS"],
         },

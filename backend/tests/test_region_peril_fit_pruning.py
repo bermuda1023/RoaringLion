@@ -34,6 +34,7 @@ def test_parent_peril_save_prunes_stale_region_peril_rows_and_updates_deal_analy
             "depositPremium": 10.0,
             "signedLine": 0.5,
             "writtenLine": 0.5,
+            "simSetId": "sim-synth-cat-v1-100k",
             "perils": ["WS"],
             "regionPerils": ["US-FL-WS"],
         },

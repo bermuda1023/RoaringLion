@@ -774,16 +774,41 @@ def build_programme_tearsheet_excel(
         mr = _write_section_bar(ws_mix, mr, "Saved Per-Layer / Per-Peril Weights & Blended Expected Loss Reconciliation", len(mix_headers))
         mr = _style_header_row(ws_mix, mr, mix_headers, num_cols_from=3)
         node_label_map = {n.node_id: n.label for n in programme.graph.nodes}
+        sorted_fits = sorted(
+            fits_list,
+            key=lambda x: (str(x.layer_id), 1 if "-" in str(x.peril) else 0, str(x.peril)),
+        )
         mix_start_r = mr
-        for idx, f in enumerate(sorted(fits_list, key=lambda x: (str(x.layer_id), str(x.peril)))):
+
+        def _norm_p(code: str) -> str:
+            p = str(code or "").strip().upper()
+            if p == "SCS":
+                return "CS"
+            if p == "FR":
+                return "WF"
+            return p
+
+        # Pre-map excel row numbers of hyphenated child Region-Peril rows per (layer_id, parent_peril)
+        # so parent peril rows dynamically switch to "RP OVERRIDE" when any child row sums to 100%.
+        rp_child_rows_by_parent: dict[tuple[str, str], list[int]] = {}
+        for idx, f in enumerate(sorted_fits):
+            p_str = str(f.peril or "").strip().upper()
+            if "-" in p_str:
+                parent_code = _norm_p(p_str.rsplit("-", 1)[-1])
+                rp_child_rows_by_parent.setdefault((str(f.layer_id), parent_code), []).append(mix_start_r + idx)
+
+        for idx, f in enumerate(sorted_fits):
             row_fill = _ZEBRA_FILL if idx % 2 == 1 else None
+            p_str = str(f.peril or "").strip().upper()
+            is_rp = "-" in p_str
+            child_rows = [] if is_rp else rp_child_rows_by_parent.get((str(f.layer_id), _norm_p(p_str)), [])
             base_el = (
                 f.rollup_baseline_el_100_m
                 if getattr(f, "rollup_baseline_el_100_m", None) is not None
                 else f.cat_model_el_100_m
             )
             _set_cell(ws_mix, mr, 1, node_label_map.get(f.layer_id, f.layer_id), font=_FONT_BOLD, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
-            _set_cell(ws_mix, mr, 2, str(f.peril), font=_FONT_TEXT, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
+            _set_cell(ws_mix, mr, 2, f"  ↳ {p_str}" if is_rp else p_str, font=_FONT_MUTED if is_rp else _FONT_BOLD, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
             _set_cell(ws_mix, mr, 3, base_el, num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
             _set_cell(ws_mix, mr, 4, f.unadjusted_el_100_m, num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
             _set_cell(ws_mix, mr, 5, float(f.unadjusted_weight or 0.0), num_fmt=_FMT_PCT_1, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
@@ -823,10 +848,16 @@ def build_programme_tearsheet_excel(
             c_blend = col + 6
             c_delta = col + 7
             tot_w_col_l = _c(c_tot_w)
+            active_col_l = _c(c_active)
             blend_col_l = _c(c_blend)
 
             _set_cell(ws_mix, mr, c_tot_w, f"={'+'.join(weight_refs)}", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-            _set_cell(ws_mix, mr, c_active, f'=IF(ABS({tot_w_col_l}{mr}-1)<=0.005,"YES","NO")', font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_CENTER, border=_BORDER_CELL)
+            if child_rows:
+                or_terms = ",".join(f"ABS({tot_w_col_l}{cr}-1)<=0.005" for cr in child_rows)
+                active_f = f'=IF(OR({or_terms}),"RP OVERRIDE",IF(ABS({tot_w_col_l}{mr}-1)<=0.005,"YES","NO"))'
+            else:
+                active_f = f'=IF(ABS({tot_w_col_l}{mr}-1)<=0.005,"YES","NO")'
+            _set_cell(ws_mix, mr, c_active, active_f, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_CENTER, border=_BORDER_CELL)
             _set_cell(
                 ws_mix,
                 mr,
@@ -842,7 +873,7 @@ def build_programme_tearsheet_excel(
                 ws_mix,
                 mr,
                 c_delta,
-                f'=IF(ISNUMBER(C{mr}),{blend_col_l}{mr}-C{mr},0)',
+                f'=IF({active_col_l}{mr}="YES",IF(ISNUMBER(C{mr}),{blend_col_l}{mr}-C{mr},0),0)',
                 num_fmt=_FMT_MONEY_SIGNED,
                 font=_FONT_FORMULA,
                 fill=row_fill,
@@ -852,14 +883,18 @@ def build_programme_tearsheet_excel(
             mr += 1
 
         mix_end_r = mr - 1
+        c_active = len(mix_headers) - 2
         c_blend = len(mix_headers) - 1
         c_delta = len(mix_headers)
-        _set_cell(ws_mix, mr, 1, "TOTAL SAVED ROWS", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
+        act_l = _c(c_active)
+        bld_l = _c(c_blend)
+        dlt_l = _c(c_delta)
+        _set_cell(ws_mix, mr, 1, "TOTAL ACTIVE MIX (EXCL. RP-OVERRIDDEN PARENTS)", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
         for ci in range(2, len(mix_headers) + 1):
             _set_cell(ws_mix, mr, ci, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
-        _set_cell(ws_mix, mr, 3, f"=SUM(C{mix_start_r}:C{mix_end_r})", num_fmt=_FMT_MONEY_3, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_mix, mr, c_blend, f"=SUM({_c(c_blend)}{mix_start_r}:{_c(c_blend)}{mix_end_r})", num_fmt=_FMT_MONEY_3, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_mix, mr, c_delta, f"=SUM({_c(c_delta)}{mix_start_r}:{_c(c_delta)}{mix_end_r})", num_fmt=_FMT_MONEY_SIGNED, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_mix, mr, 3, f'=SUMIF({act_l}{mix_start_r}:{act_l}{mix_end_r},"<>RP OVERRIDE",C{mix_start_r}:C{mix_end_r})', num_fmt=_FMT_MONEY_3, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_mix, mr, c_blend, f'=SUMIF({act_l}{mix_start_r}:{act_l}{mix_end_r},"<>RP OVERRIDE",{bld_l}{mix_start_r}:{bld_l}{mix_end_r})', num_fmt=_FMT_MONEY_3, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_mix, mr, c_delta, f'=SUMIF({act_l}{mix_start_r}:{act_l}{mix_end_r},"YES",{dlt_l}{mix_start_r}:{dlt_l}{mix_end_r})', num_fmt=_FMT_MONEY_SIGNED, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
         ws_mix.freeze_panes = "C6"
         _auto_fit_columns(ws_mix)
 
