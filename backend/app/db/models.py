@@ -626,6 +626,7 @@ class LayerPerilElFitRecord(Base):
     cat_model_weight: Mapped[float] = mapped_column(Float, default=1.0)
     hist_burn_weight: Mapped[float] = mapped_column(Float, default=0.0)
     pareto_weight: Mapped[float] = mapped_column(Float, default=0.0)
+    extra_models_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 

@@ -44,6 +44,14 @@ export interface CatElRow {
   unadjustedByPeril?: Record<string, number>;
 }
 
+export interface ExtraModelBlendEntry {
+  vendor: string;
+  unadjustedEl100M: number | null;
+  catModelEl100M: number | null;
+  unadjustedWeight: number;
+  catModelWeight: number;
+}
+
 export interface SavedLayerPerilFit {
   layerId: string;
   peril: string;
@@ -56,6 +64,7 @@ export interface SavedLayerPerilFit {
   histBurnEl100M?: number | null;
   paretoEl100M?: number | null;
   paretoModel?: string | null;
+  extraModels?: ExtraModelBlendEntry[];
 }
 
 export interface BlendFitPayload {
@@ -70,6 +79,7 @@ export interface BlendFitPayload {
   catModelWeight: number;
   histBurnWeight: number;
   paretoWeight: number;
+  extraModels?: ExtraModelBlendEntry[];
 }
 
 export interface PerilEls {
@@ -200,18 +210,77 @@ export function weightsFromSaved(
   return next;
 }
 
+export type ExtraModelWeightsMap = Record<string, Record<string, { unadj: number; adj: number }>>;
+
+export function extraWeightsFromSaved(
+  layers: BlendLayerInput[],
+  perils: string[],
+  saved: SavedLayerPerilFit[],
+): ExtraModelWeightsMap {
+  const out: ExtraModelWeightsMap = {};
+  for (const layer of layers) {
+    for (const peril of perils) {
+      const row = saved.find(
+        (fit) => fit.layerId === layer.layerId && fit.peril.toUpperCase() === peril.toUpperCase(),
+      );
+      if (!row?.extraModels?.length) continue;
+      const key = weightKey(layer.layerId, peril);
+      const map: Record<string, { unadj: number; adj: number }> = {};
+      for (const em of row.extraModels) {
+        const vid = String(em.vendor || '').trim().toUpperCase();
+        if (!vid) continue;
+        map[vid] = {
+          unadj: Math.round((em.unadjustedWeight ?? 0) * 100),
+          adj: Math.round((em.catModelWeight ?? 0) * 100),
+        };
+      }
+      if (Object.keys(map).length > 0) out[key] = map;
+    }
+  }
+  return out;
+}
+
 export function buildFitPayloads(
   layers: BlendLayerInput[],
   perils: string[],
   weights: Record<string, ElWeights>,
   models: FittedPerilModel[],
   catRows: CatElRow[],
+  extraOpts?: {
+    extraWeights: ExtraModelWeightsMap;
+    extraModels: ReadonlyArray<{
+      id: string;
+      label: string;
+      active: boolean;
+      elByLayerPeril?: Record<string, { unadj: number | null; adj: number | null }>;
+    }>;
+  },
 ): BlendFitPayload[] {
   const payloads: BlendFitPayload[] = [];
   for (const layer of layers) {
     for (const peril of perils) {
-      const w = weights[weightKey(layer.layerId, peril)] ?? DEFAULT_EL_WEIGHTS;
+      const rowKey = weightKey(layer.layerId, peril);
+      const w = weights[rowKey] ?? DEFAULT_EL_WEIGHTS;
       const els = perilElsFor(layer, peril, models, catRows);
+      const extras: ExtraModelBlendEntry[] = [];
+      if (extraOpts) {
+        const rowExtra = extraOpts.extraWeights[rowKey] ?? {};
+        for (const m of extraOpts.extraModels) {
+          if (!m.active) continue;
+          const ew = rowExtra[m.id] ?? rowExtra[m.label.toUpperCase()];
+          const uPct = ew?.unadj ?? 0;
+          const aPct = ew?.adj ?? 0;
+          if (uPct <= 0 && aPct <= 0) continue;
+          const realEl = m.elByLayerPeril?.[rowKey];
+          extras.push({
+            vendor: m.label.toUpperCase(),
+            unadjustedEl100M: realEl?.unadj ?? null,
+            catModelEl100M: realEl?.adj ?? null,
+            unadjustedWeight: uPct / 100,
+            catModelWeight: aPct / 100,
+          });
+        }
+      }
       payloads.push({
         layerId: layer.layerId,
         peril: peril.toUpperCase(),
@@ -224,6 +293,7 @@ export function buildFitPayloads(
         catModelWeight: w.adj / 100,
         histBurnWeight: w.burn / 100,
         paretoWeight: w.pareto / 100,
+        ...(extras.length > 0 ? { extraModels: extras } : {}),
       });
     }
   }

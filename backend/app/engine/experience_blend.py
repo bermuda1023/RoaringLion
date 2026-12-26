@@ -110,16 +110,28 @@ def _row_delta(fit: Any, share: float) -> float | None:
     adj_w = float(getattr(fit, "cat_model_weight", 0.0) or 0.0)
     burn_w = float(getattr(fit, "hist_burn_weight", 0.0) or 0.0)
     pareto_w = float(getattr(fit, "pareto_weight", 0.0) or 0.0)
-    if not weights_ready(unadj_w, adj_w, burn_w, pareto_w):
+    extras = list(getattr(fit, "extra_models", None) or [])
+    extra_pieces: list[tuple[float, Any]] = []
+    extra_w_sum = 0.0
+    for em in extras:
+        eu = float(getattr(em, "unadjusted_weight", 0.0) or 0.0)
+        ea = float(getattr(em, "cat_model_weight", 0.0) or 0.0)
+        extra_w_sum += eu + ea
+        extra_pieces.append((eu, getattr(em, "unadjusted_el_100_m", None)))
+        extra_pieces.append((ea, getattr(em, "cat_model_el_100_m", None)))
+
+    total_w = unadj_w + adj_w + burn_w + pareto_w + extra_w_sum
+    if abs(total_w - 1.0) > WEIGHT_EPS:
         return None
-    if not _moves_off_adjusted(unadj_w, burn_w, pareto_w):
+    if not (_moves_off_adjusted(unadj_w, burn_w, pareto_w) or extra_w_sum > WEIGHT_EPS):
         return None
-    pieces = (
+    pieces: list[tuple[float, Any]] = [
         (unadj_w, getattr(fit, "unadjusted_el_100_m", None)),
         (adj_w, getattr(fit, "cat_model_el_100_m", None)),
         (burn_w, getattr(fit, "hist_burn_el_100_m", None)),
         (pareto_w, getattr(fit, "pareto_el_100_m", None)),
-    )
+        *extra_pieces,
+    ]
     # A missing source is not a zero loss. The adjusted snapshot is the baseline for the delta.
     if any(weight > WEIGHT_EPS and value is None for weight, value in pieces):
         return None

@@ -1070,7 +1070,11 @@ def contract_to_programme_deal(c: ContractFull) -> ProgrammeDeal:
         currency=c.currency,
         sim_set_id=_resolve_ticked_sim_set_id(c),
         model_views=list(c.model_views or []),
-        active_model_view=c.active_model_view.value if c.active_model_view else None,
+        active_model_view=(
+            c.active_model_view.value
+            if hasattr(c.active_model_view, "value")
+            else (str(c.active_model_view) if c.active_model_view else None)
+        ),
         uplift_set=c.uplift_set,
         graph=c.graph,
         written_line=c.written_line,

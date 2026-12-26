@@ -437,7 +437,11 @@ export function StudioPerilBlendPanel({
         qc.invalidateQueries({ queryKey: [...queryKey] });
       }
       if (!input.lossesOnly) {
-        setSaveMsg('Experience mix saved. Expected profit uses each row that totals 100%.');
+        qc.invalidateQueries({ queryKey: ['contractLayers'] });
+        qc.invalidateQueries({ queryKey: ['programmes'] });
+        qc.invalidateQueries({ queryKey: ['contracts'] });
+        qc.invalidateQueries({ queryKey: ['portfolio'] });
+        setSaveMsg('Experience mix saved. Deal analytics, loss ratios, and expected profit updated.');
       }
     },
   });

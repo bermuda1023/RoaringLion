@@ -11,6 +11,7 @@ import {
   blendReady,
   blendedEl100,
   buildFitPayloads,
+  extraWeightsFromSaved,
   individualPerils,
   perilElsFor,
   weightKey,
@@ -21,6 +22,7 @@ import {
   type CatElRow,
   type ElSource,
   type ElWeights,
+  type ExtraModelWeightsMap,
   type SavedLayerPerilFit,
 } from '../utils/experienceBlend';
 
@@ -291,17 +293,21 @@ export function LayerElBlendMatrix({
         : [{ id: 'RMS', label: 'RMS', active: true }],
     [modelViews],
   );
-  const [extraWeights, setExtraWeights] = useState<Record<string, Record<string, { unadj: number; adj: number }>>>({});
   const shownPerils = useMemo(() => individualPerils(perils), [perils]);
+  const [extraWeights, setExtraWeights] = useState<ExtraModelWeightsMap>(() =>
+    extraWeightsFromSaved(layers, shownPerils, savedFits),
+  );
   const [layout, setLayout] = useState<Layout>('matrix');
   const [mixSort, setMixSort] = useState<TableSort | null>(null);
   const onMixSort = (column: string) => setMixSort((current) => toggleSort(current, column));
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const savedKey = savedFits
-    .map(
-      (fit) =>
-        `${fit.layerId}:${fit.peril}:${fit.unadjustedWeight ?? 0}:${fit.catModelWeight ?? 1}:${fit.histBurnWeight ?? 0}:${fit.paretoWeight ?? 0}`,
-    )
+    .map((fit) => {
+      const ex = (fit.extraModels ?? [])
+        .map((em) => `${em.vendor}:${em.unadjustedWeight}:${em.catModelWeight}`)
+        .join(',');
+      return `${fit.layerId}:${fit.peril}:${fit.unadjustedWeight ?? 0}:${fit.catModelWeight ?? 1}:${fit.histBurnWeight ?? 0}:${fit.paretoWeight ?? 0}:${ex}`;
+    })
     .join('|');
   const [weights, setWeights] = useState<Record<string, ElWeights>>(() =>
     weightsFromSaved(layers, shownPerils, savedFits),
@@ -314,20 +320,24 @@ export function LayerElBlendMatrix({
   const seenToken = useRef(syncToken);
 
   const weightsRef = useRef(weights);
+  const extraWeightsRef = useRef(extraWeights);
   const pendingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingWeights = useRef<Record<string, ElWeights> | null>(null);
+  const pendingPayload = useRef<{ weights: Record<string, ElWeights>; extraWeights: ExtraModelWeightsMap } | null>(null);
   const lastEmitted = useRef('');
   const onPersistRef = useRef(onPersist);
   onPersistRef.current = onPersist;
-  const contextRef = useRef({ layers, shownPerils, models, catRows });
-  contextRef.current = { layers, shownPerils, models, catRows };
+  const contextRef = useRef({ layers, shownPerils, models, catRows, effectiveModelViews });
+  contextRef.current = { layers, shownPerils, models, catRows, effectiveModelViews };
 
   useEffect(() => {
     if (seenToken.current === syncToken) return;
     seenToken.current = syncToken;
     const next = weightsFromSaved(layers, shownPerils, savedFits);
+    const nextExtra = extraWeightsFromSaved(layers, shownPerils, savedFits);
     weightsRef.current = next;
+    extraWeightsRef.current = nextExtra;
     setWeights(next);
+    setExtraWeights(nextExtra);
   }, [syncToken, layers, shownPerils, savedFits]);
 
   const refreshRef = useRef(onRefreshLosses);
@@ -366,10 +376,18 @@ export function LayerElBlendMatrix({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [savedElKey, liveElKey]);
 
-  const emitRef = useRef<(next: Record<string, ElWeights>) => void>(() => {});
-  emitRef.current = (next) => {
+  const emitRef = useRef<(next: Record<string, ElWeights>, nextExtra: ExtraModelWeightsMap) => void>(() => {});
+  emitRef.current = (next, nextExtra) => {
     const ctx = contextRef.current;
-    const payload = buildFitPayloads(ctx.layers, ctx.shownPerils, next, ctx.models, ctx.catRows);
+    const secondaryModels = ctx.effectiveModelViews.slice(1);
+    const payload = buildFitPayloads(
+      ctx.layers,
+      ctx.shownPerils,
+      next,
+      ctx.models,
+      ctx.catRows,
+      secondaryModels.length > 0 ? { extraWeights: nextExtra, extraModels: secondaryModels } : undefined,
+    );
     const key = JSON.stringify(payload);
     if (key === lastEmitted.current) return;
     lastEmitted.current = key;
@@ -379,26 +397,30 @@ export function LayerElBlendMatrix({
   const clearPending = () => {
     if (pendingTimer.current != null) clearTimeout(pendingTimer.current);
     pendingTimer.current = null;
-    pendingWeights.current = null;
+    pendingPayload.current = null;
   };
 
-  const persistNow = (next: Record<string, ElWeights>) => {
+  const persistNow = (next: Record<string, ElWeights>, nextExtra: ExtraModelWeightsMap = extraWeightsRef.current) => {
     clearPending();
     weightsRef.current = next;
+    extraWeightsRef.current = nextExtra;
     setWeights(next);
-    emitRef.current(next);
+    setExtraWeights(nextExtra);
+    emitRef.current(next, nextExtra);
   };
 
-  const persistDebounced = (next: Record<string, ElWeights>) => {
+  const persistDebounced = (next: Record<string, ElWeights>, nextExtra: ExtraModelWeightsMap = extraWeightsRef.current) => {
     weightsRef.current = next;
+    extraWeightsRef.current = nextExtra;
     setWeights(next);
-    pendingWeights.current = next;
+    setExtraWeights(nextExtra);
+    pendingPayload.current = { weights: next, extraWeights: nextExtra };
     if (pendingTimer.current != null) clearTimeout(pendingTimer.current);
     pendingTimer.current = setTimeout(() => {
       pendingTimer.current = null;
-      const queued = pendingWeights.current;
-      pendingWeights.current = null;
-      if (queued) emitRef.current(queued);
+      const queued = pendingPayload.current;
+      pendingPayload.current = null;
+      if (queued) emitRef.current(queued.weights, queued.extraWeights);
     }, WEIGHT_SAVE_MS);
   };
 
@@ -407,9 +429,9 @@ export function LayerElBlendMatrix({
       if (pendingTimer.current == null) return;
       clearTimeout(pendingTimer.current);
       pendingTimer.current = null;
-      const queued = pendingWeights.current;
-      pendingWeights.current = null;
-      if (queued) emitRef.current(queued);
+      const queued = pendingPayload.current;
+      pendingPayload.current = null;
+      if (queued) emitRef.current(queued.weights, queued.extraWeights);
     };
   }, []);
 
@@ -419,18 +441,38 @@ export function LayerElBlendMatrix({
     for (const layer of layers) {
       for (const peril of shownPerils) next[weightKey(layer.layerId, peril)] = { ...preset };
     }
-    persistNow(next);
+    persistNow(next, {});
   };
 
   const setRow = (layerId: string, peril: string, source: ElSource, pct: 50 | 100) => {
-    persistNow({ ...weightsRef.current, [weightKey(layerId, peril)]: applySourcePreset(source, pct) });
+    const key = weightKey(layerId, peril);
+    const nextExtra = { ...extraWeightsRef.current };
+    delete nextExtra[key];
+    persistNow({ ...weightsRef.current, [key]: applySourcePreset(source, pct) }, nextExtra);
   };
 
   const setCell = (layerId: string, peril: string, source: ElSource, value: number) => {
     const currentWeights = weightsRef.current;
     const key = weightKey(layerId, peril);
     const current = currentWeights[key] ?? { unadj: 0, adj: 100, burn: 0, pareto: 0 };
-    persistDebounced({ ...currentWeights, [key]: { ...current, [source]: value } });
+    persistDebounced({ ...currentWeights, [key]: { ...current, [source]: value } }, extraWeightsRef.current);
+  };
+
+  const setExtraCell = (layerId: string, peril: string, modelId: string, kind: 'unadj' | 'adj', value: number) => {
+    const key = weightKey(layerId, peril);
+    const prev = extraWeightsRef.current;
+    const nextExtra: ExtraModelWeightsMap = {
+      ...prev,
+      [key]: {
+        ...(prev[key] ?? {}),
+        [modelId]: {
+          unadj: prev[key]?.[modelId]?.unadj ?? 0,
+          adj: prev[key]?.[modelId]?.adj ?? 0,
+          [kind]: value,
+        },
+      },
+    };
+    persistDebounced(weightsRef.current, nextExtra);
   };
 
   const sortedLayers = useMemo(() => {
@@ -583,7 +625,10 @@ export function LayerElBlendMatrix({
       const ew = extraForRow[m.id];
       return acc + (ew?.unadj ?? 0) + (ew?.adj ?? 0);
     }, 0);
-    const usable = (weightTotal(w) + extraSum === 100) && blendedEl100(w, perilElsFor(layer, peril, models, catRows)) != null;
+    const elsForRow = perilElsFor(layer, peril, models, catRows);
+    const usable =
+      weightTotal(w) + extraSum === 100 &&
+      (extraSum === 0 ? blendedEl100(w, elsForRow) != null : elsForRow.adj != null);
     return (
       <tr key={key} className={usable ? undefined : 'el-mix-off'}>
         {showLayer && (
@@ -607,19 +652,7 @@ export function LayerElBlendMatrix({
           models={models}
           catRows={catRows}
           onWeight={(source, value) => setCell(layer.layerId, peril, source, value)}
-          onExtraModelWeight={(modelId, kind, value) => {
-            setExtraWeights((prev) => ({
-              ...prev,
-              [key]: {
-                ...(prev[key] ?? {}),
-                [modelId]: {
-                  unadj: prev[key]?.[modelId]?.unadj ?? 0,
-                  adj: prev[key]?.[modelId]?.adj ?? 0,
-                  [kind]: value,
-                },
-              },
-            }));
-          }}
+          onExtraModelWeight={(modelId, kind, value) => setExtraCell(layer.layerId, peril, modelId, kind, value)}
           onRow={(source, pct) => setRow(layer.layerId, peril, source, pct)}
         />
       </tr>

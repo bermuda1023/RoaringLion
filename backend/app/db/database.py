@@ -272,6 +272,8 @@ def ensure_layer_peril_fit_columns(engine) -> None:
         alters.append("ALTER TABLE layer_peril_el_fits ADD COLUMN unadjusted_weight FLOAT DEFAULT 0")
     if "unadjusted_el_100_m" not in cols:
         alters.append("ALTER TABLE layer_peril_el_fits ADD COLUMN unadjusted_el_100_m FLOAT")
+    if "extra_models_json" not in cols:
+        alters.append("ALTER TABLE layer_peril_el_fits ADD COLUMN extra_models_json TEXT DEFAULT '[]'")
     if not alters:
         return
     with engine.begin() as conn:

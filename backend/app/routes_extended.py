@@ -2367,7 +2367,12 @@ def create_extended_router(
         if sim_set_id and sim_set_id.strip():
             updates["sim_set_id"] = sim_set_id.strip()
         if vendor and vendor.strip():
-            updates["active_model_view"] = vendor.strip().upper()
+            v_str = vendor.strip().upper()
+            try:
+                from app.models.enums import ModelVendor
+                updates["active_model_view"] = ModelVendor(v_str)
+            except ValueError:
+                updates["active_model_view"] = v_str
         if updates:
             c = c.model_copy(update=updates)
         prog = contract_to_programme_deal(c)

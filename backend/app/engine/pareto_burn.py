@@ -8,6 +8,7 @@ Blending into Loss Ratios is strictly optional per layer and defaults to 100% Ca
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import math
 from typing import Any, Literal
 
@@ -95,6 +96,16 @@ class LayerElBlendSaveRequest(CamelModel):
     blends: list[LayerElBlendItem] = Field(default_factory=list)
 
 
+class ExtraModelBlendEntry(CamelModel):
+    """Weights and 100%-basis ELs for a secondary cat model view (e.g. AIR, RMS, KCC)."""
+
+    vendor: str
+    unadjusted_el_100_m: float | None = None
+    cat_model_el_100_m: float | None = None
+    unadjusted_weight: float = Field(default=0.0, ge=0.0, le=5.0)
+    cat_model_weight: float = Field(default=0.0, ge=0.0, le=5.0)
+
+
 class LayerPerilElFitItem(CamelModel):
     layer_id: str
     peril: str
@@ -108,6 +119,7 @@ class LayerPerilElFitItem(CamelModel):
     cat_model_weight: float = Field(default=1.0, ge=0.0, le=5.0)
     hist_burn_weight: float = Field(default=0.0, ge=0.0, le=5.0)
     pareto_weight: float = Field(default=0.0, ge=0.0, le=5.0)
+    extra_models: list[ExtraModelBlendEntry] = Field(default_factory=list)
 
 
 class LayerPerilElFitSaveRequest(CamelModel):
@@ -463,6 +475,25 @@ def save_layer_el_blends(programme_id: str, blends: list[LayerElBlendItem]) -> l
     return load_layer_el_blends(programme_id)
 
 
+def _parse_extra_models(raw: str | None) -> list[ExtraModelBlendEntry]:
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(items, list):
+        return []
+    out: list[ExtraModelBlendEntry] = []
+    for item in items:
+        if isinstance(item, dict) and item.get("vendor"):
+            try:
+                out.append(ExtraModelBlendEntry.model_validate(item))
+            except Exception:
+                continue
+    return out
+
+
 def load_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
     with get_session() as session:
         rows = (
@@ -483,6 +514,7 @@ def load_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
                 cat_model_weight=float(r.cat_model_weight),
                 hist_burn_weight=float(r.hist_burn_weight),
                 pareto_weight=float(r.pareto_weight),
+                extra_models=_parse_extra_models(getattr(r, "extra_models_json", None)),
             )
             for r in rows
         ]
@@ -516,12 +548,35 @@ def save_layer_peril_fits(
             if f.pareto_model is not None:
                 row.pareto_model = f.pareto_model
             if losses_only:
+                if f.extra_models:
+                    existing_extra = {em.vendor.upper(): em for em in _parse_extra_models(getattr(row, "extra_models_json", None))}
+                    for em in f.extra_models:
+                        key = em.vendor.strip().upper()
+                        prev = existing_extra.get(key)
+                        if prev is not None:
+                            if em.unadjusted_el_100_m is not None:
+                                prev.unadjusted_el_100_m = em.unadjusted_el_100_m
+                            if em.cat_model_el_100_m is not None:
+                                prev.cat_model_el_100_m = em.cat_model_el_100_m
+                    row.extra_models_json = json.dumps([em.model_dump(by_alias=True) for em in existing_extra.values()])
                 row.updated_at = now
                 continue
             row.unadjusted_weight = round(min(5.0, max(0.0, float(f.unadjusted_weight))), 4)
             row.cat_model_weight = round(min(5.0, max(0.0, float(f.cat_model_weight))), 4)
             row.hist_burn_weight = round(min(5.0, max(0.0, float(f.hist_burn_weight))), 4)
             row.pareto_weight = round(min(5.0, max(0.0, float(f.pareto_weight))), 4)
+            sanitized_extras = [
+                {
+                    "vendor": em.vendor.strip().upper(),
+                    "unadjustedEl100M": em.unadjusted_el_100_m,
+                    "catModelEl100M": em.cat_model_el_100_m,
+                    "unadjustedWeight": round(min(5.0, max(0.0, float(em.unadjusted_weight))), 4),
+                    "catModelWeight": round(min(5.0, max(0.0, float(em.cat_model_weight))), 4),
+                }
+                for em in (f.extra_models or [])
+                if em.vendor and em.vendor.strip()
+            ]
+            row.extra_models_json = json.dumps(sanitized_extras)
             row.updated_at = now
         session.commit()
     return load_layer_peril_fits(programme_id)
