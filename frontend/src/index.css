@@ -4186,8 +4186,23 @@ tr.el-mix-off > td { background: rgba(254, 243, 199, 0.45); }
   border-left: 1px solid var(--border);
 }
 .yoy-ep-rp-col {
-  width: 130px;
-  min-width: 110px;
+  width: 135px;
+  min-width: 118px;
+}
+.yoy-ep-rp-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-weight: 700;
+  color: inherit;
+  cursor: pointer;
+}
+.yoy-ep-rp-sort-btn:hover {
+  color: var(--accent);
 }
 .yoy-ep-aal-row td {
   font-weight: 700;

@@ -10,7 +10,7 @@ import numpy as np
 
 from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.adapters.cat_models import CatModelOrchestrator, ModelRunJob, ModelRunRequest
@@ -1910,8 +1910,11 @@ def create_extended_router(
             )
         return HTMLResponse(content=build_portfolio_tearsheet_html(rollup))
 
-    @router.get("/api/exports/programme-tearsheet/{programme_id}", response_class=HTMLResponse)
-    def export_programme_tearsheet(programme_id: str) -> HTMLResponse:
+    def _programme_tearsheet_bundle(
+        programme_id: str,
+        *,
+        include_adjusted_yoy: bool = False,
+    ) -> dict[str, Any]:
         c = contract_store.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Programme not found")
@@ -2000,13 +2003,84 @@ def create_extended_router(
         except Exception:
             deal_analytics = None
 
+        model_yoy_unadj = None
+        model_yoy_adj = None
+        try:
+            from app.services.model_yoy_ep import ModelYoyEpRequest, build_model_yoy_ep
+
+            model_yoy_unadj = build_model_yoy_ep(
+                contract=c,
+                prior_contract=prior_c,
+                req=ModelYoyEpRequest(view="UNADJUSTED"),
+                sim_store=sim_store,
+                contract_store=contract_store,
+                base_sim_id=base_sim_id,
+                ind_sim_id=ind_sim_id,
+                make_unl_resolver=lambda pid: _make_unl_resolver(exclude_programme_id=pid),
+                unl_snapshot_loader=_load_book_deals,
+            )
+            if include_adjusted_yoy:
+                model_yoy_adj = build_model_yoy_ep(
+                    contract=c,
+                    prior_contract=prior_c,
+                    req=ModelYoyEpRequest(view="ADJUSTED"),
+                    sim_store=sim_store,
+                    contract_store=contract_store,
+                    base_sim_id=base_sim_id,
+                    ind_sim_id=ind_sim_id,
+                    make_unl_resolver=lambda pid: _make_unl_resolver(exclude_programme_id=pid),
+                    unl_snapshot_loader=_load_book_deals,
+                )
+        except Exception:
+            pass
+
+        experience_fits = load_layer_peril_fits(programme_id)
+        return {
+            "prog": prog,
+            "dag_eval": dag_eval,
+            "rate_line": rate_line,
+            "deal_analytics": deal_analytics,
+            "model_yoy_unadj": model_yoy_unadj,
+            "model_yoy_adj": model_yoy_adj,
+            "experience_fits": experience_fits,
+        }
+
+    @router.get("/api/exports/programme-tearsheet/{programme_id}", response_class=HTMLResponse)
+    def export_programme_tearsheet(programme_id: str) -> HTMLResponse:
+        bundle = _programme_tearsheet_bundle(programme_id, include_adjusted_yoy=False)
         return HTMLResponse(
             content=build_programme_tearsheet_html(
-                prog,
-                dag_eval,
-                rate_line=rate_line,
-                deal_analytics=deal_analytics,
+                bundle["prog"],
+                bundle["dag_eval"],
+                rate_line=bundle["rate_line"],
+                deal_analytics=bundle["deal_analytics"],
+                model_yoy_ep=bundle["model_yoy_unadj"],
+                excel_url=f"/api/exports/programme-tearsheet/{programme_id}/excel",
             )
+        )
+
+    @router.get("/api/exports/programme-tearsheet/{programme_id}/excel")
+    def export_programme_tearsheet_excel(programme_id: str) -> Response:
+        import re as _re
+        from app.services.tearsheet_excel import build_programme_tearsheet_excel
+
+        bundle = _programme_tearsheet_bundle(programme_id, include_adjusted_yoy=True)
+        prog = bundle["prog"]
+        xlsx_bytes = build_programme_tearsheet_excel(
+            prog,
+            bundle["dag_eval"],
+            rate_line=bundle["rate_line"],
+            deal_analytics=bundle["deal_analytics"],
+            experience_fits=bundle["experience_fits"],
+            model_yoy_unadj=bundle["model_yoy_unadj"],
+            model_yoy_adj=bundle["model_yoy_adj"],
+        )
+        safe_name = _re.sub(r"[^A-Za-z0-9_-]+", "_", f"{prog.cedent_name}_{prog.programme_name}_{prog.treaty_year}").strip("_")
+        filename = f"RoaringLion_TearSheet_{safe_name or programme_id}.xlsx"
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
     # ── CMS Programme Profile, Underwriting Notes & 360° Linkage Dossier ──

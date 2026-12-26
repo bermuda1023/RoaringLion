@@ -729,6 +729,15 @@ export function ContractLayersEditor({
           >
             Deal Tear-Sheet (PDF)
           </a>
+          <a
+            className="btn btn-ghost"
+            style={{ textDecoration: 'none' }}
+            href={apiUrl(`/api/exports/programme-tearsheet/${encodeURIComponent(programmeId)}/excel`)}
+            download
+            title="Download formula-driven Excel Deal Tear-Sheet (.xlsx)"
+          >
+            Tear-Sheet (Excel)
+          </a>
           {hasCustomColumns && (
             <button
               type="button"

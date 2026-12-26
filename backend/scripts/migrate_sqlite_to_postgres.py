@@ -1,6 +1,6 @@
 """Copy the Kraken SQLite store into PostgreSQL.
 
-Runs (or verifies) the destination schema, copies all 48 ORM tables in
+Runs (or verifies) the destination schema, copies all 50 ORM tables in
 SQLAlchemy metadata order, resets Postgres SERIAL/IDENTITY sequences, and
 checks row-count parity.
 
@@ -36,7 +36,7 @@ from app.db.database import (  # noqa: E402
     import_all_models,
 )
 
-EXPECTED_TABLE_COUNT = 49
+EXPECTED_TABLE_COUNT = 50
 _COPY_BATCH = 500
 
 
@@ -99,7 +99,7 @@ def destination_row_counts(engine: Engine, metadata: MetaData | None = None) -> 
 
 
 def run_alembic_upgrade(url: str) -> None:
-    """Apply Alembic head. Stamps when init_engine() already created the 49 tables."""
+    """Apply Alembic head. Stamps when init_engine() already created the 50 tables."""
     from alembic import command
     from alembic.config import Config
 

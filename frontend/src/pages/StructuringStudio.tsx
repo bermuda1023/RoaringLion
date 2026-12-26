@@ -1302,6 +1302,14 @@ export function StructuringStudio({
               >
                 Deal Tear-Sheet ↗
               </a>
+              <a
+                className="studio-tearsheet-link"
+                href={apiUrl(`/api/exports/programme-tearsheet/${selectedProg.programmeId}/excel`)}
+                download
+                title="Download formula-driven Excel Deal Tear-Sheet (.xlsx)"
+              >
+                Excel (.xlsx) ↓
+              </a>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>

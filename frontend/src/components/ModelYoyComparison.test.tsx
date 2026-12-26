@@ -213,6 +213,24 @@ describe('ModelYoyComparison', () => {
     expect(within(aalRow).getByText('+10.0%')).toBeTruthy();
     expect(screen.getByTestId('yoy-ep-row-10000')).toBeTruthy();
 
+    // Default return period ordering is High -> Low (10,000 yr first after AAL, 5 yr last)
+    const totalTable = screen.getByTestId('yoy-ep-table-TOTAL');
+    const initialRowIds = Array.from(totalTable.querySelectorAll('tbody tr')).map((tr) =>
+      tr.getAttribute('data-testid'),
+    );
+    expect(initialRowIds[0]).toBe('yoy-ep-row-AAL');
+    expect(initialRowIds[1]).toBe('yoy-ep-row-10000');
+    expect(initialRowIds[initialRowIds.length - 1]).toBe('yoy-ep-row-5');
+
+    // Clicking the Return Period column header flips sort direction to Low -> High
+    fireEvent.click(screen.getByRole('button', { name: /^Return Period/i }));
+    const ascRowIds = Array.from(totalTable.querySelectorAll('tbody tr')).map((tr) =>
+      tr.getAttribute('data-testid'),
+    );
+    expect(ascRowIds[0]).toBe('yoy-ep-row-AAL');
+    expect(ascRowIds[1]).toBe('yoy-ep-row-5');
+    expect(ascRowIds[ascRowIds.length - 1]).toBe('yoy-ep-row-10000');
+
     // Switch to TVaR (client-side instant update, no extra request)
     const callsBeforeTvar = spy.mock.calls.length;
     fireEvent.click(screen.getByRole('button', { name: 'TVaR' }));

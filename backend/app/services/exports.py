@@ -299,12 +299,136 @@ def _verdict_label(cover_count: int, accretive: bool | None) -> str:
     return "Profit covers cost" if accretive else "Profit below cost"
 
 
+def _render_model_yoy_ep_html(model_yoy_ep: Any | None) -> str:
+    """Render Model Comparison Year-over-Year EP tables (High -> Low) for the Deal Tear-Sheet."""
+    if model_yoy_ep is None or not getattr(model_yoy_ep, "vendors", None):
+        return ""
+    esc = html.escape
+    has_prior = bool(model_yoy_ep.prior_programme_id)
+    vendors = list(model_yoy_ep.vendors)
+    rps_desc = sorted(list(model_yoy_ep.return_periods or []), reverse=True)
+    show_cross = not has_prior and len(vendors) == 2
+
+    def _fmt_loss(val: float | None) -> str:
+        if val is None:
+            return "—"
+        d = 0 if abs(val) >= 1000 else (1 if abs(val) >= 100 else 2)
+        return _fmt_opt_money(val, d)
+
+    def _fmt_yoy_pct(cur: float | None, pri: float | None) -> str:
+        if cur is None or pri is None:
+            return "—"
+        if abs(pri) <= 1e-6:
+            return "0.0%" if abs(cur) <= 1e-6 else _fmt_signed_money(cur - pri, 2)
+        return f"{((cur - pri) / abs(pri)) * 100.0:+.1f}%"
+
+    def _slice_of(vc: Any, side: str, kind: str, key: str) -> Any | None:
+        yr = vc.current if side == "current" else vc.prior
+        if yr is None:
+            return None
+        if kind == "TOTAL":
+            return yr.total
+        lst = yr.by_peril if kind == "PERIL" else yr.by_region_peril
+        return next((s for s in lst if s.key == key), None)
+
+    def _pt_val(sl: Any | None, rp: float) -> float | None:
+        if sl is None:
+            return None
+        pt = next((p for p in sl.ep_points if abs(p.return_period - rp) < 1e-4), None)
+        return None if pt is None else float(pt.oep)
+
+    def _table(heading: str, kind: str, key: str) -> str:
+        if has_prior:
+            hdr1 = "<tr><th rowspan='2'>Return Period</th>" + "".join(
+                f"<th colspan='3' style='text-align:center;border-left:1px solid #cbd5e1;'>{esc(vc.vendor)}</th>"
+                for vc in vendors
+            ) + "</tr>"
+            hdr2 = "<tr>" + "".join(
+                f"<th class='num' style='border-left:1px solid #cbd5e1;'>{model_yoy_ep.treaty_year}</th>"
+                f"<th class='num'>{model_yoy_ep.prior_treaty_year or 'Prior'}</th>"
+                f"<th class='num'>YoY Δ</th>"
+                for _ in vendors
+            ) + "</tr>"
+            thead = f"<thead>{hdr1}{hdr2}</thead>"
+        else:
+            cross_th = f"<th class='num'>{esc(vendors[1].vendor)} vs {esc(vendors[0].vendor)}</th>" if show_cross else ""
+            thead = (
+                "<thead><tr><th>Return Period</th>"
+                + "".join(f"<th class='num'>{esc(vc.vendor)} ({model_yoy_ep.treaty_year})</th>" for vc in vendors)
+                + cross_th
+                + "</tr></thead>"
+            )
+
+        body_rows: list[str] = []
+        # AAL row
+        aal_cells: list[str] = []
+        for vc in vendors:
+            cs = _slice_of(vc, "current", kind, key)
+            ps = _slice_of(vc, "prior", kind, key)
+            cv = cs.aal if cs is not None else None
+            pv = ps.aal if ps is not None else None
+            if has_prior:
+                aal_cells.append(
+                    f"<td class='num' style='border-left:1px solid #e2e8f0;'><b>{_fmt_loss(cv)}</b></td>"
+                    f"<td class='num'>{_fmt_loss(pv)}</td>"
+                    f"<td class='num'><b>{_fmt_yoy_pct(cv, pv)}</b></td>"
+                )
+            else:
+                aal_cells.append(f"<td class='num'><b>{_fmt_loss(cv)}</b></td>")
+        if show_cross:
+            c0 = _slice_of(vendors[0], "current", kind, key)
+            c1 = _slice_of(vendors[1], "current", kind, key)
+            aal_cells.append(f"<td class='num'><b>{_fmt_yoy_pct(c1.aal if c1 else None, c0.aal if c0 else None)}</b></td>")
+        body_rows.append(f"<tr style='background:#f1f5f9;'><td><b>AAL</b></td>{''.join(aal_cells)}</tr>")
+
+        for rp in rps_desc:
+            rp_lbl = f"{int(rp):,} yr" if float(rp).is_integer() else f"{rp} yr"
+            cells: list[str] = []
+            for vc in vendors:
+                cs = _slice_of(vc, "current", kind, key)
+                ps = _slice_of(vc, "prior", kind, key)
+                cv = _pt_val(cs, rp)
+                pv = _pt_val(ps, rp)
+                if has_prior:
+                    cells.append(
+                        f"<td class='num' style='border-left:1px solid #e2e8f0;'>{_fmt_loss(cv)}</td>"
+                        f"<td class='num'>{_fmt_loss(pv)}</td>"
+                        f"<td class='num'>{_fmt_yoy_pct(cv, pv)}</td>"
+                    )
+                else:
+                    cells.append(f"<td class='num'>{_fmt_loss(cv)}</td>")
+            if show_cross:
+                v0 = _pt_val(_slice_of(vendors[0], "current", kind, key), rp)
+                v1 = _pt_val(_slice_of(vendors[1], "current", kind, key), rp)
+                cells.append(f"<td class='num'>{_fmt_yoy_pct(v1, v0)}</td>")
+            body_rows.append(f"<tr><td><b>{rp_lbl}</b></td>{''.join(cells)}</tr>")
+
+        return f"<h3>{esc(heading)}</h3><table>{thead}<tbody>{''.join(body_rows)}</tbody></table>"
+
+    prior_desc = (
+        f"{model_yoy_ep.treaty_year} vs {model_yoy_ep.prior_treaty_year or 'Prior'} ({model_yoy_ep.prior_programme_name or model_yoy_ep.prior_programme_id})"
+        if has_prior
+        else f"{model_yoy_ep.treaty_year} (No linked prior year)"
+    )
+    parts = [
+        f"<h2>7. Model Comparison · Year-over-Year EP (Unadjusted OEP VaR · 100% Basis, {esc(model_yoy_ep.currency)} M)</h2>",
+        f"<p class='meta'>Node: <b>{esc(model_yoy_ep.selected_node_label or 'Loss Source')}</b> · {esc(prior_desc)} · Return periods ordered high to low. Full OEP/AEP VaR &amp; TVaR (Unadjusted &amp; Adjusted) and Region-Peril breakdowns are included in the formula-driven Excel workbook.</p>",
+        _table("All Perils", "TOTAL", "TOTAL"),
+    ]
+    for p in (model_yoy_ep.all_perils or [])[:8]:
+        lbl = (model_yoy_ep.peril_labels or {}).get(p, p)
+        parts.append(_table(f"{p} — {lbl}" if lbl != p else p, "PERIL", p))
+    return "".join(parts)
+
+
 def build_programme_tearsheet_html(
     programme: ProgrammeDeal,
     dag_eval: DagEvalResponse,
     *,
     rate_line: str | None = None,
     deal_analytics: DealAnalyticsResponse | None = None,
+    model_yoy_ep: Any | None = None,
+    excel_url: str | None = None,
 ) -> str:
     """Render an institutional underwriting committee deal tear-sheet mirroring Deal Analytics."""
     esc = html.escape
@@ -581,6 +705,13 @@ def build_programme_tearsheet_html(
 
             analytics_sections = f"{kpi_html}{roc_html}{standalone_ep_html}{marg_ep_html}{split_html}{retro_html}{mv_html}{lim_html}"
 
+    model_yoy_html = _render_model_yoy_ep_html(model_yoy_ep)
+    excel_btn_html = (
+        f'<a class="excel-btn" href="{esc(excel_url)}" download>Download Excel (.xlsx)</a>'
+        if excel_url
+        else ""
+    )
+
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/>
 <title>RoaringLion Deal Paper — {esc(programme.cedent_name)}</title>
@@ -589,6 +720,7 @@ def build_programme_tearsheet_html(
   .hdr {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 2px solid #0f172a; padding-bottom: 10px; margin-bottom: 14px; }}
   h1 {{ margin: 0 0 4px 0; font-size: 18px; letter-spacing: -0.01em; }}
   h2 {{ margin: 18px 0 6px 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: #1e293b; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; page-break-after: avoid; }}
+  h3 {{ margin: 12px 0 4px 0; font-size: 11.5px; color: #334155; page-break-after: avoid; }}
   .meta {{ color: #475569; font-size: 11px; margin: 4px 0; }}
   .kpi-grid {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 10px 0 6px; }}
   .kpi-card {{ border: 1px solid #cbd5e1; border-radius: 6px; padding: 9px 11px; background: #f8fafc; page-break-inside: avoid; }}
@@ -603,13 +735,15 @@ def build_programme_tearsheet_html(
   .num {{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }}
   .pill {{ display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 9.5px; font-weight: 600; background: #e2e8f0; color: #334155; }}
   .pill-pos {{ background: #dcfce7; color: #166534; }}
-  .no-print {{ margin-bottom: 12px; display: flex; justify-content: flex-end; }}
+  .no-print {{ margin-bottom: 12px; display: flex; justify-content: flex-end; gap: 8px; }}
   .print-btn {{ background: #0f172a; color: #fff; border: none; padding: 6px 14px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }}
   .print-btn:hover {{ background: #1e293b; }}
+  .excel-btn {{ background: #15803d; color: #fff; text-decoration: none; padding: 6px 14px; border-radius: 6px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; }}
+  .excel-btn:hover {{ background: #166534; }}
   @media print {{ .no-print {{ display: none; }} body {{ margin: 12px; }} .kpi-grid {{ grid-template-columns: repeat(4, 1fr); }} }}
   @media (max-width: 900px) {{ .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }} }}
 </style></head><body>
-<div class="no-print"><button class="print-btn" onclick="window.print()">Print / Save as PDF</button></div>
+<div class="no-print">{excel_btn_html}<button class="print-btn" onclick="window.print()">Print / Save as PDF</button></div>
 <div class="hdr">
   <div><h1>ROARING LION — Underwriting Deal Tear-Sheet</h1>
   <div class="meta">{esc(programme.cedent_name)} — {esc(programme.programme_name)} ({esc(programme.renewal_period)}) · Direction: <b>{'Hedge (Ceded)' if programme.is_hedge else 'Long (Assumed)'}</b> · Status: <b>{esc(programme.status.value)}</b> · UW: {esc(programme.underwriter)} · Broker: {esc(programme.broker)}{line_meta_str}</div></div>
@@ -617,6 +751,7 @@ def build_programme_tearsheet_html(
 </div>
 {f"<p class='meta'><b>Rate change:</b> {esc(rate_line)}</p>" if rate_line else ""}
 {analytics_sections}
+{model_yoy_html}
 <h2>Layer Structure &amp; DAG Statistics (Unadjusted vs Adjusted, {esc(programme.currency)} M)</h2>
 <table><thead><tr><th>Node</th><th>Type</th><th class="num">Unadj EL</th><th class="num">Adj EL</th><th class="num">Uplift Δ</th><th class="num">Adj SD</th><th class="num">Exp RIP</th><th class="num">1-in-250 TVaR</th><th class="num">Adj ELR</th><th class="num">Technical price</th><th class="num">Adequacy</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
 {loss_note}

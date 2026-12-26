@@ -113,6 +113,8 @@ interface RpTableProps {
   breakdown: BreakdownMode;
   sliceKey: string;
   editableRps: boolean;
+  rpSortDir: 'desc' | 'asc';
+  onToggleRpSort: () => void;
   onReplaceRp: (oldRp: number, nextRp: number) => void;
   onRemoveRp: (rp: number) => void;
 }
@@ -130,11 +132,18 @@ function ModelYoyEpTable({
   breakdown,
   sliceKey,
   editableRps,
+  rpSortDir,
+  onToggleRpSort,
   onReplaceRp,
   onRemoveRp,
 }: RpTableProps) {
   const [editingRp, setEditingRp] = useState<number | null>(null);
   const [draftRpText, setDraftRpText] = useState('');
+
+  const orderedRps = useMemo(
+    () => [...returnPeriods].sort((a, b) => (rpSortDir === 'desc' ? b - a : a - b)),
+    [returnPeriods, rpSortDir],
+  );
 
   const showCrossVendorDiff = !hasPrior && vendors.length === 2;
   const v0 = vendors[0];
@@ -162,8 +171,23 @@ function ModelYoyEpTable({
             {hasPrior ? (
               <>
                 <tr>
-                  <th rowSpan={2} className="yoy-ep-rp-col">
-                    Return Period
+                  <th
+                    rowSpan={2}
+                    className="yoy-ep-rp-col"
+                    aria-sort={rpSortDir === 'desc' ? 'descending' : 'ascending'}
+                  >
+                    <button
+                      type="button"
+                      className="th-sort yoy-ep-rp-sort-btn"
+                      onClick={onToggleRpSort}
+                      title={
+                        rpSortDir === 'desc'
+                          ? 'Sorted high to low — click to sort low to high'
+                          : 'Sorted low to high — click to sort high to low'
+                      }
+                    >
+                      Return Period {rpSortDir === 'desc' ? '↓' : '↑'}
+                    </button>
                   </th>
                   {vendors.map((vc) => (
                     <th key={vc.vendor} colSpan={3} className="yoy-ep-vendor-group">
@@ -189,7 +213,23 @@ function ModelYoyEpTable({
               </>
             ) : (
               <tr>
-                <th className="yoy-ep-rp-col">Return Period</th>
+                <th
+                  className="yoy-ep-rp-col"
+                  aria-sort={rpSortDir === 'desc' ? 'descending' : 'ascending'}
+                >
+                  <button
+                    type="button"
+                    className="th-sort yoy-ep-rp-sort-btn"
+                    onClick={onToggleRpSort}
+                    title={
+                      rpSortDir === 'desc'
+                        ? 'Sorted high to low — click to sort low to high'
+                        : 'Sorted low to high — click to sort high to low'
+                    }
+                  >
+                    Return Period {rpSortDir === 'desc' ? '↓' : '↑'}
+                  </button>
+                </th>
                 {vendors.map((vc) => (
                   <th key={vc.vendor} className="num yoy-ep-single-col">
                     {vc.vendor} ({treatyYear})
@@ -259,7 +299,7 @@ function ModelYoyEpTable({
             </tr>
 
             {/* Return Period Rows */}
-            {returnPeriods.map((rp) => {
+            {orderedRps.map((rp) => {
               const isEditing = editableRps && editingRp === rp;
               return (
                 <tr key={rp} data-testid={`yoy-ep-row-${rp}`}>
@@ -392,7 +432,9 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
   const [rpPerilFilter, setRpPerilFilter] = useState<string>('ALL');
   const [showAllStacked, setShowAllStacked] = useState(false);
   const [returnPeriods, setReturnPeriods] = useState<number[]>(() => [...DEFAULT_MODEL_YOY_RETURN_PERIODS]);
+  const [rpSortDir, setRpSortDir] = useState<'desc' | 'asc'>('desc');
   const [addRpInput, setAddRpInput] = useState('');
+  const toggleRpSort = () => setRpSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
 
   // Reset node selection & slice pickers when switching programmes
   useEffect(() => {
@@ -784,6 +826,8 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                   breakdown="TOTAL"
                   sliceKey="TOTAL"
                   editableRps
+                  rpSortDir={rpSortDir}
+                  onToggleRpSort={toggleRpSort}
                   onReplaceRp={handleReplaceRp}
                   onRemoveRp={handleRemoveRp}
                 />
@@ -809,6 +853,8 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                     breakdown="PERIL"
                     sliceKey={p}
                     editableRps={idx === 0}
+                    rpSortDir={rpSortDir}
+                    onToggleRpSort={toggleRpSort}
                     onReplaceRp={handleReplaceRp}
                     onRemoveRp={handleRemoveRp}
                   />
@@ -835,6 +881,8 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                       breakdown="REGION_PERIL"
                       sliceKey={rp}
                       editableRps={idx === 0}
+                      rpSortDir={rpSortDir}
+                      onToggleRpSort={toggleRpSort}
                       onReplaceRp={handleReplaceRp}
                       onRemoveRp={handleRemoveRp}
                     />
