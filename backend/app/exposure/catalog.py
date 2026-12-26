@@ -689,7 +689,7 @@ def _empty_or_uploaded_exposure_detail(
         ert = "UPLOADED"
         from app.exposure.edm_rollups import geography_rows_for_programme, programme_rollup_currencies
 
-        geo_rows = geography_rows_for_programme(contract.programme_id)
+        geo_rows = geography_rows_for_programme(contract.programme_id, contract=contract)
         rollup_currencies = programme_rollup_currencies(contract.programme_id)
         if len(rollup_currencies) > 1:
             # CONTRACTS: never add monetary fields across currencies without FX.

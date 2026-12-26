@@ -76,15 +76,34 @@ def programme_rollup_currencies(programme_id: str) -> set[str]:
     return {(r.get("currency") or "USD") for r in rows if float(r.get("tivM") or 0.0) > 0}
 
 
-def geography_rows_for_programme(programme_id: str) -> list[ExposureGeoRow]:
+def geography_rows_for_programme(programme_id: str, *, contract: Any = None) -> list[ExposureGeoRow]:
     """County rows for the Exposure & Map page, one row per county per peril.
 
-    Portfolios in the same county are summed. Perils stay separate so the view
-    can still take max-across-perils at geography grain.
+    When `contract` has explicitly ticked `LOSS_SOURCE` runs, only the exposure database(s)
+    and portfolio(s) backing those ticked runs are included — unticked runs never leak onto
+    the Exposure Map. Portfolios in the same county are summed; perils stay separate.
     """
     from app.exposure.overlays import county_industry_tiv_m
 
     rows = list_rollups(programme_id=programme_id, grain="county")
+    if contract is not None:
+        from app.exposure.edm_lineage import active_exposure_filter_for_contract
+
+        has_explicit, allowed_edms, allowed_pairs = active_exposure_filter_for_contract(contract)
+        if has_explicit:
+            if not allowed_edms:
+                return []
+            filtered = []
+            for r in rows:
+                edm = str(r.get("edmName") or "").strip()
+                port = str(r.get("portfolioId") or "").strip()
+                if edm not in allowed_edms:
+                    continue
+                if allowed_pairs and port and any(ep[0] == edm for ep in allowed_pairs):
+                    if (edm, port) not in allowed_pairs and (edm, edm) not in allowed_pairs:
+                        continue
+                filtered.append(r)
+            rows = filtered
     acc: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
         tiv = float(r["tivM"] or 0.0)

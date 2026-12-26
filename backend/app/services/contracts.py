@@ -1029,6 +1029,24 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
     )
 
 
+def _resolve_ticked_sim_set_id(c: ContractFull) -> str:
+    """Strictly respect ticked LOSS_SOURCE runs when explicitly configured on the graph."""
+    graph = getattr(c, "graph", None)
+    nodes = list(getattr(graph, "nodes", None) or [])
+    for n in nodes:
+        ntype = str(getattr(getattr(n, "node_type", ""), "value", getattr(n, "node_type", ""))).upper()
+        if ntype != "LOSS_SOURCE":
+            continue
+        params = getattr(n, "params", None) or {}
+        if "selectedJobIds" in params and isinstance(params.get("selectedJobIds"), list):
+            if len(params["selectedJobIds"]) == 0:
+                return ""
+            sid = str(params.get("simSetId") or "").strip()
+            if sid:
+                return sid
+    return c.sim_set_id
+
+
 def contract_to_programme_deal(c: ContractFull) -> ProgrammeDeal:
     return ProgrammeDeal(
         programme_id=c.programme_id,
@@ -1050,7 +1068,7 @@ def contract_to_programme_deal(c: ContractFull) -> ProgrammeDeal:
         expiry_date=c.expiry_date,
         portfolio_snapshot_date=c.portfolio_snapshot_date,
         currency=c.currency,
-        sim_set_id=c.sim_set_id,
+        sim_set_id=_resolve_ticked_sim_set_id(c),
         model_views=list(c.model_views or []),
         active_model_view=c.active_model_view.value if c.active_model_view else None,
         uplift_set=c.uplift_set,
