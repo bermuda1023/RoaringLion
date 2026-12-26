@@ -581,6 +581,26 @@ def save_layer_peril_fits(
 ) -> list[LayerPerilElFitItem]:
     now = datetime.now(timezone.utc)
     with get_session() as session:
+        # When saving full Experience Mix weights (losses_only=False), remove stale Region-Peril
+        # override rows (e.g. `US-FL-WS`) for any layer in this save that are no longer present in
+        # `fits`, so switching back from Region-Peril overrides to a parent peril (`WS`) actually
+        # takes effect instead of being shadowed by leftover hyphenated rows.
+        if not losses_only and fits:
+            incoming_layers = {f.layer_id for f in fits}
+            incoming_keys = {(f.layer_id, f.peril.strip().upper() or "ALL") for f in fits}
+            existing_rows = (
+                session.query(LayerPerilElFitRecord)
+                .filter(LayerPerilElFitRecord.programme_id == programme_id)
+                .all()
+            )
+            for ex in existing_rows:
+                ex_peril = (ex.peril or "").strip().upper()
+                if (
+                    ex.layer_id in incoming_layers
+                    and "-" in ex_peril
+                    and (ex.layer_id, ex_peril) not in incoming_keys
+                ):
+                    session.delete(ex)
         for f in fits:
             peril_u = f.peril.strip().upper() or "ALL"
             pk = f"{programme_id}::{f.layer_id}::{peril_u}"
