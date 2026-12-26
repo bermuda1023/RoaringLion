@@ -137,6 +137,9 @@ class LayerPerilCatElRow(CamelModel):
     unadjusted_total_100_m: float = 0.0
     unadjusted_by_peril: dict[str, float] = Field(default_factory=dict)
     modelled_perils: list[str] = Field(default_factory=list)
+    by_region_peril: dict[str, float] = Field(default_factory=dict)
+    unadjusted_by_region_peril: dict[str, float] = Field(default_factory=dict)
+    modelled_region_perils: list[str] = Field(default_factory=list)
 
 
 def _norm_cdf(z: float) -> float:

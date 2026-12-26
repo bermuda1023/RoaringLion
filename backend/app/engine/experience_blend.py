@@ -150,6 +150,40 @@ def peril_el_from_events(
     return round(sum(raw_by_peril.values()), 4), by_peril
 
 
+def region_peril_el_from_events(
+    events: Any,
+    rp_ids: Any,
+    num_trials: int,
+    share: float,
+    rp_keys: Sequence[str] | None = None,
+) -> dict[str, float]:
+    """100% expected loss by full region-peril key (e.g. `US-FL-WS`) from one layer's event stream."""
+    if events is None:
+        return {}
+    ev_arr = np.asarray(events, dtype=np.float64)
+    ids = np.asarray(rp_ids)
+    if ev_arr.shape[0] != ids.shape[0]:
+        return {}
+    nz = np.flatnonzero(ev_arr > 1e-12)
+    if nz.size == 0:
+        return {}
+    keys = rp_keys if rp_keys is not None else REGION_PERILS
+    denom = float(max(1, num_trials)) * (share if share > 1e-6 else 1.0)
+    raw_by_rp: dict[str, float] = {}
+    for rp_idx in np.unique(ids[nz]):
+        idx_int = int(rp_idx)
+        if 0 <= idx_int < len(keys):
+            raw_k = str(keys[idx_int]).strip().upper()
+            if not raw_k:
+                continue
+        else:
+            continue
+        mask = ids[nz] == rp_idx
+        el_100 = float(np.sum(ev_arr[nz[mask]])) / denom
+        raw_by_rp[raw_k] = raw_by_rp.get(raw_k, 0.0) + el_100
+    return {k: round(v, 4) for k, v in raw_by_rp.items() if v > 1e-9}
+
+
 def region_peril_contributions(
     events: Any,
     rp_ids: Any,
@@ -288,10 +322,35 @@ def _experience_delta(
             rows = _load_fits(programme_id)
         except SQLAlchemyError:
             return None
+    layer_rows = [fit for fit in rows if getattr(fit, "layer_id", None) == layer_id]
+    if not layer_rows:
+        return None
+    # When any ready Region-Peril fit (e.g. `US-FL-WS`) exists for a parent peril (`WS`),
+    # use the Region-Peril fits exclusively for that parent peril so it is never double-counted.
+    rp_covered_perils: set[str] = set()
+    for fit in layer_rows:
+        p_raw = str(getattr(fit, "peril", "") or "").strip().upper()
+        if "-" not in p_raw:
+            continue
+        unadj_w = float(getattr(fit, "unadjusted_weight", 0.0) or 0.0)
+        adj_w = float(getattr(fit, "cat_model_weight", 0.0) or 0.0)
+        burn_w = float(getattr(fit, "hist_burn_weight", 0.0) or 0.0)
+        pareto_w = float(getattr(fit, "pareto_weight", 0.0) or 0.0)
+        prim_v = _norm_vendor(getattr(fit, "primary_vendor", None))
+        extra_w = sum(
+            float(getattr(em, "unadjusted_weight", 0.0) or 0.0)
+            + float(getattr(em, "cat_model_weight", 0.0) or 0.0)
+            for em in (getattr(fit, "extra_models", None) or [])
+            if not (prim_v and _norm_vendor(getattr(em, "vendor", None)) == prim_v)
+        )
+        if abs((unadj_w + adj_w + burn_w + pareto_w + extra_w) - 1.0) <= WEIGHT_EPS:
+            rp_covered_perils.add(_norm_peril_code(p_raw.rsplit("-", 1)[-1]))
+
     delta = 0.0
     used = False
-    for fit in rows:
-        if getattr(fit, "layer_id", None) != layer_id:
+    for fit in layer_rows:
+        p_raw = str(getattr(fit, "peril", "") or "").strip().upper()
+        if "-" not in p_raw and _norm_peril_code(p_raw) in rp_covered_perils:
             continue
         piece = _row_delta(fit, share, active_vendor=active_vendor)
         if piece is None:
@@ -584,11 +643,15 @@ def refresh_saved_peril_el_snapshots(
         def _eval_prog_peril_els(prog_obj: Any) -> tuple[set[str], dict[str, tuple[dict[str, float], dict[str, float]]]]:
             yelt = sim_store.programme_yelt(prog_obj.sim_set_id, num_trials=base_trials)
             y_rp_keys = rp_keys_for(yelt)
-            modelled_set = {
-                peril_of_rp_key(y_rp_keys[int(i)])
-                for i in np.unique(np.asarray(yelt.rp_ids))
-                if 0 <= int(i) < len(y_rp_keys)
-            }
+            modelled_set = set()
+            for i in np.unique(np.asarray(yelt.rp_ids)):
+                if 0 <= int(i) < len(y_rp_keys):
+                    rk = str(y_rp_keys[int(i)]).strip().upper()
+                    if rk:
+                        modelled_set.add(rk)
+                    pc = peril_of_rp_key(rk)
+                    if pc:
+                        modelled_set.add(pc)
             modelled_set.discard("")
             _, vecs = evaluate_programme_dag(
                 prog_obj,
@@ -610,20 +673,24 @@ def refresh_saved_peril_el_snapshots(
                 adj_100_ev = cascading_tower_events_100(node, prog_obj, yelt, ev_adj)
                 unadj_100_ev = cascading_tower_events_100(node, prog_obj, yelt, ev_unadj)
                 if adj_100_ev is not None or unadj_100_ev is not None:
+                    adj_ev_use = adj_100_ev if adj_100_ev is not None else ev_adj.get(node.node_id)
+                    unadj_ev_use = unadj_100_ev if unadj_100_ev is not None else ev_unadj.get(node.node_id)
                     _, adj_by = peril_el_from_events(
-                        adj_100_ev if adj_100_ev is not None else ev_adj.get(node.node_id),
+                        adj_ev_use,
                         yelt.rp_ids,
                         yelt.num_trials,
                         1.0,
                         rp_keys=y_rp_keys,
                     )
                     _, unadj_by = peril_el_from_events(
-                        unadj_100_ev if unadj_100_ev is not None else ev_unadj.get(node.node_id),
+                        unadj_ev_use,
                         yelt.rp_ids,
                         yelt.num_trials,
                         1.0,
                         rp_keys=y_rp_keys,
                     )
+                    adj_by.update(region_peril_el_from_events(adj_ev_use, yelt.rp_ids, yelt.num_trials, 1.0, rp_keys=y_rp_keys))
+                    unadj_by.update(region_peril_el_from_events(unadj_ev_use, yelt.rp_ids, yelt.num_trials, 1.0, rp_keys=y_rp_keys))
                 else:
                     try:
                         eff_share = float(_priced_placed_share(node, programme=prog_obj))
@@ -637,6 +704,8 @@ def refresh_saved_peril_el_snapshots(
                     _, unadj_by = peril_el_from_events(
                         ev_unadj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share, rp_keys=y_rp_keys
                     )
+                    adj_by.update(region_peril_el_from_events(ev_adj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share, rp_keys=y_rp_keys))
+                    unadj_by.update(region_peril_el_from_events(ev_unadj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share, rp_keys=y_rp_keys))
                 l_map[node.node_id] = (unadj_by, adj_by)
             return modelled_set, l_map
 
@@ -678,7 +747,8 @@ def refresh_saved_peril_el_snapshots(
         for f in existing:
             if f.layer_id in unl_fed_nodes:
                 continue
-            p_code = _norm_peril_code(f.peril)
+            raw_p = str(f.peril or "").strip().upper()
+            p_code = raw_p if "-" in raw_p else _norm_peril_code(raw_p)
             f_pv = (_norm_vendor(f.primary_vendor) or primary_key).upper()
             # Never substitute another vendor's ELs into `f_pv` when `f_pv` is unticked
             pv_entry = peril_els_by_vendor.get(f_pv)

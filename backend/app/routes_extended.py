@@ -2464,10 +2464,14 @@ def create_extended_router(
 
         yelt_keys = rp_keys_for(yelt)
         modelled_perils_set: set[str] = set()
+        modelled_rps_set: set[str] = set()
         if len(rp_ids) > 0:
             for rp_idx in np.unique(rp_ids):
                 if 0 <= int(rp_idx) < len(yelt_keys):
-                    pc = peril_of_rp_key(yelt_keys[int(rp_idx)])
+                    rk = str(yelt_keys[int(rp_idx)]).strip().upper()
+                    if rk:
+                        modelled_rps_set.add(rk)
+                    pc = peril_of_rp_key(rk)
                     if pc:
                         modelled_perils_set.add(pc)
         sel_runs = collect_ticked_runs(c)
@@ -2477,6 +2481,7 @@ def create_extended_router(
                 if r_spec.perils:
                     modelled_perils_set |= {p for p in r_spec.perils if p}
         sorted_modelled_perils = sorted(modelled_perils_set)
+        sorted_modelled_rps = sorted(modelled_rps_set)
 
         all_contracts = contract_store.list_contracts()
         layers = contract_layers(c, all_contracts=all_contracts)
@@ -2499,31 +2504,41 @@ def create_extended_router(
                 return
             seen_ids.add(node_id)
             gnode = graph_nodes_by_id.get(node_id)
-            from app.engine.experience_blend import cascading_tower_events_100
+            from app.engine.experience_blend import cascading_tower_events_100, region_peril_el_from_events
 
             adj_100_ev = cascading_tower_events_100(gnode, prog, yelt, ev_adj) if gnode is not None else None
             unadj_100_ev = cascading_tower_events_100(gnode, prog, yelt, ev_unadj) if gnode is not None else None
             if adj_100_ev is not None or unadj_100_ev is not None:
+                adj_ev_use = adj_100_ev if adj_100_ev is not None else ev_adj.get(node_id)
+                unadj_ev_use = unadj_100_ev if unadj_100_ev is not None else ev_unadj.get(node_id)
                 total_100, by_peril = peril_el_from_events(
-                    adj_100_ev if adj_100_ev is not None else ev_adj.get(node_id),
+                    adj_ev_use,
                     rp_ids,
                     num_trials,
                     1.0,
                     rp_keys=yelt_keys,
                 )
                 unadj_total, unadj_by = peril_el_from_events(
-                    unadj_100_ev if unadj_100_ev is not None else ev_unadj.get(node_id),
+                    unadj_ev_use,
                     rp_ids,
                     num_trials,
                     1.0,
                     rp_keys=yelt_keys,
                 )
+                by_rp = region_peril_el_from_events(adj_ev_use, rp_ids, num_trials, 1.0, rp_keys=yelt_keys)
+                unadj_by_rp = region_peril_el_from_events(unadj_ev_use, rp_ids, num_trials, 1.0, rp_keys=yelt_keys)
             else:
                 eff_share = float(share) if (share and share > 1e-6) else 1.0
                 total_100, by_peril = peril_el_from_events(
                     ev_adj.get(node_id), rp_ids, num_trials, eff_share, rp_keys=yelt_keys
                 )
                 unadj_total, unadj_by = peril_el_from_events(
+                    ev_unadj.get(node_id), rp_ids, num_trials, eff_share, rp_keys=yelt_keys
+                )
+                by_rp = region_peril_el_from_events(
+                    ev_adj.get(node_id), rp_ids, num_trials, eff_share, rp_keys=yelt_keys
+                )
+                unadj_by_rp = region_peril_el_from_events(
                     ev_unadj.get(node_id), rp_ids, num_trials, eff_share, rp_keys=yelt_keys
                 )
             eff_share_fb = float(share) if (share and share > 1e-6) else 1.0
@@ -2537,6 +2552,9 @@ def create_extended_router(
                     unadjusted_total_100_m=unadj_total,
                     unadjusted_by_peril=unadj_by,
                     modelled_perils=sorted_modelled_perils,
+                    by_region_peril=by_rp,
+                    unadjusted_by_region_peril=unadj_by_rp,
+                    modelled_region_perils=sorted_modelled_rps,
                 )
             )
 

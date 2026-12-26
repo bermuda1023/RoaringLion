@@ -44,6 +44,9 @@ export interface CatElRow {
   unadjustedTotal100M?: number;
   unadjustedByPeril?: Record<string, number>;
   modelledPerils?: string[];
+  byRegionPeril?: Record<string, number>;
+  unadjustedByRegionPeril?: Record<string, number>;
+  modelledRegionPerils?: string[];
 }
 
 export interface ExtraModelBlendEntry {
@@ -153,6 +156,19 @@ export function percentsFromFractions(fractions: number[]): number[] {
   return out;
 }
 
+export function parentPerilOf(perilOrRp: string): string {
+  const clean = perilOrRp.trim().toUpperCase();
+  if (!clean.includes('-')) return clean;
+  const tail = clean.split('-').pop() || clean;
+  if (tail === 'SCS') return 'CS';
+  if (tail === 'FR') return 'WF';
+  return tail;
+}
+
+export function isRegionPerilKey(code: string): boolean {
+  return code.includes('-');
+}
+
 export function perilElsFor(
   layer: BlendLayerInput,
   peril: string,
@@ -161,6 +177,29 @@ export function perilElsFor(
 ): PerilEls {
   const cat = catRows.find((row) => row.layerId === layer.layerId);
   const code = peril.toUpperCase();
+  if (isRegionPerilKey(code)) {
+    const hasExplicitRp = Array.isArray(cat?.modelledRegionPerils) && (cat?.modelledRegionPerils?.length ?? 0) > 0;
+    const rpModelled = hasExplicitRp
+      ? cat!.modelledRegionPerils!.some((r) => r.toUpperCase() === code)
+      : null;
+    const unadjRpSplit = cat != null && Object.keys(cat.unadjustedByRegionPeril ?? {}).length > 0;
+    const adjRpSplit = cat != null && Object.keys(cat.byRegionPeril ?? {}).length > 0;
+    const unadj = !cat
+      ? null
+      : rpModelled === false
+        ? null
+        : rpModelled === true || unadjRpSplit
+          ? (cat.unadjustedByRegionPeril?.[code] ?? 0)
+          : (cat.unadjustedByRegionPeril?.[code] ?? null);
+    const adj = !cat
+      ? null
+      : rpModelled === false
+        ? null
+        : rpModelled === true || adjRpSplit
+          ? (cat.byRegionPeril?.[code] ?? 0)
+          : (cat.byRegionPeril?.[code] ?? null);
+    return { unadj, adj, burn: null, pareto: null, paretoModel: null };
+  }
   const hasExplicitModelled = Array.isArray(cat?.modelledPerils) && (cat?.modelledPerils?.length ?? 0) > 0;
   const perilIsModelled = hasExplicitModelled
     ? cat!.modelledPerils!.some((p) => p.toUpperCase() === code)
@@ -213,9 +252,18 @@ export function fallbackSecondaryVendorForUnmodelledPeril(
 ): string | null {
   if (!catRows || catRows.length === 0 || !secondaryModels || secondaryModels.length === 0) return null;
   const cat = catRows.find((r) => r.layerId === layer.layerId);
-  if (!cat || !Array.isArray(cat.modelledPerils) || cat.modelledPerils.length === 0) return null;
+  if (!cat) return null;
   const pCode = peril.toUpperCase();
-  if (cat.modelledPerils.some((p) => p.toUpperCase() === pCode)) return null;
+  if (isRegionPerilKey(pCode)) {
+    const modelledRps = cat.modelledRegionPerils ?? [];
+    if (modelledRps.length > 0 && modelledRps.some((r) => r.toUpperCase() === pCode)) return null;
+    if (modelledRps.length === 0 && (cat.byRegionPeril?.[pCode] != null || cat.unadjustedByRegionPeril?.[pCode] != null)) {
+      return null;
+    }
+  } else {
+    if (!Array.isArray(cat.modelledPerils) || cat.modelledPerils.length === 0) return null;
+    if (cat.modelledPerils.some((p) => p.toUpperCase() === pCode)) return null;
+  }
   const rk = weightKey(layer.layerId, pCode);
   for (const m of secondaryModels) {
     if (!m.active) continue;
@@ -223,6 +271,41 @@ export function fallbackSecondaryVendorForUnmodelledPeril(
     if (rel && rel.adj != null) return m.id;
   }
   return null;
+}
+
+export function collectRegionPerilsByPeril(
+  catRows: CatElRow[],
+  secondaryModels?: ReadonlyArray<SecondaryModelFallbackView>,
+  savedFits?: ReadonlyArray<SavedLayerPerilFit>,
+): Record<string, string[]> {
+  const byParent: Record<string, Set<string>> = {};
+  const add = (rpRaw: string) => {
+    const rp = rpRaw.trim().toUpperCase();
+    if (!rp || !rp.includes('-')) return;
+    const parent = parentPerilOf(rp);
+    if (!parent || parent === 'ALL') return;
+    (byParent[parent] ??= new Set()).add(rp);
+  };
+  for (const row of catRows) {
+    for (const rp of row.modelledRegionPerils ?? []) add(rp);
+    for (const rp of Object.keys(row.byRegionPeril ?? {})) add(rp);
+    for (const rp of Object.keys(row.unadjustedByRegionPeril ?? {})) add(rp);
+  }
+  for (const m of secondaryModels ?? []) {
+    if (!m.active || !m.elByLayerPeril) continue;
+    for (const rk of Object.keys(m.elByLayerPeril)) {
+      const idx = rk.indexOf('::');
+      if (idx >= 0) add(rk.slice(idx + 2));
+    }
+  }
+  for (const f of savedFits ?? []) {
+    if (f.peril && f.peril.includes('-')) add(f.peril);
+  }
+  const out: Record<string, string[]> = {};
+  for (const [p, set] of Object.entries(byParent)) {
+    out[p] = [...set].sort();
+  }
+  return out;
 }
 
 export function weightsFromSaved(

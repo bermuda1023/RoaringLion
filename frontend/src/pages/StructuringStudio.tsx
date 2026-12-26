@@ -585,6 +585,9 @@ export function StructuringStudio({
               unadjustedTotal100M?: number;
               unadjustedByPeril?: Record<string, number>;
               modelledPerils?: string[];
+              byRegionPeril?: Record<string, number>;
+              unadjustedByRegionPeril?: Record<string, number>;
+              modelledRegionPerils?: string[];
             }>
           >(
             `/api/programmes/${encodeURIComponent(selectedProg.programmeId)}/layer-peril-el${suffix}`,
@@ -660,12 +663,18 @@ export function StructuringStudio({
         const nodeShare = shareByNodeId.get(nid) ?? 1;
         const pUnadj: Record<string, number> = {};
         const pAdj: Record<string, number> = {};
+        const rpUnadj: Record<string, number> = {};
+        const rpAdj: Record<string, number> = {};
         for (const c of uNode?.contributions ?? []) {
-          const p = String(c.regionPeril || '').split('-').pop()?.toUpperCase();
+          const rk = String(c.regionPeril || '').trim().toUpperCase();
+          if (rk) rpUnadj[rk] = (rpUnadj[rk] ?? 0) + (c.el ?? 0) / nodeShare;
+          const p = rk.split('-').pop()?.toUpperCase();
           if (p) pUnadj[p] = (pUnadj[p] ?? 0) + (c.el ?? 0) / nodeShare;
         }
         for (const c of aNode?.contributions ?? []) {
-          const p = String(c.regionPeril || '').split('-').pop()?.toUpperCase();
+          const rk = String(c.regionPeril || '').trim().toUpperCase();
+          if (rk) rpAdj[rk] = (rpAdj[rk] ?? 0) + (c.el ?? 0) / nodeShare;
+          const p = rk.split('-').pop()?.toUpperCase();
           if (p) pAdj[p] = (pAdj[p] ?? 0) + (c.el ?? 0) / nodeShare;
         }
         const allPerils = new Set([...Object.keys(pUnadj), ...Object.keys(pAdj)]);
@@ -673,6 +682,12 @@ export function StructuringStudio({
           elByLayerPeril[weightKey(nid, p)] = {
             unadj: pUnadj[p] ?? null,
             adj: pAdj[p] ?? null,
+          };
+        }
+        for (const rk of new Set([...Object.keys(rpUnadj), ...Object.keys(rpAdj)])) {
+          elByLayerPeril[weightKey(nid, rk)] = {
+            unadj: rpUnadj[rk] ?? null,
+            adj: rpAdj[rk] ?? null,
           };
         }
       }
@@ -694,6 +709,20 @@ export function StructuringStudio({
             elByLayerPeril[weightKey(row.layerId, pCode)] = {
               unadj: row.unadjustedByPeril?.[pCode] ?? 0,
               adj: row.byPeril?.[pCode] ?? 0,
+            };
+          }
+          const explicitRp = Array.isArray(row.modelledRegionPerils) && row.modelledRegionPerils.length > 0;
+          const allRp = explicitRp
+            ? new Set(row.modelledRegionPerils!.map((r) => r.toUpperCase()))
+            : new Set([
+                ...Object.keys(row.byRegionPeril ?? {}),
+                ...Object.keys(row.unadjustedByRegionPeril ?? {}),
+              ]);
+          for (const rp of allRp) {
+            const rpCode = rp.toUpperCase();
+            elByLayerPeril[weightKey(row.layerId, rpCode)] = {
+              unadj: row.unadjustedByRegionPeril?.[rpCode] ?? 0,
+              adj: row.byRegionPeril?.[rpCode] ?? 0,
             };
           }
         }
@@ -2578,7 +2607,7 @@ export function StructuringStudio({
       />
 
       <div className={`card review-stats${statsOpen ? ' is-open' : ''}`} data-testid="review-statistics">
-        <div className="card-title">
+        <div className="uplift-summary">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <button
               type="button"
