@@ -494,6 +494,10 @@ export function StructuringStudio({
     qc.invalidateQueries({ queryKey: ['programmes'] });
     qc.invalidateQueries({ queryKey: ['contracts'] });
     qc.invalidateQueries({ queryKey: ['dagEval'] });
+    qc.invalidateQueries({ queryKey: ['dagEvalModel'] });
+    qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
+    qc.invalidateQueries({ queryKey: ['layerPerilFits'] });
+    qc.invalidateQueries({ queryKey: ['layerElBlends'] });
     qc.invalidateQueries({ queryKey: ['deal-analytics'] });
     qc.invalidateQueries({ queryKey: ['portfolio'] });
     qc.invalidateQueries({ queryKey: ['staleness'] });
@@ -2286,8 +2290,10 @@ export function StructuringStudio({
         programme={selectedProg}
         draftGraph={draftGraph}
         adjById={adjById}
-        dagSettled={!dagEvalQ.isFetching}
+        dagSettled={!dagEvalQ.isFetching && !extraModelEvalQs.some((q) => q.isFetching)}
         modelViews={blendModelViews}
+        simSetId={primarySimSetId}
+        vendor={primaryVendor}
       />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
     </div>

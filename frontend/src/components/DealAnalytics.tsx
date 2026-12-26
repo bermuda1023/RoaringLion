@@ -359,7 +359,15 @@ export function DealAnalytics({
   return (
     <div className="card deal-analytics" data-testid="deal-analytics">
       <div className="card-title">
-        <span>Deal analytics</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <span>Deal analytics</span>
+          {analyticsQ.isFetching && (
+            <span className="studio-calc-pill" role="status" aria-live="polite" data-testid="deal-analytics-calculating">
+              <span className="studio-calc-spinner" aria-hidden="true" />
+              Calculating analytics…
+            </span>
+          )}
+        </span>
         <span className="deal-title-meta">
           {data
             ? `${data.lineBasisLabel} · solver tail ${data.solverBasis} · written ${fmtPct(data.writtenLine * 100, 1)} · signed ${fmtPct(data.signedLine * 100, 1)}${data.estimatedSignedLine != null ? ` · est. ${fmtPct(data.estimatedSignedLine * 100, 1)}` : ''}`
@@ -412,7 +420,7 @@ export function DealAnalytics({
       )}
 
       {data && shown && (
-        <>
+        <div style={{ opacity: analyticsQ.isFetching ? 0.55 : 1, transition: 'opacity 0.15s ease' }}>
           <div className="deal-toolbar">
             <select aria-label="Uplift view" title="Adjusted is after uplift. Unadjusted is before uplift." data-testid="deal-view" value={view} onChange={(e) => setView(e.target.value as RiskView)}>
               <option value="ADJUSTED">Adjusted</option>
@@ -597,7 +605,7 @@ export function DealAnalytics({
               ))}
             </ul>
           )}
-        </>
+        </div>
       )}
     </div>
   );

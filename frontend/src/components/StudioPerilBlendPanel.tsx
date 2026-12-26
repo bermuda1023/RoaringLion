@@ -316,6 +316,8 @@ export function StudioPerilBlendPanel({
   adjById,
   dagSettled = true,
   modelViews,
+  simSetId,
+  vendor,
 }: {
   programme: ProgrammeDeal;
   draftGraph: GraphSpec;
@@ -323,6 +325,8 @@ export function StudioPerilBlendPanel({
   /** Hold layer-peril EL until the studio DAG query has finished, so the two walks don't overlap. */
   dagSettled?: boolean;
   modelViews?: BlendModelViewColumn[];
+  simSetId?: string;
+  vendor?: string;
 }) {
   const qc = useQueryClient();
   const programmeId = programme.programmeId;
@@ -346,11 +350,22 @@ export function StudioPerilBlendPanel({
   });
 
   const perilCatElQ = useQuery({
-    queryKey: ['layerPerilCatEl', programmeId],
+    queryKey: [
+      'layerPerilCatEl',
+      programmeId,
+      simSetId ?? '',
+      vendor ?? '',
+      programme.graph.version,
+      programme.upliftSet.version,
+    ],
     queryFn: async () => {
       try {
+        const qs = new URLSearchParams();
+        if (simSetId && simSetId !== programme.simSetId) qs.set('simSetId', simSetId);
+        if (vendor) qs.set('vendor', vendor);
+        const suffix = qs.toString() ? `?${qs.toString()}` : '';
         const res = await fetchJson<LayerPerilCatElRow[]>(
-          `/api/programmes/${encodeURIComponent(programmeId)}/layer-peril-el`,
+          `/api/programmes/${encodeURIComponent(programmeId)}/layer-peril-el${suffix}`,
         );
         return Array.isArray(res) ? res : [];
       } catch {
@@ -360,6 +375,7 @@ export function StudioPerilBlendPanel({
     staleTime: 30_000,
     enabled: dagSettled,
   });
+  const blendRecalculating = !dagSettled || perilCatElQ.isFetching;
 
   const perilCatByLayer = useMemo(
     () => new Map((perilCatElQ.data ?? []).map((r) => [r.layerId, r])),
@@ -781,8 +797,14 @@ export function StudioPerilBlendPanel({
         }}
       >
         <div>
-          <div className="panel-title" style={{ marginBottom: 2 }}>
-            Adjusted View Curve Skew &amp; Per-Peril Experience Blending (100% Basis)
+          <div className="panel-title" style={{ marginBottom: 2, display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span>Adjusted View Curve Skew &amp; Per-Peril Experience Blending (100% Basis)</span>
+            {blendRecalculating && (
+              <span className="studio-calc-pill" role="status" aria-live="polite" data-testid="blend-panel-calculating">
+                <span className="studio-calc-spinner" aria-hidden="true" />
+                Calculating blend ELs…
+              </span>
+            )}
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
             Either skew the <b>Adjusted View EP curve</b> directly (flows into Structuring Studio, Deal Analytics, Portfolio Rollups &amp; Optimizer) or blend expected losses across cat models, historical burn, and Pareto curves below.
@@ -1329,6 +1351,7 @@ export function StudioPerilBlendPanel({
           cat model expected loss still show in the mix. Fit a curve in Burn &amp; Claims to add burn and Pareto.
         </div>
       )}
+      <div style={{ opacity: blendRecalculating ? 0.55 : 1, transition: 'opacity 0.15s ease' }}>
       <LayerElBlendMatrix
         layers={blendLayers}
         perils={blendPerils}
@@ -1341,6 +1364,7 @@ export function StudioPerilBlendPanel({
         onRefreshLosses={(fits) => saveFitsMut.mutate({ fits, lossesOnly: true })}
         modelViews={modelViews}
       />
+      </div>
     </div>
   );
 }

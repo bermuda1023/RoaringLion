@@ -2354,11 +2354,22 @@ def create_extended_router(
 
     @router.get("/api/programmes/{programme_id}/layer-peril-el", response_model=list[LayerPerilCatElRow])
     @single_flight
-    def get_layer_peril_cat_el(programme_id: str) -> list[LayerPerilCatElRow]:
-        """Exact 100%-basis Adjusted Cat Model EL broken down by peril (WS, EQ, CS, WF, etc.) per layer."""
+    def get_layer_peril_cat_el(
+        programme_id: str,
+        sim_set_id: str | None = Query(default=None, alias="simSetId"),
+        vendor: str | None = Query(default=None, alias="vendor"),
+    ) -> list[LayerPerilCatElRow]:
+        """Exact 100%-basis Adjusted & Unadjusted Cat Model EL broken down by peril per graph layer."""
         c = contract_store.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Contract not found")
+        updates: dict[str, Any] = {}
+        if sim_set_id and sim_set_id.strip():
+            updates["sim_set_id"] = sim_set_id.strip()
+        if vendor and vendor.strip():
+            updates["active_model_view"] = vendor.strip().upper()
+        if updates:
+            c = c.model_copy(update=updates)
         prog = contract_to_programme_deal(c)
         yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
         links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
@@ -2382,22 +2393,52 @@ def create_extended_router(
         rp_ids = yelt.rp_ids
         all_contracts = contract_store.list_contracts()
         layers = contract_layers(c, all_contracts=all_contracts)
+        by_node_id = {lyr.node_id: lyr for lyr in layers}
+        layer_node_types = {
+            NodeType.OCC_XL,
+            NodeType.AGG_XL,
+            NodeType.QUOTA_SHARE,
+            NodeType.AGG_QUOTA_SHARE,
+            NodeType.SURPLUS_SHARE,
+            NodeType.ILW_OPTION,
+            NodeType.CASCADING_TOWER,
+        }
+        seen_ids: set[str] = set()
         out: list[LayerPerilCatElRow] = []
-        for lyr in layers:
-            share = float(lyr.signed_line) if (lyr.signed_line and lyr.signed_line > 1e-6) else 1.0
-            total_100, by_peril = peril_el_from_events(ev_adj.get(lyr.node_id), rp_ids, num_trials, share)
-            unadj_total, unadj_by = peril_el_from_events(ev_unadj.get(lyr.node_id), rp_ids, num_trials, share)
-            if total_100 <= 0 and lyr.expected_loss is not None and ev_adj.get(lyr.node_id) is None:
-                total_100 = round(float(lyr.expected_loss) / share, 4)
+
+        def _append_layer(node_id: str, share: float, fallback_el: float | None = None) -> None:
+            if node_id in seen_ids:
+                return
+            seen_ids.add(node_id)
+            eff_share = float(share) if (share and share > 1e-6) else 1.0
+            total_100, by_peril = peril_el_from_events(ev_adj.get(node_id), rp_ids, num_trials, eff_share)
+            unadj_total, unadj_by = peril_el_from_events(ev_unadj.get(node_id), rp_ids, num_trials, eff_share)
+            if total_100 <= 0 and fallback_el is not None and ev_adj.get(node_id) is None:
+                total_100 = round(float(fallback_el) / eff_share, 4)
             out.append(
                 LayerPerilCatElRow(
-                    layer_id=lyr.node_id,
+                    layer_id=node_id,
                     total_cat_el_100_m=total_100,
                     by_peril=by_peril,
                     unadjusted_total_100_m=unadj_total,
                     unadjusted_by_peril=unadj_by,
                 )
             )
+
+        for lyr in layers:
+            _append_layer(lyr.node_id, float(lyr.signed_line or 1.0), lyr.expected_loss)
+        for node in prog.graph.nodes:
+            if node.node_type not in layer_node_types or node.node_id in seen_ids:
+                continue
+            raw_share = node.params.get("placedShare")
+            try:
+                node_share = float(raw_share) if raw_share not in (None, "") else 1.0
+            except (TypeError, ValueError):
+                node_share = 1.0
+            if node_share > 1.0 + 1e-6:
+                node_share = node_share / 100.0
+            linked = by_node_id.get(node.node_id)
+            _append_layer(node.node_id, node_share, linked.expected_loss if linked else None)
         return out
 
     # ── Two-Way Seeded YELT Curve Reshaper & Experience Uplift Calibration ──
