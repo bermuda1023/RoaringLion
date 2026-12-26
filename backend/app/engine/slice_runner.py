@@ -212,7 +212,7 @@ def apply_deal_view(
                 continue
             rules_json = _serialize_uplift_rules(uplift_set, key_index, model_vendor=src_vendor)
             v_adj = rle.apply_uplifts_yelt(yelt.losses, yelt.rp_ids, rules_json)
-            v_thinned = thin_losses_for_rules(v_adj, yelt.event_ids, yelt.rp_ids, v_rules)
+            v_thinned = thin_losses_for_rules(v_adj, yelt.event_ids, yelt.rp_ids, v_rules, rp_keys=keys)
             mask = np.isin(yelt.rp_ids, allowed_rp_ids)
             out[mask] = v_thinned[mask]
         return out
@@ -220,13 +220,14 @@ def apply_deal_view(
     effective_rules = _rules_for_vendor(uplift_set.rules, model_vendor)
     if not effective_rules:
         return yelt.losses
+    y_keys = rp_keys_for(yelt)
     rules_json = _serialize_uplift_rules(
         uplift_set,
-        {k: i for i, k in enumerate(rp_keys_for(yelt))},
+        {k: i for i, k in enumerate(y_keys)},
         model_vendor=model_vendor,
     )
     adjusted = rle.apply_uplifts_yelt(yelt.losses, yelt.rp_ids, rules_json)
-    return thin_losses_for_rules(adjusted, yelt.event_ids, yelt.rp_ids, effective_rules)
+    return thin_losses_for_rules(adjusted, yelt.event_ids, yelt.rp_ids, effective_rules, rp_keys=y_keys)
 
 
 def _ep_stats_from_vector(vec: np.ndarray, return_periods: list[float] | None = None) -> dict[str, Any]:
@@ -752,26 +753,26 @@ def evaluate_programme_dag(
                             ev_out = np.zeros_like(base_losses)
                         elif str(yelt.sim_set_id or "").startswith("sim-vmerge-"):
                             # Vendor-resolved YELT is already masked strictly to this vendor's ticked perils.
-                            ev_out = base_losses
+                            # On multi-LOSS_SOURCE graphs, isolate strictly to this node's own ticked runs.
+                            group_map = getattr(yelt, "group_losses", None)
+                            if isinstance(group_map, dict) and any(k.startswith("__node__") for k in group_map):
+                                node_arr = group_map.get(f"__node__{node.node_id}")
+                                if node_arr is None or len(node_arr) != len(base_losses):
+                                    ev_out = np.zeros_like(base_losses)
+                                else:
+                                    denom_raw = np.where(yelt.losses > 1e-12, yelt.losses, 1.0)
+                                    ratio = np.where(
+                                        yelt.losses > 1e-12, np.clip(node_arr / denom_raw, 0.0, 1.0), 0.0
+                                    )
+                                    ev_out = base_losses * ratio
+                            else:
+                                ev_out = base_losses
                         else:
                             explicit_files = node.params.get("lossFiles")
                             raw_perils = node.params.get("selectedPerils")
                             yelt_rp_keys = rp_keys_for(yelt)
                             mask = None
-                            if isinstance(raw_perils, list) and len(raw_perils) > 0:
-                                norm_p = lambda p: "CS" if p == "SCS" else ("WF" if p == "FR" else p)
-                                allowed_p = {
-                                    norm_p(str(p).strip().upper())
-                                    for p in raw_perils
-                                    if str(p).strip() and str(p).strip().upper() != "ALL"
-                                }
-                                if allowed_p:
-                                    allowed_ids = [
-                                        idx for idx, key in enumerate(yelt_rp_keys)
-                                        if norm_p(key.rsplit("-", 1)[-1].upper()) in allowed_p
-                                    ]
-                                    mask = np.isin(yelt.rp_ids, allowed_ids)
-                            if mask is None and isinstance(explicit_files, list) and len(explicit_files) > 0:
+                            if isinstance(explicit_files, list) and len(explicit_files) > 0:
                                 allowed_rps = {
                                     str(f.get("regionPeril") or f"{f.get('region')}-{f.get('peril')}").strip().upper()
                                     for f in explicit_files
@@ -782,6 +783,19 @@ def evaluate_programme_dag(
                                     allowed_ids = [
                                         idx for idx, key in enumerate(yelt_rp_keys)
                                         if key.upper() in allowed_rps
+                                    ]
+                                    mask = np.isin(yelt.rp_ids, allowed_ids)
+                            if mask is None and isinstance(raw_perils, list) and len(raw_perils) > 0:
+                                norm_p = lambda p: "CS" if p == "SCS" else ("WF" if p == "FR" else p)
+                                allowed_p = {
+                                    norm_p(str(p).strip().upper())
+                                    for p in raw_perils
+                                    if str(p).strip() and str(p).strip().upper() != "ALL"
+                                }
+                                if allowed_p:
+                                    allowed_ids = [
+                                        idx for idx, key in enumerate(yelt_rp_keys)
+                                        if norm_p(key.rsplit("-", 1)[-1].upper()) in allowed_p
                                     ]
                                     mask = np.isin(yelt.rp_ids, allowed_ids)
                             ev_out = np.where(mask, base_losses, 0.0) if mask is not None else base_losses
@@ -819,11 +833,24 @@ def evaluate_programme_dag(
                     subj_stream = combined
                     raw_cgroups = node.params.get("customGroupings")
                     group_map = getattr(yelt, "group_losses", None)
-                    if isinstance(raw_cgroups, list) and len(raw_cgroups) > 0 and isinstance(group_map, dict) and group_map:
-                        wanted_g = {str(g).strip().upper() for g in raw_cgroups if str(g).strip()}
+                    user_group_keys = (
+                        [k for k in group_map if not k.startswith("__node__")]
+                        if isinstance(group_map, dict)
+                        else []
+                    )
+                    if isinstance(raw_cgroups, list) and len(raw_cgroups) > 0 and user_group_keys:
+                        import re as _re
+
+                        wanted_g = {
+                            part.strip().upper()
+                            for g in raw_cgroups
+                            for part in _re.split(r"[,;|]", str(g))
+                            if part.strip()
+                        }
                         if wanted_g:
                             sub_raw = np.zeros(len(yelt.losses), dtype=np.float64)
-                            for g_key, g_arr in group_map.items():
+                            for g_key in user_group_keys:
+                                g_arr = group_map[g_key]
                                 if g_key.upper() in wanted_g and len(g_arr) == len(sub_raw):
                                     sub_raw += g_arr
                             denom_raw = np.where(yelt.losses > 1e-12, yelt.losses, 1.0)
@@ -1063,12 +1090,25 @@ def evaluate_programme_dag(
                     if node.node_type in LAYER_NODE_TYPES
                     else _opt_float(node.params.get("placedShare"), 1.0)
                 )
-                prem = _opt_float(node.params.get("depositPremium"), 0.0) * placed_share
-                raw_lim = next(
-                    (node.params.get(k) for k in ("occLimit", "aggLimit", "limit") if not _is_blank_param(node.params.get(k))),
-                    0.0,
-                )
-                lim = _opt_float(raw_lim, 0.0) * placed_share
+                if node.node_type == NodeType.CASCADING_TOWER and (node.params.get("layers") or []):
+                    sub_layers = [l for l in (node.params.get("layers") or []) if isinstance(l, dict)]
+                    prem = sum(
+                        _opt_float(l.get("depositPremium"), 0.0)
+                        * _priced_placed_share(node, params=l, programme=programme)
+                        for l in sub_layers
+                    )
+                    lim = sum(
+                        _opt_float(l.get("occLimit"), 0.0)
+                        * _priced_placed_share(node, params=l, programme=programme)
+                        for l in sub_layers
+                    )
+                else:
+                    prem = _opt_float(node.params.get("depositPremium"), 0.0) * placed_share
+                    raw_lim = next(
+                        (node.params.get(k) for k in ("occLimit", "aggLimit", "limit") if not _is_blank_param(node.params.get(k))),
+                        0.0,
+                    )
+                    lim = _opt_float(raw_lim, 0.0) * placed_share
                 rol = (prem / lim) if lim > 0 and prem > 0 else None
                 # Loss ratio needs this node's own premium. Pass-through outputs inherit RIP
                 # from upstream terms; dividing EL by that RIP alone invents a ratio.
@@ -1095,7 +1135,9 @@ def evaluate_programme_dag(
                 if node.node_type in LAYER_NODE_TYPES and ev_out is not None:
                     contributions = [
                         RegionPerilContribution(region_peril=key, el=el, share=share)
-                        for key, el, share in region_peril_contributions(ev_out, yelt.rp_ids, yelt.num_trials)
+                        for key, el, share in region_peril_contributions(
+                            ev_out, yelt.rp_ids, yelt.num_trials, rp_keys=rp_keys_for(yelt)
+                        )
                     ]
 
                 node_metrics.append(

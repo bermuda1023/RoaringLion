@@ -2528,10 +2528,15 @@ export function ContractManager({
                 <ProgrammeRateChange
                   comparison={d.rateChange ?? null}
                   programmeId={d.contract.programmeId}
-                  profile={d.contract.profile}
+                  profile={draftProfile ?? d.contract.profile}
                   expectedVersion={d.contract.version}
-                  onSaved={() => {
+                  onSaved={(savedProfile) => {
+                    if (savedProfile) {
+                      setDraftProfile(savedProfile);
+                    }
                     qc.invalidateQueries({ queryKey: ['contractDossier', d.contract.programmeId] });
+                    qc.invalidateQueries({ queryKey: ['contracts'] });
+                    qc.invalidateQueries({ queryKey: ['programmes'] });
                   }}
                 />
               ) : null}

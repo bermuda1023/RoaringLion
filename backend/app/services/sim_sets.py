@@ -294,7 +294,11 @@ class SimSetStore:
             num_trials=table.num_trials,
             total_events=int(len(table.losses)),
             currency=table.currency,
-            region_perils_json=json.dumps(file_keys or unique_rps or REGION_PERILS),
+            region_perils_json=json.dumps(
+                []
+                if (len(table.losses) == 0 and str(table.sim_set_id).startswith("sim-vmerge-"))
+                else (file_keys or unique_rps or REGION_PERILS)
+            ),
             rp_keys_json=json.dumps(keys),
             book_sim_set_id=book_id,
             loss_files_json=json.dumps(files),

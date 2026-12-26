@@ -158,6 +158,9 @@ def get_primary_rollup_vendor(doc: dict[str, Any] | None = None) -> Literal["RMS
 
     Synced with MasterCatalogSettings.master_catalog_vendor so Settings and Cat Modeling share one source of truth.
     """
+    if isinstance(doc, dict) and doc.get("primary_rollup_vendor") is not None:
+        explicit = str(doc.get("primary_rollup_vendor") or "RMS").strip().upper()
+        return "AIR" if explicit == "AIR" else "RMS"
     try:
         from app.models.enums import ModelVendor
         from app.services.master_catalog import MASTER_CATALOG_PREF_KEY

@@ -209,6 +209,7 @@ function CatModelConnectionsPanel() {
       }),
     onSuccess: (saved) => {
       qc.setQueryData(['cat-model-connections'], saved);
+      qc.invalidateQueries({ queryKey: ['masterCatalog'] });
       qc.invalidateQueries({ queryKey: ['master-catalog'] });
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['contracts'] });
@@ -218,6 +219,11 @@ function CatModelConnectionsPanel() {
       qc.invalidateQueries({ queryKey: ['deal-analytics'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
       qc.invalidateQueries({ queryKey: ['exposure'] });
+      qc.invalidateQueries({ queryKey: ['exposureDetail'] });
+      qc.invalidateQueries({ queryKey: ['exposurePortfolio'] });
+      qc.invalidateQueries({ queryKey: ['exposureCompareSources'] });
+      qc.invalidateQueries({ queryKey: ['drawnShapeTiv'] });
+      qc.invalidateQueries({ queryKey: ['wfRadiusClause'] });
       qc.invalidateQueries({ queryKey: ['contractDossier'] });
       setAirPassword('');
       setSynergyClientSecret('');
@@ -541,6 +547,18 @@ function CatModelConnectionsPanel() {
               <option value="OAUTH2">OAuth 2.0 Client Credentials</option>
             </select>
           </label>
+          {rmsAuthMode === 'OAUTH2' && (
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>OAuth 2.0 Client ID</span>
+              <input
+                type="text"
+                aria-label="RMS OAuth 2.0 Client ID"
+                value={rmsClientId}
+                onChange={(e) => setRmsClientId(e.target.value)}
+                placeholder="Paste RMS IRP Client ID"
+              />
+            </label>
+          )}
           <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
               API Key / Secret {d?.rmsHasApiKey ? '(Saved — leave blank to keep)' : ''}

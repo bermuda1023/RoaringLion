@@ -76,8 +76,15 @@ export function MasterCatalogCard({ defaultCollapsed = false }: { defaultCollaps
     onSuccess: () => {
       setSavedNotice('Master catalogue settings saved. Cross-vendor book views will align to this master.');
       void qc.invalidateQueries({ queryKey: ['masterCatalog'] });
+      void qc.invalidateQueries({ queryKey: ['cat-model-connections'] });
+      void qc.invalidateQueries({ queryKey: ['programmes'] });
+      void qc.invalidateQueries({ queryKey: ['contracts'] });
+      void qc.invalidateQueries({ queryKey: ['dagEval'] });
+      void qc.invalidateQueries({ queryKey: ['dagEvalModel'] });
+      void qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
       void qc.invalidateQueries({ queryKey: ['portfolio'] });
       void qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+      void qc.invalidateQueries({ queryKey: ['contractDossier'] });
     },
   });
 

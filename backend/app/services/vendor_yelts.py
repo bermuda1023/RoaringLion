@@ -22,6 +22,7 @@ Deal Tear-Sheet, Portfolio Rollup, and Optimizer (both local and Modal):
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,7 +66,7 @@ def _parse_groupings(raw: str | None) -> list[str]:
         return []
     out: list[str] = []
     seen: set[str] = set()
-    for part in str(raw).split(","):
+    for part in re.split(r"[,;|]", str(raw)):
         clean = part.strip()
         if clean and clean.upper() not in seen:
             seen.add(clean.upper())
@@ -116,22 +117,34 @@ def collect_ticked_runs(c: Any) -> ExplicitVendorSelection:
     explicit = False
     selected_ids: list[str] = []
     seen_ids: set[str] = set()
-    grouping_by_run: dict[str, str] = {}
+    grouping_by_run: dict[str, list[str]] = {}
+    nodes_by_tid: dict[str, list[str]] = {}
     fallback_node_params: list[dict[str, Any]] = []
+    multi_source = len(loss_nodes) > 1
 
     for ln in loss_nodes:
+        ln_id = str(getattr(ln, "node_id", "") or "").strip()
         params = getattr(ln, "params", None) or {}
         raw_g = params.get("groupingByRun")
         if isinstance(raw_g, dict):
             for k, v in raw_g.items():
                 if k and isinstance(v, str) and v.strip():
-                    grouping_by_run[str(k)] = v.strip()
+                    slot = grouping_by_run.setdefault(str(k), [])
+                    for pg in _parse_groupings(v):
+                        if pg not in slot:
+                            slot.append(pg)
         raw_sel = params.get("selectedJobIds")
         if isinstance(raw_sel, list):
             explicit = True
             for raw_id in raw_sel:
                 tid = str(raw_id or "").strip()
-                if tid and tid not in seen_ids:
+                if not tid:
+                    continue
+                if ln_id:
+                    nslot = nodes_by_tid.setdefault(tid, [])
+                    if ln_id not in nslot:
+                        nslot.append(ln_id)
+                if tid not in seen_ids:
                     seen_ids.add(tid)
                     selected_ids.append(tid)
             fallback_node_params.append(params)
@@ -238,8 +251,21 @@ def collect_ticked_runs(c: Any) -> ExplicitVendorSelection:
                 return
         runs_by_vendor[spec.vendor].append(spec)
 
+    def _groups_for(tid: str, extra_key: str | None = None) -> list[str]:
+        merged_g: list[str] = list(grouping_by_run.get(tid) or [])
+        if extra_key:
+            for eg in grouping_by_run.get(extra_key) or []:
+                if eg not in merged_g:
+                    merged_g.append(eg)
+        if multi_source:
+            for nid in nodes_by_tid.get(tid) or []:
+                ntag = f"__node__{nid}"
+                if ntag not in merged_g:
+                    merged_g.append(ntag)
+        return merged_g
+
     for tid in selected_ids:
-        groups = _parse_groupings(grouping_by_run.get(tid))
+        groups = _groups_for(tid)
         j = job_by_key.get(tid)
         if j is not None:
             if str(j.status or "").lower() != "completed" or not (j.sim_set_id or "").strip():
@@ -259,7 +285,7 @@ def collect_ticked_runs(c: Any) -> ExplicitVendorSelection:
                     vendor=v,
                     sim_set_id=str(j.sim_set_id).strip(),
                     perils=norm_p or None,
-                    groupings=groups or _parse_groupings(grouping_by_run.get(j.job_id)),
+                    groupings=_groups_for(tid, j.job_id),
                 )
             )
             continue
@@ -424,8 +450,10 @@ def ensure_merged_yelt_id(
         if not _table_needs_peril_mask(only_tbl, only_run.perils):
             return only_tbl.sim_set_id
 
-    target_trials = max(int(tbl.num_trials) for _, tbl in loaded)
-    if len(loaded) > 1 and any(int(tbl.num_trials) != target_trials for _, tbl in loaded) and target_trials == BOOK_TRIALS:
+    distinct_trials = {int(tbl.num_trials) for _, tbl in loaded}
+    if len(loaded) > 1 and len(distinct_trials) > 1:
+        # Promote mismatched trial-count runs (e.g. 10k + 50k or 10k + 100k) onto the shared 100k book clock
+        # so raw 1..10k trials are never concatenated with 1..50k trials and divided by 50k.
         aligned_loaded: list[tuple[TickedRunSpec, YeltTable]] = []
         for r, tbl in loaded:
             if int(tbl.num_trials) != BOOK_TRIALS:
@@ -435,7 +463,7 @@ def ensure_merged_yelt_id(
                     pass
             aligned_loaded.append((r, tbl))
         loaded = aligned_loaded
-        target_trials = max(int(tbl.num_trials) for _, tbl in loaded)
+    target_trials = max(int(tbl.num_trials) for _, tbl in loaded)
 
     sig_payload = {
         "op": "vendor_merge_v1",
@@ -464,13 +492,16 @@ def ensure_merged_yelt_id(
         sim_store.remember_yelt(cached)
         return derived_id
 
-    if not has_groupings and not has_pvm:
-        try:
-            existing_tbl = sim_store.get_yelt(derived_id)
-            if existing_tbl is not None:
-                return derived_id
-        except KeyError:
-            pass
+    try:
+        existing_tbl = sim_store.get_yelt(derived_id)
+        if (
+            existing_tbl is not None
+            and (not has_groupings or getattr(existing_tbl, "group_losses", None) is not None)
+            and (not has_pvm or getattr(existing_tbl, "peril_vendor_map", None) is not None)
+        ):
+            return derived_id
+    except KeyError:
+        pass
 
     all_standard_keys = all(getattr(tbl, "region_peril_keys", None) is None for _, tbl in loaded)
     if all_standard_keys:
@@ -659,12 +690,34 @@ def _model_view_sim_for_vendor(c: Any, vendor: str) -> str:
     return ""
 
 
+def contract_has_vendor(c: Any, vendor: str) -> bool:
+    """True if `c` has an explicit ticked run or legacy `model_views` / `active_model_view` entry for `vendor`."""
+    target = (vendor or "").strip().upper()
+    if not target:
+        return False
+    sel = collect_ticked_runs(c)
+    if sel.has_explicit:
+        return target in sel.runs_by_vendor
+    if _model_view_sim_for_vendor(c, target):
+        return True
+    fb = _fallback_vendor(c)
+    if fb:
+        return fb == target
+    sid = str(getattr(c, "sim_set_id", "") or "").upper()
+    if "AIR" in sid or "CEDE" in sid or "TOUCHSTONE" in sid:
+        return target == "AIR"
+    if sid:
+        return target == "RMS"
+    return False
+
+
 def resolve_contract_model_selection(
     c: Any,
     *,
     sim_store: Any = None,
     requested_vendor: str | None = None,
     requested_sim_set_id: str | None = None,
+    strict_vendor: bool = False,
 ) -> tuple[str, str | None]:
     """Return `(effective_sim_set_id, active_vendor)` for `c`.
 
@@ -672,6 +725,8 @@ def resolve_contract_model_selection(
       evaluating a specific vendor column in Review Statistics or `/layer-peril-el`),
       evaluates that vendor's peril-masked & additively merged ticked runs instead of
       clobbering it with `LOSS_SOURCE.params["simSetId"]`.
+    - When `strict_vendor=True` and `requested_vendor` is not present on `c`, returns `("", None)`
+      rather than silently substituting another vendor's YELT.
     - When neither is passed (`DealAnalytics`, `PortfolioRollup`, `Optimizer`, `Tear-Sheet`),
       uses the firm-wide `Primary Portfolio Rollup Model` (`get_primary_rollup_vendor()`)
       if ticked on this deal (else the deal's ticked vendor), plus any disjoint perils
@@ -689,12 +744,14 @@ def resolve_contract_model_selection(
             mv_sid = _model_view_sim_for_vendor(c, req_v)
             if mv_sid:
                 return (mv_sid, req_v)
+            if strict_vendor and not contract_has_vendor(c, req_v):
+                return ("", None)
             # Do not mislabel the primary vendor's sim_set_id as `req_v` when no `req_v` view exists.
             return (str(getattr(c, "sim_set_id", "") or ""), _fallback_vendor(c))
         return (str(getattr(c, "sim_set_id", "") or ""), _fallback_vendor(c))
 
     if sel.is_empty or not sel.ordered_vendors:
-        return ("", req_v)
+        return ("", None if strict_vendor else req_v)
 
     # Explicit vendor / simSetId evaluation (e.g. Structuring Studio secondary vendor column)
     if req_v or req_sid:
@@ -715,6 +772,8 @@ def resolve_contract_model_selection(
             mv_sid = _model_view_sim_for_vendor(c, req_v)
             if mv_sid:
                 return (mv_sid, req_v)
+            if strict_vendor:
+                return ("", None)
         primary_v = sel.ordered_vendors[0]
         return (ensure_merged_yelt_id(store, primary_v, sel.runs_by_vendor[primary_v]), primary_v)
 
@@ -746,13 +805,11 @@ def resolve_contract_model_selection(
             continue
         missing_perils = sec_perils - covered_perils
         if missing_perils:
-            # Align cross-vendor supplementary peril slice to 100k master clock before combining
+            # Always align cross-vendor supplementary peril slices onto the 100k master clock (Iman-Conover)
+            # even when both native tables happen to have 10k trials.
             aligned_sec_sid = sec_sid
             try:
-                if int(sec_tbl.num_trials) == BOOK_TRIALS or (
-                    primary_tbl is not None and int(primary_tbl.num_trials) == BOOK_TRIALS
-                ):
-                    aligned_sec_sid = store.book_pointer(sec_sid) or sec_sid
+                aligned_sec_sid = store.book_pointer(sec_sid) or sec_sid
             except Exception:
                 aligned_sec_sid = sec_sid
             disjoint_specs.append(
@@ -770,13 +827,30 @@ def resolve_contract_model_selection(
     if not disjoint_specs:
         return (primary_sid, primary_v)
 
+    # Align primary_sid to the same 100k master clock before combining with bridged 100k perils,
+    # and stamp with the active master vendor so `book_pointer(composite_sid)` never runs Iman-Conover twice.
+    aligned_primary_sid = primary_sid
+    try:
+        aligned_primary_sid = store.book_pointer(primary_sid) or primary_sid
+    except Exception:
+        aligned_primary_sid = primary_sid
+
+    master_label = primary_v
+    try:
+        from app.services.master_catalog import get_master_catalog_settings
+
+        mc_v = get_master_catalog_settings().master_catalog_vendor
+        master_label = (mc_v.value if hasattr(mc_v, "value") else str(mc_v or primary_v)).strip().upper() or primary_v
+    except Exception:
+        master_label = primary_v
+
     composite_runs = [
-        TickedRunSpec(run_key=f"primary-{primary_v}", vendor=primary_v, sim_set_id=primary_sid, perils=None),
+        TickedRunSpec(run_key=f"primary-{primary_v}", vendor=master_label, sim_set_id=aligned_primary_sid, perils=None),
         *disjoint_specs,
     ]
     composite_sid = ensure_merged_yelt_id(
         store,
-        primary_v,
+        master_label,
         composite_runs,
         peril_vendor_map=p_vendor_map,
     )

@@ -8,9 +8,10 @@ import logging
 import re
 import uuid
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -704,16 +705,24 @@ def evaluate_programme(
     programme_id: str,
     sim_set_id: str | None = Query(default=None, alias="simSetId"),
     vendor: str | None = Query(default=None, alias="vendor"),
+    payload: dict[str, Any] | None = Body(default=None),
 ) -> DagEvalResponse:
     with heavy_eval():
         c = CONTRACT_STORE.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Programme not found")
+        c_eval = c
+        if isinstance(payload, dict) and isinstance(payload.get("graph"), dict):
+            try:
+                draft_graph = GraphSpec.model_validate(payload["graph"])
+                c_eval = c.model_copy(update={"graph": draft_graph})
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid draft graph: {exc}") from exc
         req_sid = sim_set_id.strip() if (sim_set_id and sim_set_id.strip()) else None
         req_vendor = vendor.strip().upper() if (vendor and vendor.strip()) else None
         try:
             resp, _, _ = _evaluate_contract(
-                c,
+                c_eval,
                 LINEAGE,
                 requested_vendor=req_vendor,
                 requested_sim_set_id=req_sid,
@@ -810,12 +819,14 @@ def get_deal_analytics(programme_id: str) -> DealAnalyticsResponse:
             NodeType.ILW_OPTION,
             NodeType.CASCADING_TOWER,
         }
+        subj_deal = all_deals.get(programme_id)
+        eff_flag_sid = (subj_deal.sim_set_id if subj_deal is not None else None) or c.sim_set_id or ""
         layer_ids = [node.node_id for node in c.graph.nodes if node.node_type in layer_types]
         result.no_loss_data = bool(layer_ids) and all(
             layer_no_loss_data(
                 c.graph,
                 node_id,
-                sim_set_id=c.sim_set_id or "",
+                sim_set_id=eff_flag_sid,
                 programme_id=c.programme_id,
                 contracts=all_contracts,
             )

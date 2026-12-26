@@ -155,6 +155,31 @@ def _norm_ppf(p: np.ndarray) -> np.ndarray:
     return out
 
 
+def _compute_emit_row_idx(
+    trial_ids_in: np.ndarray,
+    losses_in: np.ndarray,
+    n_native: int,
+    source_year_for_dest: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Return `(dest_trials, row_idx)` for whole-year emission onto destination trials `1..book_trials`."""
+    book_trials = int(len(source_year_for_dest))
+    if losses_in.size == 0 or book_trials == 0:
+        return np.zeros(0, dtype=np.uint32), None
+    starts, ends = _year_spans(trial_ids_in, n_native)
+    counts = (ends - starts)[source_year_for_dest]
+    total = int(counts.sum())
+    if total == 0:
+        return np.zeros(0, dtype=np.uint32), None
+    dest_trials = np.repeat(np.arange(1, book_trials + 1, dtype=np.uint32), counts)
+    nz = counts > 0
+    nz_counts = counts[nz]
+    src_starts = starts[source_year_for_dest[nz]]
+    group_starts = np.cumsum(nz_counts) - nz_counts
+    offsets = np.arange(total, dtype=np.int64) - np.repeat(group_starts, nz_counts)
+    row_idx = np.repeat(src_starts, nz_counts) + offsets
+    return dest_trials, row_idx
+
+
 def _emit_arrays(
     trial_ids_in: np.ndarray,
     event_ids_in: np.ndarray,
@@ -166,8 +191,8 @@ def _emit_arrays(
     scale: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Vectorized whole-year emission onto destination trials 1..book_trials."""
-    book_trials = int(len(source_year_for_dest))
-    if losses_in.size == 0 or book_trials == 0:
+    dest_trials, row_idx = _compute_emit_row_idx(trial_ids_in, losses_in, n_native, source_year_for_dest)
+    if row_idx is None:
         return (
             np.zeros(0, dtype=np.uint32),
             np.zeros(0, dtype=np.uint64),
@@ -175,24 +200,6 @@ def _emit_arrays(
             np.zeros(0, dtype=np.int32),
             np.zeros(0, dtype=np.float64),
         )
-    starts, ends = _year_spans(trial_ids_in, n_native)
-    counts = (ends - starts)[source_year_for_dest]
-    total = int(counts.sum())
-    if total == 0:
-        return (
-            np.zeros(0, dtype=np.uint32),
-            np.zeros(0, dtype=np.uint64),
-            np.zeros(0, dtype=np.uint16),
-            np.zeros(0, dtype=np.int32),
-            np.zeros(0, dtype=np.float64),
-        )
-    dest_trials = np.repeat(np.arange(1, book_trials + 1, dtype=np.uint32), counts)
-    nz = counts > 0
-    nz_counts = counts[nz]
-    src_starts = starts[source_year_for_dest[nz]]
-    group_starts = np.cumsum(nz_counts) - nz_counts
-    offsets = np.arange(total, dtype=np.int64) - np.repeat(group_starts, nz_counts)
-    row_idx = np.repeat(src_starts, nz_counts) + offsets
     emitted_losses = losses_in[row_idx] * scale if abs(scale - 1.0) > 1e-12 else losses_in[row_idx].copy()
     return (
         dest_trials,
@@ -212,16 +219,34 @@ def _emit_years(
     scale: float,
 ) -> YeltTable:
     book_trials = int(len(source_year_for_dest))
-    trial_ids, event_ids, days, rp_ids, losses = _emit_arrays(
-        native.trial_ids,
-        native.event_ids,
-        native.day_of_year,
-        native.rp_ids,
-        native.losses,
-        int(native.num_trials),
-        source_year_for_dest,
-        scale,
+    dest_trials, row_idx = _compute_emit_row_idx(
+        native.trial_ids, native.losses, int(native.num_trials), source_year_for_dest
     )
+    if row_idx is None:
+        trial_ids = np.zeros(0, dtype=np.uint32)
+        event_ids = np.zeros(0, dtype=np.uint64)
+        days = np.zeros(0, dtype=np.uint16)
+        rp_ids = np.zeros(0, dtype=np.int32)
+        losses = np.zeros(0, dtype=np.float64)
+    else:
+        trial_ids = dest_trials
+        event_ids = native.event_ids[row_idx].copy()
+        days = native.day_of_year[row_idx].copy()
+        rp_ids = native.rp_ids[row_idx].copy()
+        losses = native.losses[row_idx] * scale if abs(scale - 1.0) > 1e-12 else native.losses[row_idx].copy()
+    native_gl = getattr(native, "group_losses", None)
+    emitted_gl: dict[str, np.ndarray] | None = None
+    if isinstance(native_gl, dict) and native_gl:
+        emitted_gl = {}
+        for gk, gv in native_gl.items():
+            if len(gv) != len(native.losses):
+                continue
+            if row_idx is None:
+                emitted_gl[str(gk)] = np.zeros(0, dtype=np.float64)
+            else:
+                g_arr = gv[row_idx] * scale if abs(scale - 1.0) > 1e-12 else gv[row_idx].copy()
+                emitted_gl[str(gk)] = np.ascontiguousarray(g_arr, dtype=np.float64)
+    native_pvm = getattr(native, "peril_vendor_map", None)
     chash = canonical_hash({
         "sim_set_id": sim_set_id,
         "native": native.content_hash,
@@ -243,6 +268,8 @@ def _emit_years(
         losses=losses,
         content_hash=chash,
         region_peril_keys=list(native.region_peril_keys) if native.region_peril_keys else None,
+        group_losses=emitted_gl,
+        peril_vendor_map=dict(native_pvm) if isinstance(native_pvm, dict) and native_pvm else None,
     )
 
 
@@ -283,6 +310,8 @@ def map_to_book_view(
     if n == book_trials:
         if native.sim_set_id == out_id:
             return native
+        native_gl = getattr(native, "group_losses", None)
+        native_pvm = getattr(native, "peril_vendor_map", None)
         return YeltTable(
             sim_set_id=out_id,
             name=native.name,
@@ -296,6 +325,8 @@ def map_to_book_view(
             losses=native.losses,
             content_hash=native.content_hash,
             region_peril_keys=native.region_peril_keys,
+            group_losses={str(k): v.copy() for k, v in native_gl.items()} if isinstance(native_gl, dict) and native_gl else None,
+            peril_vendor_map=dict(native_pvm) if isinstance(native_pvm, dict) and native_pvm else None,
         )
     if n <= 0 or book_trials <= 0:
         raise ValueError("Trial counts must be positive to map a YELT onto the book.")
@@ -339,6 +370,8 @@ def map_cross_vendor_to_master(
     if same_vendor and n == book_trials:
         return map_to_book_view(native, master, book_trials=book_trials, sim_set_id=out_id, rho=1.0)
     if native.losses.size == 0:
+        native_gl = getattr(native, "group_losses", None)
+        native_pvm = getattr(native, "peril_vendor_map", None)
         return YeltTable(
             sim_set_id=out_id,
             name=out_name,
@@ -352,6 +385,8 @@ def map_cross_vendor_to_master(
             losses=np.zeros(0, dtype=np.float64),
             content_hash=canonical_hash({"sim_set_id": out_id, "native": native.content_hash, "empty": True}),
             region_peril_keys=list(native.region_peril_keys) if native.region_peril_keys else None,
+            group_losses={str(k): np.zeros(0, dtype=np.float64) for k in native_gl} if isinstance(native_gl, dict) and native_gl else None,
+            peril_vendor_map=dict(native_pvm) if isinstance(native_pvm, dict) and native_pvm else None,
         )
 
     native_keys = rp_keys_for(native)
@@ -371,11 +406,18 @@ def map_cross_vendor_to_master(
                 if peril:
                     master_by_peril.setdefault(peril, set()).add(idx)
 
+    native_gl_raw = getattr(native, "group_losses", None)
+    valid_native_gl: dict[str, np.ndarray] = (
+        {str(k): v for k, v in native_gl_raw.items() if len(v) == len(native.losses)}
+        if isinstance(native_gl_raw, dict) and native_gl_raw
+        else {}
+    )
     tr_parts: list[np.ndarray] = []
     ev_parts: list[np.ndarray] = []
     day_parts: list[np.ndarray] = []
     rp_parts: list[np.ndarray] = []
     loss_parts: list[np.ndarray] = []
+    gl_parts: dict[str, list[np.ndarray]] = {gk: [] for gk in valid_native_gl}
     meta_map: dict[str, float] = {}
 
     for rp_idx in sorted(int(x) for x in np.unique(native.rp_ids)):
@@ -421,29 +463,28 @@ def map_cross_vendor_to_master(
             seed=_seed_for(native.sim_set_id, rp_key, master.sim_set_id if master is not None else ""),
         )
         source_year_for_dest = source_slots[dest_to_slot]
-        t_out, e_out, d_out, r_out, l_out = _emit_arrays(
-            sub_trials,
-            sub_events,
-            sub_days,
-            sub_rps,
-            sub_losses,
-            n,
-            source_year_for_dest,
-            scale,
-        )
-        if l_out.size:
+        t_out, row_idx = _compute_emit_row_idx(sub_trials, sub_losses, n, source_year_for_dest)
+        if row_idx is not None and len(row_idx) > 0:
+            l_out = sub_losses[row_idx] * scale if abs(scale - 1.0) > 1e-12 else sub_losses[row_idx].copy()
             tr_parts.append(t_out)
-            ev_parts.append(e_out)
-            day_parts.append(d_out)
-            rp_parts.append(r_out)
+            ev_parts.append(sub_events[row_idx].copy())
+            day_parts.append(sub_days[row_idx].copy())
+            rp_parts.append(sub_rps[row_idx].copy())
             loss_parts.append(l_out)
+            for gk, gv in valid_native_gl.items():
+                sub_g = gv[mask]
+                g_out = sub_g[row_idx] * scale if abs(scale - 1.0) > 1e-12 else sub_g[row_idx].copy()
+                gl_parts[gk].append(g_out)
 
+    emitted_gl: dict[str, np.ndarray] | None = None
     if not loss_parts:
         trial_ids = np.zeros(0, dtype=np.uint32)
         event_ids = np.zeros(0, dtype=np.uint64)
         days = np.zeros(0, dtype=np.uint16)
         rp_ids = np.zeros(0, dtype=np.int32)
         losses = np.zeros(0, dtype=np.float64)
+        if valid_native_gl:
+            emitted_gl = {gk: np.zeros(0, dtype=np.float64) for gk in valid_native_gl}
     elif len(loss_parts) == 1:
         trial_ids, event_ids, days, rp_ids, losses = (
             tr_parts[0],
@@ -452,6 +493,8 @@ def map_cross_vendor_to_master(
             rp_parts[0],
             loss_parts[0],
         )
+        if valid_native_gl:
+            emitted_gl = {gk: np.ascontiguousarray(gl_parts[gk][0], dtype=np.float64) for gk in valid_native_gl}
     else:
         trial_ids = np.concatenate(tr_parts)
         event_ids = np.concatenate(ev_parts)
@@ -464,7 +507,13 @@ def map_cross_vendor_to_master(
         days = np.ascontiguousarray(days[order], dtype=np.uint16)
         rp_ids = np.ascontiguousarray(rp_ids[order], dtype=np.int32)
         losses = np.ascontiguousarray(losses[order], dtype=np.float64)
+        if valid_native_gl:
+            emitted_gl = {
+                gk: np.ascontiguousarray(np.concatenate(gl_parts[gk])[order], dtype=np.float64)
+                for gk in valid_native_gl
+            }
 
+    native_pvm = getattr(native, "peril_vendor_map", None)
     chash = canonical_hash(
         {
             "sim_set_id": out_id,
@@ -489,4 +538,6 @@ def map_cross_vendor_to_master(
         losses=losses,
         content_hash=chash,
         region_peril_keys=list(native.region_peril_keys) if native.region_peril_keys else None,
+        group_losses=emitted_gl,
+        peril_vendor_map=dict(native_pvm) if isinstance(native_pvm, dict) and native_pvm else None,
     )

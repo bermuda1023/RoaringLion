@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import roaring_lion_engine as rle
@@ -28,6 +29,7 @@ from app.engine.experience_blend import (
 )
 from app.engine.pricing_link import (
     LAYER_NODE_TYPES,
+    _kernel_share,
     _layer_limit_1x,
     cascade_participation,
     deployed_capital_m,
@@ -106,10 +108,12 @@ def participation_basis(status: str, estimated_signed_line: float | None) -> tup
     return "WRITTEN", "Written line"
 
 
-def _placed_share(node, fallback: float) -> float:
+def _placed_share(node, fallback: float, programme: Any = None) -> float:
     if node.node_type == NodeType.CASCADING_TOWER:
         share, _, _, _, _ = cascade_participation(node, fallback)
         return share
+    if programme is not None:
+        return _kernel_share(node, programme, fallback)
     raw = node.params.get("placedShare")
     if raw in (None, ""):
         return fallback
@@ -1079,7 +1083,7 @@ def build_deal_analytics(
             if len(ev) != n_subject_events:
                 continue
             if kind == "LAYER":
-                placed = _placed_share(node, subject.signed_line)
+                placed = _placed_share(node, subject.signed_line, programme=subject)
                 line_share = _layer_line_share(node, subject)
                 prem_100 = _premium_1x(node)
                 prem_line_amount = prem_100 * line_share
@@ -1201,7 +1205,7 @@ def build_deal_analytics(
                 raw_rip_1x,
                 layer_model,
                 layer_el,
-                max_rip=getattr(entry, "max_rip_1x", 0.0),
+                max_rip=getattr(entry, "max_rip_1x", None),
                 rip_rate_per_loss=float(getattr(entry, "rip_rate_per_loss", 0.0) or 0.0),
                 view=key,
                 is_hedge=subject_hedge,

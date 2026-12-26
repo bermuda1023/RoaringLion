@@ -12,7 +12,9 @@ import {
   blendedEl100,
   buildFitPayloads,
   extraWeightsFromSaved,
+  fallbackSecondaryVendorForUnmodelledPeril,
   individualPerils,
+  movesOffAdjusted,
   perilElsFor,
   weightKey,
   weightTotal,
@@ -36,21 +38,79 @@ export interface BlendModelViewColumn {
 
 type Layout = 'matrix' | 'layers';
 
+function evaluateRowMix(
+  layer: BlendLayerInput,
+  peril: string,
+  weights: ElWeights,
+  extraModelWeights: Record<string, { unadj: number; adj: number }>,
+  modelViews: BlendModelViewColumn[],
+  models: FittedPerilModel[],
+  catRows: CatElRow[],
+): { els: ReturnType<typeof perilElsFor>; totalPct: number; blended: number | null; usable: boolean } {
+  const els = perilElsFor(layer, peril, models, catRows);
+  const key = weightKey(layer.layerId, peril);
+  const extraModels = modelViews.slice(1);
+  let extraWeightSum = 0;
+  let hasExternalBaseline = false;
+  for (const m of extraModels) {
+    if (!m.active) continue;
+    const ew = extraModelWeights[m.id];
+    extraWeightSum += (ew?.unadj ?? 0) + (ew?.adj ?? 0);
+    if (m.elByLayerPeril?.[key]?.adj != null) {
+      hasExternalBaseline = true;
+    }
+  }
+  const totalPct = weightTotal(weights) + extraWeightSum;
+  if (totalPct !== 100) {
+    return { els, totalPct, blended: null, usable: false };
+  }
+  if (extraWeightSum === 0) {
+    const b = blendedEl100(weights, els, hasExternalBaseline);
+    return { els, totalPct, blended: b, usable: b != null };
+  }
+  let sum = 0;
+  const add = (pct: number, val: number | null) => {
+    if (pct <= 0) return true;
+    if (val == null) return false;
+    sum += (pct / 100) * val;
+    return true;
+  };
+  if (!add(weights.unadj, els.unadj)) return { els, totalPct, blended: null, usable: false };
+  if (!add(weights.adj, els.adj)) return { els, totalPct, blended: null, usable: false };
+  if (!add(weights.burn, els.burn)) return { els, totalPct, blended: null, usable: false };
+  if (!add(weights.pareto, els.pareto)) return { els, totalPct, blended: null, usable: false };
+  for (const m of extraModels) {
+    if (!m.active) continue;
+    const ew = extraModelWeights[m.id];
+    const realEl = m.elByLayerPeril?.[key];
+    if (!add(ew?.unadj ?? 0, realEl?.unadj ?? null)) return { els, totalPct, blended: null, usable: false };
+    if (!add(ew?.adj ?? 0, realEl?.adj ?? null)) return { els, totalPct, blended: null, usable: false };
+  }
+  if (movesOffAdjusted(weights) && els.adj == null && !hasExternalBaseline) {
+    return { els, totalPct, blended: null, usable: false };
+  }
+  return { els, totalPct, blended: sum, usable: true };
+}
+
 function mixValue(
   layer: BlendLayerInput,
   peril: string,
   column: string,
   weights: Record<string, ElWeights>,
+  extraWeights: ExtraModelWeightsMap,
+  modelViews: BlendModelViewColumn[],
   models: FittedPerilModel[],
   catRows: CatElRow[],
 ): SortValue {
   if (column === 'layer') return `${layer.code ?? ''} ${layer.label}`.trim();
   if (column === 'peril') return peril;
-  const current = weights[weightKey(layer.layerId, peril)] ?? { unadj: 0, adj: 100, burn: 0, pareto: 0 };
-  if (column === 'total') return weightTotal(current);
+  const key = weightKey(layer.layerId, peril);
+  const current = weights[key] ?? { unadj: 0, adj: 100, burn: 0, pareto: 0 };
+  const extraForRow = extraWeights[key] ?? {};
+  const rowEval = evaluateRowMix(layer, peril, current, extraForRow, modelViews, models, catRows);
+  if (column === 'total') return rowEval.totalPct;
   if (column === 'unadj' || column === 'adj' || column === 'burn' || column === 'pareto') return current[column];
-  const blended = blendedEl100(current, perilElsFor(layer, peril, models, catRows));
-  if (column === 'el') return blended;
+  if (column === 'el') return rowEval.blended;
   return null;
 }
 
@@ -65,6 +125,7 @@ function MixCells({
   onWeight,
   onExtraModelWeight,
   onRow,
+  onExtraRow,
 }: {
   layer: BlendLayerInput;
   peril: string;
@@ -76,41 +137,19 @@ function MixCells({
   onWeight: (source: ElSource, value: number) => void;
   onExtraModelWeight: (modelId: string, kind: 'unadj' | 'adj', value: number) => void;
   onRow: (source: ElSource, pct: 50 | 100) => void;
+  onExtraRow: (modelId: string, kind: 'unadj' | 'adj', pct: 50 | 100) => void;
 }) {
-  const els = perilElsFor(layer, peril, models, catRows);
   const extraModels = modelViews.slice(1);
-  const extraWeightSum = extraModels.reduce((acc, m) => {
-    if (!m.active) return acc;
-    const ew = extraModelWeights[m.id];
-    return acc + (ew?.unadj ?? 0) + (ew?.adj ?? 0);
-  }, 0);
-  const totalPct = weightTotal(weights) + extraWeightSum;
+  const { els, totalPct, blended, usable: ready } = evaluateRowMix(
+    layer,
+    peril,
+    weights,
+    extraModelWeights,
+    modelViews,
+    models,
+    catRows,
+  );
   const weightsOk = totalPct === 100;
-  const baseBlended = blendedEl100(weights, els);
-  const blended = (() => {
-    if (!weightsOk) return null;
-    if (extraWeightSum === 0) return baseBlended;
-    let sum = 0;
-    const add = (pct: number, val: number | null) => {
-      if (pct <= 0) return true;
-      if (val == null) return false;
-      sum += (pct / 100) * val;
-      return true;
-    };
-    if (!add(weights.unadj, els.unadj)) return null;
-    if (!add(weights.adj, els.adj)) return null;
-    if (!add(weights.burn, els.burn)) return null;
-    if (!add(weights.pareto, els.pareto)) return null;
-    for (const m of extraModels) {
-      if (!m.active) continue;
-      const ew = extraModelWeights[m.id];
-      const realEl = m.elByLayerPeril?.[weightKey(layer.layerId, peril)];
-      if (!add(ew?.unadj ?? 0, realEl?.unadj ?? null)) return null;
-      if (!add(ew?.adj ?? 0, realEl?.adj ?? null)) return null;
-    }
-    return sum;
-  })();
-  const ready = weightsOk && blended != null;
   const values: Record<ElSource, number | null> = {
     unadj: els.unadj,
     adj: els.adj,
@@ -176,9 +215,21 @@ function MixCells({
                   style={m.active ? undefined : { opacity: 0.45 }}
                 >
                   <div className="el-mix-source">
-                    <span className="el-mix-el" style={{ cursor: 'default' }}>
-                      {val == null ? '—' : fmtMoneyM(val, 2)}
-                    </span>
+                    {m.active && val != null ? (
+                      <button
+                        type="button"
+                        className="el-mix-el"
+                        title={`Set this row to 100% ${m.label} ${lbl}`}
+                        aria-label={`${layer.label} ${peril}: 100% ${m.label} ${lbl}`}
+                        onClick={() => onExtraRow(m.id, kind, 100)}
+                      >
+                        {fmtMoneyM(val, 2)}
+                      </button>
+                    ) : (
+                      <span className="el-mix-el" style={{ cursor: 'default' }}>
+                        {val == null ? '—' : fmtMoneyM(val, 2)}
+                      </span>
+                    )}
                     <label className={pctVal > 0 ? 'el-mix-weight is-active' : 'el-mix-weight'}>
                       <input
                         type="number"
@@ -317,13 +368,19 @@ export function LayerElBlendMatrix({
       return `${fit.layerId}:${fit.peril}:${fit.primaryVendor ?? ''}:${fit.unadjustedWeight ?? 0}:${fit.catModelWeight ?? 1}:${fit.histBurnWeight ?? 0}:${fit.paretoWeight ?? 0}:${ex}`;
     })
     .join('|');
-  const modelledSig = useMemo(() => {
-    const primSig = catRows.map((r) => `${r.layerId}:${(r.modelledPerils ?? []).join(',')}`).join('|');
-    const secSig = activeSecondaryModels
-      .map((m) => `${m.id}:${Object.keys(m.elByLayerPeril ?? {}).sort().join(',')}`)
-      .join('|');
-    return `${primSig}##${secSig}`;
-  }, [catRows, activeSecondaryModels]);
+  const unsavedFallbackSig = useMemo(() => {
+    const savedRowKeys = new Set(savedFits.map((f) => weightKey(f.layerId, f.peril)));
+    const parts: string[] = [];
+    for (const layer of layers) {
+      for (const peril of shownPerils) {
+        const rk = weightKey(layer.layerId, peril);
+        if (savedRowKeys.has(rk)) continue;
+        const fb = fallbackSecondaryVendorForUnmodelledPeril(layer, peril, catRows, activeSecondaryModels) ?? 'PRIMARY';
+        parts.push(`${rk}=${fb}`);
+      }
+    }
+    return parts.join(',');
+  }, [savedFits, layers, shownPerils, catRows, activeSecondaryModels]);
   const [weights, setWeights] = useState<Record<string, ElWeights>>(() =>
     weightsFromSaved(layers, shownPerils, savedFits, primaryVendorId, catRows, activeSecondaryModels),
   );
@@ -331,7 +388,7 @@ export function LayerElBlendMatrix({
     () => `${primaryVendorId}::` + layers.map((layer) => layer.layerId).join('|') + shownPerils.join('|'),
     [primaryVendorId, layers, shownPerils],
   );
-  const syncToken = `${gridKey}@@${savedKey}@@${savedFits.length === 0 ? modelledSig : ''}`;
+  const syncToken = `${gridKey}@@${savedKey}@@${unsavedFallbackSig}`;
   const seenToken = useRef(syncToken);
 
   const weightsRef = useRef(weights);
@@ -493,11 +550,52 @@ export function LayerElBlendMatrix({
     persistNow(next, {});
   };
 
+  const setDefaultAdjusted = () => {
+    const next: Record<string, ElWeights> = {};
+    const nextExtra: ExtraModelWeightsMap = {};
+    for (const layer of layers) {
+      for (const peril of shownPerils) {
+        const rk = weightKey(layer.layerId, peril);
+        const fbVendor = fallbackSecondaryVendorForUnmodelledPeril(layer, peril, catRows, activeSecondaryModels);
+        if (fbVendor) {
+          next[rk] = { unadj: 0, adj: 0, burn: 0, pareto: 0 };
+          nextExtra[rk] = { [fbVendor]: { unadj: 0, adj: 100 } };
+        } else {
+          next[rk] = { unadj: 0, adj: 100, burn: 0, pareto: 0 };
+        }
+      }
+    }
+    persistNow(next, nextExtra);
+  };
+
+  const setExtraColumn = (modelId: string, kind: 'unadj' | 'adj', pct: 50 | 100) => {
+    const zeroPrimary: ElWeights = { unadj: 0, adj: 0, burn: 0, pareto: 0 };
+    const next: Record<string, ElWeights> = {};
+    const nextExtra: ExtraModelWeightsMap = {};
+    for (const layer of layers) {
+      for (const peril of shownPerils) {
+        const rk = weightKey(layer.layerId, peril);
+        next[rk] = { ...zeroPrimary };
+        nextExtra[rk] = { [modelId]: { unadj: kind === 'unadj' ? pct : 0, adj: kind === 'adj' ? pct : 0 } };
+      }
+    }
+    persistNow(next, nextExtra);
+  };
+
   const setRow = (layerId: string, peril: string, source: ElSource, pct: 50 | 100) => {
     const key = weightKey(layerId, peril);
     const nextExtra = { ...extraWeightsRef.current };
     delete nextExtra[key];
     persistNow({ ...weightsRef.current, [key]: applySourcePreset(source, pct) }, nextExtra);
+  };
+
+  const setExtraRow = (layerId: string, peril: string, modelId: string, kind: 'unadj' | 'adj', pct: 50 | 100) => {
+    const key = weightKey(layerId, peril);
+    const nextExtra: ExtraModelWeightsMap = {
+      ...extraWeightsRef.current,
+      [key]: { [modelId]: { unadj: kind === 'unadj' ? pct : 0, adj: kind === 'adj' ? pct : 0 } },
+    };
+    persistNow({ ...weightsRef.current, [key]: { unadj: 0, adj: 0, burn: 0, pareto: 0 } }, nextExtra);
   };
 
   const setCell = (layerId: string, peril: string, source: ElSource, value: number) => {
@@ -527,11 +625,13 @@ export function LayerElBlendMatrix({
   const sortedLayers = useMemo(() => {
     if (!mixSort || mixSort.column === 'peril') return layers;
     return sortBy(layers, mixSort, (layer, column) => {
-      if (column === 'layer') return mixValue(layer, shownPerils[0] ?? '', column, weights, models, catRows);
+      if (column === 'layer') {
+        return mixValue(layer, shownPerils[0] ?? '', column, weights, extraWeights, effectiveModelViews, models, catRows);
+      }
       let sum = 0;
       let any = false;
       for (const peril of shownPerils) {
-        const value = mixValue(layer, peril, column, weights, models, catRows);
+        const value = mixValue(layer, peril, column, weights, extraWeights, effectiveModelViews, models, catRows);
         if (typeof value === 'number') {
           sum += value;
           any = true;
@@ -539,11 +639,13 @@ export function LayerElBlendMatrix({
       }
       return any ? sum : null;
     });
-  }, [layers, mixSort, shownPerils, weights, models, catRows]);
+  }, [layers, mixSort, shownPerils, weights, extraWeights, effectiveModelViews, models, catRows]);
 
   const perilsFor = (layer: BlendLayerInput) => {
     if (!mixSort || mixSort.column === 'layer') return shownPerils;
-    return sortBy(shownPerils, mixSort, (peril, column) => mixValue(layer, peril, column, weights, models, catRows));
+    return sortBy(shownPerils, mixSort, (peril, column) =>
+      mixValue(layer, peril, column, weights, extraWeights, effectiveModelViews, models, catRows),
+    );
   };
 
   if (layers.length === 0 || shownPerils.length === 0) return null;
@@ -622,10 +724,26 @@ export function LayerElBlendMatrix({
           {extraModels.map((m) => (
             <Fragment key={m.id}>
               <th className="el-mix-source-col" style={{ borderLeft: '1px solid var(--border)', opacity: m.active ? 1 : 0.45 }}>
-                <div className="el-mix-colhead"><span className="el-mix-coltitle">Unadjusted</span></div>
+                <div className="el-mix-colhead">
+                  <span className="el-mix-coltitle">Unadjusted</span>
+                  {m.active && (
+                    <span className="el-mix-pills" role="group" aria-label={`${m.label} Unadjusted for every row`}>
+                      <button type="button" aria-label={`Set every layer and peril to 100% ${m.label} Unadjusted`} onClick={() => setExtraColumn(m.id, 'unadj', 100)}>100%</button>
+                      <button type="button" aria-label={`Set every layer and peril to 50% ${m.label} Unadjusted`} onClick={() => setExtraColumn(m.id, 'unadj', 50)}>50%</button>
+                    </span>
+                  )}
+                </div>
               </th>
               <th className="el-mix-source-col" style={{ opacity: m.active ? 1 : 0.45 }}>
-                <div className="el-mix-colhead"><span className="el-mix-coltitle">Adjusted</span></div>
+                <div className="el-mix-colhead">
+                  <span className="el-mix-coltitle">Adjusted</span>
+                  {m.active && (
+                    <span className="el-mix-pills" role="group" aria-label={`${m.label} Adjusted for every row`}>
+                      <button type="button" aria-label={`Set every layer and peril to 100% ${m.label} Adjusted`} onClick={() => setExtraColumn(m.id, 'adj', 100)}>100%</button>
+                      <button type="button" aria-label={`Set every layer and peril to 50% ${m.label} Adjusted`} onClick={() => setExtraColumn(m.id, 'adj', 50)}>50%</button>
+                    </span>
+                  )}
+                </div>
               </th>
             </Fragment>
           ))}
@@ -669,28 +787,15 @@ export function LayerElBlendMatrix({
     const key = weightKey(layer.layerId, peril);
     const w = weights[key] ?? { unadj: 0, adj: 100, burn: 0, pareto: 0 };
     const extraForRow = extraWeights[key] ?? {};
-    const extraSum = effectiveModelViews.slice(1).reduce((acc, m) => {
-      if (!m.active) return acc;
-      const ew = extraForRow[m.id];
-      return acc + (ew?.unadj ?? 0) + (ew?.adj ?? 0);
-    }, 0);
-    const elsForRow = perilElsFor(layer, peril, models, catRows);
-    const weightedSourcesKnown = (() => {
-      if (w.unadj > 0 && elsForRow.unadj == null) return false;
-      if (w.adj > 0 && elsForRow.adj == null) return false;
-      if (w.burn > 0 && elsForRow.burn == null) return false;
-      if (w.pareto > 0 && elsForRow.pareto == null) return false;
-      for (const m of effectiveModelViews.slice(1)) {
-        if (!m.active) continue;
-        const ew = extraForRow[m.id];
-        const rel = m.elByLayerPeril?.[key];
-        if ((ew?.unadj ?? 0) > 0 && rel?.unadj == null) return false;
-        if ((ew?.adj ?? 0) > 0 && rel?.adj == null) return false;
-      }
-      if (extraSum === 0 && elsForRow.adj == null) return false;
-      return true;
-    })();
-    const usable = weightTotal(w) + extraSum === 100 && weightedSourcesKnown;
+    const { usable } = evaluateRowMix(
+      layer,
+      peril,
+      w,
+      extraForRow,
+      effectiveModelViews,
+      models,
+      catRows,
+    );
     return (
       <tr key={key} className={usable ? undefined : 'el-mix-off'}>
         {showLayer && (
@@ -728,6 +833,7 @@ export function LayerElBlendMatrix({
           onWeight={(source, value) => setCell(layer.layerId, peril, source, value)}
           onExtraModelWeight={(modelId, kind, value) => setExtraCell(layer.layerId, peril, modelId, kind, value)}
           onRow={(source, pct) => setRow(layer.layerId, peril, source, pct)}
+          onExtraRow={(modelId, kind, pct) => setExtraRow(layer.layerId, peril, modelId, kind, pct)}
         />
       </tr>
     );
@@ -741,7 +847,7 @@ export function LayerElBlendMatrix({
           <p>Expected profit uses a row at 100%. Anything else stays on the adjusted cat model.</p>
         </div>
         <div className="el-mix-tools">
-          <button type="button" className="el-mix-default" onClick={() => setColumn('adj', 100)}>
+          <button type="button" className="el-mix-default" onClick={setDefaultAdjusted}>
             Default 100% Adjusted
           </button>
           <div className="el-mix-layout" role="group" aria-label="Experience mix layout">

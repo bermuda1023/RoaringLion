@@ -317,7 +317,7 @@ export function ProgrammeRateChange({
   programmeId?: string;
   profile?: ProgrammeProfile;
   expectedVersion?: number;
-  onSaved?: () => void;
+  onSaved?: (savedProfile?: ProgrammeProfile) => void;
 }) {
   const [viewName, setViewName] = useState<'ADJUSTED' | 'UNADJUSTED'>('ADJUSTED');
   const [layerSort, setLayerSort] = useState<TableSort | null>(null);
@@ -332,14 +332,24 @@ export function ProgrammeRateChange({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   useEffect(() => {
-    if (!comparison?.basis) return;
-    setBasis(comparison.basis);
-    setMethodId(comparison.basis === 'custom' ? 'power-curve' : comparison.basis);
-    setNote(comparison.customNote || '');
-    if (comparison.modelVendorBasis) {
-      setModelVendor(comparison.modelVendorBasis);
-    }
-  }, [comparison?.basis, comparison?.customNote, comparison?.modelVendorBasis]);
+    const nextBasis = comparison?.basis || PRIMARY_METHOD;
+    setBasis(nextBasis);
+    setMethodId(nextBasis === 'custom' ? 'power-curve' : nextBasis);
+    setNote(comparison?.customNote || '');
+    setModelVendor(comparison?.modelVendorBasis || profile?.rateChangeModelVendor || 'PRIMARY');
+    setCustomPct(
+      comparison?.views.ADJUSTED?.headlinePct != null && nextBasis === 'custom'
+        ? String(comparison.views.ADJUSTED.headlinePct)
+        : '',
+    );
+  }, [
+    programmeId,
+    comparison?.basis,
+    comparison?.customNote,
+    comparison?.modelVendorBasis,
+    comparison?.views.ADJUSTED?.headlinePct,
+    profile?.rateChangeModelVendor,
+  ]);
   const saveChoice = async () => {
     if (!programmeId || !profile) return;
     setSaving(true);
@@ -349,18 +359,19 @@ export function ProgrammeRateChange({
       if (basis === 'custom' && !Number.isFinite(number)) {
         throw new Error('Enter the custom rate change');
       }
+      const nextProfile: ProgrammeProfile = {
+        ...profile,
+        rateChangeBasis: basis,
+        rateChangeCustomPct: basis === 'custom' ? number : null,
+        rateChangeNote: note.trim(),
+        rateChangeEnteredName: rememberedAuditName().trim(),
+        rateChangeModelVendor: modelVendor || 'PRIMARY',
+      };
       await api.updateContract(programmeId, {
         expectedVersion,
-        profile: {
-          ...profile,
-          rateChangeBasis: basis,
-          rateChangeCustomPct: basis === 'custom' ? number : null,
-          rateChangeNote: note.trim(),
-          rateChangeEnteredName: rememberedAuditName().trim(),
-          rateChangeModelVendor: modelVendor || 'PRIMARY',
-        },
+        profile: nextProfile,
       });
-      onSaved?.();
+      onSaved?.(nextProfile);
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -416,6 +427,24 @@ export function ProgrammeRateChange({
         </div>
       </div>
 
+      {comparison.resolvedModelVendor && comparison.resolvedModelVendor.includes('vs') ? (
+        <div
+          role="alert"
+          data-testid="rate-change-vendor-mismatch"
+          style={{
+            fontSize: 11.5,
+            marginBottom: 8,
+            padding: '6px 9px',
+            borderRadius: 5,
+            border: '1px solid var(--warning, #d97706)',
+            background: 'rgba(217, 119, 6, 0.12)',
+            color: 'var(--text)',
+          }}
+        >
+          <strong style={{ color: 'var(--warning, #d97706)' }}>Cross-vendor YoY comparison ({comparison.resolvedModelVendor}):</strong>{' '}
+          The current and prior treaty years do not share a common vendor model run for the selected model basis.
+        </div>
+      ) : null}
       {comparison.rarcNote ? (
         <div style={{ fontSize: 12, marginBottom: 8 }} data-testid="rate-change-rarc-note">{comparison.rarcNote}</div>
       ) : null}
@@ -445,7 +474,12 @@ export function ProgrammeRateChange({
               title="Defaults to the firm-wide Primary Portfolio Rollup Model. Swap to RMS or AIR for an apples-to-apples YoY comparison if last year was priced in the other model."
             >
               <option value="PRIMARY">
-                Firm Primary{comparison.resolvedModelVendor && modelVendor === 'PRIMARY' ? ` (${comparison.resolvedModelVendor})` : ''}
+                Firm Primary
+                {comparison.resolvedModelVendor &&
+                (comparison.modelVendorBasis || 'PRIMARY') === 'PRIMARY' &&
+                !comparison.resolvedModelVendor.includes('vs')
+                  ? ` (${comparison.resolvedModelVendor})`
+                  : ''}
               </option>
               <option value="RMS">Moody&apos;s RMS (Apples-to-Apples)</option>
               <option value="AIR">Verisk AIR (Apples-to-Apples)</option>

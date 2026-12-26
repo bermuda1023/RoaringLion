@@ -144,6 +144,7 @@ class BranchService:
         view: ViewOfRisk,
         total_capital: float,
         lineage: LineageRegistry,
+        yelt_by_sim_id: dict[str, YeltTable] | None = None,
     ) -> BranchDiffResponse:
         base_res = dispatch_portfolio_rollup(
             portfolio_id=branch.parent_portfolio_id,
@@ -153,6 +154,7 @@ class BranchService:
             view=view,
             total_capital=total_capital,
             lineage=lineage,
+            yelt_by_sim_id=yelt_by_sim_id,
         )
         branch_progs = apply_branch_overrides(baseline_programmes, branch)
         br_res = dispatch_portfolio_rollup(
@@ -163,6 +165,7 @@ class BranchService:
             view=view,
             total_capital=total_capital,
             lineage=lineage,
+            yelt_by_sim_id=yelt_by_sim_id,
         )
         return BranchDiffResponse(
             branch_id=branch.branch_id,

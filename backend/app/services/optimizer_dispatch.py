@@ -500,6 +500,12 @@ def _modal_inflight_key(payload: dict[str, Any], *, env: Mapping[str, str] | Non
             "req": payload.get("req"),
             "yelt": (payload.get("yelt") or {}).get("content_hash"),
             "ind_yelt": (payload.get("ind_yelt") or {}).get("content_hash"),
+            "extra_yelts": sorted(
+                (str(k), (v or {}).get("content_hash"))
+                for k, v in (payload.get("yelt_by_sim_id") or {}).items()
+                if isinstance(v, Mapping)
+            ),
+            "fits": payload.get("experience_fits"),
             "progs": prog_vers,
             "plans": sorted((payload.get("planned_books") or {}).keys()),
         }

@@ -8,7 +8,7 @@ from typing import Any, Callable, Literal
 
 import numpy as np
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -433,6 +433,84 @@ def create_extended_router(
                 pass
         return out
 
+    def _eval_yoy_rate_change_pair(
+        cur_c: Any,
+        prior_c: Any,
+        default_cur_prog: Any = None,
+        default_cur_views: Any = None,
+    ) -> tuple[Any, Any, str | None]:
+        """Evaluate current & prior treaty years on an explicit apples-to-apples single-vendor basis.
+
+        - Never reuses a cross-vendor bridged composite YELT when an explicit vendor (`RMS` / `AIR`) is requested.
+        - Under `PRIMARY`, picks the firm primary vendor if both years have it, else automatically selects the
+          shared vendor both years actually have so YoY rate change stays genuinely apples-to-apples.
+        - If the two years have zero vendor overlap (or an explicitly requested vendor is missing on one year),
+          discloses `"{cur_v} vs {prior_v}"` in `resolved_model_vendor` instead of falsely stamping a single vendor.
+        """
+        from app.engine.sim_generator import blank_yelt
+        from app.services.cat_model_connections import get_primary_rollup_vendor
+        from app.services.vendor_yelts import collect_ticked_runs, contract_has_vendor
+
+        rc_pref = str(getattr(cur_c.profile, "rate_change_model_vendor", None) or "PRIMARY").strip().upper()
+        base_trials = sim_store.get_yelt(base_sim_id).num_trials
+
+        if rc_pref in ("RMS", "AIR"):
+            target_v: str | None = rc_pref
+        else:
+            firm_v = get_primary_rollup_vendor()
+            alt_v = "AIR" if firm_v == "RMS" else "RMS"
+            if contract_has_vendor(cur_c, firm_v) and contract_has_vendor(prior_c, firm_v):
+                target_v = firm_v
+            elif contract_has_vendor(cur_c, alt_v) and contract_has_vendor(prior_c, alt_v):
+                target_v = alt_v
+            else:
+                target_v = firm_v
+
+        def _eval_one(tc: Any, req_v: str | None, reuse_prog: Any = None, reuse_views: Any = None) -> tuple[Any, str | None]:
+            sel = collect_ticked_runs(tc)
+            is_multi_vendor_contract = sel.has_explicit and len(sel.ordered_vendors) > 1
+            if (
+                reuse_prog is not None
+                and reuse_views is not None
+                and not is_multi_vendor_contract
+                and (
+                    not req_v
+                    or str(getattr(reuse_prog, "active_model_view", "") or "").strip().upper() == req_v
+                )
+            ):
+                rv = str(getattr(reuse_prog, "active_model_view", "") or "").strip().upper() or req_v
+                return reuse_views, rv
+            p_deal = contract_to_programme_deal(tc, requested_vendor=req_v, sim_store=sim_store)
+            if (p_deal.sim_set_id or "").strip():
+                p_yelt = sim_store.programme_yelt(p_deal.sim_set_id, num_trials=base_trials)
+            else:
+                p_yelt = blank_yelt(num_trials=base_trials)
+            p_links = resolve_pricing_links(p_deal.graph, tc, contract_store.get_contract)
+            p_eval, _ = dispatch_programme_dag(
+                p_deal,
+                p_yelt,
+                LineageRegistry(persist=False),
+                industry_yelt=sim_store.get_yelt(ind_sim_id),
+                pricing_links=p_links,
+                portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=tc.programme_id),
+                need_events=False,
+                unl_snapshot_loader=_load_book_deals,
+                unl_yelt=_master_yelt(),
+                exclude_programme_id=tc.programme_id,
+                return_vectors=False,
+            )
+            act_v = str(getattr(p_deal, "active_model_view", "") or "").strip().upper() or None
+            return p_eval.views, act_v
+
+        cur_views, cur_v = _eval_one(cur_c, target_v, default_cur_prog, default_cur_views)
+        prior_views, prior_v = _eval_one(prior_c, target_v)
+
+        if cur_v and prior_v and cur_v != prior_v:
+            resolved_label: str | None = f"{cur_v} vs {prior_v}"
+        else:
+            resolved_label = cur_v or prior_v or target_v
+        return cur_views, prior_views, resolved_label
+
     def _make_unl_resolver(*, exclude_programme_id: str | None = None):
         del exclude_programme_id
         return make_snapshot_resolver(
@@ -638,11 +716,12 @@ def create_extended_router(
         vec_req = OptimizerRequest(granularity="LAYER", view=view, included_statuses=statuses)
         items, mat = _build_vectors(
             deals,
-            sim_store.get_yelt(base_sim_id),
+            _master_yelt(),
             sim_store.get_yelt(ind_sim_id),
             vec_req,
             all_programmes=lookup,
             portfolio_unl_resolver=resolver,
+            yelt_by_sim_id=_yelts_for(list(lookup.values())),
         )
         recovery = np.zeros(mat.shape[1], dtype=np.float64)
         by_programme: dict[str, dict[str, Any]] = {}
@@ -681,7 +760,7 @@ def create_extended_router(
 
         return make_snapshot_resolver(
             load_current=_load_current,
-            load_yelt=lambda: sim_store.get_yelt(base_sim_id),
+            load_yelt=_master_yelt,
             load_industry_yelt=lambda: sim_store.get_yelt(ind_sim_id),
             plan_loader=_plan_loader,
             load_yelt_by_sim_id=_yelts_for,
@@ -780,7 +859,7 @@ def create_extended_router(
                 operation=operation,
                 req=eff_req,
                 programmes=deals,
-                yelt=sim_store.get_yelt(base_sim_id),
+                yelt=_master_yelt(),
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
                 lineage=lineage,
                 all_programmes=lookup,
@@ -1024,7 +1103,7 @@ def create_extended_router(
         req = apply_retro_assumptions(req)
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
         bound = _bound_deals()
-        yelt = sim_store.get_yelt(base_sim_id)
+        yelt = _master_yelt()
         ind_yelt = sim_store.get_yelt(ind_sim_id)
         custom_yelts = _yelts_for([*bound, *all_deals.values()])
         key = result_key(
@@ -1043,13 +1122,13 @@ def create_extended_router(
         def compute() -> RetroAllocationResponse:
             with calculation("Run pressed"):
                 return dispatch_gross_net_allocation(
-            req=req,
-            programmes=bound,
-            yelt=sim_store.get_yelt(base_sim_id),
-            ind_yelt=sim_store.get_yelt(ind_sim_id),
-            lineage=lineage,
-            all_programmes=all_deals,
-            yelt_by_sim_id=custom_yelts or None,
+                    req=req,
+                    programmes=bound,
+                    yelt=yelt,
+                    ind_yelt=ind_yelt,
+                    lineage=lineage,
+                    all_programmes=all_deals,
+                    yelt_by_sim_id=custom_yelts or None,
                 )
 
         return serve_cached(key, compute)
@@ -1079,15 +1158,17 @@ def create_extended_router(
         br = branch_svc.get_branch(branch_id)
         if not br:
             raise HTTPException(status_code=404, detail="Branch not found")
+        bound_for_branch = _bound_deals()
         with calculation("Run pressed"):
             return branch_svc.diff_branch(
-            branch=br,
-            baseline_programmes=_bound_deals(),
-            yelt=sim_store.get_yelt(base_sim_id),
-            view=view,
-            total_capital=total_capital,
-            lineage=lineage,
-        )
+                branch=br,
+                baseline_programmes=bound_for_branch,
+                yelt=_master_yelt(),
+                view=view,
+                total_capital=total_capital,
+                lineage=lineage,
+                yelt_by_sim_id=_yelts_for(bound_for_branch) or None,
+            )
 
     @router.post("/api/backtest/matrix", response_model=BacktestMatrixResponse)
     def run_backtest_matrix(req: BacktestMatrixRequest) -> BacktestMatrixResponse:
@@ -1848,46 +1929,10 @@ def create_extended_router(
             exclude_programme_id=c.programme_id,
             return_vectors=False,
         )
-        def _eval_views_for_rate_change(
-            target_c: Any,
-            req_vendor: str | None,
-            default_prog: Any = None,
-            default_views: Any = None,
-        ) -> tuple[Any, str | None]:
-            if (
-                default_prog is not None
-                and default_views is not None
-                and (not req_vendor or (str(getattr(default_prog, "active_model_view", "") or "").upper() == req_vendor))
-            ):
-                return default_views, getattr(default_prog, "active_model_view", None)
-            rc_prog = contract_to_programme_deal(
-                target_c,
-                requested_vendor=req_vendor,
-                sim_store=sim_store,
-            )
-            rc_links = resolve_pricing_links(rc_prog.graph, target_c, contract_store.get_contract)
-            rc_eval, _ = dispatch_programme_dag(
-                rc_prog,
-                sim_store.programme_yelt(rc_prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials),
-                LineageRegistry(persist=False),
-                industry_yelt=sim_store.get_yelt(ind_sim_id),
-                pricing_links=rc_links,
-                portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=target_c.programme_id),
-                need_events=False,
-                unl_snapshot_loader=_load_book_deals,
-                unl_yelt=sim_store.get_yelt(base_sim_id),
-                exclude_programme_id=target_c.programme_id,
-                return_vectors=False,
-            )
-            return rc_eval.views, getattr(rc_prog, "active_model_view", None)
-
         prior_c = contract_store.get_contract(c.prior_contract_id) if c.prior_contract_id else None
         rate_change = None
         if prior_c is not None:
-            rc_pref_raw = str(getattr(c.profile, "rate_change_model_vendor", None) or "PRIMARY").strip().upper()
-            rc_req_v = rc_pref_raw if rc_pref_raw in ("RMS", "AIR") else None
-            cur_rc_views, eff_rc_v = _eval_views_for_rate_change(c, rc_req_v, prog, dag_eval.views)
-            prior_rc_views, _ = _eval_views_for_rate_change(prior_c, rc_req_v)
+            cur_rc_views, prior_rc_views, eff_rc_v = _eval_yoy_rate_change_pair(c, prior_c, prog, dag_eval.views)
             rate_change = build_programme_rate_change(
                 c,
                 prior_c,
@@ -2075,50 +2120,11 @@ def create_extended_router(
         prior_c = contract_store.get_contract(c.prior_contract_id) if c.prior_contract_id else None
         prior_views = None
         prior_layers: list = []
-        rc_pref_raw = str(getattr(c.profile, "rate_change_model_vendor", None) or "PRIMARY").strip().upper()
-        rc_req_v = rc_pref_raw if rc_pref_raw in ("RMS", "AIR") else None
         cur_rc_views = dag_eval.views
         eff_rc_vendor = getattr(prog, "active_model_view", None)
         if prior_c is not None:
-            if rc_req_v and str(eff_rc_vendor or "").upper() != rc_req_v:
-                cur_rc_prog = contract_to_programme_deal(c, requested_vendor=rc_req_v, sim_store=sim_store)
-                cur_rc_yelt = sim_store.programme_yelt(cur_rc_prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
-                cur_rc_links = resolve_pricing_links(cur_rc_prog.graph, c, contract_store.get_contract)
-                cur_rc_eval, _ = dispatch_programme_dag(
-                    cur_rc_prog,
-                    cur_rc_yelt,
-                    LineageRegistry(persist=False),
-                    industry_yelt=sim_store.get_yelt(ind_sim_id),
-                    pricing_links=cur_rc_links,
-                    portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
-                    need_events=False,
-                    unl_snapshot_loader=_load_book_deals,
-                    unl_yelt=sim_store.get_yelt(base_sim_id),
-                    exclude_programme_id=c.programme_id,
-                    return_vectors=False,
-                )
-                cur_rc_views = cur_rc_eval.views
-                eff_rc_vendor = getattr(cur_rc_prog, "active_model_view", None) or rc_req_v
-            prior_prog = contract_to_programme_deal(prior_c, requested_vendor=rc_req_v, sim_store=sim_store)
-            prior_yelt = sim_store.programme_yelt(prior_prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
-            prior_links = resolve_pricing_links(prior_prog.graph, prior_c, contract_store.get_contract)
-            prior_eval, prior_vectors = dispatch_programme_dag(
-                prior_prog,
-                prior_yelt,
-                LineageRegistry(persist=False),
-                industry_yelt=sim_store.get_yelt(ind_sim_id),
-                pricing_links=prior_links,
-                portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=prior_c.programme_id),
-                need_events=False,
-                unl_snapshot_loader=_load_book_deals,
-                unl_yelt=sim_store.get_yelt(base_sim_id),
-                exclude_programme_id=prior_c.programme_id,
-                return_vectors=False,
-            )
-            prior_views = prior_eval.views
+            cur_rc_views, prior_views, eff_rc_vendor = _eval_yoy_rate_change_pair(c, prior_c, prog, dag_eval.views)
             prior_layers = contract_layers(prior_c, all_contracts=all_contracts)
-            del prior_vectors
-            del prior_yelt
         rate_change = build_programme_rate_change(
             c,
             prior_c,
@@ -2311,50 +2317,14 @@ def create_extended_router(
         rate_change = None
         if prior_c is not None and dag_views is not None:
             try:
-                rc_pref_raw = str(getattr(c.profile, "rate_change_model_vendor", None) or "PRIMARY").strip().upper()
-                rc_req_v = rc_pref_raw if rc_pref_raw in ("RMS", "AIR") else None
-                cur_rc_views = dag_views
-                eff_rc_v = getattr(prog, "active_model_view", None)
-                if rc_req_v and str(eff_rc_v or "").upper() != rc_req_v:
-                    cur_rc_prog = contract_to_programme_deal(c, requested_vendor=rc_req_v, sim_store=sim_store)
-                    cur_rc_links = resolve_pricing_links(cur_rc_prog.graph, c, contract_store.get_contract)
-                    cur_rc_eval, _ = dispatch_programme_dag(
-                        cur_rc_prog,
-                        sim_store.programme_yelt(cur_rc_prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials),
-                        LineageRegistry(persist=False),
-                        industry_yelt=sim_store.get_yelt(ind_sim_id),
-                        pricing_links=cur_rc_links,
-                        portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
-                        need_events=False,
-                        unl_snapshot_loader=_load_book_deals,
-                        unl_yelt=sim_store.get_yelt(base_sim_id),
-                        exclude_programme_id=c.programme_id,
-                        return_vectors=False,
-                    )
-                    cur_rc_views = cur_rc_eval.views
-                    eff_rc_v = getattr(cur_rc_prog, "active_model_view", None) or rc_req_v
-                prior_prog = contract_to_programme_deal(prior_c, requested_vendor=rc_req_v, sim_store=sim_store)
-                prior_links = resolve_pricing_links(prior_prog.graph, prior_c, contract_store.get_contract)
-                prior_eval, _ = dispatch_programme_dag(
-                    prior_prog,
-                    sim_store.programme_yelt(prior_prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials),
-                    LineageRegistry(persist=False),
-                    industry_yelt=sim_store.get_yelt(ind_sim_id),
-                    pricing_links=prior_links,
-                    portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=prior_c.programme_id),
-                    need_events=False,
-                    unl_snapshot_loader=_load_book_deals,
-                    unl_yelt=sim_store.get_yelt(base_sim_id),
-                    exclude_programme_id=prior_c.programme_id,
-                    return_vectors=False,
-                )
+                cur_rc_views, prior_rc_views, eff_rc_v = _eval_yoy_rate_change_pair(c, prior_c, prog, dag_views)
                 rate_change = build_programme_rate_change(
                     c,
                     prior_c,
                     layers,
                     contract_layers(prior_c, all_contracts=all_contracts),
                     cur_rc_views,
-                    prior_eval.views,
+                    prior_rc_views,
                     resolved_model_vendor=eff_rc_v,
                 )
             except Exception:
@@ -2423,19 +2393,38 @@ def create_extended_router(
 
     @router.put("/api/programmes/{programme_id}/peril-el-fits", response_model=list[LayerPerilElFitItem])
     def put_layer_peril_fits(programme_id: str, payload: LayerPerilElFitSaveRequest) -> list[LayerPerilElFitItem]:
-        return save_layer_peril_fits(programme_id, payload.fits, losses_only=payload.losses_only)
+        saved = save_layer_peril_fits(programme_id, payload.fits, losses_only=payload.losses_only)
+        if not payload.losses_only:
+            c_saved = contract_store.get_contract(programme_id)
+            if c_saved is not None:
+                from app.engine.experience_blend import refresh_saved_peril_el_snapshots
 
-    @router.get("/api/programmes/{programme_id}/layer-peril-el", response_model=list[LayerPerilCatElRow])
-    @single_flight
-    def get_layer_peril_cat_el(
+                refresh_saved_peril_el_snapshots(
+                    c_saved,
+                    sim_store,
+                    base_sim_id=base_sim_id,
+                    ind_sim_id=ind_sim_id,
+                    portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c_saved.programme_id),
+                )
+                return load_layer_peril_fits(programme_id)
+        return saved
+
+    def _compute_layer_peril_cat_el(
         programme_id: str,
-        sim_set_id: str | None = Query(default=None, alias="simSetId"),
-        vendor: str | None = Query(default=None, alias="vendor"),
+        sim_set_id: str | None,
+        vendor: str | None,
+        draft_graph_raw: dict[str, Any] | None = None,
     ) -> list[LayerPerilCatElRow]:
-        """Exact 100%-basis Adjusted & Unadjusted Cat Model EL broken down by peril per graph layer."""
         c = contract_store.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Contract not found")
+        if isinstance(draft_graph_raw, dict):
+            from app.models.domain import GraphSpec as _GraphSpec
+
+            try:
+                c = c.model_copy(update={"graph": _GraphSpec.model_validate(draft_graph_raw)})
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid draft graph: {exc}") from exc
         req_sid = sim_set_id.strip() if (sim_set_id and sim_set_id.strip()) else None
         req_vendor = vendor.strip().upper() if (vendor and vendor.strip()) else None
         prog = contract_to_programme_deal(
@@ -2444,7 +2433,13 @@ def create_extended_router(
             requested_sim_set_id=req_sid,
             sim_store=sim_store,
         )
-        yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
+        base_trials = sim_store.get_yelt(base_sim_id).num_trials
+        if (prog.sim_set_id or "").strip():
+            yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=base_trials)
+        else:
+            from app.engine.sim_generator import blank_yelt
+
+            yelt = blank_yelt(num_trials=base_trials)
         links = resolve_pricing_links(prog.graph, c, contract_store.get_contract)
         dag_eval, vectors = dispatch_programme_dag(
             prog,
@@ -2497,20 +2492,43 @@ def create_extended_router(
         }
         seen_ids: set[str] = set()
         out: list[LayerPerilCatElRow] = []
+        graph_nodes_by_id = {n.node_id: n for n in prog.graph.nodes}
 
         def _append_layer(node_id: str, share: float, fallback_el: float | None = None) -> None:
             if node_id in seen_ids:
                 return
             seen_ids.add(node_id)
-            eff_share = float(share) if (share and share > 1e-6) else 1.0
-            total_100, by_peril = peril_el_from_events(
-                ev_adj.get(node_id), rp_ids, num_trials, eff_share, rp_keys=yelt_keys
-            )
-            unadj_total, unadj_by = peril_el_from_events(
-                ev_unadj.get(node_id), rp_ids, num_trials, eff_share, rp_keys=yelt_keys
-            )
+            gnode = graph_nodes_by_id.get(node_id)
+            from app.engine.experience_blend import cascading_tower_events_100
+
+            adj_100_ev = cascading_tower_events_100(gnode, prog, yelt, ev_adj) if gnode is not None else None
+            unadj_100_ev = cascading_tower_events_100(gnode, prog, yelt, ev_unadj) if gnode is not None else None
+            if adj_100_ev is not None or unadj_100_ev is not None:
+                total_100, by_peril = peril_el_from_events(
+                    adj_100_ev if adj_100_ev is not None else ev_adj.get(node_id),
+                    rp_ids,
+                    num_trials,
+                    1.0,
+                    rp_keys=yelt_keys,
+                )
+                unadj_total, unadj_by = peril_el_from_events(
+                    unadj_100_ev if unadj_100_ev is not None else ev_unadj.get(node_id),
+                    rp_ids,
+                    num_trials,
+                    1.0,
+                    rp_keys=yelt_keys,
+                )
+            else:
+                eff_share = float(share) if (share and share > 1e-6) else 1.0
+                total_100, by_peril = peril_el_from_events(
+                    ev_adj.get(node_id), rp_ids, num_trials, eff_share, rp_keys=yelt_keys
+                )
+                unadj_total, unadj_by = peril_el_from_events(
+                    ev_unadj.get(node_id), rp_ids, num_trials, eff_share, rp_keys=yelt_keys
+                )
+            eff_share_fb = float(share) if (share and share > 1e-6) else 1.0
             if total_100 <= 0 and fallback_el is not None and ev_adj.get(node_id) is None:
-                total_100 = round(float(fallback_el) / eff_share, 4)
+                total_100 = round(float(fallback_el) / eff_share_fb, 4)
             out.append(
                 LayerPerilCatElRow(
                     layer_id=node_id,
@@ -2523,8 +2541,6 @@ def create_extended_router(
             )
 
         from app.engine.slice_runner import _priced_placed_share
-
-        graph_nodes_by_id = {n.node_id: n for n in prog.graph.nodes}
 
         def _priced_node_share(node_id: str, fallback_share: float) -> float:
             gnode = graph_nodes_by_id.get(node_id)
@@ -2556,6 +2572,27 @@ def create_extended_router(
             eff_s = _priced_node_share(node.node_id, float(linked.signed_line or 1.0) if linked else 1.0)
             _append_layer(node.node_id, eff_s, linked.expected_loss if linked else None)
         return out
+
+    @router.get("/api/programmes/{programme_id}/layer-peril-el", response_model=list[LayerPerilCatElRow])
+    @single_flight
+    def get_layer_peril_cat_el(
+        programme_id: str,
+        sim_set_id: str | None = Query(default=None, alias="simSetId"),
+        vendor: str | None = Query(default=None, alias="vendor"),
+    ) -> list[LayerPerilCatElRow]:
+        """Exact 100%-basis Adjusted & Unadjusted Cat Model EL broken down by peril per graph layer."""
+        return _compute_layer_peril_cat_el(programme_id, sim_set_id, vendor)
+
+    @router.post("/api/programmes/{programme_id}/layer-peril-el", response_model=list[LayerPerilCatElRow])
+    def post_layer_peril_cat_el(
+        programme_id: str,
+        sim_set_id: str | None = Query(default=None, alias="simSetId"),
+        vendor: str | None = Query(default=None, alias="vendor"),
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> list[LayerPerilCatElRow]:
+        """Draft-graph-aware 100%-basis Adjusted & Unadjusted Cat Model EL broken down by peril per graph layer."""
+        draft_g = payload.get("graph") if isinstance(payload, dict) and isinstance(payload.get("graph"), dict) else None
+        return _compute_layer_peril_cat_el(programme_id, sim_set_id, vendor, draft_graph_raw=draft_g)
 
     # ── Two-Way Seeded YELT Curve Reshaper & Experience Uplift Calibration ──
     @router.post("/api/sim-sets/reshape", response_model=YeltReshapeResponse)
@@ -2629,6 +2666,16 @@ def create_extended_router(
         )
         applied = False
         if req.apply_to_uplift_set:
+            eff_cal_v = (req.model_vendor or "").strip().upper() or None
+            if eff_cal_v is None:
+                raw_av = getattr(prog, "active_model_view", None)
+                act_v = (raw_av.value if hasattr(raw_av, "value") else str(raw_av or "")).strip().upper() or None
+                scope_set = set(scope)
+                if act_v and any(
+                    r.region_peril_key in scope_set and (r.model_vendor or "").strip().upper() == act_v
+                    for r in c.uplift_set.rules
+                ):
+                    eff_cal_v = act_v
             new_rules = uplift_rules_for_calibration(
                 list(c.uplift_set.rules),
                 scope,
@@ -2637,6 +2684,7 @@ def create_extended_router(
                 calibration_source=req.calibration_source,
                 calibration_mode=fit.calibration_mode,
                 frequency_factor=fit.frequency_factor,
+                model_vendor=eff_cal_v,
             )
             try:
                 updated = contract_store.update_uplifts(programme_id, new_rules)
@@ -2651,6 +2699,7 @@ def create_extended_router(
                 sim_store,
                 base_sim_id=base_sim_id,
                 ind_sim_id=ind_sim_id,
+                portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=updated.programme_id),
             )
             if on_contracts_changed is not None:
                 on_contracts_changed()
@@ -2783,6 +2832,8 @@ def create_extended_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         save_master_catalog_settings(settings)
         sim_store.invalidate_book_views_cache()
+        if on_contracts_changed is not None:
+            on_contracts_changed()
         return describe_master_catalog(base_sim_id)
 
     # ── EDM / CEDE Multi-Portfolio x Peril Cat-Modeling Recipes & Book-Wide Model Revaluation ──
@@ -2877,7 +2928,8 @@ def create_extended_router(
     ) -> BusinessPlanVarianceResponse:
         base_yelt = _master_yelt()
         ind_yelt = sim_store.get_yelt(ind_sim_id)
-        custom_yelts = _yelts_for(contract_store.list_contracts())
+        live_deals = [contract_to_programme_deal(c) for c in contract_store.list_contracts()]
+        custom_yelts = _yelts_for(live_deals)
         return evaluate_current_vs_planned_variance(
             plan_store=plan_store,
             contract_store=contract_store,
@@ -2924,7 +2976,11 @@ def create_extended_router(
 
         try:
             req = CatModelConnectionsSaveRequest.model_validate(payload)
-            return save_cat_model_connections(req).model_dump(by_alias=True)
+            saved_out = save_cat_model_connections(req).model_dump(by_alias=True)
+            sim_store.invalidate_book_views_cache()
+            if on_contracts_changed is not None:
+                on_contracts_changed()
+            return saved_out
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

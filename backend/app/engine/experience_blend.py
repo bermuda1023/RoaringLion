@@ -42,13 +42,13 @@ def serialize_all_experience_fits() -> dict[str, list[dict[str, Any]]]:
     try:
         from app.db.database import get_session
         from app.db.models import LayerPerilElFitRecord
-        from app.engine.pareto_burn import LayerPerilElFitItem, _parse_extra_models_doc
+        from app.engine.pareto_burn import LayerPerilElFitItem, _parse_extra_models_envelope
 
         out: dict[str, list[dict[str, Any]]] = {}
         with get_session() as session:
             rows = session.query(LayerPerilElFitRecord).all()
             for r in rows:
-                pv, extras = _parse_extra_models_doc(getattr(r, "extra_models_json", None))
+                pv, rb, extras = _parse_extra_models_envelope(getattr(r, "extra_models_json", None))
                 item = LayerPerilElFitItem(
                     layer_id=r.layer_id,
                     peril=r.peril,
@@ -62,6 +62,7 @@ def serialize_all_experience_fits() -> dict[str, list[dict[str, Any]]]:
                     hist_burn_weight=float(r.hist_burn_weight),
                     pareto_weight=float(r.pareto_weight),
                     primary_vendor=pv,
+                    rollup_baseline_el_100_m=rb,
                     extra_models=extras,
                 )
                 out.setdefault(r.programme_id, []).append(item.model_dump(mode="json"))
@@ -134,6 +135,7 @@ def peril_el_from_events(
         return 0.0, by_peril
     keys = rp_keys if rp_keys is not None else REGION_PERILS
     denom = float(max(1, num_trials)) * (share if share > 1e-6 else 1.0)
+    raw_by_peril: dict[str, float] = {}
     for rp_idx in np.unique(ids[nz]):
         idx_int = int(rp_idx)
         if 0 <= idx_int < len(keys):
@@ -143,14 +145,16 @@ def peril_el_from_events(
             peril_code = "OTHER"
         mask = ids[nz] == rp_idx
         el_100 = float(np.sum(ev_arr[nz[mask]])) / denom
-        by_peril[peril_code] = round(by_peril.get(peril_code, 0.0) + el_100, 4)
-    return round(sum(by_peril.values()), 4), by_peril
+        raw_by_peril[peril_code] = raw_by_peril.get(peril_code, 0.0) + el_100
+    by_peril = {k: round(v, 4) for k, v in raw_by_peril.items()}
+    return round(sum(raw_by_peril.values()), 4), by_peril
 
 
 def region_peril_contributions(
     events: Any,
     rp_ids: Any,
     num_trials: int,
+    rp_keys: Sequence[str] | None = None,
 ) -> list[tuple[str, float, float]]:
     """Expected loss and share of that loss by region-peril key.
 
@@ -167,18 +171,22 @@ def region_peril_contributions(
     nz = np.flatnonzero(ev_arr > 1e-12)
     if nz.size == 0:
         return []
+    keys = rp_keys if rp_keys is not None else REGION_PERILS
+    n_keys = len(keys)
+    if n_keys == 0:
+        return []
     used = np.asarray(ids[nz], dtype=np.int32)
     weights = ev_arr[nz]
-    valid = (used >= 0) & (used < len(REGION_PERILS))
+    valid = (used >= 0) & (used < n_keys)
     if not bool(np.any(valid)):
         return []
-    totals = np.bincount(used[valid], weights=weights[valid], minlength=len(REGION_PERILS))
+    totals = np.bincount(used[valid], weights=weights[valid], minlength=n_keys)
     denom = float(max(1, num_trials))
     parts: list[tuple[str, float]] = []
     for idx, total in enumerate(totals):
         el = round(float(total) / denom, 4)
         if el > 0:
-            parts.append((REGION_PERILS[idx], el))
+            parts.append((str(keys[idx]), el))
     parts.sort(key=lambda item: (-item[1], item[0]))
     total_el = sum(el for _, el in parts)
     if total_el <= 1e-12:
@@ -236,14 +244,20 @@ def _row_delta(fit: Any, share: float, active_vendor: str | None = None) -> floa
     if any(weight > WEIGHT_EPS and value is None for weight, value in pieces):
         return None
     prim_adj_raw = getattr(fit, "cat_model_el_100_m", None)
+    rollup_base_raw = getattr(fit, "rollup_baseline_el_100_m", None)
     baseline_raw = prim_adj_raw
     if act_v and prim_v and act_v != prim_v:
         matched_em = extra_by_vendor.get(act_v)
         if matched_em is not None and getattr(matched_em, "cat_model_el_100_m", None) is not None:
             baseline_raw = getattr(matched_em, "cat_model_el_100_m", None)
+        elif rollup_base_raw is not None:
+            baseline_raw = rollup_base_raw
         else:
-            # Active vendor did not model this peril (or was not saved in extras); fall back to primary if bridged.
             baseline_raw = prim_adj_raw
+    elif rollup_base_raw is not None:
+        # Use exact composite rollup peril attribution (`sum_p rollup_baseline_p == composite_model_el`)
+        # so non-linear multi-peril / bridged layers (e.g. AGG_XL) have zero residual drift.
+        baseline_raw = rollup_base_raw
     # When the primary rollup vendor did not model this peril at all (baseline_raw is None),
     # the composite rollup YELT bridged this peril from the first secondary vendor that modelled it.
     if baseline_raw is None and extra_by_vendor:
@@ -439,15 +453,84 @@ def active_experience_mix(
     return False
 
 
+def _nodes_fed_by_portfolio_rollup(graph: Any) -> set[str]:
+    from app.models.enums import NodeType
+
+    nodes = {n.node_id: n for n in (getattr(graph, "nodes", None) or [])}
+    children: dict[str, list[str]] = {}
+    for e in getattr(graph, "edges", None) or []:
+        children.setdefault(e.source, []).append(e.target)
+    visited: set[str] = set()
+    stack = [nid for nid, n in nodes.items() if n.node_type == NodeType.PORTFOLIO_ROLLUP]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        stack.extend(children.get(cur, []))
+    return visited
+
+
+def cascading_tower_events_100(node: Any, prog: Any, yelt: Any, ev_view: dict[str, Any]) -> Any | None:
+    """Re-evaluate a `CASCADING_TOWER` with `placed_share = 1.0` on every tranche when tranche shares differ,
+    so 100%-basis peril EL attribution is never distorted by dividing all tranches by `layers[0].placedShare`.
+    """
+    from app.models.enums import NodeType
+
+    if getattr(node, "node_type", None) != NodeType.CASCADING_TOWER:
+        return None
+    raw_layers = list((getattr(node, "params", None) or {}).get("layers") or [])
+    if len(raw_layers) <= 1:
+        return None
+    from app.engine.slice_runner import _opt_float, _priced_placed_share, _priced_reinstatements
+
+    shares = [_priced_placed_share(node, params=l, programme=prog) for l in raw_layers if isinstance(l, dict)]
+    if not shares or (max(shares) - min(shares) <= 1e-6):
+        return None
+    in_edges = [e for e in prog.graph.edges if e.target == node.node_id]
+    if not in_edges:
+        return None
+    combined = np.zeros(len(yelt.losses), dtype=np.float64)
+    for e in in_edges:
+        src_ev = ev_view.get(e.source)
+        if src_ev is not None and len(src_ev) == len(combined):
+            combined += (float(e.sign) * float(e.weight)) * np.asarray(src_ev, dtype=np.float64)
+    combined = np.maximum(combined, 0.0)
+    import json as _json
+    import roaring_lion_engine as rle
+
+    layers_json = _json.dumps([
+        {
+            "occ_limit": float(l["occLimit"]),
+            "occ_attachment": float(l["occAttachment"]),
+            "occ_franchise": _opt_float(l.get("occFranchise"), 0.0),
+            "reinstatements": _priced_reinstatements(node, l),
+            "rip_rate": _opt_float(l.get("ripRate"), 0.0),
+            "deposit_premium": _opt_float(l.get("depositPremium"), 0.0),
+            "placed_share": 1.0,
+        }
+        for l in raw_layers
+        if isinstance(l, dict)
+    ])
+    ev_100, _, _, _ = rle.eval_cascading_yelt(
+        yelt.trial_ids,
+        np.ascontiguousarray(combined, dtype=np.float64),
+        yelt.num_trials,
+        layers_json,
+    )
+    return ev_100
+
+
 def refresh_saved_peril_el_snapshots(
     c: Any,
     sim_store: Any,
     *,
     base_sim_id: str = "sim-synth-cat-v1-100k",
     ind_sim_id: str = "ind-synth-cat-v1-100k",
+    portfolio_unl_resolver: Any = None,
 ) -> None:
     """Keep persisted 100%-basis cat EL snapshots in `layer_peril_el_fits` synchronized on the server
-    whenever a contract's graph or house uplifts are saved, across primary and secondary vendors.
+    whenever a contract's graph or house uplifts are saved, across primary, secondary, and composite rollup views.
     """
     programme_id = str(getattr(c, "programme_id", "") or "").strip()
     if not programme_id:
@@ -469,6 +552,8 @@ def refresh_saved_peril_el_snapshots(
         from app.services.contracts import contract_to_programme_deal
         from app.services.lineage import LineageRegistry
         from app.services.vendor_yelts import collect_ticked_runs, peril_of_rp_key, rp_keys_for
+
+        unl_fed_nodes = _nodes_fed_by_portfolio_rollup(getattr(c, "graph", None)) if portfolio_unl_resolver is None else set()
 
         sel = collect_ticked_runs(c)
         # Only evaluate vendors that actually have a real loss source on this contract so an unticked
@@ -496,8 +581,68 @@ def refresh_saved_peril_el_snapshots(
         except Exception:
             pass
 
+        def _eval_prog_peril_els(prog_obj: Any) -> tuple[set[str], dict[str, tuple[dict[str, float], dict[str, float]]]]:
+            yelt = sim_store.programme_yelt(prog_obj.sim_set_id, num_trials=base_trials)
+            y_rp_keys = rp_keys_for(yelt)
+            modelled_set = {
+                peril_of_rp_key(y_rp_keys[int(i)])
+                for i in np.unique(np.asarray(yelt.rp_ids))
+                if 0 <= int(i) < len(y_rp_keys)
+            }
+            modelled_set.discard("")
+            _, vecs = evaluate_programme_dag(
+                prog_obj,
+                yelt,
+                LineageRegistry(persist=False),
+                industry_yelt=ind_yelt,
+                portfolio_unl_resolver=portfolio_unl_resolver,
+                need_events=True,
+                compute_metrics=False,
+            )
+            ev_adj = (vecs or {}).get("events", {}).get(ViewOfRisk.ADJUSTED.value, {})
+            ev_unadj = (vecs or {}).get("events", {}).get(ViewOfRisk.UNADJUSTED.value, {})
+            l_map: dict[str, tuple[dict[str, float], dict[str, float]]] = {}
+            for node in prog_obj.graph.nodes:
+                if node.node_id in unl_fed_nodes:
+                    continue
+                if node.node_id not in ev_adj and node.node_id not in ev_unadj:
+                    continue
+                adj_100_ev = cascading_tower_events_100(node, prog_obj, yelt, ev_adj)
+                unadj_100_ev = cascading_tower_events_100(node, prog_obj, yelt, ev_unadj)
+                if adj_100_ev is not None or unadj_100_ev is not None:
+                    _, adj_by = peril_el_from_events(
+                        adj_100_ev if adj_100_ev is not None else ev_adj.get(node.node_id),
+                        yelt.rp_ids,
+                        yelt.num_trials,
+                        1.0,
+                        rp_keys=y_rp_keys,
+                    )
+                    _, unadj_by = peril_el_from_events(
+                        unadj_100_ev if unadj_100_ev is not None else ev_unadj.get(node.node_id),
+                        yelt.rp_ids,
+                        yelt.num_trials,
+                        1.0,
+                        rp_keys=y_rp_keys,
+                    )
+                else:
+                    try:
+                        eff_share = float(_priced_placed_share(node, programme=prog_obj))
+                    except Exception:
+                        eff_share = 1.0
+                    if eff_share <= 1e-6:
+                        eff_share = 1.0
+                    _, adj_by = peril_el_from_events(
+                        ev_adj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share, rp_keys=y_rp_keys
+                    )
+                    _, unadj_by = peril_el_from_events(
+                        ev_unadj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share, rp_keys=y_rp_keys
+                    )
+                l_map[node.node_id] = (unadj_by, adj_by)
+            return modelled_set, l_map
+
         # vendor_key -> (modelled_perils_set, {layer_id -> (unadj_by_peril, adj_by_peril)})
         peril_els_by_vendor: dict[str, tuple[set[str], dict[str, tuple[dict[str, float], dict[str, float]]]]] = {}
+        sim_id_by_vendor: dict[str, str] = {}
         primary_key = (vendors_to_eval[0] or "PRIMARY").upper()
 
         for v in vendors_to_eval:
@@ -509,80 +654,93 @@ def refresh_saved_peril_el_snapshots(
                 requested_vendor=v,
                 sim_store=sim_store,
             )
-            yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=base_trials)
-            y_rp_keys = rp_keys_for(yelt)
-            modelled_set = {
-                peril_of_rp_key(y_rp_keys[int(i)])
-                for i in np.unique(np.asarray(yelt.rp_ids))
-                if 0 <= int(i) < len(y_rp_keys)
-            }
-            modelled_set.discard("")
-            _, vecs = evaluate_programme_dag(
-                prog,
-                yelt,
-                LineageRegistry(persist=False),
-                industry_yelt=ind_yelt,
-                need_events=True,
-                compute_metrics=False,
-            )
-            ev_adj = (vecs or {}).get("events", {}).get(ViewOfRisk.ADJUSTED.value, {})
-            ev_unadj = (vecs or {}).get("events", {}).get(ViewOfRisk.UNADJUSTED.value, {})
-            layer_map: dict[str, tuple[dict[str, float], dict[str, float]]] = {}
-            for node in prog.graph.nodes:
-                if node.node_id not in ev_adj and node.node_id not in ev_unadj:
-                    continue
-                try:
-                    eff_share = float(_priced_placed_share(node, programme=prog))
-                except Exception:
-                    eff_share = 1.0
-                if eff_share <= 1e-6:
-                    eff_share = 1.0
-                _, adj_by = peril_el_from_events(
-                    ev_adj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share, rp_keys=y_rp_keys
-                )
-                _, unadj_by = peril_el_from_events(
-                    ev_unadj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share, rp_keys=y_rp_keys
-                )
-                layer_map[node.node_id] = (unadj_by, adj_by)
-            peril_els_by_vendor[v_key] = (modelled_set, layer_map)
+            if not (prog.sim_set_id or "").strip():
+                continue
+            sim_id_by_vendor[v_key] = prog.sim_set_id
+            ms, lm = _eval_prog_peril_els(prog)
+            if sel.has_explicit and v_key in sel.runs_by_vendor:
+                for r_spec in sel.runs_by_vendor[v_key]:
+                    if r_spec.perils:
+                        ms |= {p for p in r_spec.perils if p}
+            peril_els_by_vendor[v_key] = (ms, lm)
+
+        # Evaluate composite rollup baseline (`requested_vendor=None`) for exact non-linear multi-peril / bridged delta parity
+        comp_prog = contract_to_programme_deal(c, sim_store=sim_store)
+        comp_modelled: set[str] = set()
+        comp_layer_map: dict[str, tuple[dict[str, float], dict[str, float]]] = {}
+        if (comp_prog.sim_set_id or "").strip():
+            if primary_key in peril_els_by_vendor and sim_id_by_vendor.get(primary_key) == comp_prog.sim_set_id:
+                comp_modelled, comp_layer_map = peril_els_by_vendor[primary_key]
+            else:
+                comp_modelled, comp_layer_map = _eval_prog_peril_els(comp_prog)
 
         updates: list[LayerPerilElFitItem] = []
         for f in existing:
+            if f.layer_id in unl_fed_nodes:
+                continue
             p_code = _norm_peril_code(f.peril)
             f_pv = (_norm_vendor(f.primary_vendor) or primary_key).upper()
-            pv_entry = peril_els_by_vendor.get(f_pv) or peril_els_by_vendor.get(primary_key)
-            if pv_entry is None:
-                continue
-            pv_modelled, pv_map = pv_entry
-            if f.layer_id not in pv_map:
-                continue
-            p_unadj_by, p_adj_by = pv_map.get(f.layer_id, ({}, {}))
-            p_has_peril = p_code in pv_modelled
+            # Never substitute another vendor's ELs into `f_pv` when `f_pv` is unticked
+            pv_entry = peril_els_by_vendor.get(f_pv)
+            if pv_entry is not None:
+                pv_modelled, pv_map = pv_entry
+                if f.layer_id not in pv_map:
+                    continue
+                p_unadj_by, p_adj_by = pv_map.get(f.layer_id, ({}, {}))
+                p_has_peril = p_code in pv_modelled
+                new_p_unadj = float(p_unadj_by.get(p_code, 0.0)) if p_has_peril else None
+                new_p_adj = float(p_adj_by.get(p_code, 0.0)) if p_has_peril else None
+            else:
+                new_p_unadj = f.unadjusted_el_100_m
+                new_p_adj = f.cat_model_el_100_m
+
+            comp_rb: float | None = f.rollup_baseline_el_100_m
+            if f.layer_id in comp_layer_map:
+                _, comp_adj_by = comp_layer_map[f.layer_id]
+                comp_rb = float(comp_adj_by.get(p_code, 0.0)) if (p_code in comp_modelled or p_code in comp_adj_by) else None
+
+            existing_extra_by_v = {em.vendor.strip().upper(): em for em in (f.extra_models or []) if em.vendor}
             next_extras: list[ExtraModelBlendEntry] = []
-            for v_key, (v_modelled, l_map) in peril_els_by_vendor.items():
+            all_extra_v = list(existing_extra_by_v.keys())
+            for vk in peril_els_by_vendor:
+                if vk not in (f_pv, "PRIMARY") and vk not in all_extra_v:
+                    all_extra_v.append(vk)
+            for v_key in all_extra_v:
                 if v_key in (f_pv, "PRIMARY"):
                     continue
-                eu_by, ea_by = l_map.get(f.layer_id, ({}, {}))
-                v_has_peril = (f.layer_id in l_map) and (p_code in v_modelled)
-                next_extras.append(
-                    ExtraModelBlendEntry(
-                        vendor=v_key,
-                        unadjusted_el_100_m=float(eu_by.get(p_code, 0.0)) if v_has_peril else None,
-                        cat_model_el_100_m=float(ea_by.get(p_code, 0.0)) if v_has_peril else None,
+                if v_key in peril_els_by_vendor:
+                    v_modelled, l_map = peril_els_by_vendor[v_key]
+                    eu_by, ea_by = l_map.get(f.layer_id, ({}, {}))
+                    v_has_peril = (f.layer_id in l_map) and (p_code in v_modelled)
+                    next_extras.append(
+                        ExtraModelBlendEntry(
+                            vendor=v_key,
+                            unadjusted_el_100_m=float(eu_by.get(p_code, 0.0)) if v_has_peril else None,
+                            cat_model_el_100_m=float(ea_by.get(p_code, 0.0)) if v_has_peril else None,
+                        )
                     )
-                )
+                elif v_key in existing_extra_by_v:
+                    prev_em = existing_extra_by_v[v_key]
+                    next_extras.append(
+                        ExtraModelBlendEntry(
+                            vendor=v_key,
+                            unadjusted_el_100_m=prev_em.unadjusted_el_100_m,
+                            cat_model_el_100_m=prev_em.cat_model_el_100_m,
+                        )
+                    )
             updates.append(
                 LayerPerilElFitItem(
                     layer_id=f.layer_id,
                     peril=p_code,
                     primary_vendor=None if f_pv == "PRIMARY" else f_pv,
-                    unadjusted_el_100_m=float(p_unadj_by.get(p_code, 0.0)) if p_has_peril else None,
-                    cat_model_el_100_m=float(p_adj_by.get(p_code, 0.0)) if p_has_peril else None,
+                    unadjusted_el_100_m=new_p_unadj,
+                    cat_model_el_100_m=new_p_adj,
+                    rollup_baseline_el_100_m=comp_rb,
                     extra_models=next_extras,
                 )
             )
         if updates:
-            save_layer_peril_fits(programme_id, updates, losses_only=True)
+            save_layer_peril_fits(programme_id, updates, losses_only=True, clear_unmodelled=True)
     except Exception:
         # Never block a graph or uplift save if optional fit refresh encounters an incomplete draft layer.
         pass

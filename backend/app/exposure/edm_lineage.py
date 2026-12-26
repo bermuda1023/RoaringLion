@@ -628,12 +628,13 @@ def resolve_structuring_exposure_breadcrumbs(contract: Any) -> dict[str, Any]:
 def active_exposure_spec_for_contract(contract: Any) -> dict[str, Any]:
     """Full ticked exposure DB/portfolio/peril specification from Structuring Studio LOSS_SOURCE nodes."""
     from app.services.cat_model_connections import get_default_exposure_source
+    from app.services.vendor_yelts import has_explicit_loss_source
 
-    if contract is None:
+    if contract is None or not has_explicit_loss_source(getattr(contract, "graph", None)):
         return {
             "hasExplicitSelection": False,
             "activeExposureDbs": [],
-            "defaultVendor": get_default_exposure_source(),
+            "defaultVendor": "RMS",
         }
     bc = resolve_structuring_exposure_breadcrumbs(contract)
     return {
@@ -645,7 +646,9 @@ def active_exposure_spec_for_contract(contract: Any) -> dict[str, Any]:
 
 def active_exposure_filter_for_contract(contract: Any) -> tuple[bool, set[str], set[tuple[str, str]]]:
     """Return `(has_explicit_selection, allowed_edm_names, allowed_edm_portfolios)` from ticked LOSS_SOURCE runs."""
-    if contract is None:
+    from app.services.vendor_yelts import has_explicit_loss_source
+
+    if contract is None or not has_explicit_loss_source(getattr(contract, "graph", None)):
         return False, set(), set()
     bc = resolve_structuring_exposure_breadcrumbs(contract)
     has_explicit = bool(bc.get("hasExplicitSelection"))

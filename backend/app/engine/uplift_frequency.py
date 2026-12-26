@@ -7,7 +7,7 @@ layer-EL fit and in the live adjusted view, so the two stay aligned.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -30,6 +30,7 @@ def thin_losses_for_rules(
     event_ids: np.ndarray,
     rp_ids: np.ndarray,
     rules: list[Any],
+    rp_keys: Sequence[str] | None = None,
 ) -> np.ndarray:
     """Zero ground-up losses the frequency factor drops. Other region-perils stay."""
     pending: list[tuple[str, float]] = []
@@ -46,12 +47,17 @@ def thin_losses_for_rules(
         return losses
     if losses.shape[0] != event_ids.shape[0] or losses.shape[0] != rp_ids.shape[0]:
         return losses
+    key_lookup = (
+        {str(k).strip().upper(): idx for idx, k in enumerate(rp_keys)}
+        if rp_keys is not None
+        else RP_TO_ID
+    )
     out = np.array(losses, dtype=np.float64, copy=True)
     for key, factor in pending:
         if key == "ALL":
             mask = np.ones(out.shape[0], dtype=bool)
         else:
-            rp_id = RP_TO_ID.get(key)
+            rp_id = key_lookup.get(key)
             if rp_id is None:
                 continue
             mask = rp_ids == int(rp_id)

@@ -983,11 +983,11 @@ def _restate_placed_book(
     return ann, occ
 
 
-def _is_unplaced(node: GraphNodeSpec, programme_signed_line: float) -> bool:
+def _is_unplaced(node: GraphNodeSpec, programme_signed_line: float, programme: Any = None) -> bool:
     """True for a layer whose share, as the rollup reads it, is 0%."""
     if node.node_type not in LAYER_NODE_TYPES:
         return False
-    return _layer_share_and_premium(node, programme_signed_line)[0] <= _UNPLACED_SHARE
+    return _layer_share_and_premium(node, programme_signed_line, programme=programme)[0] <= _UNPLACED_SHARE
 
 
 def _at_full_share(node: GraphNodeSpec) -> GraphNodeSpec:
@@ -1045,7 +1045,7 @@ def _evaluate_for_rollup(
     ann, rip = out["annual"][view.value], out["rip"][view.value]
     if occurrence_out is not None:
         occurrence_out.update(out.get("occurrence", {}).get(view.value, {}))
-    unplaced = {n.node_id for n in programme.graph.nodes if _is_unplaced(n, programme.signed_line)}
+    unplaced = {n.node_id for n in programme.graph.nodes if _is_unplaced(n, programme.signed_line, programme=programme)}
     if not unplaced:
         return programme, ann, rip, unplaced
 
@@ -1915,7 +1915,7 @@ def _adjusted_mean_rip(
         return float(model_rip)
     from app.engine.experience_blend import economics_expected_rip
 
-    max_rip_1x = getattr(entry, "max_rip_1x", 0.0)
+    max_rip_1x = getattr(entry, "max_rip_1x", None)
     max_rip = None if max_rip_1x is None else float(max_rip_1x) * float(share)
     return float(
         economics_expected_rip(

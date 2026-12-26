@@ -459,16 +459,66 @@ export function StructuringStudio({
   );
   const lossSourceReady = !hasExplicitLossSource || !modelRunsQ.isPending;
 
+  const lossSourceParamsSig = (g: GraphSpec) =>
+    JSON.stringify(
+      g.nodes
+        .filter((n) => n.nodeType === 'LOSS_SOURCE')
+        .map((n) => ({
+          id: n.nodeId,
+          sel: n.params.selectedJobIds,
+          sids: n.params.selectedSimSetIds,
+          sid: n.params.simSetId,
+          v: n.params.vendor,
+          perils: n.params.selectedPerils,
+          files: n.params.lossFiles,
+          grp: n.params.groupingByRun,
+        })),
+    );
+  const draftSourceSig = useMemo(() => lossSourceParamsSig(draftGraph), [draftGraph]);
+  const savedSourceSig = useMemo(() => lossSourceParamsSig(selectedProg.graph), [selectedProg.graph]);
+  const draftLossSourceChanged = draftSourceSig !== savedSourceSig;
+  const draftEvalGraph = useMemo(
+    () => (draftLossSourceChanged ? cleanGraphForSave(draftGraph) : undefined),
+    [draftLossSourceChanged, draftGraph],
+  );
+
   const primarySimSetId = studioModelSpecs[0]?.simSetId ?? undefined;
   const primaryVendor = studioModelSpecs[0]?.label ?? undefined;
   const primaryRunSig = studioModelSpecs[0]?.runSig ?? '';
+  const isMultiVendorSelection = hasExplicitLossSource && studioModelSpecs.length > 1;
   const dagEvalQ = useQuery({
     queryKey: [
       'dagEval',
       selectedProg.programmeId,
-      primarySimSetId ?? '',
-      primaryVendor ?? '',
+      isMultiVendorSelection ? '__composite__' : (primarySimSetId ?? ''),
+      isMultiVendorSelection ? preferredRollupVendor : (primaryVendor ?? ''),
       primaryRunSig,
+      draftLossSourceChanged ? draftSourceSig : '',
+      selectedProg.graph.version,
+      selectedProg.upliftSet.version,
+    ],
+    queryFn: () =>
+      api.evaluateProgramme(
+        selectedProg.programmeId,
+        hasExplicitLossSource ? undefined : primarySimSetId,
+        hasExplicitLossSource ? (isMultiVendorSelection ? undefined : primaryVendor) : primaryVendor,
+        draftEvalGraph,
+      ),
+    enabled: lossSourceReady,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+  });
+
+  // Pure primary-vendor evaluation when multiple vendors are ticked so Review Statistics' primary
+  // vendor column shows pure primary-vendor losses even when `dagEvalQ` bridges disjoint secondary perils.
+  const primaryPureEvalQ = useQuery({
+    queryKey: [
+      'dagEvalModel',
+      selectedProg.programmeId,
+      primaryVendor ?? '',
+      primarySimSetId ?? '',
+      primaryRunSig,
+      draftLossSourceChanged ? draftSourceSig : '',
       selectedProg.graph.version,
       selectedProg.upliftSet.version,
     ],
@@ -477,8 +527,9 @@ export function StructuringStudio({
         selectedProg.programmeId,
         primarySimSetId,
         primaryVendor,
+        draftEvalGraph,
       ),
-    enabled: lossSourceReady,
+    enabled: lossSourceReady && isMultiVendorSelection && Boolean(primaryVendor),
     staleTime: Infinity,
     refetchOnWindowFocus: false,
   });
@@ -486,8 +537,18 @@ export function StructuringStudio({
   const extraModelSpecs = useMemo(() => studioModelSpecs.slice(1), [studioModelSpecs]);
   const extraModelEvalQs = useQueries({
     queries: extraModelSpecs.map((spec) => ({
-      queryKey: ['dagEvalModel', selectedProg.programmeId, spec.id, spec.simSetId, spec.runSig, selectedProg.graph.version, selectedProg.upliftSet.version],
-      queryFn: () => api.evaluateProgramme(selectedProg.programmeId, spec.simSetId ?? undefined, spec.label),
+      queryKey: [
+        'dagEvalModel',
+        selectedProg.programmeId,
+        spec.id,
+        spec.simSetId,
+        spec.runSig,
+        draftLossSourceChanged ? draftSourceSig : '',
+        selectedProg.graph.version,
+        selectedProg.upliftSet.version,
+      ],
+      queryFn: () =>
+        api.evaluateProgramme(selectedProg.programmeId, spec.simSetId ?? undefined, spec.label, draftEvalGraph),
       enabled: lossSourceReady && Boolean(spec.simSetId || spec.runSig),
       staleTime: Infinity,
       refetchOnWindowFocus: false,
@@ -496,7 +557,16 @@ export function StructuringStudio({
 
   const extraModelPerilElQs = useQueries({
     queries: extraModelSpecs.map((spec) => ({
-      queryKey: ['layerPerilCatEl', selectedProg.programmeId, spec.simSetId ?? '', spec.label, spec.runSig, selectedProg.graph.version, selectedProg.upliftSet.version],
+      queryKey: [
+        'layerPerilCatEl',
+        selectedProg.programmeId,
+        spec.simSetId ?? '',
+        spec.label,
+        spec.runSig,
+        draftLossSourceChanged ? draftSourceSig : '',
+        selectedProg.graph.version,
+        selectedProg.upliftSet.version,
+      ],
       queryFn: async () => {
         try {
           const qs = new URLSearchParams();
@@ -512,7 +582,12 @@ export function StructuringStudio({
               unadjustedByPeril?: Record<string, number>;
               modelledPerils?: string[];
             }>
-          >(`/api/programmes/${encodeURIComponent(selectedProg.programmeId)}/layer-peril-el${suffix}`);
+          >(
+            `/api/programmes/${encodeURIComponent(selectedProg.programmeId)}/layer-peril-el${suffix}`,
+            draftEvalGraph !== undefined
+              ? { method: 'POST', body: JSON.stringify({ graph: draftEvalGraph }) }
+              : undefined,
+          );
           return Array.isArray(res) ? res : [];
         } catch {
           return [];
@@ -531,7 +606,24 @@ export function StructuringStudio({
 
     studioModelSpecs.forEach((spec, idx) => {
       if (idx === 0) {
-        revCols.push({ id: spec.id, label: spec.label, active: true });
+        if (isMultiVendorSelection && primaryPureEvalQ.data) {
+          const puNodes = primaryPureEvalQ.data.views?.UNADJUSTED ?? [];
+          const paNodes = primaryPureEvalQ.data.views?.ADJUSTED ?? [];
+          const puMap = Object.fromEntries(puNodes.map((n) => [n.nodeId, n]));
+          const paMap = Object.fromEntries(paNodes.map((n) => [n.nodeId, n]));
+          const pByNodeId: NonNullable<ReviewModelColumn['byNodeId']> = {};
+          for (const nid of new Set([...Object.keys(puMap), ...Object.keys(paMap)])) {
+            pByNodeId[nid] = {
+              elU: puMap[nid]?.el ?? null,
+              elA: paMap[nid]?.el ?? null,
+              contributionsU: puMap[nid]?.contributions,
+              contributionsA: paMap[nid]?.contributions,
+            };
+          }
+          revCols.push({ id: spec.id, label: spec.label, active: true, byNodeId: pByNodeId });
+        } else {
+          revCols.push({ id: spec.id, label: spec.label, active: true });
+        }
         mixCols.push({ id: spec.id, label: spec.label, active: true });
         return;
       }
@@ -614,7 +706,7 @@ export function StructuringStudio({
     }
 
     return { reviewModelCols: revCols, blendModelViews: mixCols };
-  }, [studioModelSpecs, extraModelEvalQs, extraModelPerilElQs, draftGraph.nodes]);
+  }, [studioModelSpecs, isMultiVendorSelection, primaryPureEvalQ.data, extraModelEvalQs, extraModelPerilElQs, draftGraph.nodes]);
 
   const refreshAfterGraphSave = () => {
     qc.invalidateQueries({ queryKey: ['programmes'] });
@@ -1119,6 +1211,7 @@ export function StructuringStudio({
   const statsLoading =
     graphSavePending > 0 ||
     dagEvalQ.isFetching ||
+    primaryPureEvalQ.isFetching ||
     extraModelEvalQs.some((q) => q.isFetching);
   const buttonBusy = graphSavePending > 0 || (repricingActive && statsLoading);
 
@@ -1403,82 +1496,7 @@ export function StructuringStudio({
                   );
                 })()}
                 {selectedNode.nodeType === 'LOSS_SOURCE' && (() => {
-                  const seenKeys = new Set<string>();
-                  const dealRuns: DealModelRunOption[] = [];
-
-                  // 1. ALL RMS & AIR cat-model jobs for this deal (both finished AND running/queued!)
-                  for (const j of modelRunsQ.data ?? []) {
-                    if (j.programmeId !== selectedProg.programmeId) continue;
-                    const key = j.jobId;
-                    seenKeys.add(key);
-                    if (j.simSetId) seenKeys.add(j.simSetId);
-                    const v = String(j.vendor || 'RMS').toUpperCase();
-                    dealRuns.push({
-                      runKey: key,
-                      jobId: j.jobId,
-                      vendor: v,
-                      engineLabel:
-                        j.engine === 'AIR_TOUCHSTONE_RE'
-                          ? 'AIR Touchstone Re'
-                          : v === 'AIR'
-                            ? 'AIR Touchstone'
-                            : v,
-                      modelVersion: j.modelVersion || '',
-                      edmDatabaseName: j.edmDatabaseName || j.simSetId || j.jobId,
-                      portfolioName: j.portfolioId || j.edmDatabaseName || '',
-                      perils: (j.perils && j.perils.length > 0) ? j.perils : [],
-                      settingsSummary: j.settingsSummary ?? [],
-                      rpxFilename: j.rpxFilename || null,
-                      status: j.status || 'completed',
-                      simSetId: j.simSetId || null,
-                      hasExposure: j.hasExposure ?? true,
-                    });
-                  }
-
-                  // 2. Vendor model views already attached to this programme
-                  for (const mv of selectedProg.modelViews ?? []) {
-                    const sid = mv.nativeSimSetId || mv.bookSimSetId;
-                    if (!sid || seenKeys.has(sid)) continue;
-                    seenKeys.add(sid);
-                    const v = String(mv.vendor || 'RMS').toUpperCase();
-                    dealRuns.push({
-                      runKey: `mv-${v}-${sid}`,
-                      jobId: sid,
-                      vendor: v,
-                      engineLabel: v === 'AIR' ? 'AIR Touchstone' : v,
-                      modelVersion: mv.sourceFormat || 'YELT',
-                      edmDatabaseName: `${v} Result View`,
-                      portfolioName: `${v} Result View`,
-                      perils: mv.regionPerils ?? [],
-                      settingsSummary: [],
-                      rpxFilename: null,
-                      status: 'completed',
-                      simSetId: sid,
-                      hasExposure: true,
-                    });
-                  }
-
-                  // 3. Deal's currently attached simSetId if not already listed
-                  if (selectedProg.simSetId && !seenKeys.has(selectedProg.simSetId)) {
-                    const matchSet = (simSetsQ.data ?? []).find((s) => s.simSetId === selectedProg.simSetId);
-                    const catHint = `${matchSet?.eventCatalogId ?? ''} ${matchSet?.name ?? ''}`.toUpperCase();
-                    const v = catHint.includes('AIR') || catHint.includes('TOUCHSTONE') ? 'AIR' : 'RMS';
-                    dealRuns.push({
-                      runKey: `sim-${selectedProg.simSetId}`,
-                      jobId: selectedProg.simSetId,
-                      vendor: v,
-                      engineLabel: v === 'AIR' ? 'AIR Touchstone' : v,
-                      modelVersion: matchSet?.eventCatalogId || 'YELT',
-                      edmDatabaseName: matchSet?.name || selectedProg.simSetId,
-                      portfolioName: matchSet?.name || selectedProg.simSetId,
-                      perils: matchSet?.regionPerils ?? [],
-                      settingsSummary: [],
-                      rpxFilename: null,
-                      status: 'completed',
-                      simSetId: selectedProg.simSetId,
-                      hasExposure: true,
-                    });
-                  }
+                  const dealRuns = allDealRuns;
 
                   const rawSelected = selectedNode.params.selectedJobIds;
                   const selectedIds: string[] = Array.isArray(rawSelected)
@@ -1517,7 +1535,8 @@ export function StructuringStudio({
                   const activeGroupings = Array.from(
                     new Set(
                       selectedRuns
-                        .map((r) => String(groupingByRun[r.runKey] ?? '').trim())
+                        .flatMap((r) => String(groupingByRun[r.runKey] ?? '').split(/[,;|]/))
+                        .map((s) => s.trim())
                         .filter(Boolean),
                     ),
                   );
@@ -1987,10 +2006,16 @@ export function StructuringStudio({
                           ? new Set((node.params.selectedJobIds as unknown[]).map(String))
                           : null;
                         if (rawG && typeof rawG === 'object' && !Array.isArray(rawG)) {
+                          const seenUpper = new Set(Array.from(found).map((x) => x.toUpperCase()));
                           for (const [runKey, label] of Object.entries(rawG as Record<string, unknown>)) {
                             if (rawSel && rawSel.size > 0 && !rawSel.has(runKey)) continue;
-                            const clean = String(label ?? '').trim();
-                            if (clean) found.add(clean);
+                            for (const part of String(label ?? '').split(/[,;|]/)) {
+                              const clean = part.trim();
+                              if (clean && !seenUpper.has(clean.toUpperCase())) {
+                                seenUpper.add(clean.toUpperCase());
+                                found.add(clean);
+                              }
+                            }
                           }
                         }
                       }
@@ -2175,12 +2200,13 @@ export function StructuringStudio({
                       <div style={{ fontSize: 10, color: 'var(--text-muted)', background: 'transparent', border: '1px solid var(--border)', borderRadius: 4, padding: '5px 7px' }}>
                         {matchNone
                           ? 'Filter: matches nothing'
-                          : selZones.length === 0 && selPerils.length === 0 && selRps.length === 0
+                          : selZones.length === 0 && selPerils.length === 0 && selRps.length === 0 && selGroupings.length === 0
                           ? 'Filter: All zones & perils (unfiltered)'
                           : `Active: ${[
                               selZones.length ? `Zones[${selZones.join(', ')}]` : '',
                               selPerils.length ? `Perils[${selPerils.join(', ')}]` : '',
                               selRps.length ? `Exact[${selRps.join(', ')}]` : '',
+                              selGroupings.length ? `Groups[${selGroupings.join(', ')}]` : '',
                             ]
                               .filter(Boolean)
                               .join(' · ')}`}
@@ -2638,6 +2664,7 @@ export function StructuringStudio({
         adjById={adjById}
         dagSettled={
           !dagEvalQ.isFetching &&
+          !primaryPureEvalQ.isFetching &&
           !extraModelEvalQs.some((q) => q.isFetching) &&
           !extraModelPerilElQs.some((q) => q.isFetching)
         }
@@ -2645,6 +2672,9 @@ export function StructuringStudio({
         simSetId={primarySimSetId}
         vendor={primaryVendor}
         runSig={primaryRunSig}
+        draftEvalGraph={draftEvalGraph}
+        draftSourceSig={draftLossSourceChanged ? draftSourceSig : ''}
+        graphDirty={dirty}
         locked={boundLocked}
       />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />

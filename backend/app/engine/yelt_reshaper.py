@@ -112,6 +112,7 @@ class CalibrateUpliftRequest(CamelModel):
     layers: list[LayerElTarget] = Field(default_factory=list)
     annual_frequency_lambda: float | None = Field(default=None, ge=0.0)
     threshold_m: float | None = Field(default=None, ge=0.0)
+    model_vendor: str | None = None
 
 
 class CalibrateEpRow(CamelModel):
@@ -570,14 +571,24 @@ def _apply_rules_preview(
     rp_ids: np.ndarray,
     rules: list[Any],
     event_ids: np.ndarray | None = None,
+    rp_keys: list[str] | tuple[str, ...] | None = None,
 ) -> np.ndarray:
     out = losses.astype(np.float64).copy()
+    key_lookup = (
+        {str(k).strip().upper(): idx for idx, k in enumerate(rp_keys)}
+        if rp_keys is not None
+        else None
+    )
     for r in rules:
         key = str(getattr(r, "region_peril_key", "ALL") or "ALL").upper()
         if key == "ALL":
             mask = out > 0
         else:
-            rp_set = _matching_rp_ids(key)
+            if key_lookup is not None:
+                kid = key_lookup.get(key)
+                rp_set = {kid} if kid is not None else set()
+            else:
+                rp_set = _matching_rp_ids(key)
             mask = (out > 0) & np.isin(rp_ids, list(rp_set or set()))
         if not np.any(mask):
             continue
@@ -587,7 +598,7 @@ def _apply_rules_preview(
         cf = _interpolate_curve_vec(out[mask], c_pts)
         out[mask] = np.maximum(0.0, out[mask] * flat * cf + add)
     if event_ids is not None:
-        out = thin_losses_for_rules(out, event_ids, rp_ids, rules)
+        out = thin_losses_for_rules(out, event_ids, rp_ids, rules, rp_keys=rp_keys)
     return out
 
 

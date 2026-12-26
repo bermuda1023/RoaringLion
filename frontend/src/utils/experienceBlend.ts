@@ -116,7 +116,11 @@ export function movesOffAdjusted(weights: ElWeights): boolean {
   return weights.unadj > 0 || weights.burn > 0 || weights.pareto > 0;
 }
 
-export function blendedEl100(weights: ElWeights, els: PerilEls): number | null {
+export function blendedEl100(
+  weights: ElWeights,
+  els: PerilEls,
+  hasExternalBaseline = false,
+): number | null {
   if (!blendReady(weights)) return null;
   const sources: [number, number | null][] = [
     [weights.unadj, els.unadj],
@@ -126,7 +130,7 @@ export function blendedEl100(weights: ElWeights, els: PerilEls): number | null {
   ];
   if (sources.some(([weight, value]) => weight > 0 && value == null)) return null;
   // Profit measures the mix against the stored adjusted cat loss, even at a zero adjusted weight.
-  if (movesOffAdjusted(weights) && els.adj == null) return null;
+  if (movesOffAdjusted(weights) && els.adj == null && !hasExternalBaseline) return null;
   return sources.reduce((sum, [weight, value]) => sum + (weight * (value ?? 0)) / 100, 0);
 }
 
@@ -201,7 +205,7 @@ export interface SecondaryModelFallbackView {
   elByLayerPeril?: Record<string, { unadj: number | null; adj: number | null }>;
 }
 
-function fallbackSecondaryVendorForUnmodelledPeril(
+export function fallbackSecondaryVendorForUnmodelledPeril(
   layer: BlendLayerInput,
   peril: string,
   catRows?: CatElRow[],

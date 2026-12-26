@@ -320,6 +320,9 @@ export function StudioPerilBlendPanel({
   simSetId,
   vendor,
   runSig,
+  draftEvalGraph,
+  draftSourceSig,
+  graphDirty,
   locked,
 }: {
   programme: ProgrammeDeal;
@@ -331,6 +334,9 @@ export function StudioPerilBlendPanel({
   simSetId?: string;
   vendor?: string;
   runSig?: string;
+  draftEvalGraph?: unknown;
+  draftSourceSig?: string;
+  graphDirty?: boolean;
   locked?: boolean;
 }) {
   const qc = useQueryClient();
@@ -361,6 +367,7 @@ export function StudioPerilBlendPanel({
       simSetId ?? '',
       vendor ?? '',
       runSig ?? '',
+      draftSourceSig ?? '',
       programme.graph.version,
       programme.upliftSet.version,
     ],
@@ -372,6 +379,9 @@ export function StudioPerilBlendPanel({
         const suffix = qs.toString() ? `?${qs.toString()}` : '';
         const res = await fetchJson<LayerPerilCatElRow[]>(
           `/api/programmes/${encodeURIComponent(programmeId)}/layer-peril-el${suffix}`,
+          draftEvalGraph !== undefined
+            ? { method: 'POST', body: JSON.stringify({ graph: draftEvalGraph }) }
+            : undefined,
         );
         return Array.isArray(res) ? res : [];
       } catch {
@@ -1404,7 +1414,7 @@ export function StudioPerilBlendPanel({
         saving={saveFitsMut.isPending}
         saveError={saveFitsMut.isError ? 'The mix could not be saved.' : null}
         onPersist={(fits) => saveFitsMut.mutate({ fits })}
-        onRefreshLosses={(fits) => saveFitsMut.mutate({ fits, lossesOnly: true })}
+        onRefreshLosses={graphDirty ? undefined : (fits) => saveFitsMut.mutate({ fits, lossesOnly: true })}
         modelViews={modelViews}
       />
       </div>

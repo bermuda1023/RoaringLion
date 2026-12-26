@@ -114,19 +114,21 @@ def files_for_loss_source(
     explicit = _explicit_files(params.get("lossFiles"))
     if explicit:
         return explicit
-    if (
-        (node_type is None or node_type == NodeType.LOSS_SOURCE)
-        and not str(params.get("industrySimSetId") or "").strip()
-        and str(programme_sim_set_id or "").startswith("sim-vmerge-")
-        and programme_sim_set_id in sim_files
-    ):
-        return list(sim_files.get(programme_sim_set_id) or [])
-    if isinstance(params.get("selectedJobIds"), list):
+    raw_sel = params.get("selectedJobIds")
+    if isinstance(raw_sel, list):
+        if len(raw_sel) == 0:
+            return []
         raw_sids = params.get("selectedSimSetIds")
         sim_ids: list[str] = []
         if isinstance(raw_sids, list):
             sim_ids = [str(s).strip() for s in raw_sids if str(s).strip()]
         if not sim_ids:
+            if (
+                (node_type is None or node_type == NodeType.LOSS_SOURCE)
+                and str(programme_sim_set_id or "").startswith("sim-vmerge-")
+                and programme_sim_set_id in sim_files
+            ):
+                return list(sim_files.get(programme_sim_set_id) or [])
             single = str(params.get("simSetId") or "").strip()
             if single:
                 sim_ids = [single]
@@ -140,7 +142,20 @@ def files_for_loss_source(
                 if rp not in seen:
                     seen.add(rp)
                     merged.append(item)
+        if not merged and (
+            (node_type is None or node_type == NodeType.LOSS_SOURCE)
+            and str(programme_sim_set_id or "").startswith("sim-vmerge-")
+            and programme_sim_set_id in sim_files
+        ):
+            return list(sim_files.get(programme_sim_set_id) or [])
         return merged
+    if (
+        (node_type is None or node_type == NodeType.LOSS_SOURCE)
+        and not str(params.get("industrySimSetId") or "").strip()
+        and str(programme_sim_set_id or "").startswith("sim-vmerge-")
+        and programme_sim_set_id in sim_files
+    ):
+        return list(sim_files.get(programme_sim_set_id) or [])
     sim_set_id = str(params.get("simSetId") or "").strip() or programme_sim_set_id
     return list(sim_files.get(sim_set_id) or [])
 

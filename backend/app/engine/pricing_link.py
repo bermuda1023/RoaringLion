@@ -195,15 +195,16 @@ def cascade_participation(node: Any, default_share: float) -> tuple[float, float
 
 
 def _kernel_share(node: Any, programme: Any = None, default_signed: float = 1.0) -> float:
-    """The share the kernel applied. A quote with no placed line is priced at its estimate."""
+    """The share the Rust kernel (`_priced_placed_share`) actually applied."""
+    explicit = _opt_float(node.params.get("placedShare"))
     if programme is not None and node.node_type != NodeType.CASCADING_TOWER:
         from app.services.our_share import layer_share
 
         share, basis, _label = layer_share(programme, node)
-        stored = _opt_float(node.params.get("placedShare"))
-        if basis == "ESTIMATED_SIGNED" and share is not None and (stored is None or stored <= 1e-12):
+        if basis == "ESTIMATED_SIGNED" and share is not None and (explicit is None or explicit <= 1e-12):
             return float(share)
-    explicit = _opt_float(node.params.get("placedShare"))
+        if explicit is None and share is not None:
+            return float(share)
     return default_signed if explicit is None else explicit
 
 
@@ -682,6 +683,7 @@ def extract_rollup_layers(
             if occ_by_prog is not None:
                 raw_occ = (occ_by_prog.get(prog.programme_id) or {}).get(px.node_id)
 
+            layer_inputs: list[Any] = []
             if not in_edges:
                 inv_up = 0.0
                 rip_mult = 1.0
@@ -693,8 +695,8 @@ def extract_rollup_layers(
                 layer_inputs = [e for e in in_edges if nodes_by_id[e.source].node_type in LAYER_NODE_TYPES]
                 if len(in_edges) == 1 and layer_inputs:
                     e = layer_inputs[0]
-                    # The kernel applies 1.0 when placedShare is omitted. Restate from that, not the signed line.
-                    share, upstream_premium = _layer_share_and_premium(nodes_by_id[e.source])
+                    # Restate from the exact share `_priced_placed_share(node, programme=prog)` used in the kernel.
+                    share, upstream_premium = _layer_share_and_premium(nodes_by_id[e.source], programme=prog)
                     upstream_share = share * e.sign * e.weight
                 inv_up = (1.0 / upstream_share) if upstream_share > 1e-12 else 0.0
                 rip_mult = (target_prem_1x / upstream_premium) if (upstream_premium and upstream_premium > 0) else 1.0
@@ -748,7 +750,12 @@ def extract_rollup_layers(
             target_dir = getattr(target_prog, "direction", ContractDirection.ASSUMED)
             target_dir_val = target_dir.value if hasattr(target_dir, "value") else str(target_dir)
             target_is_hedge = is_hedge_direction(target_dir)
-            max_rip_1x, rip_per_loss = node_rip_cap_terms(target_layer, target_limit_1x, target_prem_1x)
+            rip_cap_node = (
+                nodes_by_id[layer_inputs[0].source]
+                if (len(in_edges) == 1 and layer_inputs)
+                else target_layer
+            )
+            max_rip_1x, rip_per_loss = node_rip_cap_terms(rip_cap_node, target_limit_1x, target_prem_1x)
             entries.append(
                 RollupLayerEntry(
                     programme_id=target_prog.programme_id,
@@ -801,10 +808,10 @@ def extract_rollup_layers(
             if not layer_counts_in_bound_totals(prog.status, node.params):
                 continue
             if node.node_type == NodeType.CASCADING_TOWER:
-                kernel_share, prem_1x, _, _, _ = cascade_participation(node, 1.0)
+                kernel_share, prem_1x, _, _, _ = cascade_participation(node, prog.signed_line if prog.signed_line is not None else 1.0)
                 book_share, _, prem_placed, lim_1x, lim_placed = cascade_participation(node, prog.signed_line)
             else:
-                kernel_share, prem_1x = _layer_share_and_premium(node)
+                kernel_share, prem_1x = _layer_share_and_premium(node, programme=prog)
                 book_share, _ = _layer_share_and_premium(node, prog.signed_line)
                 lim_1x = _layer_limit_1x(node, prog.limit)
                 prem_placed = prem_1x * book_share
@@ -875,7 +882,7 @@ def extract_rollup_layers(
                     expected_rip=exp_rip_placed,
                     expected_rip_1x=exp_rip_1x,
                     event_node_id=node.node_id,
-                    event_scale=1.0,
+                    event_scale=book_over_kernel,
                     source_programme_id=prog.programme_id,
                     layer_structure=node_struct,
                     attachment_1x_m=att_1x,

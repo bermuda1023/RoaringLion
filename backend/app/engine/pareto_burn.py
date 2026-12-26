@@ -120,6 +120,7 @@ class LayerPerilElFitItem(CamelModel):
     hist_burn_weight: float = Field(default=0.0, ge=0.0, le=5.0)
     pareto_weight: float = Field(default=0.0, ge=0.0, le=5.0)
     primary_vendor: str | None = None
+    rollup_baseline_el_100_m: float | None = None
     extra_models: list[ExtraModelBlendEntry] = Field(default_factory=list)
 
 
@@ -477,24 +478,31 @@ def save_layer_el_blends(programme_id: str, blends: list[LayerElBlendItem]) -> l
     return load_layer_el_blends(programme_id)
 
 
-def _parse_extra_models_doc(raw: str | None) -> tuple[str | None, list[ExtraModelBlendEntry]]:
+def _parse_extra_models_envelope(raw: str | None) -> tuple[str | None, float | None, list[ExtraModelBlendEntry]]:
     if not raw:
-        return None, []
+        return None, None, []
     try:
         parsed = json.loads(raw)
     except Exception:
-        return None, []
+        return None, None, []
     primary_vendor: str | None = None
+    rollup_baseline: float | None = None
     if isinstance(parsed, dict):
         pv = str(parsed.get("primaryVendor") or "").strip().upper()
         primary_vendor = pv or None
+        raw_rb = parsed.get("rollupBaselineEl100M")
+        if raw_rb is not None:
+            try:
+                rollup_baseline = float(raw_rb)
+            except (TypeError, ValueError):
+                rollup_baseline = None
         items = parsed.get("extraModels")
     elif isinstance(parsed, list):
         items = parsed
     else:
-        return None, []
+        return None, None, []
     if not isinstance(items, list):
-        return primary_vendor, []
+        return primary_vendor, rollup_baseline, []
     out: list[ExtraModelBlendEntry] = []
     for item in items:
         if isinstance(item, dict) and item.get("vendor"):
@@ -502,17 +510,31 @@ def _parse_extra_models_doc(raw: str | None) -> tuple[str | None, list[ExtraMode
                 out.append(ExtraModelBlendEntry.model_validate(item))
             except Exception:
                 continue
-    return primary_vendor, out
+    return primary_vendor, rollup_baseline, out
+
+
+def _parse_extra_models_doc(raw: str | None) -> tuple[str | None, list[ExtraModelBlendEntry]]:
+    pv, _, extras = _parse_extra_models_envelope(raw)
+    return pv, extras
 
 
 def _parse_extra_models(raw: str | None) -> list[ExtraModelBlendEntry]:
-    return _parse_extra_models_doc(raw)[1]
+    return _parse_extra_models_envelope(raw)[2]
 
 
-def _dump_extra_models_doc(primary_vendor: str | None, extras: list[dict[str, Any]]) -> str:
+def _dump_extra_models_doc(
+    primary_vendor: str | None,
+    extras: list[dict[str, Any]],
+    rollup_baseline_el_100_m: float | None = None,
+) -> str:
     pv = (primary_vendor or "").strip().upper() or None
-    if pv:
-        return json.dumps({"primaryVendor": pv, "extraModels": extras})
+    if pv or rollup_baseline_el_100_m is not None:
+        doc: dict[str, Any] = {"extraModels": extras}
+        if pv:
+            doc["primaryVendor"] = pv
+        if rollup_baseline_el_100_m is not None:
+            doc["rollupBaselineEl100M"] = round(float(rollup_baseline_el_100_m), 6)
+        return json.dumps(doc)
     return json.dumps(extras)
 
 
@@ -525,7 +547,7 @@ def load_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
         )
         out: list[LayerPerilElFitItem] = []
         for r in rows:
-            pv, extras = _parse_extra_models_doc(getattr(r, "extra_models_json", None))
+            pv, rb, extras = _parse_extra_models_envelope(getattr(r, "extra_models_json", None))
             out.append(
                 LayerPerilElFitItem(
                     layer_id=r.layer_id,
@@ -540,6 +562,7 @@ def load_layer_peril_fits(programme_id: str) -> list[LayerPerilElFitItem]:
                     hist_burn_weight=float(r.hist_burn_weight),
                     pareto_weight=float(r.pareto_weight),
                     primary_vendor=pv,
+                    rollup_baseline_el_100_m=rb,
                     extra_models=extras,
                 )
             )
@@ -551,6 +574,7 @@ def save_layer_peril_fits(
     fits: list[LayerPerilElFitItem],
     *,
     losses_only: bool = False,
+    clear_unmodelled: bool = False,
 ) -> list[LayerPerilElFitItem]:
     now = datetime.now(timezone.utc)
     with get_session() as session:
@@ -569,17 +593,22 @@ def save_layer_peril_fits(
                 row.pareto_el_100_m = f.pareto_el_100_m
             if f.pareto_model is not None:
                 row.pareto_model = f.pareto_model
+            stored_pv, stored_rb, parsed_extras = _parse_extra_models_envelope(getattr(row, "extra_models_json", None))
             if losses_only:
-                stored_pv, parsed_extras = _parse_extra_models_doc(getattr(row, "extra_models_json", None))
                 existing_extra = {em.vendor.strip().upper(): em for em in parsed_extras}
                 incoming_pv = (f.primary_vendor or "").strip().upper() or None
+                eff_rb = (
+                    f.rollup_baseline_el_100_m
+                    if (f.rollup_baseline_el_100_m is not None or clear_unmodelled)
+                    else stored_rb
+                )
                 # Match vendor EL updates by vendor name even if primary rollup vendor flipped
                 if stored_pv and incoming_pv and stored_pv != incoming_pv:
                     if incoming_pv in existing_extra:
                         target_em = existing_extra[incoming_pv]
-                        if f.unadjusted_el_100_m is not None:
+                        if f.unadjusted_el_100_m is not None or clear_unmodelled:
                             target_em.unadjusted_el_100_m = f.unadjusted_el_100_m
-                        if f.cat_model_el_100_m is not None:
+                        if f.cat_model_el_100_m is not None or clear_unmodelled:
                             target_em.cat_model_el_100_m = f.cat_model_el_100_m
                     elif f.unadjusted_el_100_m is not None or f.cat_model_el_100_m is not None:
                         existing_extra[incoming_pv] = ExtraModelBlendEntry(
@@ -594,15 +623,15 @@ def save_layer_peril_fits(
                         if not key:
                             continue
                         if key == stored_pv:
-                            if em.unadjusted_el_100_m is not None:
+                            if em.unadjusted_el_100_m is not None or clear_unmodelled:
                                 row.unadjusted_el_100_m = em.unadjusted_el_100_m
-                            if em.cat_model_el_100_m is not None:
+                            if em.cat_model_el_100_m is not None or clear_unmodelled:
                                 row.cat_model_el_100_m = em.cat_model_el_100_m
                         elif key in existing_extra:
                             prev = existing_extra[key]
-                            if em.unadjusted_el_100_m is not None:
+                            if em.unadjusted_el_100_m is not None or clear_unmodelled:
                                 prev.unadjusted_el_100_m = em.unadjusted_el_100_m
-                            if em.cat_model_el_100_m is not None:
+                            if em.cat_model_el_100_m is not None or clear_unmodelled:
                                 prev.cat_model_el_100_m = em.cat_model_el_100_m
                         else:
                             existing_extra[key] = ExtraModelBlendEntry(
@@ -613,9 +642,9 @@ def save_layer_peril_fits(
                                 cat_model_weight=0.0,
                             )
                 else:
-                    if f.unadjusted_el_100_m is not None:
+                    if f.unadjusted_el_100_m is not None or clear_unmodelled:
                         row.unadjusted_el_100_m = f.unadjusted_el_100_m
-                    if f.cat_model_el_100_m is not None:
+                    if f.cat_model_el_100_m is not None or clear_unmodelled:
                         row.cat_model_el_100_m = f.cat_model_el_100_m
                     eff_primary = stored_pv or incoming_pv
                     for em in f.extra_models or []:
@@ -624,9 +653,9 @@ def save_layer_peril_fits(
                             continue
                         prev = existing_extra.get(key)
                         if prev is not None:
-                            if em.unadjusted_el_100_m is not None:
+                            if em.unadjusted_el_100_m is not None or clear_unmodelled:
                                 prev.unadjusted_el_100_m = em.unadjusted_el_100_m
-                            if em.cat_model_el_100_m is not None:
+                            if em.cat_model_el_100_m is not None or clear_unmodelled:
                                 prev.cat_model_el_100_m = em.cat_model_el_100_m
                         else:
                             existing_extra[key] = ExtraModelBlendEntry(
@@ -637,22 +666,24 @@ def save_layer_peril_fits(
                                 cat_model_weight=0.0,
                             )
                 eff_pv = stored_pv or incoming_pv
-                if existing_extra or eff_pv:
+                if existing_extra or eff_pv or eff_rb is not None:
                     row.extra_models_json = _dump_extra_models_doc(
                         eff_pv,
                         [em.model_dump(by_alias=True) for em in existing_extra.values()],
+                        rollup_baseline_el_100_m=eff_rb,
                     )
                 row.updated_at = now
                 continue
-            if f.unadjusted_el_100_m is not None:
+            if f.unadjusted_el_100_m is not None or clear_unmodelled:
                 row.unadjusted_el_100_m = f.unadjusted_el_100_m
-            if f.cat_model_el_100_m is not None:
+            if f.cat_model_el_100_m is not None or clear_unmodelled:
                 row.cat_model_el_100_m = f.cat_model_el_100_m
             row.unadjusted_weight = round(min(5.0, max(0.0, float(f.unadjusted_weight))), 4)
             row.cat_model_weight = round(min(5.0, max(0.0, float(f.cat_model_weight))), 4)
             row.hist_burn_weight = round(min(5.0, max(0.0, float(f.hist_burn_weight))), 4)
             row.pareto_weight = round(min(5.0, max(0.0, float(f.pareto_weight))), 4)
             pv_clean = (f.primary_vendor or "").strip().upper() or None
+            eff_full_rb = f.rollup_baseline_el_100_m if f.rollup_baseline_el_100_m is not None else stored_rb
             sanitized_extras = [
                 {
                     "vendor": em.vendor.strip().upper(),
@@ -664,7 +695,9 @@ def save_layer_peril_fits(
                 for em in (f.extra_models or [])
                 if em.vendor and em.vendor.strip() and em.vendor.strip().upper() != (pv_clean or "")
             ]
-            row.extra_models_json = _dump_extra_models_doc(pv_clean, sanitized_extras)
+            row.extra_models_json = _dump_extra_models_doc(
+                pv_clean, sanitized_extras, rollup_baseline_el_100_m=eff_full_rb
+            )
             row.updated_at = now
         session.commit()
     try:
