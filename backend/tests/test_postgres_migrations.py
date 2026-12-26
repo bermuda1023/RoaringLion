@@ -113,9 +113,9 @@ def _assert_0002_and_0003_applied(engine) -> None:
     assert "attribute_slices_json" in rollup_cols
 
 
-def test_metadata_registers_all_49_tables():
+def test_metadata_registers_all_50_tables():
     import_all_models()
-    assert len(Base.metadata.tables) == 49
+    assert len(Base.metadata.tables) == 50
     assert "fund_assumption_changes" in Base.metadata.tables
 
 
@@ -282,7 +282,7 @@ def _run_copy_script_assertions(engine, sqlite_url, migrate, now):
 
     dry = migrate.migrate(sqlite_url, POSTGRES_URL, dry_run=True)
     assert dry["dry_run"] is True
-    assert len(dry["tables"]) == 49
+    assert len(dry["tables"]) == 50
     assert dry["source_counts"]["contracts"] == 1
     assert dry["source_counts"]["lineage_links"] == 1
 

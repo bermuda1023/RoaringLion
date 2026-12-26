@@ -692,7 +692,7 @@ def run_portfolio_stress_test(
             if (not peril_filter_set or g.peril in peril_filter_set)
             and geo_matches_region_set(g, region_filter_set)
         ]
-        if not filtered_geos:
+        if not filtered_geos and (peril_filter_set or region_filter_set):
             continue
         if attr_filters.enabled:
             unique_probe = _dedup_geos(filtered_geos)
