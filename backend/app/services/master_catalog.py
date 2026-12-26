@@ -77,6 +77,12 @@ def get_master_catalog_settings() -> MasterCatalogSettings:
 def save_master_catalog_settings(settings: MasterCatalogSettings) -> MasterCatalogSettings:
     normalized = MasterCatalogSettings.model_validate(settings.model_dump(mode="json"))
     save_preference(MASTER_CATALOG_PREF_KEY, normalized.model_dump(mode="json", by_alias=True))
+    try:
+        from app.services.calc_cache import mark_results_stale
+
+        mark_results_stale()
+    except Exception:
+        pass
     return normalized
 
 
@@ -106,7 +112,7 @@ def list_master_candidates() -> list[MasterCatalogCandidate]:
         )
         out: list[MasterCatalogCandidate] = []
         for rec in rows:
-            if is_book_sim_set_id(rec.sim_set_id):
+            if is_book_sim_set_id(rec.sim_set_id) or str(rec.sim_set_id or "").startswith("sim-vmerge-"):
                 continue
             if int(rec.num_trials) != BOOK_TRIALS:
                 continue
@@ -150,7 +156,11 @@ def resolve_master_sim_set_id(
             .order_by(SimSetRecord.created_at.desc())
             .all()
         )
-        matches = [m for m in matches if not is_book_sim_set_id(m.sim_set_id)]
+        matches = [
+            m
+            for m in matches
+            if not is_book_sim_set_id(m.sim_set_id) and not str(m.sim_set_id or "").startswith("sim-vmerge-")
+        ]
         for rec in matches:
             vendor = vendor_from_sim(rec)
             if vendor == cfg.master_catalog_vendor:

@@ -37,6 +37,7 @@ _RATE_KEYS = (
     "rate_change_custom_pct",
     "rate_change_note",
     "rate_change_entered_name",
+    "rate_change_model_vendor",
 )
 
 _COMMERCIAL = (

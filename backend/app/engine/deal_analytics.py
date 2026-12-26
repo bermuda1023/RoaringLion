@@ -19,7 +19,14 @@ from dataclasses import dataclass, field
 import numpy as np
 import roaring_lion_engine as rle
 
-from app.engine.experience_blend import active_experience_mix, economics_from_candidates, rollup_mix_keys, view_economics_el
+from app.engine.experience_blend import (
+    active_experience_mix,
+    economics_expected_rip,
+    economics_from_candidates,
+    rollup_mix_keys,
+    view_economics_el,
+)
+from app.engine.pricing_link import node_rip_cap_terms
 from app.engine.pricing_link import (
     LAYER_NODE_TYPES,
     cascade_participation,
@@ -1041,6 +1048,16 @@ def build_deal_analytics(
     deal_line: dict[str, _Bucket] = {}
     streams: dict[str, list[_LayerStream]] = {view.value: [] for view in _VIEWS}
 
+    pvm = getattr(subject_yelt, "peril_vendor_map", None)
+    if isinstance(pvm, dict) and len(set(pvm.values())) > 1:
+        prim_v = str(subject.active_model_view or "PRIMARY").upper()
+        bridged = sorted((p, v) for p, v in pvm.items() if str(v).upper() != prim_v)
+        if bridged:
+            summary_bits = ", ".join(f"{p} (from {v})" for p, v in bridged)
+            limitations.append(
+                f"Cross-vendor peril bridge: {summary_bits} mapped onto the {prim_v} 100k master clock via Iman-Conover copula because no {prim_v} run covered {'those perils' if len(bridged) > 1 else 'that peril'}."
+            )
+
     for view in _VIEWS:
         key = view.value
         ev_map = subject_vecs["events"][key]
@@ -1074,7 +1091,29 @@ def build_deal_analytics(
                 ev_full = ev if abs(scale_full - 1.0) < 1e-12 else ev * scale_full
                 ev_line = ev_full if abs(line_share - 1.0) < 1e-12 else ev_full * line_share
                 el_model = float(np.sum(ev_full)) / n_trials
-                el_1x = view_economics_el(key, subject.programme_id, node.node_id, el_model, 1.0)
+                el_1x = view_economics_el(
+                    key,
+                    subject.programme_id,
+                    node.node_id,
+                    el_model,
+                    1.0,
+                    active_vendor=subject.active_model_view,
+                )
+                if placed > 1e-8:
+                    max_rip_node, rip_per_loss_node = node_rip_cap_terms(
+                        node,
+                        float(_layer_limit_1x(node, subject.limit)),
+                        float(prem_100),
+                    )
+                    rip_used = economics_expected_rip(
+                        rip_used,
+                        el_model,
+                        el_1x,
+                        max_rip=max_rip_node,
+                        rip_rate_per_loss=rip_per_loss_node,
+                        view=key,
+                        is_hedge=subject_hedge,
+                    )
                 el_line = el_1x * line_share
                 note = "This layer at 100% of its limit, and at the line held on the deal."
                 node_full = _pack_from_events(
@@ -1137,12 +1176,26 @@ def build_deal_analytics(
             line_share = _entry_line_share(entry, subject, node)
             line_ev = full_ev if abs(line_share - 1.0) < 1e-12 else full_ev * line_share
             prem_1x = float(entry.prem_1x)
-            rip_1x = float(entry.expected_rip_1x)
+            raw_rip_1x = float(entry.expected_rip_1x)
             layer_model = float(np.sum(full_ev)) / n_trials
             layer_el = (
-                economics_from_candidates(rollup_mix_keys(entry, subject.programme_id), layer_model, 1.0)
+                economics_from_candidates(
+                    rollup_mix_keys(entry, subject.programme_id),
+                    layer_model,
+                    1.0,
+                    active_vendor=subject.active_model_view,
+                )
                 if key == ViewOfRisk.ADJUSTED.value
                 else layer_model
+            )
+            rip_1x = economics_expected_rip(
+                raw_rip_1x,
+                layer_model,
+                layer_el,
+                max_rip=getattr(entry, "max_rip_1x", 0.0),
+                rip_rate_per_loss=float(getattr(entry, "rip_rate_per_loss", 0.0) or 0.0),
+                view=key,
+                is_hedge=subject_hedge,
             )
             layer_el_line = layer_el * line_share
             limit_1x = float(entry.limit_1x or 0.0)

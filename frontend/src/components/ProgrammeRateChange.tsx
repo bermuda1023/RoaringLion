@@ -75,6 +75,8 @@ export interface RateChangeComparison {
   nameUnverified?: boolean;
   storedRarcPct?: number | null;
   rarcNote?: string | null;
+  modelVendorBasis?: 'PRIMARY' | 'RMS' | 'AIR' | string;
+  resolvedModelVendor?: string | null;
   views: Partial<Record<'ADJUSTED' | 'UNADJUSTED', RateChangeView>>;
 }
 
@@ -320,8 +322,11 @@ export function ProgrammeRateChange({
   const [viewName, setViewName] = useState<'ADJUSTED' | 'UNADJUSTED'>('ADJUSTED');
   const [layerSort, setLayerSort] = useState<TableSort | null>(null);
   const savedBasis = comparison?.basis || PRIMARY_METHOD;
+  const savedModelVendor =
+    comparison?.modelVendorBasis || profile?.rateChangeModelVendor || 'PRIMARY';
   const [methodId, setMethodId] = useState(savedBasis === 'custom' ? 'power-curve' : savedBasis);
   const [basis, setBasis] = useState(savedBasis);
+  const [modelVendor, setModelVendor] = useState<string>(savedModelVendor);
   const [customPct, setCustomPct] = useState(comparison?.views.ADJUSTED?.headlinePct != null && savedBasis === 'custom' ? String(comparison.views.ADJUSTED.headlinePct) : '');
   const [note, setNote] = useState(comparison?.customNote || '');
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -331,7 +336,10 @@ export function ProgrammeRateChange({
     setBasis(comparison.basis);
     setMethodId(comparison.basis === 'custom' ? 'power-curve' : comparison.basis);
     setNote(comparison.customNote || '');
-  }, [comparison?.basis, comparison?.customNote]);
+    if (comparison.modelVendorBasis) {
+      setModelVendor(comparison.modelVendorBasis);
+    }
+  }, [comparison?.basis, comparison?.customNote, comparison?.modelVendorBasis]);
   const saveChoice = async () => {
     if (!programmeId || !profile) return;
     setSaving(true);
@@ -349,6 +357,7 @@ export function ProgrammeRateChange({
           rateChangeCustomPct: basis === 'custom' ? number : null,
           rateChangeNote: note.trim(),
           rateChangeEnteredName: rememberedAuditName().trim(),
+          rateChangeModelVendor: modelVendor || 'PRIMARY',
         },
       });
       onSaved?.();
@@ -396,7 +405,9 @@ export function ProgrammeRateChange({
         <div>
           <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)' }}>Rate change vs prior year</div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-            {priorLabel || comparison.priorProgrammeId}. Headline: {comparison.headlineLabel || 'Power curve'}
+            {priorLabel || comparison.priorProgrammeId}.
+            {comparison.resolvedModelVendor ? ` Model basis: ${comparison.resolvedModelVendor}.` : ''} Headline:{' '}
+            {comparison.headlineLabel || 'Power curve'}
             {comparison.basis === 'custom' ? ' (manual)' : ''}
             {adjusted?.headlinePct != null ? ` ${fmtPct(adjusted.headlinePct, 2, { signed: true })}` : ''}.
             {comparison.enteredName ? ` Chosen by ${comparison.enteredName} (unverified).` : ''}
@@ -422,6 +433,22 @@ export function ProgrammeRateChange({
               <option value="matched-el">Matched EL</option>
               <option value="same-attachment">Same attachment</option>
               <option value="custom">Custom number</option>
+            </select>
+          </label>
+          <label>
+            YoY Model Basis
+            <select
+              aria-label="Rate change model vendor basis"
+              data-testid="rate-change-model-vendor"
+              value={modelVendor}
+              onChange={(e) => setModelVendor(e.target.value)}
+              title="Defaults to the firm-wide Primary Portfolio Rollup Model. Swap to RMS or AIR for an apples-to-apples YoY comparison if last year was priced in the other model."
+            >
+              <option value="PRIMARY">
+                Firm Primary{comparison.resolvedModelVendor && modelVendor === 'PRIMARY' ? ` (${comparison.resolvedModelVendor})` : ''}
+              </option>
+              <option value="RMS">Moody&apos;s RMS (Apples-to-Apples)</option>
+              <option value="AIR">Verisk AIR (Apples-to-Apples)</option>
             </select>
           </label>
           {basis === 'custom' ? (

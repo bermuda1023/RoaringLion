@@ -30,6 +30,7 @@ interface LayerPerilCatElRow {
   byPeril: Record<string, number>;
   unadjustedTotal100M?: number;
   unadjustedByPeril?: Record<string, number>;
+  modelledPerils?: string[];
 }
 
 type DealFreqMode = 'POISSON' | 'NEGATIVE_BINOMIAL' | 'YEAR_BLOCK';
@@ -318,6 +319,7 @@ export function StudioPerilBlendPanel({
   modelViews,
   simSetId,
   vendor,
+  runSig,
   locked,
 }: {
   programme: ProgrammeDeal;
@@ -328,6 +330,7 @@ export function StudioPerilBlendPanel({
   modelViews?: BlendModelViewColumn[];
   simSetId?: string;
   vendor?: string;
+  runSig?: string;
   locked?: boolean;
 }) {
   const qc = useQueryClient();
@@ -357,13 +360,14 @@ export function StudioPerilBlendPanel({
       programmeId,
       simSetId ?? '',
       vendor ?? '',
+      runSig ?? '',
       programme.graph.version,
       programme.upliftSet.version,
     ],
     queryFn: async () => {
       try {
         const qs = new URLSearchParams();
-        if (simSetId && simSetId !== programme.simSetId) qs.set('simSetId', simSetId);
+        if (simSetId) qs.set('simSetId', simSetId);
         if (vendor) qs.set('vendor', vendor);
         const suffix = qs.toString() ? `?${qs.toString()}` : '';
         const res = await fetchJson<LayerPerilCatElRow[]>(
@@ -467,6 +471,9 @@ export function StudioPerilBlendPanel({
   const blendPerils = useMemo(() => {
     const livePerils = new Set<string>();
     for (const row of perilCatElQ.data ?? []) {
+      for (const p of row.modelledPerils ?? []) {
+        if (p) livePerils.add(p.toUpperCase());
+      }
       for (const [key, val] of Object.entries(row.byPeril ?? {})) {
         if (Number(val) > 1e-6) livePerils.add(key);
       }
@@ -474,11 +481,18 @@ export function StudioPerilBlendPanel({
         if (Number(val) > 1e-6) livePerils.add(key);
       }
     }
+    for (const mv of modelViews?.slice(1) ?? []) {
+      if (!mv.active || !mv.elByLayerPeril) continue;
+      for (const rk of Object.keys(mv.elByLayerPeril)) {
+        const parts = rk.split('::');
+        if (parts[1]) livePerils.add(parts[1].toUpperCase());
+      }
+    }
     if (livePerils.size > 0) {
       return individualPerils([...availablePerils, ...livePerils]);
     }
     return individualPerils(availablePerils);
-  }, [availablePerils, perilCatElQ.data]);
+  }, [availablePerils, perilCatElQ.data, modelViews]);
 
   const activeModel = savedModels.find((m) => m.peril === selectedPeril) ?? null;
 

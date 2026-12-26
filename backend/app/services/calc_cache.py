@@ -90,6 +90,7 @@ def deal_stamp(deals: Any) -> list[list[str]]:
             str(getattr(deal, "version", "") or ""),
             str(getattr(deal, "status", "") or ""),
             str(getattr(deal, "sim_set_id", "") or ""),
+            str(getattr(deal, "active_model_view", "") or ""),
             str(getattr(graph, "content_hash", "") or ""),
             str(getattr(uplift, "content_hash", "") or ""),
             str(getattr(deal, "signed_line", "") or ""),

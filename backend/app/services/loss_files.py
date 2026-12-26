@@ -109,6 +109,8 @@ def files_for_loss_source(
     sim sets (``selectedSimSetIds`` / ``simSetId``) supply files — an empty
     selection returns no files instead of falling back to the programme sim set.
     """
+    if str(programme_sim_set_id or "").startswith("sim-vmerge-") and programme_sim_set_id in sim_files:
+        return list(sim_files.get(programme_sim_set_id) or [])
     explicit = _explicit_files(params.get("lossFiles"))
     if explicit:
         return explicit

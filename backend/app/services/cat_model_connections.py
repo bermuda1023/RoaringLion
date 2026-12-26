@@ -49,6 +49,8 @@ class CatModelConnectionsOut(CamelModel):
     rms_client_id: str = ""
     rms_has_api_key: bool = False
     rms_live_configured: bool = False
+    # Global primary cat model for portfolio roll-ups, unadjusted view & tail optimization
+    primary_rollup_vendor: Literal["RMS", "AIR"] = "RMS"
     # Global default when both AIR CEDE and RMS EDM runs are ticked for the same peril
     default_exposure_source: Literal["RMS", "AIR"] = "RMS"
     updated_at: str = ""
@@ -78,6 +80,7 @@ class CatModelConnectionsSaveRequest(CamelModel):
     rms_client_id: str = ""
     rms_api_key: str | None = None
     clear_rms_api_key: bool = False
+    primary_rollup_vendor: Literal["RMS", "AIR"] | None = None
     default_exposure_source: Literal["RMS", "AIR"] = "RMS"
 
 
@@ -138,6 +141,7 @@ def _to_out(doc: dict[str, Any]) -> CatModelConnectionsOut:
         rms_client_id=str(doc.get("rms_client_id") or ""),
         rms_has_api_key=bool(rms_key),
         rms_live_configured=bool(rms_url and rms_key),
+        primary_rollup_vendor=get_primary_rollup_vendor(doc),
         default_exposure_source=(
             "AIR" if str(doc.get("default_exposure_source") or "RMS").strip().upper() == "AIR" else "RMS"
         ),
@@ -147,6 +151,33 @@ def _to_out(doc: dict[str, Any]) -> CatModelConnectionsOut:
 
 def get_cat_model_connections() -> CatModelConnectionsOut:
     return _to_out(_load_raw_doc())
+
+
+def get_primary_rollup_vendor(doc: dict[str, Any] | None = None) -> Literal["RMS", "AIR"]:
+    """Firm-wide primary cat model ('RMS' or 'AIR') for portfolio rollups, unadjusted view & tail optimization.
+
+    Synced with MasterCatalogSettings.master_catalog_vendor so Settings and Cat Modeling share one source of truth.
+    """
+    try:
+        from app.models.enums import ModelVendor
+        from app.services.master_catalog import MASTER_CATALOG_PREF_KEY
+        from app.services.preferences import get_preference
+
+        pref = get_preference(MASTER_CATALOG_PREF_KEY)
+        if pref is not None and isinstance(pref.value, dict):
+            mv = str(pref.value.get("masterCatalogVendor") or pref.value.get("master_catalog_vendor") or "").strip().upper()
+            if mv == ModelVendor.AIR.value:
+                return "AIR"
+            if mv == ModelVendor.RMS.value:
+                return "RMS"
+    except Exception:
+        pass
+    try:
+        raw_doc = _load_raw_doc() if doc is None else doc
+        raw = str(raw_doc.get("primary_rollup_vendor") or "RMS").strip().upper()
+        return "AIR" if raw == "AIR" else "RMS"
+    except Exception:
+        return "RMS"
 
 
 def get_default_exposure_source() -> Literal["RMS", "AIR"]:
@@ -191,6 +222,11 @@ def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelC
         "rms_auth_mode": req.rms_auth_mode,
         "rms_client_id": req.rms_client_id.strip(),
         "rms_api_key": rms_key,
+        "primary_rollup_vendor": (
+            ("AIR" if req.primary_rollup_vendor == "AIR" else "RMS")
+            if req.primary_rollup_vendor is not None
+            else get_primary_rollup_vendor(prev)
+        ),
         "default_exposure_source": "AIR" if req.default_exposure_source == "AIR" else "RMS",
         "updated_at": now,
     }
@@ -202,6 +238,23 @@ def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelC
         else:
             rec.value_json = json.dumps(doc)
         db.commit()
+    if req.primary_rollup_vendor in ("RMS", "AIR"):
+        try:
+            from app.models.enums import ModelVendor
+            from app.services.master_catalog import get_master_catalog_settings, save_master_catalog_settings
+
+            cur_mc = get_master_catalog_settings()
+            target_vendor = ModelVendor.AIR if req.primary_rollup_vendor == "AIR" else ModelVendor.RMS
+            if cur_mc.master_catalog_vendor != target_vendor:
+                save_master_catalog_settings(cur_mc.model_copy(update={"master_catalog_vendor": target_vendor}))
+        except Exception:
+            pass
+    try:
+        from app.services.calc_cache import mark_results_stale
+
+        mark_results_stale()
+    except Exception:
+        pass
     return _to_out(doc)
 
 

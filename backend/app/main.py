@@ -687,6 +687,14 @@ def update_programme_uplifts(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Programme not found")
+    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
+
+    refresh_saved_peril_el_snapshots(
+        c,
+        SIM_STORE,
+        base_sim_id=_base_yelt.sim_set_id,
+        ind_sim_id=_ind_yelt.sim_set_id,
+    )
     _sync_memory_aliases()
     return contract_to_programme_deal(c)
 
@@ -701,20 +709,15 @@ def evaluate_programme(
         c = CONTRACT_STORE.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Programme not found")
-        updates: dict[str, Any] = {}
-        if sim_set_id and sim_set_id.strip():
-            updates["sim_set_id"] = sim_set_id.strip()
-        if vendor and vendor.strip():
-            v_str = vendor.strip().upper()
-            try:
-                from app.models.enums import ModelVendor
-                updates["active_model_view"] = ModelVendor(v_str)
-            except ValueError:
-                updates["active_model_view"] = v_str
-        if updates:
-            c = c.model_copy(update=updates)
+        req_sid = sim_set_id.strip() if (sim_set_id and sim_set_id.strip()) else None
+        req_vendor = vendor.strip().upper() if (vendor and vendor.strip()) else None
         try:
-            resp, _, _ = _evaluate_contract(c, LINEAGE)
+            resp, _, _ = _evaluate_contract(
+                c,
+                LINEAGE,
+                requested_vendor=req_vendor,
+                requested_sim_set_id=req_sid,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return resp
@@ -746,6 +749,7 @@ def _active_master_yelt() -> YeltTable:
 def _book_yelts_for_deals(deals: list[ProgrammeDeal], master_sim_id: str) -> dict[str, YeltTable]:
     """Load the 100k master-aligned book view for each programme, keyed by active sim_set_id."""
     from app.services.master_catalog import get_master_catalog_settings
+    from app.services.vendor_yelts import has_explicit_loss_source
 
     settings = get_master_catalog_settings()
     out: dict[str, YeltTable] = {}
@@ -754,10 +758,11 @@ def _book_yelts_for_deals(deals: list[ProgrammeDeal], master_sim_id: str) -> dic
         if not sid or sid in out:
             continue
         source_id = sid
-        for view in getattr(d, "model_views", None) or []:
-            if view.vendor == settings.master_catalog_vendor and view.native_sim_set_id:
-                source_id = view.native_sim_set_id
-                break
+        if not has_explicit_loss_source(getattr(d, "graph", None)):
+            for view in getattr(d, "model_views", None) or []:
+                if view.vendor == settings.master_catalog_vendor and view.native_sim_set_id:
+                    source_id = view.native_sim_set_id
+                    break
         if source_id == master_sim_id and sid == master_sim_id:
             continue
         try:
@@ -879,8 +884,15 @@ def _evaluate_contract(
     views: list[ViewOfRisk] | None = None,
     *,
     event_node_ids: list[str] | None = None,
+    requested_vendor: str | None = None,
+    requested_sim_set_id: str | None = None,
 ):
-    prog = contract_to_programme_deal(c)
+    prog = contract_to_programme_deal(
+        c,
+        requested_vendor=requested_vendor,
+        requested_sim_set_id=requested_sim_set_id,
+        sim_store=SIM_STORE,
+    )
     from app.engine.sim_generator import blank_yelt
 
     if (prog.sim_set_id or "").strip():
@@ -921,9 +933,11 @@ def _evaluate_contract(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     from app.services.model_views import graph_model_vendors, native_id_for_vendor, override_node_ids
+    from app.services.vendor_yelts import has_explicit_loss_source
 
-    overrides = graph_model_vendors(prog.graph)
-    active = (c.active_model_view.value if c.active_model_view else "") or ""
+    overrides = [] if (requested_vendor or has_explicit_loss_source(prog.graph)) else graph_model_vendors(prog.graph)
+    raw_active = prog.active_model_view or c.active_model_view
+    active = (raw_active.value if hasattr(raw_active, "value") else str(raw_active or "")) or ""
     extra = [vendor for vendor in overrides if vendor != active]
     if extra:
         for vendor in extra:
@@ -1089,6 +1103,14 @@ def update_programme_graph(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Programme not found")
+    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
+
+    refresh_saved_peril_el_snapshots(
+        c,
+        SIM_STORE,
+        base_sim_id=_base_yelt.sim_set_id,
+        ind_sim_id=_ind_yelt.sim_set_id,
+    )
     _sync_memory_aliases()
     return contract_to_programme_deal(c)
 
@@ -1321,8 +1343,9 @@ def rollup_cms_slice(req: SliceRollupRequest) -> PortfolioRollupResponse:
     if not selected:
         raise HTTPException(status_code=400, detail="No matching contracts in slice")
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in CONTRACT_STORE.list_contracts()}
-    yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
+    yelt = _active_master_yelt()
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
+    custom_yelts = _book_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
     from app.services.calc_cache import calculation
 
     try:
@@ -1330,7 +1353,7 @@ def rollup_cms_slice(req: SliceRollupRequest) -> PortfolioRollupResponse:
             return dispatch_portfolio_rollup(
             portfolio_id="slice-rollup",
             portfolio_name=req.portfolio_name,
-            programmes=[contract_to_programme_deal(c) for c in selected],
+            programmes=[all_deals[c.programme_id] for c in selected],
             yelt=yelt,
             view=req.view,
             total_capital=req.total_capital,
@@ -1341,6 +1364,7 @@ def rollup_cms_slice(req: SliceRollupRequest) -> PortfolioRollupResponse:
             include_hedges=req.include_hedges,
             unl_snapshot_loader=_book_snapshot,
             unl_yelt=yelt,
+            yelt_by_sim_id=custom_yelts or None,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

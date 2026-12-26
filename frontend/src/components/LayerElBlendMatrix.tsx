@@ -293,9 +293,17 @@ export function LayerElBlendMatrix({
         : [{ id: 'RMS', label: 'RMS', active: true }],
     [modelViews],
   );
+  const primaryVendorId = useMemo(
+    () => (effectiveModelViews[0]?.id || 'RMS').trim().toUpperCase(),
+    [effectiveModelViews],
+  );
+  const activeSecondaryModels = useMemo(
+    () => effectiveModelViews.slice(1).filter((m) => m.active),
+    [effectiveModelViews],
+  );
   const shownPerils = useMemo(() => individualPerils(perils), [perils]);
   const [extraWeights, setExtraWeights] = useState<ExtraModelWeightsMap>(() =>
-    extraWeightsFromSaved(layers, shownPerils, savedFits),
+    extraWeightsFromSaved(layers, shownPerils, savedFits, primaryVendorId, catRows, activeSecondaryModels),
   );
   const [layout, setLayout] = useState<Layout>('matrix');
   const [mixSort, setMixSort] = useState<TableSort | null>(null);
@@ -306,17 +314,24 @@ export function LayerElBlendMatrix({
       const ex = (fit.extraModels ?? [])
         .map((em) => `${em.vendor}:${em.unadjustedWeight}:${em.catModelWeight}`)
         .join(',');
-      return `${fit.layerId}:${fit.peril}:${fit.unadjustedWeight ?? 0}:${fit.catModelWeight ?? 1}:${fit.histBurnWeight ?? 0}:${fit.paretoWeight ?? 0}:${ex}`;
+      return `${fit.layerId}:${fit.peril}:${fit.primaryVendor ?? ''}:${fit.unadjustedWeight ?? 0}:${fit.catModelWeight ?? 1}:${fit.histBurnWeight ?? 0}:${fit.paretoWeight ?? 0}:${ex}`;
     })
     .join('|');
+  const modelledSig = useMemo(() => {
+    const primSig = catRows.map((r) => `${r.layerId}:${(r.modelledPerils ?? []).join(',')}`).join('|');
+    const secSig = activeSecondaryModels
+      .map((m) => `${m.id}:${Object.keys(m.elByLayerPeril ?? {}).sort().join(',')}`)
+      .join('|');
+    return `${primSig}##${secSig}`;
+  }, [catRows, activeSecondaryModels]);
   const [weights, setWeights] = useState<Record<string, ElWeights>>(() =>
-    weightsFromSaved(layers, shownPerils, savedFits),
+    weightsFromSaved(layers, shownPerils, savedFits, primaryVendorId, catRows, activeSecondaryModels),
   );
   const gridKey = useMemo(
-    () => layers.map((layer) => layer.layerId).join('|') + shownPerils.join('|'),
-    [layers, shownPerils],
+    () => `${primaryVendorId}::` + layers.map((layer) => layer.layerId).join('|') + shownPerils.join('|'),
+    [primaryVendorId, layers, shownPerils],
   );
-  const syncToken = `${gridKey}@@${savedKey}`;
+  const syncToken = `${gridKey}@@${savedKey}@@${savedFits.length === 0 ? modelledSig : ''}`;
   const seenToken = useRef(syncToken);
 
   const weightsRef = useRef(weights);
@@ -326,31 +341,43 @@ export function LayerElBlendMatrix({
   const lastEmitted = useRef('');
   const onPersistRef = useRef(onPersist);
   onPersistRef.current = onPersist;
-  const contextRef = useRef({ layers, shownPerils, models, catRows, effectiveModelViews });
-  contextRef.current = { layers, shownPerils, models, catRows, effectiveModelViews };
+  const contextRef = useRef({ layers, shownPerils, models, catRows, effectiveModelViews, primaryVendorId });
+  contextRef.current = { layers, shownPerils, models, catRows, effectiveModelViews, primaryVendorId };
 
   useEffect(() => {
     if (seenToken.current === syncToken) return;
     seenToken.current = syncToken;
-    const next = weightsFromSaved(layers, shownPerils, savedFits);
-    const nextExtra = extraWeightsFromSaved(layers, shownPerils, savedFits);
+    const next = weightsFromSaved(layers, shownPerils, savedFits, primaryVendorId, catRows, activeSecondaryModels);
+    const nextExtra = extraWeightsFromSaved(layers, shownPerils, savedFits, primaryVendorId, catRows, activeSecondaryModels);
     weightsRef.current = next;
     extraWeightsRef.current = nextExtra;
     setWeights(next);
     setExtraWeights(nextExtra);
-  }, [syncToken, layers, shownPerils, savedFits]);
+  }, [syncToken, layers, shownPerils, savedFits, primaryVendorId, catRows, activeSecondaryModels]);
 
   const refreshRef = useRef(onRefreshLosses);
   refreshRef.current = onRefreshLosses;
   const savedElKey = savedFits
-    .map((fit) => `${fit.layerId}:${fit.peril}:${fit.unadjustedEl100M ?? ''}:${fit.catModelEl100M ?? ''}:${fit.histBurnEl100M ?? ''}:${fit.paretoEl100M ?? ''}`)
+    .map((fit) => {
+      const exEls = (fit.extraModels ?? [])
+        .map((em) => `${em.vendor}:${em.unadjustedEl100M ?? ''}:${em.catModelEl100M ?? ''}`)
+        .join(',');
+      return `${fit.layerId}:${fit.peril}:${fit.unadjustedEl100M ?? ''}:${fit.catModelEl100M ?? ''}:${fit.histBurnEl100M ?? ''}:${fit.paretoEl100M ?? ''}:${exEls}`;
+    })
     .join('|');
   const liveElKey = layers
     .map((layer) =>
       shownPerils
         .map((peril) => {
           const els = perilElsFor(layer, peril, models, catRows);
-          return `${layer.layerId}:${peril}:${layer.attachment}:${layer.limit}:${els.unadj ?? ''}:${els.adj ?? ''}:${els.burn ?? ''}:${els.pareto ?? ''}`;
+          const rk = weightKey(layer.layerId, peril);
+          const exLive = activeSecondaryModels
+            .map((m) => {
+              const rel = m.elByLayerPeril?.[rk];
+              return `${m.id}:${rel?.unadj ?? ''}:${rel?.adj ?? ''}`;
+            })
+            .join(',');
+          return `${layer.layerId}:${peril}:${layer.attachment}:${layer.limit}:${els.unadj ?? ''}:${els.adj ?? ''}:${els.burn ?? ''}:${els.pareto ?? ''}:${exLive}`;
         })
         .join(','),
     )
@@ -358,18 +385,38 @@ export function LayerElBlendMatrix({
 
   useEffect(() => {
     if (!savedElKey || (catRows.length === 0 && models.length === 0)) return;
-    const savedWeights = weightsFromSaved(layers, shownPerils, savedFits);
-    const drafts = buildFitPayloads(layers, shownPerils, savedWeights, models, catRows);
+    const savedWeights = weightsFromSaved(layers, shownPerils, savedFits, primaryVendorId, catRows, activeSecondaryModels);
+    const savedExtraWeights = extraWeightsFromSaved(layers, shownPerils, savedFits, primaryVendorId, catRows, activeSecondaryModels);
+    const drafts = buildFitPayloads(
+      layers,
+      shownPerils,
+      savedWeights,
+      models,
+      catRows,
+      activeSecondaryModels.length > 0
+        ? { primaryVendor: primaryVendorId, extraWeights: savedExtraWeights, extraModels: activeSecondaryModels }
+        : undefined,
+    );
     const moved = (saved: number | null | undefined, live: number | null) =>
       live != null && Math.abs((saved ?? 0) - live) >= 0.05;
     const stale = drafts.filter((draft) => {
       const prev = savedFits.find((fit) => fit.layerId === draft.layerId && fit.peril.toUpperCase() === draft.peril);
       if (!prev) return false;
+      const extraMoved = (draft.extraModels ?? []).some((em) => {
+        const prevEm = (prev.extraModels ?? []).find(
+          (pem) => String(pem.vendor || '').trim().toUpperCase() === em.vendor.toUpperCase(),
+        );
+        return (
+          moved(prevEm?.unadjustedEl100M, em.unadjustedEl100M) ||
+          moved(prevEm?.catModelEl100M, em.catModelEl100M)
+        );
+      });
       return (
         moved(prev.unadjustedEl100M, draft.unadjustedEl100M) ||
         moved(prev.catModelEl100M, draft.catModelEl100M) ||
         moved(prev.histBurnEl100M, draft.histBurnEl100M) ||
-        moved(prev.paretoEl100M, draft.paretoEl100M)
+        moved(prev.paretoEl100M, draft.paretoEl100M) ||
+        extraMoved
       );
     });
     if (stale.length > 0) refreshRef.current?.(stale);
@@ -379,14 +426,16 @@ export function LayerElBlendMatrix({
   const emitRef = useRef<(next: Record<string, ElWeights>, nextExtra: ExtraModelWeightsMap) => void>(() => {});
   emitRef.current = (next, nextExtra) => {
     const ctx = contextRef.current;
-    const secondaryModels = ctx.effectiveModelViews.slice(1);
+    const secondaryModels = ctx.effectiveModelViews.slice(1).filter((m) => m.active);
     const payload = buildFitPayloads(
       ctx.layers,
       ctx.shownPerils,
       next,
       ctx.models,
       ctx.catRows,
-      secondaryModels.length > 0 ? { extraWeights: nextExtra, extraModels: secondaryModels } : undefined,
+      secondaryModels.length > 0 || ctx.primaryVendorId
+        ? { primaryVendor: ctx.primaryVendorId, extraWeights: nextExtra, extraModels: secondaryModels }
+        : undefined,
     );
     const key = JSON.stringify(payload);
     if (key === lastEmitted.current) return;
@@ -626,9 +675,22 @@ export function LayerElBlendMatrix({
       return acc + (ew?.unadj ?? 0) + (ew?.adj ?? 0);
     }, 0);
     const elsForRow = perilElsFor(layer, peril, models, catRows);
-    const usable =
-      weightTotal(w) + extraSum === 100 &&
-      (extraSum === 0 ? blendedEl100(w, elsForRow) != null : elsForRow.adj != null);
+    const weightedSourcesKnown = (() => {
+      if (w.unadj > 0 && elsForRow.unadj == null) return false;
+      if (w.adj > 0 && elsForRow.adj == null) return false;
+      if (w.burn > 0 && elsForRow.burn == null) return false;
+      if (w.pareto > 0 && elsForRow.pareto == null) return false;
+      for (const m of effectiveModelViews.slice(1)) {
+        if (!m.active) continue;
+        const ew = extraForRow[m.id];
+        const rel = m.elByLayerPeril?.[key];
+        if ((ew?.unadj ?? 0) > 0 && rel?.unadj == null) return false;
+        if ((ew?.adj ?? 0) > 0 && rel?.adj == null) return false;
+      }
+      if (extraSum === 0 && elsForRow.adj == null) return false;
+      return true;
+    })();
+    const usable = weightTotal(w) + extraSum === 100 && weightedSourcesKnown;
     return (
       <tr key={key} className={usable ? undefined : 'el-mix-off'}>
         {showLayer && (

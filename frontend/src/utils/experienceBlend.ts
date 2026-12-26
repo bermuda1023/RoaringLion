@@ -43,6 +43,7 @@ export interface CatElRow {
   byPeril: Record<string, number>;
   unadjustedTotal100M?: number;
   unadjustedByPeril?: Record<string, number>;
+  modelledPerils?: string[];
 }
 
 export interface ExtraModelBlendEntry {
@@ -65,6 +66,7 @@ export interface SavedLayerPerilFit {
   histBurnEl100M?: number | null;
   paretoEl100M?: number | null;
   paretoModel?: string | null;
+  primaryVendor?: string | null;
   extraModels?: ExtraModelBlendEntry[];
 }
 
@@ -80,6 +82,7 @@ export interface BlendFitPayload {
   catModelWeight: number;
   histBurnWeight: number;
   paretoWeight: number;
+  primaryVendor?: string | null;
   extraModels?: ExtraModelBlendEntry[];
 }
 
@@ -154,22 +157,30 @@ export function perilElsFor(
 ): PerilEls {
   const cat = catRows.find((row) => row.layerId === layer.layerId);
   const code = peril.toUpperCase();
+  const hasExplicitModelled = Array.isArray(cat?.modelledPerils) && (cat?.modelledPerils?.length ?? 0) > 0;
+  const perilIsModelled = hasExplicitModelled
+    ? cat!.modelledPerils!.some((p) => p.toUpperCase() === code)
+    : null;
   const unadjSplit = cat != null && Object.keys(cat.unadjustedByPeril ?? {}).length > 0;
   const adjSplit = cat != null && Object.keys(cat.byPeril ?? {}).length > 0;
   const unadj = !cat
     ? null
     : code === 'ALL'
       ? (cat.unadjustedTotal100M ?? null)
-      : unadjSplit
-        ? (cat.unadjustedByPeril?.[code] ?? 0)
-        : (cat.unadjustedByPeril?.[code] ?? null);
+      : perilIsModelled === false
+        ? null
+        : perilIsModelled === true || unadjSplit
+          ? (cat.unadjustedByPeril?.[code] ?? 0)
+          : (cat.unadjustedByPeril?.[code] ?? null);
   const adj = !cat
     ? null
     : code === 'ALL'
       ? cat.totalCatEl100M
-      : adjSplit
-        ? (cat.byPeril?.[code] ?? 0)
-        : (cat.byPeril?.[code] ?? null);
+      : perilIsModelled === false
+        ? null
+        : perilIsModelled === true || adjSplit
+          ? (cat.byPeril?.[code] ?? 0)
+          : (cat.byPeril?.[code] ?? null);
   const model = models.find((item) => item.peril.toUpperCase() === code) ?? null;
   if (!model) {
     return { unadj, adj, burn: null, pareto: null, paretoModel: null };
@@ -184,28 +195,73 @@ export function perilElsFor(
   };
 }
 
+export interface SecondaryModelFallbackView {
+  id: string;
+  active: boolean;
+  elByLayerPeril?: Record<string, { unadj: number | null; adj: number | null }>;
+}
+
+function fallbackSecondaryVendorForUnmodelledPeril(
+  layer: BlendLayerInput,
+  peril: string,
+  catRows?: CatElRow[],
+  secondaryModels?: ReadonlyArray<SecondaryModelFallbackView>,
+): string | null {
+  if (!catRows || catRows.length === 0 || !secondaryModels || secondaryModels.length === 0) return null;
+  const cat = catRows.find((r) => r.layerId === layer.layerId);
+  if (!cat || !Array.isArray(cat.modelledPerils) || cat.modelledPerils.length === 0) return null;
+  const pCode = peril.toUpperCase();
+  if (cat.modelledPerils.some((p) => p.toUpperCase() === pCode)) return null;
+  const rk = weightKey(layer.layerId, pCode);
+  for (const m of secondaryModels) {
+    if (!m.active) continue;
+    const rel = m.elByLayerPeril?.[rk];
+    if (rel && rel.adj != null) return m.id;
+  }
+  return null;
+}
+
 export function weightsFromSaved(
   layers: BlendLayerInput[],
   perils: string[],
   saved: SavedLayerPerilFit[],
+  currentPrimaryVendor?: string,
+  catRows?: CatElRow[],
+  secondaryModels?: ReadonlyArray<SecondaryModelFallbackView>,
 ): Record<string, ElWeights> {
   const next: Record<string, ElWeights> = {};
+  const curPv = (currentPrimaryVendor || '').trim().toUpperCase();
   for (const layer of layers) {
     for (const peril of perils) {
       const row = saved.find(
         (fit) => fit.layerId === layer.layerId && fit.peril.toUpperCase() === peril.toUpperCase(),
       );
-      next[weightKey(layer.layerId, peril)] = row
-        ? (() => {
-            const [unadj, adj, burn, pareto] = percentsFromFractions([
-              row.unadjustedWeight ?? 0,
-              row.catModelWeight ?? 1,
-              row.histBurnWeight ?? 0,
-              row.paretoWeight ?? 0,
-            ]);
-            return { unadj, adj, burn, pareto };
-          })()
-        : { ...DEFAULT_EL_WEIGHTS };
+      if (!row) {
+        const fbVendor = fallbackSecondaryVendorForUnmodelledPeril(layer, peril, catRows, secondaryModels);
+        next[weightKey(layer.layerId, peril)] = fbVendor
+          ? { unadj: 0, adj: 0, burn: 0, pareto: 0 }
+          : { ...DEFAULT_EL_WEIGHTS };
+        continue;
+      }
+      const savedPv = (row.primaryVendor || '').trim().toUpperCase();
+      if (curPv && savedPv && curPv !== savedPv && (row.extraModels?.length ?? 0) > 0) {
+        const swappedIn = row.extraModels?.find((em) => String(em.vendor || '').trim().toUpperCase() === curPv);
+        const [unadj, adj, burn, pareto] = percentsFromFractions([
+          swappedIn?.unadjustedWeight ?? 0,
+          swappedIn?.catModelWeight ?? 0,
+          row.histBurnWeight ?? 0,
+          row.paretoWeight ?? 0,
+        ]);
+        next[weightKey(layer.layerId, peril)] = { unadj, adj, burn, pareto };
+      } else {
+        const [unadj, adj, burn, pareto] = percentsFromFractions([
+          row.unadjustedWeight ?? 0,
+          row.catModelWeight ?? 1,
+          row.histBurnWeight ?? 0,
+          row.paretoWeight ?? 0,
+        ]);
+        next[weightKey(layer.layerId, peril)] = { unadj, adj, burn, pareto };
+      }
     }
   }
   return next;
@@ -217,22 +273,39 @@ export function extraWeightsFromSaved(
   layers: BlendLayerInput[],
   perils: string[],
   saved: SavedLayerPerilFit[],
+  currentPrimaryVendor?: string,
+  catRows?: CatElRow[],
+  secondaryModels?: ReadonlyArray<SecondaryModelFallbackView>,
 ): ExtraModelWeightsMap {
   const out: ExtraModelWeightsMap = {};
+  const curPv = (currentPrimaryVendor || '').trim().toUpperCase();
   for (const layer of layers) {
     for (const peril of perils) {
       const row = saved.find(
         (fit) => fit.layerId === layer.layerId && fit.peril.toUpperCase() === peril.toUpperCase(),
       );
-      if (!row?.extraModels?.length) continue;
       const key = weightKey(layer.layerId, peril);
+      if (!row) {
+        const fbVendor = fallbackSecondaryVendorForUnmodelledPeril(layer, peril, catRows, secondaryModels);
+        if (fbVendor) {
+          out[key] = { [fbVendor]: { unadj: 0, adj: 100 } };
+        }
+        continue;
+      }
+      const savedPv = (row.primaryVendor || '').trim().toUpperCase();
       const map: Record<string, { unadj: number; adj: number }> = {};
-      for (const em of row.extraModels) {
+      for (const em of row.extraModels ?? []) {
         const vid = String(em.vendor || '').trim().toUpperCase();
-        if (!vid) continue;
+        if (!vid || (curPv && vid === curPv)) continue;
         map[vid] = {
           unadj: Math.round((em.unadjustedWeight ?? 0) * 100),
           adj: Math.round((em.catModelWeight ?? 0) * 100),
+        };
+      }
+      if (curPv && savedPv && curPv !== savedPv && (row.extraModels?.length ?? 0) > 0) {
+        map[savedPv] = {
+          unadj: Math.round((row.unadjustedWeight ?? 0) * 100),
+          adj: Math.round((row.catModelWeight ?? 1) * 100),
         };
       }
       if (Object.keys(map).length > 0) out[key] = map;
@@ -248,6 +321,7 @@ export function buildFitPayloads(
   models: FittedPerilModel[],
   catRows: CatElRow[],
   extraOpts?: {
+    primaryVendor?: string;
     extraWeights: ExtraModelWeightsMap;
     extraModels: ReadonlyArray<{
       id: string;
@@ -258,6 +332,7 @@ export function buildFitPayloads(
   },
 ): BlendFitPayload[] {
   const payloads: BlendFitPayload[] = [];
+  const pvClean = extraOpts?.primaryVendor?.trim().toUpperCase() || null;
   for (const layer of layers) {
     for (const peril of perils) {
       const rowKey = weightKey(layer.layerId, peril);
@@ -268,13 +343,13 @@ export function buildFitPayloads(
         const rowExtra = extraOpts.extraWeights[rowKey] ?? {};
         for (const m of extraOpts.extraModels) {
           if (!m.active) continue;
-          const ew = rowExtra[m.id] ?? rowExtra[m.label.toUpperCase()];
+          const mVendor = m.label.replace(/\s*\(.*\)$/, '').trim().toUpperCase();
+          const ew = rowExtra[m.id] ?? rowExtra[mVendor];
           const uPct = ew?.unadj ?? 0;
           const aPct = ew?.adj ?? 0;
-          if (uPct <= 0 && aPct <= 0) continue;
           const realEl = m.elByLayerPeril?.[rowKey];
           extras.push({
-            vendor: m.label.toUpperCase(),
+            vendor: mVendor,
             unadjustedEl100M: realEl?.unadj ?? null,
             catModelEl100M: realEl?.adj ?? null,
             unadjustedWeight: uPct / 100,
@@ -294,6 +369,7 @@ export function buildFitPayloads(
         catModelWeight: w.adj / 100,
         histBurnWeight: w.burn / 100,
         paretoWeight: w.pareto / 100,
+        ...(pvClean ? { primaryVendor: pvClean } : {}),
         ...(extras.length > 0 ? { extraModels: extras } : {}),
       });
     }

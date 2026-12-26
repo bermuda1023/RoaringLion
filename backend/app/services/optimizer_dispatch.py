@@ -153,16 +153,20 @@ def encode_yelt(yelt: YeltTable, *, is_industry: bool = False) -> dict[str, Any]
             "content_hash": yelt.content_hash,
         }
 
+    cols: dict[str, Any] = {
+        "trial_id": pa.array(yelt.trial_ids, type=pa.uint32()),
+        "event_id": pa.array(yelt.event_ids, type=pa.uint64()),
+        "day_of_year": pa.array(yelt.day_of_year, type=pa.uint16()),
+        "rp_id": pa.array(yelt.rp_ids, type=pa.int32()),
+        "loss_amount": pa.array(yelt.losses, type=pa.float64()),
+    }
+    group_map = getattr(yelt, "group_losses", None)
+    if isinstance(group_map, dict) and group_map:
+        for g_name, g_arr in group_map.items():
+            if len(g_arr) == len(yelt.losses):
+                cols[f"grp::{g_name}"] = pa.array(g_arr, type=pa.float64())
     buf = io.BytesIO()
-    pa_table = pa.table(
-        {
-            "trial_id": pa.array(yelt.trial_ids, type=pa.uint32()),
-            "event_id": pa.array(yelt.event_ids, type=pa.uint64()),
-            "day_of_year": pa.array(yelt.day_of_year, type=pa.uint16()),
-            "rp_id": pa.array(yelt.rp_ids, type=pa.int32()),
-            "loss_amount": pa.array(yelt.losses, type=pa.float64()),
-        }
-    )
+    pa_table = pa.table(cols)
     pq.write_table(pa_table, buf, compression="zstd")
     return {
         "kind": "parquet",
@@ -172,6 +176,8 @@ def encode_yelt(yelt: YeltTable, *, is_industry: bool = False) -> dict[str, Any]
         "num_trials": int(yelt.num_trials),
         "currency": yelt.currency,
         "content_hash": yelt.content_hash,
+        "region_peril_keys": getattr(yelt, "region_peril_keys", None),
+        "peril_vendor_map": getattr(yelt, "peril_vendor_map", None),
         "parquet_bytes": buf.getvalue(),
     }
 
@@ -218,6 +224,20 @@ def decode_yelt(spec: dict[str, Any]) -> YeltTable:
 
     if kind == "parquet":
         pa_table = pq.read_table(io.BytesIO(spec["parquet_bytes"]))
+        decoded_groups: dict[str, np.ndarray] = {}
+        for col_name in pa_table.schema.names:
+            if col_name.startswith("grp::"):
+                g_key = col_name[5:]
+                if g_key:
+                    decoded_groups[g_key] = np.ascontiguousarray(pa_table[col_name].to_numpy(), dtype=np.float64)
+        rp_keys_raw = spec.get("region_peril_keys")
+        rp_keys = [str(k) for k in rp_keys_raw] if isinstance(rp_keys_raw, list) and rp_keys_raw else None
+        pvm_raw = spec.get("peril_vendor_map")
+        pvm = (
+            {str(k).upper(): str(v).upper() for k, v in pvm_raw.items() if k and v}
+            if isinstance(pvm_raw, dict) and pvm_raw
+            else None
+        )
         return YeltTable(
             sim_set_id=str(spec["sim_set_id"]),
             name=str(spec["name"]),
@@ -230,6 +250,9 @@ def decode_yelt(spec: dict[str, Any]) -> YeltTable:
             rp_ids=np.ascontiguousarray(pa_table["rp_id"].to_numpy(), dtype=np.int32),
             losses=np.ascontiguousarray(pa_table["loss_amount"].to_numpy(), dtype=np.float64),
             content_hash=str(spec["content_hash"]),
+            region_peril_keys=rp_keys,
+            group_losses=decoded_groups or None,
+            peril_vendor_map=pvm,
         )
 
     raise ValueError(f"Unsupported YELT payload kind: {kind!r}")

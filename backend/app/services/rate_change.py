@@ -97,6 +97,8 @@ class ProgrammeRateChange(CamelModel):
     name_unverified: bool = True
     stored_rarc_pct: float | None = None
     rarc_note: str | None = None
+    model_vendor_basis: str = "PRIMARY"
+    resolved_model_vendor: str | None = None
     views: dict[str, RateChangeViewOut] = Field(default_factory=dict)
 
 
@@ -315,6 +317,8 @@ def build_programme_rate_change(
     prior_layers: list[ContractLayer],
     current_views: dict[str, list[NodeViewMetrics]],
     prior_views: dict[str, list[NodeViewMetrics]] | None,
+    *,
+    resolved_model_vendor: str | None = None,
 ) -> ProgrammeRateChange | None:
     if not current.prior_contract_id:
         return None
@@ -388,6 +392,8 @@ def build_programme_rate_change(
             f"Stored RARC is not entered. "
             f"The {headline_label} headline is {float(adjusted.headline_pct):.2f}%."
         )
+    raw_mv_basis = str(getattr(profile, "rate_change_model_vendor", None) or "PRIMARY").strip().upper()
+    mv_basis = raw_mv_basis if raw_mv_basis in ("PRIMARY", "RMS", "AIR") else "PRIMARY"
     return ProgrammeRateChange(
         prior_programme_id=prior.programme_id,
         prior_programme_name=prior.programme_name,
@@ -399,6 +405,8 @@ def build_programme_rate_change(
         entered_name=entered or None,
         stored_rarc_pct=None if stored_rarc is None else float(stored_rarc),
         rarc_note=rarc_note,
+        model_vendor_basis=mv_basis,
+        resolved_model_vendor=(resolved_model_vendor or "").strip().upper() or None,
         views=views,
     )
 

@@ -105,6 +105,8 @@ class ProgrammeProfile(CamelModel):
     rate_change_custom_pct: float | None = None
     rate_change_note: str = ""
     rate_change_entered_name: str = ""
+    # Model basis for YoY Rate Change / Technical LoL ('PRIMARY' = firm primary rollup model, or 'RMS' / 'AIR').
+    rate_change_model_vendor: str = "PRIMARY"
     prior_year_limit_m: float | None = None
     prior_year_premium_m: float | None = None
     prior_year_rol_pct: float | None = None

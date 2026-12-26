@@ -263,13 +263,22 @@ def parquet_paths_for_programme(
     programme_id: str,
     *,
     peril: str | None = None,
+    contract: Any = None,
 ) -> list[tuple[str, str, str]]:
     """(cedent/client key, parquet path, currency) for stored location snapshots.
 
-    When lineage links exist for ``peril``, only those portfolios are returned.
+    When `contract` has explicitly ticked `LOSS_SOURCE` runs, strictly restricts snapshots
+    to the ticked `(edmName, portfolioId, peril)` exposure databases (respecting the global
+    `defaultExposureSource` preference when both AIR CEDE and RMS EDM cover the same peril).
     """
+    spec: dict[str, Any] | None = None
+    if contract is not None:
+        spec = active_exposure_spec_for_contract(contract)
+        if spec["hasExplicitSelection"] and not spec["activeExposureDbs"]:
+            return []
+
     wanted_ports: set[str] | None = None
-    if peril:
+    if peril and not (spec and spec["hasExplicitSelection"]):
         resolved = resolve_programme_lineage(programme_id)
         plat = peril.strip().upper()
         ports = {
@@ -287,6 +296,49 @@ def parquet_paths_for_programme(
             .filter(ExposureSnapshotRecord.programme_id == programme_id)
             .all()
         )
+        if spec and spec["hasExplicitSelection"]:
+            active_dbs = spec["activeExposureDbs"]
+            default_vendor = str(spec.get("defaultVendor") or "RMS").upper()
+            norm_peril = lambda p: "CS" if p == "SCS" else ("WF" if p == "FR" else p)
+            req_p_filter = norm_peril(peril.strip().upper()) if (peril and peril.strip()) else ""
+
+            matched_snaps: list[tuple[str, ExposureSnapshotRecord]] = []
+            for r in rows:
+                if not r.parquet_path:
+                    continue
+                edm = str(r.edm_name or "").strip()
+                port = str(r.portfolio_id or "").strip()
+                pname = str(r.portname or "").strip()
+                matched_vendor: str | None = None
+                for db_item in active_dbs:
+                    if str(db_item.get("edmName") or "").strip() != edm:
+                        continue
+                    req_port = str(db_item.get("portfolioId") or "").strip()
+                    if req_port and req_port != edm and req_port.lower() != "all portfolios":
+                        if port and port != req_port and pname != req_port:
+                            continue
+                    req_perils = {
+                        norm_peril(str(p).strip().upper())
+                        for p in (db_item.get("perils") or [])
+                        if str(p).strip() and str(p).strip().upper() != "ALL"
+                    }
+                    if req_p_filter and req_perils and req_p_filter not in req_perils:
+                        continue
+                    matched_vendor = str(
+                        db_item.get("vendor") or ("AIR" if db_item.get("sourceType") == "air_cede" else "RMS")
+                    ).upper()
+                    break
+                if matched_vendor is not None:
+                    matched_snaps.append((matched_vendor, r))
+
+            vendors_present = {v for v, _ in matched_snaps}
+            out_explicit: list[tuple[str, str, str]] = []
+            for v, r in matched_snaps:
+                if len(vendors_present) > 1 and default_vendor in vendors_present and v != default_vendor:
+                    continue
+                out_explicit.append((r.client_key, r.parquet_path, r.currency or "USD"))
+            return out_explicit
+
         out = []
         for r in rows:
             if not r.parquet_path:

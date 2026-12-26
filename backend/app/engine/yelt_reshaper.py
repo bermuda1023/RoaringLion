@@ -684,9 +684,21 @@ def uplift_rules_for_calibration(
     calibration_source: str,
     calibration_mode: str,
     frequency_factor: float | None,
+    model_vendor: str | None = None,
 ) -> list[UpliftRule]:
-    """Replace rules on the calibrated keys and leave every other key alone."""
-    kept = [rule for rule in existing if rule.region_peril_key not in set(target_keys)]
+    """Replace rules on the calibrated keys (and vendor scope if set) and leave every other rule alone."""
+    target_set = set(target_keys)
+    v_clean = (model_vendor or "").strip().upper() or None
+    if v_clean:
+        kept = [
+            rule
+            for rule in existing
+            if rule.region_peril_key not in target_set
+            or ((rule.model_vendor or "").strip().upper() != v_clean)
+        ]
+    else:
+        # Preserve vendor-scoped rules for other models unless universal rules are being replaced
+        kept = [rule for rule in existing if rule.region_peril_key not in target_set]
     if reset or not curve_points:
         return kept
     stamp = calibration_source == "PARETO"
@@ -700,6 +712,7 @@ def uplift_rules_for_calibration(
         kept.append(
             UpliftRule(
                 region_peril_key=key,
+                model_vendor=v_clean,
                 growth_factor=1.0,
                 itv_load=1.0,
                 le_load=1.0,

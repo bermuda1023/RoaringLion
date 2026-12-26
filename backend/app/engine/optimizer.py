@@ -1330,8 +1330,24 @@ def _build_vectors(
             entry = rollup_entries[i]
             rollup_entries[i] = None
             loss_1x = entry.loss_vec_1x
-            rip_1x = entry.expected_rip_1x
-            el_1x = _adjusted_mean_el(entry, float(np.mean(loss_1x)), 1.0, req.view, fits_by_programme)
+            raw_model_el_1x = float(np.mean(loss_1x))
+            entry_prog = programmes_by_id.get(getattr(entry, "source_programme_id", "") or "") or programmes_by_id.get(entry.programme_id)
+            el_1x = _adjusted_mean_el(
+                entry,
+                raw_model_el_1x,
+                1.0,
+                req.view,
+                fits_by_programme,
+                active_vendor=getattr(entry_prog, "active_model_view", None),
+            )
+            rip_1x = _adjusted_mean_rip(
+                entry,
+                float(entry.expected_rip_1x),
+                raw_model_el_1x,
+                el_1x,
+                1.0,
+                req.view,
+            )
             lkey = f"{entry.programme_id}::{entry.layer_id}"
             # Hedge capital and the HiGHS item use limit 0. contract_limit_1x is the
             # treaty limit for the participation list only.
@@ -1446,19 +1462,43 @@ def _build_vectors(
                     premium_entries = p_entries
             el_model = float(np.mean(loss_1x))
             blend_extra = 0.0
+            rip_blend_extra = 0.0
             if no_line_held:
                 for entry in p_entries:
                     model = float(np.mean(entry.loss_vec_1x)) if len(entry.loss_vec_1x) else 0.0
-                    blend_extra += _adjusted_mean_el(entry, model, 1.0, req.view, fits_by_programme) - model
+                    blended_l = _adjusted_mean_el(
+                        entry,
+                        model,
+                        1.0,
+                        req.view,
+                        fits_by_programme,
+                        active_vendor=getattr(p, "active_model_view", None),
+                    )
+                    blend_extra += blended_l - model
+                    rip_blend_extra += (
+                        _adjusted_mean_rip(entry, float(entry.expected_rip_1x), model, blended_l, 1.0, req.view)
+                        - float(entry.expected_rip_1x)
+                    )
             else:
                 placed_scale = 1.0 / max(p.signed_line, 1e-6)
                 for entry in p_entries:
                     if entry.signed_line <= _UNPLACED_SHARE:
                         continue
                     model = float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
-                    blended = _adjusted_mean_el(entry, model, float(entry.signed_line), req.view, fits_by_programme)
+                    sh = float(entry.signed_line)
+                    blended = _adjusted_mean_el(
+                        entry,
+                        model,
+                        sh,
+                        req.view,
+                        fits_by_programme,
+                        active_vendor=getattr(p, "active_model_view", None),
+                    )
                     blend_extra += (blended - model) * placed_scale
+                    blended_rip = _adjusted_mean_rip(entry, float(entry.expected_rip), model, blended, sh, req.view)
+                    rip_blend_extra += (blended_rip - float(entry.expected_rip)) * placed_scale
             el_1x = max(0.0, el_model + blend_extra)
+            rip_1x = max(0.0, rip_1x + rip_blend_extra)
             p_dir = p.direction.value if hasattr(p.direction, "value") else str(p.direction)
             p_is_hedge = bool(getattr(p, "is_hedge", False))
             contract_lim = float(lim_1x)
@@ -1835,12 +1875,55 @@ def _brokerage_rate(entries: list[Any]) -> float:
     return cash / prem
 
 
-def _adjusted_mean_el(entry: Any, model_el: float, share: float, view: ViewOfRisk, fits: dict | None) -> float:
+def _adjusted_mean_el(
+    entry: Any,
+    model_el: float,
+    share: float,
+    view: ViewOfRisk,
+    fits: dict | None,
+    *,
+    active_vendor: str | None = None,
+) -> float:
     if getattr(entry, "is_hedge", False) or view != ViewOfRisk.ADJUSTED or not fits or share <= 1e-12:
         return model_el
     from app.engine.experience_blend import economics_from_candidates, rollup_mix_keys
 
-    return float(economics_from_candidates(rollup_mix_keys(entry, entry.programme_id), model_el, share, fits))
+    return float(
+        economics_from_candidates(
+            rollup_mix_keys(entry, entry.programme_id),
+            model_el,
+            share,
+            fits,
+            active_vendor=active_vendor,
+        )
+    )
+
+
+def _adjusted_mean_rip(
+    entry: Any,
+    model_rip: float,
+    model_el: float,
+    blended_el: float,
+    share: float,
+    view: ViewOfRisk,
+) -> float:
+    if getattr(entry, "is_hedge", False) or view != ViewOfRisk.ADJUSTED or share <= 1e-12:
+        return float(model_rip)
+    from app.engine.experience_blend import economics_expected_rip
+
+    max_rip_1x = getattr(entry, "max_rip_1x", 0.0)
+    max_rip = None if max_rip_1x is None else float(max_rip_1x) * float(share)
+    return float(
+        economics_expected_rip(
+            model_rip,
+            model_el,
+            blended_el,
+            max_rip=max_rip,
+            rip_rate_per_loss=float(getattr(entry, "rip_rate_per_loss", 0.0) or 0.0),
+            view=view.value,
+            is_hedge=False,
+        )
+    )
 
 
 def _attach_rip_profit(item: dict[str, Any], vector: Any, n_trials: int, *, is_hedge: bool) -> None:

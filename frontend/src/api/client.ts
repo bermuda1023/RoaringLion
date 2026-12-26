@@ -104,6 +104,7 @@ export interface ProgrammeProfile {
   rateChangeCustomPct?: number | null;
   rateChangeNote?: string;
   rateChangeEnteredName?: string;
+  rateChangeModelVendor?: 'PRIMARY' | 'RMS' | 'AIR' | string;
   priorYearLimitM?: number | null;
   priorYearPremiumM?: number | null;
   priorYearRolPct?: number | null;

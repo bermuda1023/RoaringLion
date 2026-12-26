@@ -727,11 +727,27 @@ export function ContractManager({
   });
 
   const saveProfileMut = useMutation({
-    mutationFn: () => {
-      if (!activeId) return Promise.resolve(null);
-      const isIlw = draftStructure === 'ILW';
-      const isHedge = draftDirection === 'EXTERNAL_RETRO' || draftDirection === 'INTERNAL_CEDED';
-      return api.updateContract(activeId, {
+    mutationFn: ({ id, patch }: { id: string; patch: Record<string, unknown> }) =>
+      api.updateContract(id, patch),
+    onSuccess: (_saved, vars) => {
+      setSavedMsg('Programme profile and direction saved.');
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
+      qc.invalidateQueries({ queryKey: ['dagEval'] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics', vars.id] });
+      qc.invalidateQueries({ queryKey: ['contractDossier', vars.id] });
+    },
+  });
+
+  const handleSaveProfile = () => {
+    if (!activeId) return;
+    const isIlw = draftStructure === 'ILW';
+    const isHedge = draftDirection === 'EXTERNAL_RETRO' || draftDirection === 'INTERNAL_CEDED';
+    const profileToSave = draftProfile ?? dossierQ.data?.contract.profile ?? null;
+    saveProfileMut.mutate({
+      id: activeId,
+      patch: {
         expectedVersion: dossierQ.data?.contract.version,
         direction: draftDirection,
         isHedge,
@@ -745,26 +761,17 @@ export function ContractManager({
         inceptionDate: draftInceptionDate || null,
         expiryDate: draftExpiryDate || null,
         portfolioSnapshotDate: !isIlw && isHedge ? draftSnapshotDate || draftInceptionDate || '2027-01-01' : null,
-        profile: draftProfile
+        profile: profileToSave
           ? {
-              ...draftProfile,
-              uniqueCode: dossierQ.data?.contract.profile?.uniqueCode ?? draftProfile.uniqueCode,
-              programCode: dossierQ.data?.contract.profile?.programCode ?? draftProfile.programCode,
-              brokerGroup: draftBroker.trim() ? draftBroker.trim() : draftProfile.brokerGroup,
+              ...profileToSave,
+              uniqueCode: dossierQ.data?.contract.profile?.uniqueCode ?? profileToSave.uniqueCode,
+              programCode: dossierQ.data?.contract.profile?.programCode ?? profileToSave.programCode,
+              brokerGroup: draftBroker.trim() ? draftBroker.trim() : profileToSave.brokerGroup,
             }
-          : draftProfile,
-      });
-    },
-    onSuccess: () => {
-      setSavedMsg('Programme profile and direction saved.');
-      qc.invalidateQueries({ queryKey: ['contracts'] });
-      qc.invalidateQueries({ queryKey: ['programmes'] });
-      qc.invalidateQueries({ queryKey: ['portfolio'] });
-      qc.invalidateQueries({ queryKey: ['dagEval'] });
-      qc.invalidateQueries({ queryKey: ['deal-analytics', activeId] });
-      qc.invalidateQueries({ queryKey: ['contractDossier', activeId] });
-    },
-  });
+          : profileToSave,
+      },
+    });
+  };
 
   const addNoteMut = useMutation({
     mutationFn: () =>
@@ -2208,7 +2215,7 @@ export function ContractManager({
                     <span style={{ display: 'flex', alignItems: 'end', gap: 8 }}>
                       <button
                         className="btn"
-                        onClick={() => saveProfileMut.mutate()}
+                        onClick={handleSaveProfile}
                         disabled={!draftDatesValid || saveProfileMut.isPending}
                         title={!draftDatesValid ? 'Expiry date must be on or after inception date' : undefined}
                       >

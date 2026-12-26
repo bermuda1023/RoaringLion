@@ -596,19 +596,24 @@ export function CatModelingMethodology() {
         </p>
         <ul>
           <li>
-            Each programme stores <code>modelViews[]</code> (<code>vendor</code>, <code>nativeSimSetId</code>,{' '}
-            <code>bookSimSetId</code>, <code>regionPerils</code>, <code>sourceFormat</code>) and{' '}
-            <code>activeModelView</code>.
+            <strong>Firm-Wide Primary Portfolio Rollup Model:</strong> Configured in <code>/settings</code> →{' '}
+            <em>Cat Model Connections</em> (synced with Master Catalogue vendor below), selecting <code>RMS</code> or{' '}
+            <code>AIR</code> as the baseline clock for all joined portfolio EP curves (<code>OEP</code>,{' '}
+            <code>AEP</code>, <code>VaR</code>, <code>TVaR</code>, <code>Co-TVaR</code>) and all{' '}
+            <code>UNADJUSTED</code> portfolio metrics.
           </li>
           <li>
-            <code>ContractFull.sim_set_id</code> remains the single pricing pointer. Switching between RMS and AIR in Deal
-            Analytics or Structuring Studio points <code>sim_set_id</code> at that vendor’s native table, and the existing
-            Adjusted / Unadjusted uplift DAG runs unchanged.
+            <strong>Per-Deal Multi-Vendor <code>LOSS_SOURCE</code> &amp; Experience Mix:</strong> When both{' '}
+            <code>RMS</code> and <code>AIR</code> runs are ticked on a deal, each vendor is evaluated in its own clean
+            DAG pass (respecting optional per-vendor House Uplifts). On the <code>ADJUSTED</code> view, joined risk/EP
+            curves stay on the Primary Rollup Model with Adjusted loadings applied, while Expected Loss, Expected RIP
+            (capped at contractual reinstatements), Loss Ratio, and Expected Profit use the deal&apos;s per-layer,
+            per-peril Experience Mix weights across <code>RMS</code>, <code>AIR</code>, Burn, and Pareto.
           </li>
           <li>
-            Optional <code>modelVendor</code> overrides on a <code>PRICING_OUTPUT</code> or{' '}
-            <code>REGION_PERIL_FILTER</code> node let one layer price RMS Wind while another prices AIR Quake by running a
-            separate DAG pass per vendor and merging node outputs cleanly.
+            <strong>Additive Sub-Portfolios &amp; Custom Groupings:</strong> Multiple ticked runs of the same vendor sum
+            additively at <code>(trial_id, day_of_year, event_id, rp_id)</code> prior to non-linear layer attachments,
+            with optional <code>Custom Groupings</code> tags for <code>REGION_PERIL_FILTER</code> routing.
           </li>
         </ul>
         <TwoAxesMatrixDiagram />
@@ -631,6 +636,16 @@ export function CatModelingMethodology() {
             region-peril on the master, else same-peril proxy), the platform scores the master annual loss vector with a
             Gaussian copula at the configurable <code>rho</code> (default <code>0.70</code>, editable per peril-region) and
             reorders whole deal years to match those scores.
+          </li>
+          <li>
+            <strong>Missing-Peril Iman-Conover Bridge (Dual-Vendor Deal Missing One Peril in Primary Model):</strong> If
+            the firm rolls up in <code>RMS</code> and a deal has <code>RMS</code> for Hurricane (<code>WS</code>) plus{' '}
+            <code>AIR</code> for Hurricane and Convective Storm (<code>WS + CS</code>, no <code>RMS</code> run for{' '}
+            <code>CS</code>), overlapping <code>WS</code> uses <code>RMS</code> only (zero double-counting), while
+            missing <code>CS</code> is bridged from <code>AIR</code> onto the <code>RMS</code> 100k clock via
+            Iman-Conover copula in both Unadjusted and Adjusted rollups (carrying <code>AIR</code>&apos;s uplift factor
+            when models are scaled separately, showing <code>—</code> under <code>RMS</code> in Experience Mix, and
+            auto-defaulting the <code>CS</code> row to <code>100% AIR Adjusted</code>).
           </li>
           <li>
             <strong>Non-overlapping perils:</strong> When a deal has a peril absent from the master (for example convective

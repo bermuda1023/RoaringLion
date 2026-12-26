@@ -80,6 +80,25 @@ class RollupLayerEntry:
     # Fraction of gross premium. Zero when the layer did not record brokeragePct.
     brokerage_pct: float = 0.0
     no_loss_data: bool = False
+    # Contractual 100%-basis maximum paid RIP (`reinstatements * ripRate * prem_1x`; None = unlimited reinstatements).
+    max_rip_1x: float | None = 0.0
+    # Pro-rata RIP earned per $1M of layer loss (`ripRate * prem_1x / limit_1x`) when `model_el == 0`.
+    rip_rate_per_loss: float = 0.0
+
+
+def node_rip_cap_terms(node: Any, limit_1x: float, prem_1x: float) -> tuple[float | None, float]:
+    """Return `(max_rip_1x, rip_rate_per_loss)` for `node` on a 100% basis."""
+    if node is None or getattr(node, "node_type", None) != NodeType.OCC_XL:
+        return 0.0, 0.0
+    params = getattr(node, "params", None) or {}
+    rip_rate = _safe_float(params.get("ripRate"), 0.0)
+    raw_reinst = params.get("reinstatements")
+    reinst = _opt_float(raw_reinst)
+    if rip_rate <= 1e-12 or float(prem_1x) <= 1e-12 or (reinst is not None and reinst <= 1e-12):
+        return 0.0, 0.0
+    max_rip = (float(reinst) * rip_rate * float(prem_1x)) if reinst is not None else None
+    per_loss = (rip_rate * float(prem_1x) / float(limit_1x)) if float(limit_1x) > 1e-9 else 0.0
+    return max_rip, per_loss
 
 
 _EMPTY_F64 = np.empty(0, dtype=np.float64)
@@ -397,21 +416,39 @@ def compute_pricing_economics(
     our_premium = link.premium * link.signed_line
     model_loss = float(np.mean(ann)) * scale
     exp_loss = model_loss
+    raw_exp_rip = float(np.mean(rip)) * rip_scale
+    exp_rip = raw_exp_rip
     if view == "ADJUSTED" and abs(link.signed_line) > 1e-12:
-        from app.engine.experience_blend import economics_from_candidates
+        from app.engine.experience_blend import economics_expected_rip, economics_from_candidates
 
         candidates: list[tuple[str, str]] = []
+        feeder_src = nodes_by_id.get(feeder_node_id) if feeder_node_id else None
         if (
             modelling_programme_id
             and feeder_node_id
-            and feeder_node_id in nodes_by_id
-            and nodes_by_id[feeder_node_id].node_type in LAYER_NODE_TYPES
+            and feeder_src is not None
+            and feeder_src.node_type in LAYER_NODE_TYPES
         ):
             candidates.append((modelling_programme_id, feeder_node_id))
         if link.contract_id and link.layer_node_id:
             candidates.append((link.contract_id, link.layer_node_id))
-        exp_loss = economics_from_candidates(candidates, model_loss, float(link.signed_line))
-    exp_rip = float(np.mean(rip)) * rip_scale
+        exp_loss = economics_from_candidates(
+            candidates,
+            model_loss,
+            float(link.signed_line),
+            active_vendor=getattr(programme, "active_model_view", None),
+        )
+        max_rip_1x, per_loss = node_rip_cap_terms(feeder_src, float(link.limit or 0.0), float(link.premium or 0.0))
+        max_rip_line = None if max_rip_1x is None else max_rip_1x * float(link.signed_line)
+        exp_rip = economics_expected_rip(
+            raw_exp_rip,
+            model_loss,
+            exp_loss,
+            max_rip=max_rip_line,
+            rip_rate_per_loss=per_loss,
+            view=view,
+            is_hedge=bool(link.is_hedge),
+        )
     income = our_premium + exp_rip
     if link.is_hedge:
         # Buying protection: we pay premium + RIP and receive expected recoveries (exp_loss)
@@ -688,6 +725,7 @@ def extract_rollup_layers(
             target_dir = getattr(target_prog, "direction", ContractDirection.ASSUMED)
             target_dir_val = target_dir.value if hasattr(target_dir, "value") else str(target_dir)
             target_is_hedge = is_hedge_direction(target_dir)
+            max_rip_1x, rip_per_loss = node_rip_cap_terms(target_layer, target_limit_1x, target_prem_1x)
             entries.append(
                 RollupLayerEntry(
                     programme_id=target_prog.programme_id,
@@ -720,6 +758,8 @@ def extract_rollup_layers(
                     attachment_1x_m=target_att_1x,
                     occ_vec_1x=occ_1x,
                     brokerage_pct=_node_brokerage_pct(target_layer, is_hedge=target_is_hedge),
+                    max_rip_1x=max_rip_1x,
+                    rip_rate_per_loss=rip_per_loss,
                 )
             )
 
@@ -785,6 +825,7 @@ def extract_rollup_layers(
                     occ_1x = raw_occ
                 else:
                     occ_1x = raw_occ * inv_placed
+            max_rip_1x, rip_per_loss = node_rip_cap_terms(node, lim_1x, prem_1x)
             entries.append(
                 RollupLayerEntry(
                     programme_id=prog.programme_id,
@@ -817,6 +858,8 @@ def extract_rollup_layers(
                     attachment_1x_m=att_1x,
                     occ_vec_1x=occ_1x,
                     brokerage_pct=_node_brokerage_pct(node, is_hedge=prog_is_hedge),
+                    max_rip_1x=max_rip_1x,
+                    rip_rate_per_loss=rip_per_loss,
                 )
             )
 

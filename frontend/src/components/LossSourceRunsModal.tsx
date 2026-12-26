@@ -96,6 +96,48 @@ function isSelectable(run: DealModelRunOption): boolean {
   return String(run.status || '').toLowerCase() === 'completed' && Boolean(run.simSetId);
 }
 
+export function findOverlappingSameVendorRuns(selectedRuns: DealModelRunOption[]): string[] {
+  const warnings: string[] = [];
+  const seenMsg = new Set<string>();
+  for (let i = 0; i < selectedRuns.length; i += 1) {
+    for (let j = i + 1; j < selectedRuns.length; j += 1) {
+      const a = selectedRuns[i];
+      const b = selectedRuns[j];
+      const vA = String(a.vendor || '').trim().toUpperCase();
+      const vB = String(b.vendor || '').trim().toUpperCase();
+      if (!vA || vA !== vB) continue;
+      const pA = String(a.portfolioName || a.edmDatabaseName || '').trim().toUpperCase();
+      const pB = String(b.portfolioName || b.edmDatabaseName || '').trim().toUpperCase();
+      const dbA = String(a.edmDatabaseName || '').trim().toUpperCase();
+      const dbB = String(b.edmDatabaseName || '').trim().toUpperCase();
+      const allPortA = !pA || pA === 'ALL PORTFOLIOS';
+      const allPortB = !pB || pB === 'ALL PORTFOLIOS';
+      const samePortfolio =
+        (pA && pA === pB) ||
+        (allPortA && allPortB && (!dbA || !dbB || dbA === dbB)) ||
+        ((allPortA || allPortB) && dbA && dbA === dbB);
+      if (!samePortfolio) continue;
+      const perA = normalizePerilAcronyms(a.perils);
+      const perB = normalizePerilAcronyms(b.perils);
+      const hasAllA = perA.length === 0 || perA.includes('ALL');
+      const hasAllB = perB.length === 0 || perB.includes('ALL');
+      const sharedPerils = hasAllA
+        ? (hasAllB ? ['ALL'] : perB)
+        : hasAllB
+          ? perA
+          : perA.filter((p) => perB.includes(p));
+      if (sharedPerils.length === 0) continue;
+      const portLabel = (!allPortA ? a.portfolioName : b.portfolioName) || a.edmDatabaseName || 'All Portfolios';
+      const msg = `${vA} · ${portLabel} · ${sharedPerils.join('/')}`;
+      if (!seenMsg.has(msg)) {
+        seenMsg.add(msg);
+        warnings.push(msg);
+      }
+    }
+  }
+  return warnings;
+}
+
 export function LossSourceRunsModal({
   open,
   programmeLabel,
@@ -195,6 +237,8 @@ export function LossSourceRunsModal({
   if (!open) return null;
 
   const selectedSet = new Set(selectedKeys);
+  const selectedRunObjs = runs.filter((r) => isSelectable(r) && selectedSet.has(r.runKey));
+  const overlapWarnings = findOverlappingSameVendorRuns(selectedRunObjs);
   const finishedCount = runs.filter(isSelectable).length;
   const inProgressCount = runs.length - finishedCount;
   const onSort = (col: string) => setSort((cur) => toggleSort(cur, col));
@@ -314,6 +358,26 @@ export function LossSourceRunsModal({
             Drag column edges to resize · click headers to sort
           </div>
         </div>
+
+        {overlapWarnings.length > 0 && (
+          <div
+            role="alert"
+            data-testid="loss-source-overlap-warning"
+            style={{
+              padding: '8px 12px',
+              borderRadius: 6,
+              fontSize: 11.5,
+              lineHeight: 1.4,
+              background: 'rgba(217, 119, 6, 0.10)',
+              border: '1px solid var(--warning, #d97706)',
+              color: 'var(--text)',
+            }}
+          >
+            <strong style={{ color: 'var(--warning, #d97706)' }}>! Duplicate portfolio/peril selection:</strong>{' '}
+            {overlapWarnings.join('; ')}. This combination is allowed and event losses for these runs will be{' '}
+            <strong>summed additively</strong> — untick duplicates unless summing is intentional.
+          </div>
+        )}
 
         {/* Resizable & Sortable Table */}
         <div

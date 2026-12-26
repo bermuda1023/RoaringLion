@@ -183,6 +183,32 @@ def apply_deal_view(
 ) -> np.ndarray:
     if view == ViewOfRisk.UNADJUSTED or not uplift_set.rules:
         return yelt.losses
+    from app.engine.uplift_frequency import thin_losses_for_rules
+
+    pvm = getattr(yelt, "peril_vendor_map", None)
+    if isinstance(pvm, dict) and len(set(pvm.values())) > 1 and len(yelt.losses) > 0:
+        # Bridged composite YELT: apply each peril's own source vendor uplift rules (e.g. AIR uplifts on bridged AIR CS, RMS uplifts on RMS WS).
+        keys = rp_keys_for(yelt)
+        key_index = {k: i for i, k in enumerate(keys)}
+        out = np.array(yelt.losses, dtype=np.float64, copy=True)
+        for src_vendor in sorted(set(pvm.values())):
+            v_rules = _rules_for_vendor(uplift_set.rules, src_vendor)
+            if not v_rules:
+                continue
+            allowed_rp_ids = [
+                idx
+                for idx, k in enumerate(keys)
+                if pvm.get(k.rsplit("-", 1)[-1].upper() if "-" in k else k.upper()) == src_vendor
+            ]
+            if not allowed_rp_ids:
+                continue
+            rules_json = _serialize_uplift_rules(uplift_set, key_index, model_vendor=src_vendor)
+            v_adj = rle.apply_uplifts_yelt(yelt.losses, yelt.rp_ids, rules_json)
+            v_thinned = thin_losses_for_rules(v_adj, yelt.event_ids, yelt.rp_ids, v_rules)
+            mask = np.isin(yelt.rp_ids, allowed_rp_ids)
+            out[mask] = v_thinned[mask]
+        return out
+
     effective_rules = _rules_for_vendor(uplift_set.rules, model_vendor)
     if not effective_rules:
         return yelt.losses
@@ -192,8 +218,6 @@ def apply_deal_view(
         model_vendor=model_vendor,
     )
     adjusted = rle.apply_uplifts_yelt(yelt.losses, yelt.rp_ids, rules_json)
-    from app.engine.uplift_frequency import thin_losses_for_rules
-
     return thin_losses_for_rules(adjusted, yelt.event_ids, yelt.rp_ids, effective_rules)
 
 
@@ -608,10 +632,12 @@ def evaluate_programme_dag(
             else:
                 eval_vendor = "RMS"
         base_losses = apply_deal_view(yelt, programme.uplift_set, view, model_vendor=eval_vendor)
+        pvm_sig = sorted((getattr(yelt, "peril_vendor_map", None) or {}).items())
         view_source_hash = canonical_hash({
             "sim_set": yelt.content_hash,
             "view": view_key,
             "vendor": eval_vendor,
+            "pvm": pvm_sig,
             "uplift": programme.uplift_set.content_hash if view == ViewOfRisk.ADJUSTED else "UNADJ",
         })
 
@@ -716,25 +742,15 @@ def evaluate_programme_dag(
                     if isinstance(raw_sel, list):
                         if len(raw_sel) == 0:
                             ev_out = np.zeros_like(base_losses)
+                        elif str(yelt.sim_set_id or "").startswith("sim-vmerge-"):
+                            # Vendor-resolved YELT is already masked strictly to this vendor's ticked perils.
+                            ev_out = base_losses
                         else:
                             explicit_files = node.params.get("lossFiles")
                             raw_perils = node.params.get("selectedPerils")
                             yelt_rp_keys = rp_keys_for(yelt)
                             mask = None
-                            if isinstance(explicit_files, list) and len(explicit_files) > 0:
-                                allowed_rps = {
-                                    str(f.get("regionPeril") or f"{f.get('region')}-{f.get('peril')}").strip().upper()
-                                    for f in explicit_files
-                                    if isinstance(f, dict)
-                                    and (f.get("regionPeril") or (f.get("region") and f.get("peril")))
-                                }
-                                if allowed_rps:
-                                    allowed_ids = [
-                                        idx for idx, key in enumerate(yelt_rp_keys)
-                                        if key.upper() in allowed_rps
-                                    ]
-                                    mask = np.isin(yelt.rp_ids, allowed_ids)
-                            elif isinstance(raw_perils, list) and len(raw_perils) > 0:
+                            if isinstance(raw_perils, list) and len(raw_perils) > 0:
                                 norm_p = lambda p: "CS" if p == "SCS" else p
                                 allowed_p = {
                                     norm_p(str(p).strip().upper())
@@ -745,6 +761,19 @@ def evaluate_programme_dag(
                                     allowed_ids = [
                                         idx for idx, key in enumerate(yelt_rp_keys)
                                         if norm_p(key.rsplit("-", 1)[-1].upper()) in allowed_p
+                                    ]
+                                    mask = np.isin(yelt.rp_ids, allowed_ids)
+                            elif isinstance(explicit_files, list) and len(explicit_files) > 0:
+                                allowed_rps = {
+                                    str(f.get("regionPeril") or f"{f.get('region')}-{f.get('peril')}").strip().upper()
+                                    for f in explicit_files
+                                    if isinstance(f, dict)
+                                    and (f.get("regionPeril") or (f.get("region") and f.get("peril")))
+                                }
+                                if allowed_rps:
+                                    allowed_ids = [
+                                        idx for idx, key in enumerate(yelt_rp_keys)
+                                        if key.upper() in allowed_rps
                                     ]
                                     mask = np.isin(yelt.rp_ids, allowed_ids)
                             ev_out = np.where(mask, base_losses, 0.0) if mask is not None else base_losses
@@ -764,7 +793,7 @@ def evaluate_programme_dag(
                             "The programme losses are not used as the index, and the index is not used as the programme."
                         )
                     else:
-                        ev_out = apply_deal_view(industry_yelt, programme.uplift_set, view)
+                        ev_out = apply_deal_view(industry_yelt, programme.uplift_set, view, model_vendor=eval_vendor)
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.PORTFOLIO_ROLLUP:
                     if portfolio_unl_resolver is not None:
@@ -779,14 +808,27 @@ def evaluate_programme_dag(
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.REGION_PERIL_FILTER:
                     _require_catalog_alignment(combined, yelt.rp_ids, "region")
+                    subj_stream = combined
+                    raw_cgroups = node.params.get("customGroupings")
+                    group_map = getattr(yelt, "group_losses", None)
+                    if isinstance(raw_cgroups, list) and len(raw_cgroups) > 0 and isinstance(group_map, dict) and group_map:
+                        wanted_g = {str(g).strip().upper() for g in raw_cgroups if str(g).strip()}
+                        if wanted_g:
+                            sub_raw = np.zeros(len(yelt.losses), dtype=np.float64)
+                            for g_key, g_arr in group_map.items():
+                                if g_key.upper() in wanted_g and len(g_arr) == len(sub_raw):
+                                    sub_raw += g_arr
+                            denom_raw = np.where(yelt.losses > 1e-12, yelt.losses, 1.0)
+                            ratio = np.where(yelt.losses > 1e-12, np.clip(sub_raw / denom_raw, 0.0, 1.0), 0.0)
+                            subj_stream = combined * ratio
                     allowed = _allowed_rp_keys_for_filter(node.params, filter_universe.get(nid))
                     if allowed is None:
-                        ev_out = combined
+                        ev_out = subj_stream
                     else:
                         key_index = {k: i for i, k in enumerate(rp_keys_for(yelt))}
                         allowed_ids = [key_index[k] for k in allowed if k in key_index]
                         mask = np.isin(yelt.rp_ids, allowed_ids)
-                        ev_out = np.where(mask, combined, 0.0)
+                        ev_out = np.where(mask, subj_stream, 0.0)
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.DATE_WINDOW_FILTER:
                     _require_catalog_alignment(combined, yelt.day_of_year, "date")
@@ -1670,6 +1712,10 @@ def evaluate_portfolio_rollup(
             [e.programme_id for e in entries] + [getattr(e, "source_programme_id", "") for e in entries]
         )
 
+    prog_vendor_by_id: dict[str, str | None] = {}
+    for p in blank_pool:
+        prog_vendor_by_id[p.programme_id] = getattr(p, "active_model_view", None)
+
     for idx in range(m_layers):
         entry = entries[idx]
         entries[idx] = None  # type: ignore[call-overload]
@@ -1687,14 +1733,36 @@ def evaluate_portfolio_rollup(
         sa_tvar_250_pos = next(p["tvar"] for p in ep_l["ep_points"] if abs(p["return_period"] - 250.0) < 1e-6)
         model_el = float(ep_l["el"])
         blend_delta = 0.0
+        rip_blend_delta = 0.0
+        eff_exp_rip = float(entry.expected_rip)
         if not entry.is_hedge and fits_by_programme:
-            from app.engine.experience_blend import economics_from_candidates, rollup_mix_keys
+            from app.engine.experience_blend import economics_expected_rip, economics_from_candidates, rollup_mix_keys
 
             share = float(entry.signed_line) if entry.signed_line > 1e-12 else 1.0
+            entry_vendor = (
+                prog_vendor_by_id.get(getattr(entry, "source_programme_id", "") or "")
+                or prog_vendor_by_id.get(entry.programme_id)
+            )
             blended = economics_from_candidates(
-                rollup_mix_keys(entry, entry.programme_id), model_el, share, fits_by_programme
+                rollup_mix_keys(entry, entry.programme_id),
+                model_el,
+                share,
+                fits_by_programme,
+                active_vendor=entry_vendor,
             )
             blend_delta = float(blended) - model_el
+            max_rip_1x = getattr(entry, "max_rip_1x", 0.0)
+            max_rip_line = None if max_rip_1x is None else float(max_rip_1x) * share
+            eff_exp_rip = economics_expected_rip(
+                float(entry.expected_rip),
+                model_el,
+                float(blended),
+                max_rip=max_rip_line,
+                rip_rate_per_loss=float(getattr(entry, "rip_rate_per_loss", 0.0) or 0.0),
+                view=view.value,
+                is_hedge=False,
+            )
+            rip_blend_delta = eff_exp_rip - float(entry.expected_rip)
         brokerage_cash = 0.0 if entry.is_hedge else float(entry.premium) * float(entry.brokerage_pct)
         layer_rows_meta.append({
             "programme_id": entry.programme_id,
@@ -1710,9 +1778,10 @@ def evaluate_portfolio_rollup(
             "raw_el": model_el,
             "no_loss_data": bool(getattr(entry, "no_loss_data", False)),
             "blend_delta": blend_delta,
+            "rip_blend_delta": rip_blend_delta,
             "brokerage_cash": brokerage_cash,
             "sa_tvar_250_pos": sa_tvar_250_pos,
-            "signed_exp_rip": sign * entry.expected_rip,
+            "signed_exp_rip": sign * eff_exp_rip,
         })
         del entry
     entries.clear()
@@ -1734,7 +1803,10 @@ def evaluate_portfolio_rollup(
     net_yield_on_capital = gross_yield_on_capital - management_fee_on_capital
     brokerage_cash = sum(float(r["brokerage_cash"]) for r in layer_rows_meta)
     blend_extra_loss = sum(float(r["blend_delta"]) for r in layer_rows_meta)
-    trial_profit = net_premium - brokerage_cash + port_rip + net_yield_on_capital - port_loss - blend_extra_loss
+    rip_blend_extra = sum(float(r.get("rip_blend_delta", 0.0)) for r in layer_rows_meta)
+    trial_profit = (
+        net_premium - brokerage_cash + port_rip + rip_blend_extra + net_yield_on_capital - port_loss - blend_extra_loss
+    )
     trial_roc_pct = (trial_profit / total_capital) * 100.0
 
     port_var_250, port_tvar_250, co_tvars = rle.euler_cotvar(
@@ -2688,7 +2760,8 @@ def evaluate_deterministic_run(
         view_key = req.view.value
         events = vecs["events"][view_key]
         rip_by_node = vecs["rip"][view_key]
-        root = apply_deal_view(mini, programme.uplift_set, req.view)
+        det_vendor = (programme.active_model_view or "").strip().upper() or None
+        root = apply_deal_view(mini, programme.uplift_set, req.view, model_vendor=det_vendor)
 
         def subject_for(node_id: str) -> np.ndarray:
             incoming = [e for e in programme.graph.edges if e.target == node_id]

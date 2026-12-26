@@ -428,7 +428,7 @@ export function DealAnalytics({
               <option value="ADJUSTED">Adjusted</option>
               <option value="UNADJUSTED">Unadjusted</option>
             </select>
-            {(programmeQ.data?.modelViews?.length ?? 0) > 0 && (
+            {(programmeQ.data?.modelViews?.length ?? 0) > 0 && !programmeQ.data?.graph?.nodes?.length && (
               <select
                 aria-label="Model view"
                 title="AIR or RMS prices this deal. Adjusted and Unadjusted still apply on top of the selected model."
@@ -479,7 +479,7 @@ export function DealAnalytics({
           <p className="deal-note" data-testid="deal-solver-note">
             {data.solverNote} {shown.primary.note}
           </p>
-          {(programmeQ.data?.modelViews?.length ?? 0) > 0 && (
+          {(programmeQ.data?.modelViews?.length ?? 0) > 0 && !programmeQ.data?.graph?.nodes?.length && (
             <div className="table-wrap">
               <table data-testid="deal-model-views">
                 <thead>

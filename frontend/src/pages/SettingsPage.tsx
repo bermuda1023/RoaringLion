@@ -111,6 +111,7 @@ interface CatModelConnectionsData {
   rmsClientId: string;
   rmsHasApiKey: boolean;
   rmsLiveConfigured: boolean;
+  primaryRollupVendor?: 'RMS' | 'AIR';
   defaultExposureSource?: 'RMS' | 'AIR';
   updatedAt: string;
 }
@@ -144,6 +145,7 @@ function CatModelConnectionsPanel() {
   const [rmsAuthMode, setRmsAuthMode] = useState<'API_KEY' | 'OAUTH2'>('API_KEY');
   const [rmsClientId, setRmsClientId] = useState('');
   const [rmsApiKey, setRmsApiKey] = useState('');
+  const [primaryRollupVendor, setPrimaryRollupVendor] = useState<'RMS' | 'AIR'>('RMS');
   const [defaultExposureSource, setDefaultExposureSource] = useState<'RMS' | 'AIR'>('RMS');
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -175,6 +177,7 @@ function CatModelConnectionsPanel() {
     setRmsTenant(d.rmsTenant || '');
     setRmsAuthMode(d.rmsAuthMode || 'API_KEY');
     setRmsClientId(d.rmsClientId || '');
+    setPrimaryRollupVendor(d.primaryRollupVendor === 'AIR' ? 'AIR' : 'RMS');
     setDefaultExposureSource(d.defaultExposureSource === 'AIR' ? 'AIR' : 'RMS');
   }, [connQ.data]);
 
@@ -201,10 +204,19 @@ function CatModelConnectionsPanel() {
         rmsAuthMode,
         rmsClientId,
         rmsApiKey: rmsApiKey || null,
+        primaryRollupVendor,
         defaultExposureSource,
       }),
     onSuccess: (saved) => {
       qc.setQueryData(['cat-model-connections'], saved);
+      qc.invalidateQueries({ queryKey: ['master-catalog'] });
+      qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['dagEval'] });
+      qc.invalidateQueries({ queryKey: ['dagEvalModel'] });
+      qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
       qc.invalidateQueries({ queryKey: ['exposure'] });
       qc.invalidateQueries({ queryKey: ['contractDossier'] });
       setAirPassword('');
@@ -253,6 +265,44 @@ function CatModelConnectionsPanel() {
           {testResult.detail ? <div style={{ fontSize: 11, marginTop: 3 }}>{testResult.detail}</div> : null}
         </div>
       )}
+
+      <div
+        className="card"
+        style={{
+          padding: 12,
+          border: '1px solid var(--border-strong)',
+          background: 'var(--surface)',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 12,
+        }}
+      >
+        <div style={{ maxWidth: 620 }}>
+          <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 2 }}>
+            Primary Portfolio Rollup Model (Book Rollup, Unadjusted View &amp; Tail Optimization)
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            Sets the firm-wide primary vendor model (<code>RMS</code> or <code>AIR</code>) used for portfolio roll-ups,
+            unadjusted-view metrics, and tail optimization. When a deal has both AIR and RMS ticked in Structuring Studio,
+            the unadjusted view and portfolio trial rollup use this primary model, while the adjusted view expected loss
+            and expected profit use each deal&apos;s per-layer AIR/RMS Experience Mix weights.
+          </div>
+        </div>
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 210 }}>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Primary Rollup Model</span>
+          <select
+            aria-label="Primary portfolio rollup model"
+            data-testid="primary-rollup-vendor-select"
+            value={primaryRollupVendor}
+            onChange={(e) => setPrimaryRollupVendor(e.target.value === 'AIR' ? 'AIR' : 'RMS')}
+          >
+            <option value="RMS">Moody&apos;s RMS (Primary Rollup)</option>
+            <option value="AIR">Verisk AIR Touchstone (Primary Rollup)</option>
+          </select>
+        </label>
+      </div>
 
       <div
         className="card"

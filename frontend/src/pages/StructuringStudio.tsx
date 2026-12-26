@@ -20,6 +20,7 @@ import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
 import { PricingOutputPanel, YeltOutputPanel } from '../components/OutputNodePanels';
 import {
   LossSourceRunsModal,
+  findOverlappingSameVendorRuns,
   type DealModelRunOption,
   type FinancialPerspectiveChoice,
 } from '../components/LossSourceRunsModal';
@@ -341,15 +342,43 @@ export function StructuringStudio({
     return runs;
   }, [modelRunsQ.data, selectedProg.programmeId, selectedProg.modelViews, selectedProg.simSetId, simSetsQ.data]);
 
-  // Single source of truth for active model views: STRICTLY driven by what is ticked on LOSS_SOURCE node(s) in draftGraph.
+  // Firm-wide Primary Portfolio Rollup Model ('RMS' or 'AIR') from Settings
+  const catConnQ = useQuery({
+    queryKey: ['cat-model-connections'],
+    queryFn: async () => {
+      try {
+        return await fetchJson<{ primaryRollupVendor?: 'RMS' | 'AIR' }>('/api/settings/cat-model-connections');
+      } catch {
+        return { primaryRollupVendor: 'RMS' as const };
+      }
+    },
+    staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
+  });
+  const preferredRollupVendor = catConnQ.data?.primaryRollupVendor === 'AIR' ? 'AIR' : 'RMS';
+
+  // Single source of truth for active model views: STRICTLY driven by what is ticked on LOSS_SOURCE node(s) in draftGraph,
+  // ordered with the firm-wide Primary Portfolio Rollup Model first whenever multiple vendors are ticked.
   const studioModelSpecs = useMemo(() => {
-    const specs: { id: string; label: string; simSetId: string | null }[] = [];
-    const seenVendors = new Set<string>();
-    const add = (vendorRaw: string | null | undefined, simSetId: string | null | undefined) => {
+    const runsByVendor = new Map<string, string[]>();
+    const vendorOrder: string[] = [];
+    const addRun = (vendorRaw: string | null | undefined, simSetId: string | null | undefined, runKey?: string) => {
       const v = String(vendorRaw || '').trim().toUpperCase();
-      if (!v || seenVendors.has(v)) return;
-      seenVendors.add(v);
-      specs.push({ id: v, label: v, simSetId: simSetId || null });
+      if (!v) return;
+      if (!runsByVendor.has(v)) {
+        runsByVendor.set(v, []);
+        vendorOrder.push(v);
+      }
+      const key = String(runKey || simSetId || '').trim();
+      if (key && !runsByVendor.get(v)!.includes(key)) {
+        runsByVendor.get(v)!.push(key);
+      }
+    };
+    const firstSimByVendor = new Map<string, string>();
+    const rememberSim = (vendorRaw: string | null | undefined, simSetId: string | null | undefined) => {
+      const v = String(vendorRaw || '').trim().toUpperCase();
+      const sid = String(simSetId || '').trim();
+      if (v && sid && !firstSimByVendor.has(v)) firstSimByVendor.set(v, sid);
     };
 
     const lossNodes = draftGraph.nodes.filter((n) => n.nodeType === 'LOSS_SOURCE');
@@ -371,36 +400,58 @@ export function StructuringStudio({
     }
 
     if (hasExplicitSelection) {
-      // ONLY include runs explicitly ticked on LOSS_SOURCE node(s)
       for (const r of allDealRuns) {
         if (String(r.status || '').toLowerCase() !== 'completed' || !r.simSetId) continue;
         if (explicitJobIds.has(r.runKey) || explicitJobIds.has(r.jobId) || explicitJobIds.has(r.simSetId)) {
-          add(r.vendor, r.simSetId);
+          addRun(r.vendor, r.simSetId, r.runKey);
+          rememberSim(r.vendor, r.simSetId);
         }
       }
-      // Fallback if ticked simSetId isn't in allDealRuns
-      if (specs.length === 0) {
+      if (vendorOrder.length === 0 && explicitJobIds.size > 0) {
         for (const ln of lossNodes) {
           const sid = typeof ln.params.simSetId === 'string' ? ln.params.simSetId.trim() : '';
           const v = typeof ln.params.vendor === 'string' && ln.params.vendor.trim() ? ln.params.vendor.trim() : 'RMS';
-          if (sid) add(v, sid);
+          if (sid) {
+            addRun(v, sid, sid);
+            rememberSim(v, sid);
+          }
         }
       }
     } else {
-      // Legacy deal with no explicit LOSS_SOURCE selection yet: use only the programme's default attached simSetId
       const defaultRun = selectedProg.simSetId
         ? allDealRuns.find((r) => r.simSetId === selectedProg.simSetId)
         : null;
       if (defaultRun) {
-        add(defaultRun.vendor, defaultRun.simSetId);
+        addRun(defaultRun.vendor, defaultRun.simSetId, defaultRun.runKey);
+        rememberSim(defaultRun.vendor, defaultRun.simSetId);
       } else {
         const primaryVendor = selectedProg.activeModelView || 'RMS';
-        add(primaryVendor, selectedProg.simSetId);
+        addRun(primaryVendor, selectedProg.simSetId, selectedProg.simSetId || '');
+        rememberSim(primaryVendor, selectedProg.simSetId);
       }
     }
 
-    return specs;
-  }, [draftGraph.nodes, allDealRuns, selectedProg.simSetId, selectedProg.activeModelView]);
+    const orderedVendors: string[] = [];
+    if (runsByVendor.has(preferredRollupVendor)) {
+      orderedVendors.push(preferredRollupVendor);
+    }
+    for (const v of vendorOrder) {
+      if (!orderedVendors.includes(v)) orderedVendors.push(v);
+    }
+
+    return orderedVendors.map((v) => {
+      const runKeys = runsByVendor.get(v) ?? [];
+      // When 2+ runs are ticked for the same vendor, omit single `simSetId` override so the backend
+      // resolves the peril-masked additive vendor merge across all ticked runs for `v`.
+      const simSetId = runKeys.length <= 1 ? (firstSimByVendor.get(v) ?? null) : null;
+      return {
+        id: v,
+        label: v,
+        simSetId,
+        runSig: runKeys.join('+'),
+      };
+    });
+  }, [draftGraph.nodes, allDealRuns, selectedProg.simSetId, selectedProg.activeModelView, preferredRollupVendor]);
 
   const hasExplicitLossSource = useMemo(
     () => draftGraph.nodes.some((n) => n.nodeType === 'LOSS_SOURCE' && Array.isArray(n.params.selectedJobIds)),
@@ -408,21 +459,23 @@ export function StructuringStudio({
   );
   const lossSourceReady = !hasExplicitLossSource || !modelRunsQ.isPending;
 
-  const primarySimSetId = studioModelSpecs[0]?.simSetId ?? selectedProg.simSetId ?? undefined;
+  const primarySimSetId = studioModelSpecs[0]?.simSetId ?? undefined;
   const primaryVendor = studioModelSpecs[0]?.label ?? undefined;
+  const primaryRunSig = studioModelSpecs[0]?.runSig ?? '';
   const dagEvalQ = useQuery({
     queryKey: [
       'dagEval',
       selectedProg.programmeId,
       primarySimSetId ?? '',
       primaryVendor ?? '',
+      primaryRunSig,
       selectedProg.graph.version,
       selectedProg.upliftSet.version,
     ],
     queryFn: () =>
       api.evaluateProgramme(
         selectedProg.programmeId,
-        primarySimSetId && primarySimSetId !== selectedProg.simSetId ? primarySimSetId : undefined,
+        primarySimSetId,
         primaryVendor,
       ),
     enabled: lossSourceReady,
@@ -433,9 +486,39 @@ export function StructuringStudio({
   const extraModelSpecs = useMemo(() => studioModelSpecs.slice(1), [studioModelSpecs]);
   const extraModelEvalQs = useQueries({
     queries: extraModelSpecs.map((spec) => ({
-      queryKey: ['dagEvalModel', selectedProg.programmeId, spec.id, spec.simSetId, selectedProg.graph.version, selectedProg.upliftSet.version],
+      queryKey: ['dagEvalModel', selectedProg.programmeId, spec.id, spec.simSetId, spec.runSig, selectedProg.graph.version, selectedProg.upliftSet.version],
       queryFn: () => api.evaluateProgramme(selectedProg.programmeId, spec.simSetId ?? undefined, spec.label),
-      enabled: lossSourceReady && Boolean(spec.simSetId),
+      enabled: lossSourceReady && Boolean(spec.simSetId || spec.runSig),
+      staleTime: Infinity,
+      refetchOnWindowFocus: false,
+    })),
+  });
+
+  const extraModelPerilElQs = useQueries({
+    queries: extraModelSpecs.map((spec) => ({
+      queryKey: ['layerPerilCatEl', selectedProg.programmeId, spec.simSetId ?? '', spec.label, spec.runSig, selectedProg.graph.version, selectedProg.upliftSet.version],
+      queryFn: async () => {
+        try {
+          const qs = new URLSearchParams();
+          if (spec.simSetId) qs.set('simSetId', spec.simSetId);
+          if (spec.label) qs.set('vendor', spec.label);
+          const suffix = qs.toString() ? `?${qs.toString()}` : '';
+          const res = await fetchJson<
+            Array<{
+              layerId: string;
+              totalCatEl100M: number;
+              byPeril: Record<string, number>;
+              unadjustedTotal100M?: number;
+              unadjustedByPeril?: Record<string, number>;
+              modelledPerils?: string[];
+            }>
+          >(`/api/programmes/${encodeURIComponent(selectedProg.programmeId)}/layer-peril-el${suffix}`);
+          return Array.isArray(res) ? res : [];
+        } catch {
+          return [];
+        }
+      },
+      enabled: lossSourceReady && Boolean(spec.simSetId || spec.runSig),
       staleTime: Infinity,
       refetchOnWindowFocus: false,
     })),
@@ -453,6 +536,7 @@ export function StructuringStudio({
         return;
       }
       const q = extraModelEvalQs[idx - 1];
+      const perilQ = extraModelPerilElQs[idx - 1];
       const evalData = q?.data;
       const uNodes = evalData?.views?.UNADJUSTED ?? [];
       const aNodes = evalData?.views?.ADJUSTED ?? [];
@@ -477,7 +561,6 @@ export function StructuringStudio({
           contributionsU: uNode?.contributions,
           contributionsA: aNode?.contributions,
         };
-        // Aggregate per-peril EL on 100% basis (divide node share-scaled contributions by placedShare)
         const nodeShare = shareByNodeId.get(nid) ?? 1;
         const pUnadj: Record<string, number> = {};
         const pAdj: Record<string, number> = {};
@@ -498,6 +581,28 @@ export function StructuringStudio({
         }
       }
 
+      // Override with exact event-level 100%-basis `/layer-peril-el` rows (using `_priced_placed_share`).
+      // Only perils actually modelled by this vendor (`row.modelledPerils`) get numeric ELs (including true modelled $0.00m);
+      // perils not modelled by this vendor stay omitted (`null` -> '—' in Experience Mix).
+      if ((perilQ?.data?.length ?? 0) > 0) {
+        for (const k of Object.keys(elByLayerPeril)) {
+          delete elByLayerPeril[k];
+        }
+        for (const row of perilQ?.data ?? []) {
+          const explicitModelled = Array.isArray(row.modelledPerils) && row.modelledPerils.length > 0;
+          const allP = explicitModelled
+            ? new Set(row.modelledPerils!.map((p) => p.toUpperCase()))
+            : new Set([...Object.keys(row.byPeril ?? {}), ...Object.keys(row.unadjustedByPeril ?? {})]);
+          for (const p of allP) {
+            const pCode = p.toUpperCase();
+            elByLayerPeril[weightKey(row.layerId, pCode)] = {
+              unadj: row.unadjustedByPeril?.[pCode] ?? 0,
+              adj: row.byPeril?.[pCode] ?? 0,
+            };
+          }
+        }
+      }
+
       revCols.push({ id: spec.id, label: spec.label, active: true, byNodeId });
       mixCols.push({ id: spec.id, label: spec.label, active: true, elByLayerPeril });
     });
@@ -509,7 +614,7 @@ export function StructuringStudio({
     }
 
     return { reviewModelCols: revCols, blendModelViews: mixCols };
-  }, [studioModelSpecs, extraModelEvalQs, draftGraph.nodes]);
+  }, [studioModelSpecs, extraModelEvalQs, extraModelPerilElQs, draftGraph.nodes]);
 
   const refreshAfterGraphSave = () => {
     qc.invalidateQueries({ queryKey: ['programmes'] });
@@ -594,9 +699,13 @@ export function StructuringStudio({
       const syncedFiles: LossFileRef[] = [];
       const seenRp = new Set<string>();
       const perilList = new Set<string>();
+      let hasAllPerilsRun = false;
       for (const r of ticked) {
-        for (const p of r.perils ?? []) {
-          const pu = String(p || '').trim().toUpperCase();
+        const rpArr = (r.perils ?? []).map((p) => String(p || '').trim().toUpperCase()).filter(Boolean);
+        if (rpArr.length === 0 || rpArr.includes('ALL')) {
+          hasAllPerilsRun = true;
+        }
+        for (const pu of rpArr) {
           if (pu && pu !== 'ALL') perilList.add(pu);
         }
         for (const f of filesForTickedRun(r)) {
@@ -611,7 +720,7 @@ export function StructuringStudio({
       return withParams(n, {
         ...n.params,
         selectedSimSetIds: ticked.map((r) => r.simSetId).filter(Boolean),
-        selectedPerils: Array.from(perilList),
+        selectedPerils: hasAllPerilsRun ? [] : Array.from(perilList),
         lossFiles: syncedFiles,
       });
     });
@@ -1027,31 +1136,6 @@ export function StructuringStudio({
             No YELT uploaded for this programme. Cat curves stay at zero until a loss file is attached.
           </div>
         )}
-        {(selectedProg.modelViews?.length ?? 0) > 0 && (
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, marginBottom: 8 }}>
-            Model view
-            <select
-              aria-label="Model view"
-              data-testid="studio-model-view"
-              value={selectedProg.activeModelView ?? selectedProg.modelViews?.[0]?.vendor ?? ''}
-              onChange={(e) => {
-                void api.updateContract(selectedProg.programmeId, {
-                  activeModelView: e.target.value,
-                  expectedVersion: selectedProg.version,
-                }).then(() => {
-                  void qc.invalidateQueries({ queryKey: ['programmes'] });
-                  void qc.invalidateQueries({ queryKey: ['contracts'] });
-                });
-              }}
-            >
-              {(selectedProg.modelViews ?? []).map((item) => (
-                <option key={item.vendor} value={item.vendor}>
-                  {item.vendor}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
         <div className="card-title" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -1437,6 +1521,53 @@ export function StructuringStudio({
                         .filter(Boolean),
                     ),
                   );
+                  const overlapWarnings = findOverlappingSameVendorRuns(selectedRuns);
+                  const bridgedPerilNotes = (() => {
+                    if (selectedRuns.length < 2) return [] as string[];
+                    const normP = (raw: string) => {
+                      const p = raw.trim().toUpperCase().split('-').pop() || '';
+                      if (p === 'SCS') return 'CS';
+                      if (p === 'FR') return 'WF';
+                      return p === 'ALL' ? '' : p;
+                    };
+                    const vendorsPresent = Array.from(
+                      new Set(selectedRuns.map((r) => String(r.vendor || 'RMS').trim().toUpperCase())),
+                    );
+                    if (vendorsPresent.length < 2) return [] as string[];
+                    const primV = vendorsPresent.includes(preferredRollupVendor)
+                      ? preferredRollupVendor
+                      : vendorsPresent[0];
+                    const primRuns = selectedRuns.filter((r) => String(r.vendor || 'RMS').trim().toUpperCase() === primV);
+                    const primHasAll = primRuns.some(
+                      (r) => !r.perils?.length || r.perils.some((p) => String(p || '').trim().toUpperCase() === 'ALL'),
+                    );
+                    if (primHasAll) return [] as string[];
+                    const covered = new Set<string>(
+                      primRuns.flatMap((r) => (r.perils ?? []).map((p) => normP(String(p || '')))).filter(Boolean),
+                    );
+                    const notes: string[] = [];
+                    for (const v of vendorsPresent) {
+                      if (v === primV) continue;
+                      const secRuns = selectedRuns.filter((r) => String(r.vendor || 'RMS').trim().toUpperCase() === v);
+                      const secPerils = Array.from(
+                        new Set(
+                          secRuns
+                            .flatMap((r) =>
+                              !r.perils?.length || r.perils.some((p) => String(p || '').trim().toUpperCase() === 'ALL')
+                                ? ['ALL']
+                                : r.perils.map((p) => normP(String(p || ''))),
+                            )
+                            .filter(Boolean),
+                        ),
+                      );
+                      const missing = secPerils.filter((p) => p === 'ALL' || !covered.has(p));
+                      if (missing.length > 0) {
+                        for (const mp of missing) covered.add(mp);
+                        notes.push(`${missing.join('/')} (${v} → ${primV} 100k clock)`);
+                      }
+                    }
+                    return notes;
+                  })();
                   const primaryRun = selectedRuns[0] ?? null;
                   const primaryPersp: FinancialPerspectiveChoice =
                     (primaryRun && perspectiveByRun[primaryRun.runKey]) ||
@@ -1498,6 +1629,40 @@ export function StructuringStudio({
                                 <strong style={{ color: 'var(--text)' }}>{activeGroupings.join(', ')}</strong>
                               </div>
                             )}
+                            {overlapWarnings.length > 0 && (
+                              <div
+                                role="alert"
+                                style={{
+                                  marginTop: 4,
+                                  padding: '5px 7px',
+                                  borderRadius: 4,
+                                  background: 'rgba(217, 119, 6, 0.12)',
+                                  border: '1px solid var(--warning, #d97706)',
+                                  color: 'var(--text)',
+                                  fontSize: 10,
+                                }}
+                              >
+                                <strong style={{ color: 'var(--warning, #d97706)' }}>! Duplicate runs summed:</strong>{' '}
+                                {overlapWarnings.join('; ')}
+                              </div>
+                            )}
+                            {bridgedPerilNotes.length > 0 && (
+                              <div
+                                data-testid="loss-source-bridged-perils"
+                                style={{
+                                  marginTop: 4,
+                                  padding: '5px 7px',
+                                  borderRadius: 4,
+                                  background: 'rgba(13, 148, 136, 0.10)',
+                                  border: '1px solid var(--teal)',
+                                  color: 'var(--text)',
+                                  fontSize: 10,
+                                }}
+                              >
+                                <strong style={{ color: 'var(--teal)' }}>Copula peril bridge:</strong>{' '}
+                                {bridgedPerilNotes.join('; ')}
+                              </div>
+                            )}
                           </>
                         )}
                       </div>
@@ -1540,14 +1705,20 @@ export function StructuringStudio({
                               }
                             }
                           }
-                          const chosenPerils = Array.from(
-                            new Set(
-                              chosen
-                                .flatMap((r) => r.perils ?? [])
-                                .map((p) => String(p || '').trim().toUpperCase())
-                                .filter((p) => p && p !== 'ALL'),
-                            ),
-                          );
+                          const hasAllPerilsChosen = chosen.some((r) => {
+                            const rpArr = (r.perils ?? []).map((p) => String(p || '').trim().toUpperCase()).filter(Boolean);
+                            return rpArr.length === 0 || rpArr.includes('ALL');
+                          });
+                          const chosenPerils = hasAllPerilsChosen
+                            ? []
+                            : Array.from(
+                                new Set(
+                                  chosen
+                                    .flatMap((r) => r.perils ?? [])
+                                    .map((p) => String(p || '').trim().toUpperCase())
+                                    .filter((p) => p && p !== 'ALL'),
+                                ),
+                              );
                           updateSelectedNode((n) =>
                             withParams(n, {
                               ...n.params,
@@ -2369,6 +2540,13 @@ export function StructuringStudio({
             >
               Review Statistics · Unadjusted vs Adjusted ({selectedProg.currency} M)
             </button>
+            <span
+              className="badge"
+              style={{ fontSize: 10.5, fontWeight: 500 }}
+              title="Layer rows display at their configured Placed Share (e.g. 50% share). Experience Mix below displays on a 100% Market Basis."
+            >
+              Placed Share Basis
+            </span>
             {statsLoading && (
               <span className="studio-calc-pill" role="status" aria-live="polite" data-testid="review-stats-calculating">
                 <span className="studio-calc-spinner" aria-hidden="true" />
@@ -2458,10 +2636,15 @@ export function StructuringStudio({
         programme={selectedProg}
         draftGraph={draftGraph}
         adjById={adjById}
-        dagSettled={!dagEvalQ.isFetching && !extraModelEvalQs.some((q) => q.isFetching)}
+        dagSettled={
+          !dagEvalQ.isFetching &&
+          !extraModelEvalQs.some((q) => q.isFetching) &&
+          !extraModelPerilElQs.some((q) => q.isFetching)
+        }
         modelViews={blendModelViews}
         simSetId={primarySimSetId}
         vendor={primaryVendor}
+        runSig={primaryRunSig}
         locked={boundLocked}
       />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />

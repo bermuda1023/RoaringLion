@@ -264,7 +264,7 @@ def _programme_shape_county_tiv(
     """
     from pathlib import Path
 
-    snapshots = [] if prefer_county else parquet_paths_for_programme(c.programme_id, peril=peril_tiv)
+    snapshots = [] if prefer_county else parquet_paths_for_programme(c.programme_id, peril=peril_tiv, contract=c)
     existing = [(ck, p, cur) for ck, p, cur in snapshots if Path(p).exists()]
     c_meta = county_geo()
     if existing and county_fracs:

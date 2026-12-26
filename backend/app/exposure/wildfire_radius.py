@@ -334,7 +334,7 @@ def evaluate_wildfire_radius_clause(
         prog_fires_hit: set[str] = set()
         prog_source = "county"
 
-        snapshots = parquet_paths_for_programme(c.programme_id, peril="WF")
+        snapshots = parquet_paths_for_programme(c.programme_id, peril="WF", contract=c)
         existing_snaps = [(ck, p, cur) for ck, p, cur in snapshots if Path(p).exists()]
         if existing_snaps and target_geoids:
             used_parquet = True

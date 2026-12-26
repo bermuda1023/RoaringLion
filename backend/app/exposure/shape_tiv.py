@@ -201,7 +201,7 @@ def _iter_locations_for_counties(
             continue
         if c.structure.value == "ILW" or "industry" in c.cedent_name.lower():
             continue
-        snapshots = parquet_paths_for_programme(c.programme_id, peril=peril)
+        snapshots = parquet_paths_for_programme(c.programme_id, peril=peril, contract=c)
         if not snapshots:
             continue
         for client_key, parquet, currency in snapshots:

@@ -56,6 +56,10 @@ class YeltTable:
     content_hash: str
     # Ordered keys that rp_id indexes. None means the house REGION_PERILS list.
     region_peril_keys: list[str] | None = field(default=None)
+    # Optional per-custom-grouping unadjusted loss arrays aligned 1:1 with `losses`.
+    group_losses: dict[str, np.ndarray] | None = field(default=None)
+    # Optional per-peril vendor provenance (e.g. {'WS': 'RMS', 'CS': 'AIR'}) when missing perils are bridged.
+    peril_vendor_map: dict[str, str] | None = field(default=None)
 
 
 def blank_yelt(*, num_trials: int, sim_set_id: str = "", currency: str = "USD") -> YeltTable:

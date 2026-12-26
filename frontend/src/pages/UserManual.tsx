@@ -530,6 +530,15 @@ const MANUAL_SECTIONS: ManualSection[] = [
             </tr>
           </tbody>
         </table>
+        <p>
+          <strong>Apples-to-Apples YoY Model Basis (<code>rateChangeModelVendor</code>):</strong> By default, renewal
+          Rate Change uses your firm-wide <strong>Primary Portfolio Rollup Model</strong> (<code>RMS</code> or{' '}
+          <code>AIR</code>). If last year&apos;s expiring deal was priced in the other vendor model (e.g. expiring year
+          was priced in <code>AIR</code> while the firm rolls up in <code>RMS</code>), use the{' '}
+          <strong>YoY Model Basis</strong> selector on the Rate Change card to switch that programme&apos;s YoY rate
+          comparison to <code>AIR</code> or <code>RMS</code> for an apples-to-apples renewal benchmark without altering
+          portfolio rollup settings.
+        </p>
 
         <h4>AI Underwriting Notes</h4>
         <p>
@@ -562,6 +571,16 @@ const MANUAL_SECTIONS: ManualSection[] = [
             <strong>&ldquo;All&rdquo; = Active Assumed Book Only:</strong> Viewing <em>All Programmes</em> automatically
             excludes <code>EXPIRED</code>, <code>DECLINED</code>, and <code>NTU</code> contracts as well as outwards
             retro/ILW hedges so TIV totals reflect live in-force/pipeline exposure.
+          </li>
+          <li>
+            <strong>Strict <code>LOSS_SOURCE</code> Breadcrumb Lineage &amp; Dual-Vendor Deduplication:</strong> Every
+            deal&apos;s county choropleth, polygon Drawn-Shape TIV, Wildfire Radius Clause scan, and location-level
+            Stress Test traces strictly back to the <strong>ticked model runs</strong> on that deal&apos;s{' '}
+            <code>LOSS_SOURCE</code> node—unticked databases never leak onto the map. When both an <code>RMS EDM</code>{' '}
+            and an <code>AIR CEDE</code> run are ticked for the same peril, the platform selects your firm-wide{' '}
+            <strong>Preferred Exposure Source</strong> (configured in <code>/settings</code> →{' '}
+            <em>Cat Model Connections</em>) so TIV is never double-counted; Touchstone Re <code>.clf</code> results-only
+            runs are explicitly badged as results-only rather than <code>$0</code> TIV.
           </li>
           <li>
             <strong>Strict Attribute Slicing:</strong> Filtering by Occupancy, Construction, Year Built, Stories, or
@@ -847,6 +866,69 @@ const MANUAL_SECTIONS: ManualSection[] = [
           <code>P_tech = (2.00 + 2.40) / ((1 − 0.21) + 0.095) = $4.40M / 0.885 = $4.97M</code> →{' '}
           <strong>Technical ROL = 24.86%</strong>.
         </p>
+
+        <h4>Multi-Vendor <code>LOSS_SOURCE</code> Selection, Sub-Portfolio Merging &amp; Missing-Peril Copula Bridging</h4>
+        <ul>
+          <li>
+            <strong>Strictly Driven by Ticked Runs:</strong> Selecting completed <code>RMS</code>, <code>AIR</code>, or{' '}
+            <code>KCC</code> jobs in the <em>Loss Source · Model Runs &amp; Job Status</em> drawer drives all downstream
+            filters, Review Statistics columns, Experience Mix columns, Deal Analytics, Portfolio Rollups, Optimizer
+            runs, and Exposure &amp; Map breadcrumbs. Each run is masked strictly to its own modelled perils before
+            entering the graph.
+          </li>
+          <li>
+            <strong>Additive Same-Vendor Runs &amp; Custom Groupings:</strong> Ticking multiple runs for the{' '}
+            <em>same</em> vendor (e.g. Personal Lines <code>PORT_1_RES</code> + Commercial Lines <code>PORT_2_COM</code>,
+            or separate Hurricane + Convective Storm runs) sums event losses by{' '}
+            <code>(trial_id, day_of_year, event_id, rp_id)</code> <em>before</em> layer deductibles and aggregate
+            attachments erode. Labelling runs in the <strong>Custom Groupings</strong> column exposes matching chips on
+            downstream <code>REGION_PERIL_FILTER</code> nodes to route sub-portfolios into separate layers. If two
+            ticked runs overlap on the same Vendor + Portfolio + Peril, an amber <code>!</code> warning alerts the
+            underwriter while allowing additive summing when intentional.
+          </li>
+          <li>
+            <strong>Unadjusted vs. Adjusted Multi-Vendor Portfolio Rules:</strong> Your firm-wide{' '}
+            <strong>Primary Portfolio Rollup Model</strong> (<code>RMS</code> or <code>AIR</code>, set in{' '}
+            <code>/settings</code> → <em>Cat Model Connections</em>) governs all joined portfolio and deal EP curves (
+            <code>OEP</code>, <code>AEP</code>, <code>VaR</code>, <code>TVaR</code>, <code>Co-TVaR</code>):{' '}
+            <strong>Unadjusted View</strong> uses the unadjusted Primary Rollup Model, and{' '}
+            <strong>Adjusted View</strong> risk curves use that same Primary Rollup Model with your House Uplifts /
+            curve skews applied. Meanwhile, Adjusted-View <strong>Expected Loss, Expected RIP (scaled proportionally and
+            capped at contractual <code>K × ripRate × DepositPremium</code>), Loss Ratio, Adequacy Multiple, Standalone
+            RoC, and Expected Profit</strong> honour each deal&apos;s per-layer, per-peril{' '}
+            <strong>Experience Mix</strong> weights across <code>RMS</code>, <code>AIR</code>, Historical Burn, and
+            Pareto.
+          </li>
+          <li>
+            <strong>Missing-Peril Iman-Conover Copula Bridge (<code>AIR → RMS Equivalent</code>):</strong> When a deal
+            has both <code>RMS</code> and <code>AIR</code> ticked, but a peril (e.g. Convective Storm <code>CS</code> or
+            Wildfire <code>WF</code>) was modelled <em>only</em> in <code>AIR</code> (no <code>RMS</code> run for that
+            peril):
+            <ol style={{ marginTop: 4 }}>
+              <li>
+                <strong>No Rollup Blind Spots or Optimizer Free-Lunch:</strong> In both Unadjusted and Adjusted rollups,
+                the missing peril&apos;s standalone distribution from <code>AIR</code> is mapped onto the{' '}
+                <code>RMS</code> 100,000-year master clock via an Iman-Conover Gaussian copula (at configured peril-region{' '}
+                <code>rho</code>, default <code>0.70</code>, or <code>0.00</code> if absent from master), preserving{' '}
+                <code>AIR</code>&apos;s exact standalone AAL/OEP/AEP while preventing <code>$0</code>-tail TVaR exploits
+                in the Optimizer. Overlapping perils (e.g. <code>WS</code> present in both) come strictly from{' '}
+                <code>RMS</code> with zero double-counting.
+              </li>
+              <li>
+                <strong>Source-Vendor Uplift Preservation:</strong> When <em>Scale models separately</em> is enabled in
+                House Uplifts, perils from <code>RMS</code> receive <code>RMS</code> uplift factors while perils bridged
+                from <code>AIR</code> receive <code>AIR</code> uplift factors.
+              </li>
+              <li>
+                <strong><code>Not Modelled (—)</code> vs. <code>Modelled $0.00m</code> in Experience Mix:</strong> Any
+                peril that <code>RMS</code> did not run displays <code>—</code> (never a misleading <code>$0.00m</code>,
+                which is reserved for modelled perils whose events did not breach the layer attachment) and
+                automatically defaults its Experience Mix row to <strong>100% AIR Adjusted</strong>. Bridged perils are
+                flagged on both the <code>LOSS_SOURCE</code> inspector and Deal Analytics notes.
+              </li>
+            </ol>
+          </li>
+        </ul>
 
         <h4>Deal-Level &amp; Industry Non-Destructive YELT Reshaper</h4>
         <p>
@@ -1187,10 +1269,12 @@ const MANUAL_SECTIONS: ManualSection[] = [
             and AEP, while building a rank-reordered 100,000-year book view (no raw tiling) for portfolio UNL.
           </li>
           <li>
-            <strong>Dual Model Views beside Adjusted/Unadjusted Uplift:</strong> Programmes store both <code>RMS</code>{' '}
-            and <code>AIR</code> views in <code>modelViews[]</code>. Switching active model view points{' '}
-            <code>sim_set_id</code> at that vendor&apos;s native table so the existing <code>UNADJUSTED</code> /{' '}
-            <code>ADJUSTED</code> uplift DAG runs unchanged, with optional per-layer or per-peril vendor overrides.
+            <strong>Dual Vendor Evaluation &amp; Experience Mix beside Adjusted/Unadjusted Uplift:</strong> Ticking{' '}
+            <code>RMS</code> and <code>AIR</code> runs on a programme&apos;s <code>LOSS_SOURCE</code> node evaluates each
+            vendor cleanly in its own DAG pass (with optional per-vendor House Uplift scaling), displays side-by-side
+            Unadjusted and Adjusted ELs in Review Statistics (<em>Placed Share Basis</em>) and Experience Mix (
+            <em>100% Market Basis</em>), and persists vendor-keyed blend weights that remain attached to their vendor
+            even if the firm switches its Primary Portfolio Rollup Model.
           </li>
           <li>
             <strong>Master Catalogue &amp; Cross-Vendor Roll-Up:</strong> Configure the platform&apos;s active 100,000-year
@@ -1238,6 +1322,14 @@ const MANUAL_SECTIONS: ManualSection[] = [
             <em>Fronting &amp; Premium Tax</em>, <em>Operating Expense</em>, and <em>Technical Margin</em>). All nine
             start at <strong>0.00%</strong> on a fresh database until explicitly saved by the desk, with full change
             history logged in <code>fund_assumption_changes</code>.
+          </li>
+          <li>
+            <strong>Cat Model Connections, Primary Rollup Model &amp; Default Exposure Source:</strong> Configure live
+            WCF/REST credentials for Verisk AIR Touchstone v13, Touchstone Re, Synergy Studio, and Moody&apos;s RMS IRP
+            (stored write-only and secret-masked), alongside two firm-wide governance defaults:{' '}
+            <strong>Primary Portfolio Rollup Model</strong> (<code>RMS</code> vs. <code>AIR</code> for book rollups,
+            unadjusted views, and joined EP curves) and <strong>Preferred Exposure Source</strong> (<code>RMS EDM</code>{' '}
+            vs. <code>AIR CEDE</code> when both exposure databases cover the same peril).
           </li>
         </ul>
       </>

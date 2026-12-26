@@ -188,11 +188,12 @@ def compute_gross_net_retro_allocation(
         from app.engine.experience_blend import load_fit_map
 
         fits_by_programme = load_fit_map(p.programme_id for p in programmes)
+    catalog_by_id = link_catalog_for_programmes(programmes, all_programmes)
     for entry in extract_rollup_layers(
         programmes,
         ann_by_prog,
         rip_by_prog,
-        all_programmes=link_catalog_for_programmes(programmes, all_programmes),
+        all_programmes=catalog_by_id,
     ):
         sign = -1.0 if entry.is_hedge else 1.0
         loss = np.asarray(entry.loss_vec, dtype=np.float64)
@@ -205,13 +206,34 @@ def compute_gross_net_retro_allocation(
         rip_vecs.append(rip)
         model_el = float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
         blend_delta = 0.0
+        rip_blend_delta = 0.0
         if not entry.is_hedge and fits_by_programme:
-            from app.engine.experience_blend import economics_from_candidates, rollup_mix_keys
+            from app.engine.experience_blend import economics_expected_rip, economics_from_candidates, rollup_mix_keys
 
             share = float(entry.signed_line) if entry.signed_line > 1e-12 else 1.0
-            blend_delta = float(
-                economics_from_candidates(rollup_mix_keys(entry, entry.programme_id), model_el, share, fits_by_programme)
-            ) - model_el
+            entry_prog = catalog_by_id.get(getattr(entry, "source_programme_id", "") or "") or catalog_by_id.get(entry.programme_id)
+            blended_el = float(
+                economics_from_candidates(
+                    rollup_mix_keys(entry, entry.programme_id),
+                    model_el,
+                    share,
+                    fits_by_programme,
+                    active_vendor=getattr(entry_prog, "active_model_view", None),
+                )
+            )
+            blend_delta = blended_el - model_el
+            max_rip_1x = getattr(entry, "max_rip_1x", 0.0)
+            max_rip_line = None if max_rip_1x is None else float(max_rip_1x) * share
+            eff_rip = economics_expected_rip(
+                float(entry.expected_rip),
+                model_el,
+                blended_el,
+                max_rip=max_rip_line,
+                rip_rate_per_loss=float(getattr(entry, "rip_rate_per_loss", 0.0) or 0.0),
+                view=req.view.value,
+                is_hedge=False,
+            )
+            rip_blend_delta = eff_rip - float(entry.expected_rip)
         layer_meta.append({
             "programme_id": entry.programme_id,
             "layer_id": entry.layer_id,
@@ -219,7 +241,7 @@ def compute_gross_net_retro_allocation(
             "cedent_name": entry.cedent_name,
             "premium": sign * float(entry.premium),
             "brokerage_cash": 0.0 if entry.is_hedge else float(entry.premium) * float(entry.brokerage_pct),
-            "blend_delta": blend_delta,
+            "blend_delta": blend_delta - rip_blend_delta,
             "is_hedge": bool(entry.is_hedge),
         })
 

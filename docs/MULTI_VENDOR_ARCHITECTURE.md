@@ -1,0 +1,86 @@
+# Multi-Vendor Catastrophe Modeling, Copula Bridging & Experience Mix Architecture
+
+Behind-the-scenes mathematical and systems reference for how RoaringLion / Kraken resolves Moody's RMS, Verisk AIR Touchstone / Touchstone Re, KCC, Historical Burn, and Parametric Pareto models across Structuring Studio, Deal Analytics, Deal Tear-Sheets, Portfolio Rollups, the Rust/HiGHS Portfolio Optimizer (local and Modal), Renewal Rate Change (RARC), and Exposure & Map.
+
+---
+
+## 1. Two Firm-Wide Governance Settings (`/settings` → Cat Model Connections)
+
+Persisted in `DeskPreferenceRecord` (`cat_model_connections` and `cat-master-catalog`, kept bi-directionally synchronized in `backend/app/services/cat_model_connections.py` and `backend/app/services/master_catalog.py`):
+
+1. **Primary Portfolio Rollup Model (`primaryRollupVendor`: `"RMS"` | `"AIR"`, default `"RMS"`)**
+   - Defines the active 100,000-year master simulation clock for all portfolio-level trial math (`OEP`, `AEP`, `VaR`, `TVaR`, `Euler Co-TVaR`, `Return-on-TVaR` optimization) and all `UNADJUSTED` portfolio metrics.
+2. **Preferred Exposure Database (`defaultExposureSource`: `"RMS"` | `"AIR"`, default `"RMS"`)**
+   - Resolves geospatial TIV when *both* an `RMS EDM` run and an `AIR CEDE` run are ticked on a programme's `LOSS_SOURCE` node for the same peril, guaranteeing county/location TIV is never double-counted across vendor schemas.
+
+---
+
+## 2. Canonical Vendor YELT Resolution (`backend/app/services/vendor_yelts.py`)
+
+Every evaluation endpoint (`POST /api/programmes/{id}/evaluate`, `GET /api/programmes/{id}/layer-peril-el`, `GET /api/programmes/{id}/deal-analytics`, `GET /api/portfolio/rollup`, `POST /api/optimizer/*`, and Tear-Sheet / Dossier exports) resolves a contract's simulation table through `resolve_contract_model_selection(c, requested_vendor=..., requested_sim_set_id=...)`.
+
+### 2.1 Strict Per-Run Peril Masking
+Each ticked `CatModelRunRecord` in `LOSS_SOURCE.params.selectedJobIds` is masked strictly to its own `perils_json` (normalizing `SCS -> CS` and `FR -> WF`) *before* any merge or DAG pass. A single-peril job (e.g. `AIR WS`) backed by a multi-peril underlying simulation file never leaks unselected perils. If `selectedJobIds` is an empty list `[]`, the deal resolves to an empty `YeltTable` and `layer_no_loss_data` flags `noLossData = True`.
+
+### 2.2 Additive Same-Vendor Sub-Portfolio Merging & Custom Groupings
+Because excess-of-loss deductibles and limits are non-linear:
+$$\min(L, \max(0, X_1 + X_2 - A)) \neq \min(L, \max(0, X_1 - A)) + \min(L, \max(0, X_2 - A))$$
+multiple ticked runs belonging to the **same vendor** (e.g. Personal Lines `PORT_1_RES` + Commercial Lines `PORT_2_COM`, or separate `WS` + `CS` runs) are merged additively at `(trial_id, day_of_year, event_id, rp_id)` via vectorized `np.lexsort` + `np.add.reduceat` into a deterministic cached `sim-vmerge-{vendor}-{hash}` `YeltTable` (excluded from user-facing `/api/sim-sets` listings) *before* entering the DAG:
+- **Custom Groupings (`YeltTable.group_losses`)**: When runs carry free-text labels in `LOSS_SOURCE.params.groupingByRun` (e.g. `Personal`, `Commercial`), `ensure_merged_yelt_id` stores 1:1 index-aligned unadjusted per-group loss arrays on `YeltTable.group_losses` (transported inside zstd Parquet columns `grp::<GROUP>` to stateless Modal workers in `optimizer_dispatch.py`). Downstream `REGION_PERIL_FILTER` nodes with `params.customGroupings` multiply each combined occurrence by $\text{clip}(\sum_{g \in G} X_{i,g} / X_i, 0, 1)$, routing sub-portfolios cleanly to dedicated layer towers while unfiltered branches still erode attachments against combined loss $X_i$.
+- **Duplicate Portfolio/Peril Guardrail**: `findOverlappingSameVendorRuns` in `LossSourceRunsModal.tsx` detects when two ticked runs share the same `Vendor + Portfolio + overlapping Peril`, displaying an amber `!` warning banner while permitting intentional additive summing.
+
+### 2.3 Multi-Vendor Ordering & Missing-Peril Iman-Conover Copula Bridging
+When two or more vendors (e.g. `RMS` and `AIR`) are ticked on a deal:
+1. **Per-Vendor Studio Evaluation**: Structuring Studio orders columns with `primaryRollupVendor` first (`studioModelSpecs[0]`) and evaluates each vendor column via explicit `?vendor=RMS` and `?vendor=AIR` passes (never overwriting secondary vendor requests with `LOSS_SOURCE.params.simSetId`).
+2. **Overlapping Perils in Portfolio Rollup**: Any peril present in `primaryRollupVendor` (e.g. `WS` modelled in both `RMS` and `AIR`) uses **only `primaryRollupVendor` (`RMS`)** in the deal's trial vector — zero double-counting.
+3. **Missing Peril in Primary Model (`AIR -> RMS Equivalent` Bridge)**:
+   - If a peril (e.g. `CS` or `WF`) is modelled in a secondary ticked vendor (`AIR`) and **completely absent** from `primaryRollupVendor` (`RMS`), omitting it would create a portfolio tail blind spot and a `$0`-TVaR free-lunch exploit in the HiGHS/Rust optimizer.
+   - `resolve_contract_model_selection` extracts only the missing peril(s) (`missing_perils = sec_perils - covered_perils`) from `AIR`, maps them onto the `RMS` 100,000-year master clock via `map_cross_vendor_to_master` (`backend/app/engine/trial_map.py`) using an **Iman-Conover Gaussian Copula** at configured peril-region correlation $\rho$ (default $\rho = 0.70$ when the master catalog has activity in that region-peril, or $\rho = 0.00$ independent years when absent from master), and merges them into the deal's composite rollup `YeltTable` for **both `UNADJUSTED` and `ADJUSTED`** views.
+   - **Per-Peril Vendor Uplift Provenance (`YeltTable.peril_vendor_map`)**: Records `{peril: source_vendor}` (e.g. `{"WS": "RMS", "CS": "AIR"}`). On `ViewOfRisk.ADJUSTED`, `apply_deal_view` (`backend/app/engine/slice_runner.py`) applies `RMS`'s `UpliftRule`s to `WS` and `AIR`'s `UpliftRule`s to bridged `CS` when `Scale models separately` is active.
+   - **Explicit Audit/UI Disclosure**: Bridged perils are surfaced on the `LOSS_SOURCE` node inspector (`Copula peril bridge: CS (AIR -> RMS 100k clock)`) and in `DealAnalyticsResponse.limitations`.
+
+---
+
+## 3. Unadjusted vs. Adjusted Portfolio & Experience Mix Math
+
+### 3.1 Exact 100%-Basis Per-Peril Layer Attribution
+`GET /api/programmes/{id}/layer-peril-el` divides each layer's Rust event stream by `_priced_placed_share(node, programme=prog)` — the exact participation factor `slice_runner.py` multiplied into the kernel payout — guaranteeing `(Review Statistics Placed-Share EL) / PlacedShare === (Experience Mix 100%-Basis EL)` across both primary and secondary vendor columns.
+
+### 3.2 `Not Modelled (—)` vs. `Modelled $0.00m`
+`LayerPerilCatElRow.modelled_perils` lists every peril actually present in that vendor's YELT / ticked runs:
+- Peril $\in \text{modelled\_perils}$ with zero layer recovery $\implies$ **`$0.00m`** (genuine modelled zero, e.g. high attachment).
+- Peril $\notin \text{modelled\_perils}$ $\implies$ **`null` (`—` Not Modelled)** in `perilElsFor` and secondary vendor `elByLayerPeril`.
+- Any peril that is `Not Modelled` in `primaryRollupVendor` and modelled in an active secondary vendor automatically defaults its Experience Mix row to **100% Secondary Vendor Adjusted** (e.g. `100% AIR Adjusted`).
+
+### 3.3 Vendor-Keyed Blend Persistence & Invariance Under Primary Model Switches
+`LayerPerilElFitRecord.extra_models_json` persists `{"primaryVendor": "RMS", "extraModels": [...]}` (`backend/app/engine/pareto_burn.py`):
+- Swapping `primaryRollupVendor` in Settings between `RMS` and `AIR` preserves each vendor's exact saved percentage weights (`weightsFromSaved` / `extraWeightsFromSaved` in `experienceBlend.ts` and `_row_delta(..., active_vendor=...)` in `experience_blend.py`).
+- Saving `/graph`, `/uplifts`, or Skew calibration triggers `refresh_saved_peril_el_snapshots` on the server and `mark_results_stale()` on `calc_cache.py`, keeping stored 100%-basis EL baselines and cached portfolio rollups synchronized without waiting for browser mount cycles.
+
+### 3.4 Adjusted Expected Loss & Reinstatement Premium (`Expected RIP`) Scaling
+- **`UNADJUSTED` View**: Portfolio & deal EP curves, `EL`, `Expected RIP`, and `Expected Profit` come strictly from the unadjusted `Primary Portfolio Rollup Model` (plus any unadjusted copula-bridged missing perils). Experience Mix is never read on `UNADJUSTED`.
+- **`ADJUSTED` View**:
+  - **Risk / Tail Curves (`OEP`, `AEP`, `VaR`, `TVaR`, `Euler Co-TVaR`)**: Come from the `Primary Portfolio Rollup Model` with Adjusted house uplifts / skew curves applied.
+  - **Expected Loss (`EL`)**: Applies Experience Mix delta $\Delta_{\text{EL}} = (\text{EL}_{\text{blended},100\%} - \text{EL}_{\text{baseline},100\%}) \cdot s$ for every peril row whose weights sum to `100%`.
+  - **Expected Reinstatement Premium (`economics_expected_rip`)**: On `OCC_XL` layers with paid reinstatements ($K$ reinstatements at rate $r$ on deposit premium $P_s = P_{100\%} \cdot s$), Expected RIP scales consistently with the blended Expected Loss and caps strictly at maximum contractual reinstatements:
+    $$\text{RIP}_{\text{adj}} = \min\!\left(K \cdot r \cdot P_s,\; \text{RIP}_{\text{model}} \cdot \frac{\text{EL}_{\text{blended}}}{\text{EL}_{\text{model}}}\right)$$
+    (using pro-rata fallback $\min(K \cdot r \cdot P_s,\; \text{EL}_{\text{blended}} \cdot r \cdot P_s / L_s)$ when $\text{EL}_{\text{model}} = 0$ and $\text{EL}_{\text{blended}} > 0$). Applied identically across `pricing_link.py`, `deal_analytics.py`, `slice_runner.py`, `optimizer.py`, and `allocation.py`.
+
+---
+
+## 4. Apples-to-Apples YoY Renewal Rate Change (`profile.rateChangeModelVendor`)
+
+Stored on `ProgrammeProfile.rate_change_model_vendor` (`"PRIMARY"` | `"RMS"` | `"AIR"`, default `"PRIMARY"`):
+- Defaults to `"PRIMARY"` (evaluating YoY RARC on the firm's Primary Portfolio Rollup Model).
+- When last year's expiring treaty (`priorContractId`) was priced in the other vendor model (e.g. `AIR`), selecting `"AIR"` (or `"RMS"`) on the Rate Change panel evaluates both `current` and `prior` DAGs on that vendor (`requested_vendor=rc_req_v`) across Programs Dossier, Deal Tear-Sheet, and UW Memo without modifying portfolio rollup settings.
+
+---
+
+## 5. Geospatial Exposure Lineage Parity (`backend/app/exposure/`)
+
+`active_exposure_spec_for_contract` (`edm_lineage.py`) traces ticked `LOSS_SOURCE` runs back to exact `(edmName, portfolioId, perils, vendor)` tuples and enforces identical filtering across:
+1. County choropleths & TIV histograms (`geography_rows_for_programme` & `programme_rollup_currencies` in `edm_rollups.py`)
+2. Drawn-Shape polygon TIV scans (`parquet_paths_for_programme(..., contract=c)` in `shape_tiv.py`)
+3. Wildfire Radius Clause scans (`wildfire_radius.py`)
+4. Deterministic portfolio & deal location stress tests (`portfolio_stress.py`)
+5. Kraken Ask state-level exposure comparisons (`kraken_ask.py`)

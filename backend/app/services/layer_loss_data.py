@@ -113,8 +113,17 @@ def layer_no_loss_data(
     if not sources:
         return not programme_has_loss_file(sim_set_id)
     for source in sources:
-        if source.node_type == NodeType.LOSS_SOURCE and programme_has_loss_file(sim_set_id):
-            return False
+        if source.node_type == NodeType.LOSS_SOURCE:
+            raw_sel = (source.params or {}).get("selectedJobIds")
+            if isinstance(raw_sel, list):
+                if len(raw_sel) == 0:
+                    continue
+                src_sid = str((source.params or {}).get("simSetId") or "").strip() or sim_set_id
+                if programme_has_loss_file(src_sid):
+                    return False
+                continue
+            if programme_has_loss_file(sim_set_id):
+                return False
         if source.node_type == NodeType.INDUSTRY_INDEX_SOURCE and sim_set_is_stored(_industry_sim_id(source)):
             return False
         if source.node_type == NodeType.PORTFOLIO_ROLLUP and _snapshot_has_loss_file(

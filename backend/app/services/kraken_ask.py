@@ -577,9 +577,19 @@ def _peril_metrics(current: ContractFull, prior: ContractFull, money_ok: bool) -
 
 def stored_state_tiv_m(programme_id: str) -> dict[str, float] | None:
     """Sum stored county rollups to a state. None when the programme has no location file."""
+    import sys
+
     from app.exposure.edm_rollups import geography_rows_for_programme
 
-    rows = geography_rows_for_programme(programme_id)
+    contract = None
+    main_mod = sys.modules.get("app.main")
+    c_store = getattr(main_mod, "CONTRACT_STORE", None) if main_mod is not None else None
+    if c_store is not None:
+        try:
+            contract = c_store.get_contract(programme_id)
+        except Exception:
+            contract = None
+    rows = geography_rows_for_programme(programme_id, contract=contract)
     if not rows:
         return None
     best: dict[str, tuple[str, float]] = {}

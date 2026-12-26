@@ -42,12 +42,13 @@ def serialize_all_experience_fits() -> dict[str, list[dict[str, Any]]]:
     try:
         from app.db.database import get_session
         from app.db.models import LayerPerilElFitRecord
-        from app.engine.pareto_burn import LayerPerilElFitItem, _parse_extra_models
+        from app.engine.pareto_burn import LayerPerilElFitItem, _parse_extra_models_doc
 
         out: dict[str, list[dict[str, Any]]] = {}
         with get_session() as session:
             rows = session.query(LayerPerilElFitRecord).all()
             for r in rows:
+                pv, extras = _parse_extra_models_doc(getattr(r, "extra_models_json", None))
                 item = LayerPerilElFitItem(
                     layer_id=r.layer_id,
                     peril=r.peril,
@@ -60,7 +61,8 @@ def serialize_all_experience_fits() -> dict[str, list[dict[str, Any]]]:
                     cat_model_weight=float(r.cat_model_weight),
                     hist_burn_weight=float(r.hist_burn_weight),
                     pareto_weight=float(r.pareto_weight),
-                    extra_models=_parse_extra_models(getattr(r, "extra_models_json", None)),
+                    primary_vendor=pv,
+                    extra_models=extras,
                 )
                 out.setdefault(r.programme_id, []).append(item.model_dump(mode="json"))
         return out
@@ -173,16 +175,24 @@ def _load_fits(programme_id: str) -> list[Any]:
     return load_layer_peril_fits(programme_id)
 
 
-def _row_delta(fit: Any, share: float) -> float | None:
-    """Change versus the stored adjusted cat EL, or None when this peril stays on the model."""
+def _row_delta(fit: Any, share: float, active_vendor: str | None = None) -> float | None:
+    """Change versus the active model's adjusted cat EL, or None when this peril stays on the model."""
     unadj_w = float(getattr(fit, "unadjusted_weight", 0.0) or 0.0)
     adj_w = float(getattr(fit, "cat_model_weight", 0.0) or 0.0)
     burn_w = float(getattr(fit, "hist_burn_weight", 0.0) or 0.0)
     pareto_w = float(getattr(fit, "pareto_weight", 0.0) or 0.0)
+    prim_v = (str(getattr(fit, "primary_vendor", "") or "").strip().upper()) or None
+    act_v = (str(active_vendor or "").strip().upper()) or None
     extras = list(getattr(fit, "extra_models", None) or [])
     extra_pieces: list[tuple[float, Any]] = []
     extra_w_sum = 0.0
+    extra_by_vendor: dict[str, Any] = {}
     for em in extras:
+        ev = str(getattr(em, "vendor", "") or "").strip().upper()
+        if prim_v and ev == prim_v:
+            continue
+        if ev:
+            extra_by_vendor[ev] = em
         eu = float(getattr(em, "unadjusted_weight", 0.0) or 0.0)
         ea = float(getattr(em, "cat_model_weight", 0.0) or 0.0)
         extra_w_sum += eu + ea
@@ -192,7 +202,8 @@ def _row_delta(fit: Any, share: float) -> float | None:
     total_w = unadj_w + adj_w + burn_w + pareto_w + extra_w_sum
     if abs(total_w - 1.0) > WEIGHT_EPS:
         return None
-    if not (_moves_off_adjusted(unadj_w, burn_w, pareto_w) or extra_w_sum > WEIGHT_EPS):
+    vendor_switched = bool(act_v and prim_v and act_v != prim_v and len(extra_by_vendor) > 0 and adj_w > WEIGHT_EPS)
+    if not (_moves_off_adjusted(unadj_w, burn_w, pareto_w) or extra_w_sum > WEIGHT_EPS or vendor_switched):
         return None
     pieces: list[tuple[float, Any]] = [
         (unadj_w, getattr(fit, "unadjusted_el_100_m", None)),
@@ -201,12 +212,27 @@ def _row_delta(fit: Any, share: float) -> float | None:
         (pareto_w, getattr(fit, "pareto_el_100_m", None)),
         *extra_pieces,
     ]
-    # A missing source is not a zero loss. The adjusted snapshot is the baseline for the delta.
+    # A missing source is not a zero loss. The active vendor's adjusted snapshot is the baseline for the delta.
     if any(weight > WEIGHT_EPS and value is None for weight, value in pieces):
         return None
-    if getattr(fit, "cat_model_el_100_m", None) is None:
+    baseline_raw = getattr(fit, "cat_model_el_100_m", None)
+    if act_v and prim_v and act_v != prim_v:
+        matched_em = extra_by_vendor.get(act_v)
+        if matched_em is not None and getattr(matched_em, "cat_model_el_100_m", None) is not None:
+            baseline_raw = getattr(matched_em, "cat_model_el_100_m", None)
+        else:
+            baseline_raw = None
+    # When the primary rollup vendor did not model this peril at all (baseline_raw is None),
+    # the composite rollup YELT bridged this peril from the first secondary vendor that modelled it.
+    if baseline_raw is None and extras:
+        for em in extras:
+            em_adj = getattr(em, "cat_model_el_100_m", None)
+            if em_adj is not None:
+                baseline_raw = em_adj
+                break
+    if baseline_raw is None:
         return None
-    adjusted = float(fit.cat_model_el_100_m)
+    adjusted = float(baseline_raw)
     blended = sum(weight * float(value or 0.0) for weight, value in pieces)
     return (blended - adjusted) * share
 
@@ -216,6 +242,7 @@ def _experience_delta(
     layer_id: str | None,
     share: float,
     fits: Sequence[Any] | None = None,
+    active_vendor: str | None = None,
 ) -> float | None:
     if not programme_id or not layer_id or share <= 1e-12:
         return None
@@ -230,7 +257,7 @@ def _experience_delta(
     for fit in rows:
         if getattr(fit, "layer_id", None) != layer_id:
             continue
-        piece = _row_delta(fit, share)
+        piece = _row_delta(fit, share, active_vendor=active_vendor)
         if piece is None:
             continue
         delta += piece
@@ -246,13 +273,14 @@ def economics_expected_loss(
     model_el: float,
     share: float,
     fits: Sequence[Any] | None = None,
+    active_vendor: str | None = None,
 ) -> float:
     """Model EL at `share`, plus the experience mix where a peril's weights total 100%.
 
     `model_el` is already at `share` of the 100% layer. Stored peril ELs are at 100%.
     A 100% adjusted weight does not replace the live model number.
     """
-    delta = _experience_delta(programme_id, layer_id, share, fits)
+    delta = _experience_delta(programme_id, layer_id, share, fits, active_vendor=active_vendor)
     if delta is None:
         return model_el
     return max(0.0, model_el + delta)
@@ -281,6 +309,7 @@ def economics_from_candidates(
     model_el: float,
     share: float,
     fits_by_programme: dict[str, Sequence[Any]] | None = None,
+    active_vendor: str | None = None,
 ) -> float:
     """Use the first programme and layer whose saved mix applies.
 
@@ -295,7 +324,7 @@ def economics_from_candidates(
             continue
         seen.add(key)
         fits = None if fits_by_programme is None else fits_by_programme.get(programme_id)
-        delta = _experience_delta(programme_id, layer_id, share, fits)
+        delta = _experience_delta(programme_id, layer_id, share, fits, active_vendor=active_vendor)
         if delta is not None:
             return max(0.0, model_el + delta)
     return model_el
@@ -308,11 +337,48 @@ def view_economics_el(
     model_el: float,
     share: float = 1.0,
     fits: Sequence[Any] | None = None,
+    active_vendor: str | None = None,
 ) -> float:
     """Adjusted-view profit uses the mix. The unadjusted view stays on its own model mean."""
     if view != "ADJUSTED":
         return model_el
-    return economics_expected_loss(programme_id, layer_id, model_el, share, fits=fits)
+    return economics_expected_loss(
+        programme_id,
+        layer_id,
+        model_el,
+        share,
+        fits=fits,
+        active_vendor=active_vendor,
+    )
+
+
+def economics_expected_rip(
+    model_rip: float,
+    model_el: float,
+    blended_el: float,
+    *,
+    max_rip: float | None = None,
+    rip_rate_per_loss: float = 0.0,
+    view: str = "ADJUSTED",
+    is_hedge: bool = False,
+) -> float:
+    """Scale Expected RIP consistently with Adjusted View Experience Mix EL, capped at contractual max RIP.
+
+    Unadjusted View (and hedges or unchanged EL) keeps the primary model's simulated RIP unchanged.
+    """
+    if is_hedge or view != "ADJUSTED" or abs(float(blended_el) - float(model_el)) <= 1e-9:
+        return float(model_rip)
+    if max_rip is not None and float(max_rip) <= 1e-12 and float(model_rip) <= 1e-12:
+        return 0.0
+    if float(model_el) > 1e-9 and float(model_rip) > 1e-12:
+        scaled = float(model_rip) * (max(0.0, float(blended_el)) / float(model_el))
+    elif float(rip_rate_per_loss) > 1e-12:
+        scaled = max(0.0, float(blended_el)) * float(rip_rate_per_loss)
+    else:
+        return float(model_rip)
+    if max_rip is not None:
+        scaled = min(float(max_rip), scaled)
+    return max(0.0, scaled)
 
 
 def load_fit_map(programme_ids: Any) -> dict[str, list[Any]]:
@@ -345,3 +411,136 @@ def active_experience_mix(programme_id: str | None, fits: Sequence[Any] | None =
         if _row_delta(fit, 1.0) is not None:
             return True
     return False
+
+
+def refresh_saved_peril_el_snapshots(
+    c: Any,
+    sim_store: Any,
+    *,
+    base_sim_id: str = "sim-synth-cat-v1-100k",
+    ind_sim_id: str = "ind-synth-cat-v1-100k",
+) -> None:
+    """Keep persisted 100%-basis cat EL snapshots in `layer_peril_el_fits` synchronized on the server
+    whenever a contract's graph or house uplifts are saved, across primary and secondary vendors.
+    """
+    programme_id = str(getattr(c, "programme_id", "") or "").strip()
+    if not programme_id:
+        return
+    try:
+        from app.engine.pareto_burn import (
+            ExtraModelBlendEntry,
+            LayerPerilElFitItem,
+            load_layer_peril_fits,
+            save_layer_peril_fits,
+        )
+
+        existing = load_layer_peril_fits(programme_id)
+        if not existing:
+            return
+
+        from app.engine.slice_runner import _priced_placed_share, evaluate_programme_dag
+        from app.models.enums import ViewOfRisk
+        from app.services.contracts import contract_to_programme_deal
+        from app.services.lineage import LineageRegistry
+        from app.services.vendor_yelts import collect_ticked_runs
+
+        sel = collect_ticked_runs(c)
+        vendors_to_eval: list[str | None] = []
+        if sel.has_explicit and not sel.is_empty and sel.ordered_vendors:
+            vendors_to_eval = list(sel.ordered_vendors)
+        else:
+            raw_av = getattr(c, "active_model_view", None)
+            av = (raw_av.value if hasattr(raw_av, "value") else str(raw_av or "")).strip().upper() or None
+            vendors_to_eval = [av]
+        for f in existing:
+            if f.primary_vendor and f.primary_vendor.upper() not in [v for v in vendors_to_eval if v]:
+                vendors_to_eval.append(f.primary_vendor.upper())
+            for em in f.extra_models or []:
+                ev = em.vendor.strip().upper()
+                if ev and ev not in [v for v in vendors_to_eval if v]:
+                    vendors_to_eval.append(ev)
+
+        base_trials = 100_000
+        try:
+            base_trials = int(sim_store.get_yelt(base_sim_id).num_trials)
+        except Exception:
+            pass
+        ind_yelt = None
+        try:
+            ind_yelt = sim_store.get_yelt(ind_sim_id)
+        except Exception:
+            pass
+
+        # vendor_key -> layer_id -> (unadj_by_peril, adj_by_peril)
+        peril_els_by_vendor: dict[str, dict[str, tuple[dict[str, float], dict[str, float]]]] = {}
+        primary_key = (vendors_to_eval[0] or "PRIMARY").upper()
+
+        for v in vendors_to_eval:
+            v_key = (v or "PRIMARY").upper()
+            if v_key in peril_els_by_vendor:
+                continue
+            prog = contract_to_programme_deal(
+                c,
+                requested_vendor=v if (sel.has_explicit and v) else None,
+                sim_store=sim_store,
+            )
+            yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=base_trials)
+            _, vecs = evaluate_programme_dag(
+                prog,
+                yelt,
+                LineageRegistry(persist=False),
+                industry_yelt=ind_yelt,
+                need_events=True,
+                compute_metrics=False,
+            )
+            ev_adj = (vecs or {}).get("events", {}).get(ViewOfRisk.ADJUSTED.value, {})
+            ev_unadj = (vecs or {}).get("events", {}).get(ViewOfRisk.UNADJUSTED.value, {})
+            layer_map: dict[str, tuple[dict[str, float], dict[str, float]]] = {}
+            for node in prog.graph.nodes:
+                if node.node_id not in ev_adj and node.node_id not in ev_unadj:
+                    continue
+                try:
+                    eff_share = float(_priced_placed_share(node, programme=prog))
+                except Exception:
+                    eff_share = 1.0
+                if eff_share <= 1e-6:
+                    eff_share = 1.0
+                _, adj_by = peril_el_from_events(ev_adj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share)
+                _, unadj_by = peril_el_from_events(ev_unadj.get(node.node_id), yelt.rp_ids, yelt.num_trials, eff_share)
+                layer_map[node.node_id] = (unadj_by, adj_by)
+            peril_els_by_vendor[v_key] = layer_map
+
+        updates: list[LayerPerilElFitItem] = []
+        for f in existing:
+            p_code = f.peril.strip().upper()
+            f_pv = (f.primary_vendor or primary_key).upper()
+            pv_map = peril_els_by_vendor.get(f_pv) or peril_els_by_vendor.get(primary_key) or {}
+            p_unadj_by, p_adj_by = pv_map.get(f.layer_id, ({}, {}))
+            next_extras: list[ExtraModelBlendEntry] = []
+            for v_key, l_map in peril_els_by_vendor.items():
+                if v_key in (f_pv, "PRIMARY"):
+                    continue
+                eu_by, ea_by = l_map.get(f.layer_id, ({}, {}))
+                next_extras.append(
+                    ExtraModelBlendEntry(
+                        vendor=v_key,
+                        unadjusted_el_100_m=float(eu_by.get(p_code, 0.0)) if f.layer_id in l_map else None,
+                        cat_model_el_100_m=float(ea_by.get(p_code, 0.0)) if f.layer_id in l_map else None,
+                    )
+                )
+            if f.layer_id in pv_map:
+                updates.append(
+                    LayerPerilElFitItem(
+                        layer_id=f.layer_id,
+                        peril=p_code,
+                        primary_vendor=None if f_pv == "PRIMARY" else f_pv,
+                        unadjusted_el_100_m=float(p_unadj_by.get(p_code, 0.0)),
+                        cat_model_el_100_m=float(p_adj_by.get(p_code, 0.0)),
+                        extra_models=next_extras,
+                    )
+                )
+        if updates:
+            save_layer_peril_fits(programme_id, updates, losses_only=True)
+    except Exception:
+        # Never block a graph or uplift save if optional fit refresh encounters an incomplete draft layer.
+        pass
