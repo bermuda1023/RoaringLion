@@ -107,7 +107,7 @@ def test_cms_layer_templates_each_include_one_pricing_output_outside_blank_palet
         assert tpl["templateId"] not in blank_ids
     assert len(links) == len(set(links))
 
-    # Seeded programme: current layers and prior-year copies each carry one pricing output.
+    # Seeded programme: current layers carry one pricing output; prior-year copies carry no pricing output (1:1 rule).
     farmers = _templates("prog-farmers-us-27")
     current = _cms_layers(farmers, "prog-farmers-us-27")
     prior = [t for t in farmers if t["templateId"].startswith("cms-prior-prog-farmers-us-26-")]
@@ -115,10 +115,9 @@ def test_cms_layer_templates_each_include_one_pricing_output_outside_blank_palet
     assert {t["placement"] for t in current} == {"EXISTING_LAYER"}
     assert {t["placement"] for t in prior} == {"NEW_COPY"}
     for tpl in prior:
-        assert tpl["pricingOutput"]["params"]["contractId"] == "prog-farmers-us-26"
-        assert tpl["pricingOutput"]["params"]["layerNodeId"] == tpl["layerNodeId"]
+        assert tpl["pricingOutput"] is None
+    assert all(t.get("pricingOutput") and t["pricingOutput"]["nodeType"] == "PRICING_OUTPUT" for t in current)
     all_layer_suggestions = [t for t in farmers if t.get("source") == "CMS" and t["nodeType"] in {"OCC_XL", "AGG_XL", "AGG_QUOTA_SHARE", "QUOTA_SHARE", "SURPLUS_SHARE", "CASCADING_TOWER", "ILW_OPTION"}]
-    assert all(t.get("pricingOutput") and t["pricingOutput"]["nodeType"] == "PRICING_OUTPUT" for t in all_layer_suggestions)
     farmer_blank = {t["templateId"] for t in farmers if t["source"] == "BLANK"}
     assert not any(t["templateId"] in farmer_blank for t in all_layer_suggestions)
 
@@ -218,31 +217,30 @@ def test_removed_cms_layer_is_restored_with_its_pricing_output_outside_the_blank
     assert len([n for n in second.graph.nodes if n.node_type == NodeType.PRICING_OUTPUT]) == 1
 
 
-def test_prior_year_suggestion_copies_a_layer_with_one_pricing_output():
+def test_prior_year_suggestion_copies_a_layer_without_a_pricing_output():
     host = _create("Host", [{"layerCode": "L1", "limit": 20, "attachment": 20, "depositPremium": 3.0}])
     graph = GraphSpec.model_validate(host["graph"])
+    prior_px_count = len([n for n in graph.nodes if n.node_type == NodeType.PRICING_OUTPUT])
     prior = next(t for t in _templates("prog-farmers-us-27") if t["templateId"].startswith("cms-prior-prog-farmers-us-26-") and t["layerCode"] == "L1")
     tpl = GraphTemplate.model_validate(prior)
+    assert tpl.pricing_output is None
     placed = apply_cms_layer_suggestion(graph, tpl, id_factory=_ids("prior"))
     assert placed.changed is True
     assert placed.layer_node_id != tpl.layer_node_id
     assert placed.linked is False
+    assert placed.pricing_node_id == ""
+    assert placed.selected_node_id == placed.layer_node_id
     layer = next(n for n in placed.graph.nodes if n.node_id == placed.layer_node_id)
-    px = next(n for n in placed.graph.nodes if n.node_id == placed.pricing_node_id)
     assert layer.params.get("suggestedFrom") == tpl.template_id
-    assert px.params.get("contractId") in (None, "")
-    assert px.params.get("unlinked") is True
-    assert px.params.get("layerNodeId") in (None, "")
     assert not in_blank_canvas(layer.position)
-    assert not in_blank_canvas(px.position)
-    assert px.position["x"] == layer.position["x"] + 320
-    assert px.position["y"] == layer.position["y"]
+    assert len([n for n in placed.graph.nodes if n.node_type == NodeType.PRICING_OUTPUT]) == prior_px_count
     # The host already uses L1, so the copy takes the next code rather than colliding.
     assert str(layer.params.get("layerCode")).lower() != "l1"
 
     second = apply_cms_layer_suggestion(placed.graph, tpl, id_factory=_ids("prior2"))
     assert second.changed is False
-    assert second.pricing_node_id == placed.pricing_node_id
+    assert second.pricing_node_id == ""
+    assert second.selected_node_id == placed.layer_node_id
     copies = [
         n for n in second.graph.nodes
         if n.params.get("suggestedFrom") == tpl.template_id

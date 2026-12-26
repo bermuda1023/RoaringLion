@@ -205,18 +205,13 @@ describe('CMS layer suggestions', () => {
     expect(second.changed).toBe(false);
   });
 
-  it('copies a prior-year layer with one pricing output and does not copy it twice', () => {
+  it('copies a prior-year layer without a pricing output and does not copy it twice', () => {
     const tpl = layerTemplate({
       templateId: 'cms-prior-old-lyr-1',
       placement: 'NEW_COPY',
       contractId: 'old',
       layerNodeId: 'lyr-1',
-      pricingOutput: {
-        nodeType: 'PRICING_OUTPUT',
-        label: 'Pricing',
-        offset: { x: 320, y: 0 },
-        params: { contractId: 'old', layerNodeId: 'lyr-1', labelName: 'Pricing', linkedLabel: 'OLD · L1' },
-      },
+      pricingOutput: undefined,
     });
     const host = graph([
       { nodeId: 'lyr-1', nodeType: 'OCC_XL', label: 'Host L1', params: { layerCode: 'L1' }, position: { x: 600, y: 40 } },
@@ -224,19 +219,17 @@ describe('CMS layer suggestions', () => {
     const placed = applyCmsLayerSuggestion(host, tpl, { idFactory: factory('h') });
     expect(placed.layerNodeId).not.toBe('lyr-1');
     expect(placed.linked).toBe(false);
+    expect(placed.pricingNodeId).toBe('');
+    expect(placed.selectedNodeId).toBe(placed.layerNodeId);
     const layer = placed.graph.nodes.find((n) => n.nodeId === placed.layerNodeId)!;
-    const px = placed.graph.nodes.find((n) => n.nodeId === placed.pricingNodeId)!;
     expect(layer.params.suggestedFrom).toBe(tpl.templateId);
     expect(String(layer.params.layerCode).toLowerCase()).not.toBe('l1');
-    expect(px.params.contractId).toBeUndefined();
-    expect(px.params.unlinked).toBe(true);
-    expect(px.params.layerNodeId).toBeUndefined();
     expect(inBlankCanvas(layer.position)).toBe(false);
-    expect(inBlankCanvas(px.position)).toBe(false);
-    expect(px.position).toEqual({ x: layer.position.x + 320, y: layer.position.y });
+    expect(placed.graph.nodes.filter((n) => n.nodeType === 'PRICING_OUTPUT')).toHaveLength(0);
     const second = applyCmsLayerSuggestion(placed.graph, tpl, { idFactory: factory('i') });
     expect(second.changed).toBe(false);
-    expect(second.graph.nodes.filter((n) => n.nodeType === 'PRICING_OUTPUT')).toHaveLength(1);
+    expect(second.selectedNodeId).toBe(placed.layerNodeId);
+    expect(second.graph.nodes.filter((n) => n.nodeType === 'PRICING_OUTPUT')).toHaveLength(0);
   });
 
   it('saves a cascading suggestion as an occurrence layer and leaves a tower node in place', () => {

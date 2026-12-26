@@ -740,7 +740,11 @@ export function StructuringStudio({
       setConnectNotice('This Pricing Output is already bound and cannot be used for another layer.');
       return;
     }
-    if (tpl.source === 'CMS' && tpl.pricingOutput && LAYER_NODE_TYPES.includes(tpl.nodeType)) {
+    if (
+      tpl.source === 'CMS' &&
+      (tpl.pricingOutput || tpl.templateId.startsWith('cms-prior-')) &&
+      LAYER_NODE_TYPES.includes(tpl.nodeType)
+    ) {
       let placed;
       try {
         placed = applyCmsLayerSuggestion(draftGraph, tpl, { claimedElsewhere });
@@ -2002,11 +2006,12 @@ export function StructuringStudio({
               {(templatesQ.data ?? [])
                 .filter((tpl) => tpl.source === 'CMS')
                 .map((tpl) => {
-                  const onCanvas = tpl.pricingOutput
-                    ? tpl.placement === 'NEW_COPY'
+                  const onCanvas =
+                    tpl.placement === 'NEW_COPY'
                       ? draftGraph.nodes.some((n) => n.params[SUGGESTED_FROM_PARAM] === tpl.templateId)
-                      : Boolean(tpl.layerNodeId && draftGraph.nodes.some((n) => n.nodeId === tpl.layerNodeId))
-                    : false;
+                      : tpl.pricingOutput
+                        ? Boolean(tpl.layerNodeId && draftGraph.nodes.some((n) => n.nodeId === tpl.layerNodeId))
+                        : false;
                   return (
                     <CmsSuggestionCard
                       key={tpl.templateId}

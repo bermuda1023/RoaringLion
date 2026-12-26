@@ -161,15 +161,16 @@ export function applyCmsLayerSuggestion(
   template: GraphTemplate,
   options?: { claimedElsewhere?: Set<string>; idFactory?: IdFactory },
 ): CmsLayerPlacement {
+  const priorYear = String(template.templateId || '').startsWith('cms-prior-');
   const pricing = template.pricingOutput;
   const suggested = savedLayerFromSuggestion(template.nodeType, template.params, template.label);
-  if (!pricing || template.source !== 'CMS' || (!isLayer(template.nodeType) && !isLayer(suggested.nodeType))) {
+  if ((!pricing && !priorYear) || template.source !== 'CMS' || (!isLayer(template.nodeType) && !isLayer(suggested.nodeType))) {
     throw new Error('Only a CMS layer suggestion with a pricing output can be placed on the canvas');
   }
 
   const factory = options?.idFactory ?? defaultIdFactory;
-  const offset = pricing.offset ?? { x: 320, y: 0 };
-  const linkParams = { ...pricing.params };
+  const offset = pricing?.offset ?? { x: 320, y: 0 };
+  const linkParams = { ...(pricing?.params ?? {}) };
   const contractId = String(linkParams.contractId ?? template.contractId ?? '').trim();
   const contractedLayerId = String(linkParams.layerNodeId ?? template.layerNodeId ?? '').trim();
   const external = options?.claimedElsewhere ?? new Set<string>();
@@ -216,7 +217,7 @@ export function applyCmsLayerSuggestion(
     const node: GraphNodeSpec = {
       nodeId,
       nodeType: 'PRICING_OUTPUT',
-      label: smartLabel('PRICING_OUTPUT', params, pricing.label || 'Pricing'),
+      label: smartLabel('PRICING_OUTPUT', params, pricing?.label || 'Pricing'),
       params,
       position: beside(layerPos, offset),
     };
@@ -299,15 +300,25 @@ export function applyCmsLayerSuggestion(
     (n) => isLayer(n.nodeType) && n.params[SUGGESTED_FROM_PARAM] === template.templateId,
   );
   if (existingCopy) {
+    if (priorYear) {
+      return {
+        graph,
+        selectedNodeId: existingCopy.nodeId,
+        addedNodeIds: [],
+        addedEdgeIds: [],
+        layerNodeId: existingCopy.nodeId,
+        pricingNodeId: '',
+        linked: false,
+        changed: false,
+      };
+    }
     const fed = fedBy(existingCopy.nodeId);
     if (fed) return finish(existingCopy.nodeId, fed.nodeId);
-    const priorYear = String(template.templateId || '').startsWith('cms-prior-');
     const created = addPricing(
       existingCopy.nodeId,
       existingCopy.position,
-      priorYear ? null : (contractedLayerId || existingCopy.nodeId),
+      contractedLayerId || existingCopy.nodeId,
     );
-    if (priorYear) created.params = { ...created.params, unlinked: true };
     return finish(existingCopy.nodeId, created.nodeId);
   }
 
@@ -315,8 +326,18 @@ export function applyCmsLayerSuggestion(
   const params: Record<string, unknown> = { ...template.params, [SUGGESTED_FROM_PARAM]: template.templateId };
   params.layerCode = assignLayerCode(nodes, String(params.layerCode ?? template.layerCode ?? ''));
   const copy = addLayer(freshId(used, '', factory, 'lyr'), params, layerPos);
-  const priorYear = String(template.templateId || '').startsWith('cms-prior-');
-  const created = addPricing(copy.nodeId, copy.position, priorYear ? null : (contractedLayerId || copy.nodeId));
-  if (priorYear) created.params = { ...created.params, unlinked: true };
+  if (priorYear) {
+    return {
+      graph: { ...graph, nodes, edges },
+      selectedNodeId: copy.nodeId,
+      addedNodeIds,
+      addedEdgeIds,
+      layerNodeId: copy.nodeId,
+      pricingNodeId: '',
+      linked: false,
+      changed: true,
+    };
+  }
+  const created = addPricing(copy.nodeId, copy.position, contractedLayerId || copy.nodeId);
   return finish(copy.nodeId, created.nodeId);
 }

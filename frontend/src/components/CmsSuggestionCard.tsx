@@ -15,8 +15,10 @@ export function CmsSuggestionCard({
   onPlace: (template: GraphTemplate) => void;
 }) {
   const pricing = template.pricingBound ? undefined : template.pricingOutput;
+  const isPriorLayer = String(template.templateId || '').startsWith('cms-prior-');
+  const canDrag = Boolean(pricing) || isPriorLayer;
   const onDragStart = (event: DragEvent<HTMLDivElement>) => {
-    if (!pricing) {
+    if (!canDrag) {
       event.preventDefault();
       return;
     }
@@ -31,7 +33,7 @@ export function CmsSuggestionCard({
       data-node-type={template.nodeType}
       role="button"
       tabIndex={0}
-      draggable={Boolean(pricing)}
+      draggable={canDrag}
       aria-disabled={template.pricingBound || undefined}
       aria-label={
         template.pricingBound

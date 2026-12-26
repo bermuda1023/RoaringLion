@@ -548,7 +548,9 @@ def build_graph_templates(
                     placement="NEW_COPY",
                 ):
                     # A prior-year copy is an unlinked modelling layer on this canvas.
-                    # Last year's CMS bind does not block placing that copy.
+                    # Pricing Output nodes are 1:1 with contracted layers and cannot be reused,
+                    # so prior-year suggestions carry only the layer structure (no Pricing Output).
+                    suggestion.pricing_output = None
                     templates.append(suggestion)
     templates.extend(_blank_templates())
     return templates
@@ -575,15 +577,16 @@ def apply_cms_layer_suggestion(
       Pricing Output. They do not bind last year's CMS layer. A second click
       selects the copy.
     """
+    prior_year = str(template.template_id or "").startswith("cms-prior-")
     pricing = template.pricing_output
     suggested_type, _, _ = cms_saved_layer(template.node_type, dict(template.params), template.label)
-    if pricing is None or template.source != "CMS" or suggested_type not in LAYER_NODE_TYPES:
+    if (pricing is None and not prior_year) or template.source != "CMS" or suggested_type not in LAYER_NODE_TYPES:
         raise ValueError("Only a CMS layer suggestion with a pricing output can be placed on the canvas")
 
     g = graph.model_copy(deep=True)
     factory = id_factory or _uuid_factory
-    offset = (float(pricing.offset.x), float(pricing.offset.y))
-    link_params = dict(pricing.params)
+    offset = (float(pricing.offset.x), float(pricing.offset.y)) if pricing is not None else (PRICING_OFFSET_X, PRICING_OFFSET_Y)
+    link_params = dict(pricing.params) if pricing is not None else {}
     contract_id = str(link_params.get("contractId") or template.contract_id or "").strip()
     contracted_layer_id = str(link_params.get("layerNodeId") or template.layer_node_id or "").strip()
     external = set(claimed_elsewhere or ())
@@ -713,17 +716,25 @@ def apply_cms_layer_suggestion(
         None,
     )
     if existing_copy is not None:
+        if prior_year:
+            return CmsLayerPlacement(
+                graph=g,
+                selected_node_id=existing_copy.node_id,
+                added_node_ids=[],
+                added_edge_ids=[],
+                layer_node_id=existing_copy.node_id,
+                pricing_node_id="",
+                linked=False,
+                changed=False,
+            )
         fed = fed_by(existing_copy.node_id)
         if fed is not None:
             return finish(existing_copy.node_id, fed.node_id)
-        prior_year = str(template.template_id or "").startswith("cms-prior-")
         created = add_pricing(
             existing_copy.node_id,
             existing_copy.position,
-            None if prior_year else (contracted_layer_id or existing_copy.node_id),
+            contracted_layer_id or existing_copy.node_id,
         )
-        if prior_year:
-            created.params = {**created.params, "unlinked": True}
         return finish(existing_copy.node_id, created.node_id)
 
     layer_pos = _layer_anchor(g, None, offset)
@@ -731,16 +742,24 @@ def apply_cms_layer_suggestion(
     params[SUGGESTED_FROM_PARAM] = template.template_id
     params["layerCode"] = _assign_layer_code(g, str(params.get("layerCode") or template.layer_code or ""))
     copy = add_layer(_fresh_id(g, "", factory, "lyr"), params, layer_pos)
-    # Prior-year copies are modelling layers on this canvas. Binding them to last
-    # year's CMS layer would pull an expired programme into this year's book.
-    prior_year = str(template.template_id or "").startswith("cms-prior-")
+    if prior_year:
+        # Prior-year copies are structure-only modelling layers; Pricing Output
+        # nodes are strictly 1:1 with contracted layers and are never attached here.
+        return CmsLayerPlacement(
+            graph=g,
+            selected_node_id=copy.node_id,
+            added_node_ids=list(added_nodes),
+            added_edge_ids=list(added_edges),
+            layer_node_id=copy.node_id,
+            pricing_node_id="",
+            linked=False,
+            changed=True,
+        )
     created = add_pricing(
         copy.node_id,
         copy.position,
-        None if prior_year else (contracted_layer_id or copy.node_id),
+        contracted_layer_id or copy.node_id,
     )
-    if prior_year:
-        created.params = {**created.params, "unlinked": True}
     return finish(copy.node_id, created.node_id)
 
 
