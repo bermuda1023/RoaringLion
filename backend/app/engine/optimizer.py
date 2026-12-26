@@ -3150,7 +3150,7 @@ def _build_highs_model(
     occ_mat: np.ndarray | None = None,
     occ_tail: np.ndarray | None = None,
     mip_rel_gap: float = 0.005,
-    mip_time_limit: float = 60.0,
+    mip_time_limit: float = 120.0,
     warm_w: np.ndarray | None = None,
 ) -> _HighsModelHandle:
     """Build the HiGHS LP/MILP model once so frontier sweeps can update TVaR bounds and warm-start."""
