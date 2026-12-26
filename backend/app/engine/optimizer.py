@@ -1294,7 +1294,10 @@ def _build_vectors(
     nodes_by_prog = {p.programme_id: {n.node_id: n for n in p.graph.nodes} for p in active_progs}
     for entry in rollup_entries:
         entry.no_loss_data = entry.programme_id in blank_loss
-        if (entry.programme_id, entry.layer_id) not in unplaced_layers:
+        if (
+            (entry.programme_id, entry.layer_id) not in unplaced_layers
+            and float(entry.signed_line or 0.0) > _UNPLACED_SHARE
+        ):
             continue
         # The loss was restated at 100% because the placed share is 0. A quoted
         # deal can still have an estimated line. That line is the participation.
