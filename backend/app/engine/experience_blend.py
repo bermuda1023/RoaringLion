@@ -12,6 +12,7 @@ replaces the mean used for expected profit.
 
 from __future__ import annotations
 
+from contextvars import ContextVar, Token
 from typing import Any, Sequence
 
 import numpy as np
@@ -20,6 +21,71 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.engine.sim_generator import REGION_PERILS
 
 WEIGHT_EPS = 0.005
+
+_bound_experience_fits: ContextVar[dict[str, list[Any]] | None] = ContextVar(
+    "bound_experience_fits",
+    default=None,
+)
+
+
+def bind_experience_fits(fits_by_prog: dict[str, list[Any]]) -> Token:
+    """Use serialized experience-mix fits inside a stateless worker (e.g. Modal)."""
+    return _bound_experience_fits.set(fits_by_prog)
+
+
+def reset_experience_fits(token: Token) -> None:
+    _bound_experience_fits.reset(token)
+
+
+def serialize_all_experience_fits() -> dict[str, list[dict[str, Any]]]:
+    """Snapshot all saved layer-peril fits on the API for dispatch to stateless workers."""
+    try:
+        from app.db.database import get_session
+        from app.db.models import LayerPerilElFitRecord
+        from app.engine.pareto_burn import LayerPerilElFitItem, _parse_extra_models
+
+        out: dict[str, list[dict[str, Any]]] = {}
+        with get_session() as session:
+            rows = session.query(LayerPerilElFitRecord).all()
+            for r in rows:
+                item = LayerPerilElFitItem(
+                    layer_id=r.layer_id,
+                    peril=r.peril,
+                    unadjusted_el_100_m=r.unadjusted_el_100_m,
+                    cat_model_el_100_m=r.cat_model_el_100_m,
+                    hist_burn_el_100_m=r.hist_burn_el_100_m,
+                    pareto_el_100_m=r.pareto_el_100_m,
+                    pareto_model=r.pareto_model,
+                    unadjusted_weight=float(r.unadjusted_weight or 0.0),
+                    cat_model_weight=float(r.cat_model_weight),
+                    hist_burn_weight=float(r.hist_burn_weight),
+                    pareto_weight=float(r.pareto_weight),
+                    extra_models=_parse_extra_models(getattr(r, "extra_models_json", None)),
+                )
+                out.setdefault(r.programme_id, []).append(item.model_dump(mode="json"))
+        return out
+    except Exception:
+        return {}
+
+
+def deserialize_experience_fits(raw: Any) -> dict[str, list[Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    from app.engine.pareto_burn import LayerPerilElFitItem
+
+    out: dict[str, list[Any]] = {}
+    for pid, items in raw.items():
+        if not isinstance(items, list):
+            continue
+        parsed: list[Any] = []
+        for item in items:
+            try:
+                parsed.append(LayerPerilElFitItem.model_validate(item))
+            except Exception:
+                continue
+        if parsed:
+            out[str(pid)] = parsed
+    return out
 
 
 def weights_ready(unadjusted: float, adjusted: float, burn: float, pareto: float) -> bool:
@@ -99,6 +165,9 @@ def region_peril_contributions(
 
 
 def _load_fits(programme_id: str) -> list[Any]:
+    bound = _bound_experience_fits.get()
+    if bound is not None:
+        return list(bound.get(programme_id) or [])
     from app.engine.pareto_burn import load_layer_peril_fits
 
     return load_layer_peril_fits(programme_id)

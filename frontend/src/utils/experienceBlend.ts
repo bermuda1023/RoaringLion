@@ -34,6 +34,7 @@ export interface BlendLayerInput {
   limit: number;
   reinstatements: number | null;
   premium: number;
+  placedShare?: number;
 }
 
 export interface CatElRow {

@@ -462,14 +462,19 @@ export function StudioPerilBlendPanel({
   }, [availablePerils, selectedPeril, savedModels]);
 
   const blendPerils = useMemo(() => {
-    const named = individualPerils(availablePerils);
-    if (named.length > 0) return named;
-    const found = new Set<string>();
+    const livePerils = new Set<string>();
     for (const row of perilCatElQ.data ?? []) {
-      Object.keys(row.byPeril ?? {}).forEach((key) => found.add(key));
-      Object.keys(row.unadjustedByPeril ?? {}).forEach((key) => found.add(key));
+      for (const [key, val] of Object.entries(row.byPeril ?? {})) {
+        if (Number(val) > 1e-6) livePerils.add(key);
+      }
+      for (const [key, val] of Object.entries(row.unadjustedByPeril ?? {})) {
+        if (Number(val) > 1e-6) livePerils.add(key);
+      }
     }
-    return individualPerils(found);
+    if (livePerils.size > 0) {
+      return individualPerils([...availablePerils, ...livePerils]);
+    }
+    return individualPerils(availablePerils);
   }, [availablePerils, perilCatElQ.data]);
 
   const activeModel = savedModels.find((m) => m.peril === selectedPeril) ?? null;
@@ -765,6 +770,13 @@ export function StudioPerilBlendPanel({
     () =>
       graphLayers.map((node) => {
         const p = node.params ?? {};
+        const rawShare = Number(p.placedShare);
+        const placedShare =
+          Number.isFinite(rawShare) && rawShare > 1e-6
+            ? rawShare > 1 + 1e-6
+              ? rawShare / 100
+              : rawShare
+            : 1;
         return {
           layerId: node.nodeId,
           code: String(p.layerCode ?? ''),
@@ -773,6 +785,7 @@ export function StudioPerilBlendPanel({
           limit: numParam(p.occLimit ?? p.aggLimit ?? p.limit ?? 0),
           reinstatements: p.reinstatements != null && p.reinstatements !== '' ? Number(p.reinstatements) : null,
           premium: numParam(p.depositPremium ?? 0),
+          placedShare,
         };
       }),
     [graphLayers],

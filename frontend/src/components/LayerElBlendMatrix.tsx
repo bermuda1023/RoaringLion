@@ -639,7 +639,19 @@ export function LayerElBlendMatrix({
             </div>
             <div className="el-mix-structure">
               {fmtMoneyM(layer.limit, 1)} xs {fmtMoneyM(layer.attachment, 1)}
+              {layer.placedShare != null && layer.placedShare < 0.9999 && (
+                <> · {Math.round(layer.placedShare * 100)}% share</>
+              )}
             </div>
+            {(() => {
+              const cat = catRows.find((r) => r.layerId === layer.layerId);
+              if (!cat) return null;
+              return (
+                <div className="el-mix-structure" style={{ marginTop: 2 }}>
+                  100% Total: {fmtMoneyM(cat.unadjustedTotal100M ?? null, 2)} U / {fmtMoneyM(cat.totalCatEl100M, 2)} A
+                </div>
+              );
+            })()}
           </td>
         )}
         <td className="el-mix-peril">{peril}</td>

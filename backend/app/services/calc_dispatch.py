@@ -58,6 +58,12 @@ from app.models.domain import (
 from app.models.enums import ViewOfRisk
 from app.services.fund_assumptions import rollup_rate_kwargs
 from app.services.lineage import LineageRegistry
+from app.engine.experience_blend import (
+    bind_experience_fits,
+    deserialize_experience_fits,
+    reset_experience_fits,
+    serialize_all_experience_fits,
+)
 from app.services.loss_files import bind_sim_loss_files, load_sim_loss_files, reset_sim_loss_files
 from app.services.optimizer_dispatch import (
     decode_yelt,
@@ -144,9 +150,10 @@ def _dispatch(
         return run_local()
     try:
         payload = build_payload()
-        # Captured on the API, where the sim-set rows live. The worker binds this
-        # instead of reading its own empty database.
+        # Captured on the API, where the sim-set rows and experience-mix fits live.
+        # The Modal worker binds both instead of reading its own empty database.
         payload["sim_loss_files"] = load_sim_loss_files()
+        payload["experience_fits"] = serialize_all_experience_fits()
         envelope = _invoke_modal_calc(payload, env=env)
     except _ModalPackageMissing:
         _log.warning("modal is not installed; %s is running in this process", operation)
@@ -401,9 +408,13 @@ def execute_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Run one serialized calculation. This is the Modal worker body."""
     catalog = payload.get("sim_loss_files")
     token = bind_sim_loss_files(catalog) if isinstance(catalog, dict) else None
+    raw_fits = payload.get("experience_fits")
+    fit_token = bind_experience_fits(deserialize_experience_fits(raw_fits)) if isinstance(raw_fits, dict) else None
     try:
         return _run_calc_payload(payload)
     finally:
+        if fit_token is not None:
+            reset_experience_fits(fit_token)
         if token is not None:
             reset_sim_loss_files(token)
 

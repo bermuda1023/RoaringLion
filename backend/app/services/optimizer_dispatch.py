@@ -40,6 +40,12 @@ from app.engine.sim_generator import YeltTable, generate_synthetic_sim_set
 from app.models.domain import ProgrammeDeal
 from app.models.enums import NodeType, ViewOfRisk
 from app.services.lineage import LineageRegistry
+from app.engine.experience_blend import (
+    bind_experience_fits,
+    deserialize_experience_fits,
+    reset_experience_fits,
+    serialize_all_experience_fits,
+)
 from app.services.loss_files import bind_sim_loss_files, load_sim_loss_files, reset_sim_loss_files
 from app.services.portfolio_snapshot import (
     PortfolioUnlResolver,
@@ -265,6 +271,7 @@ def build_optimizer_payload(
         "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
         "num_points": num_points,
         "sim_loss_files": load_sim_loss_files(),
+        "experience_fits": serialize_all_experience_fits(),
     }
     if unl_snapshot_deals is not None:
         payload["unl_snapshot_deals"] = [p.model_dump(mode="json") for p in unl_snapshot_deals]
@@ -312,9 +319,13 @@ def execute_optimizer_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """
     catalog = payload.get("sim_loss_files")
     token = bind_sim_loss_files(catalog) if isinstance(catalog, dict) else None
+    raw_fits = payload.get("experience_fits")
+    fit_token = bind_experience_fits(deserialize_experience_fits(raw_fits)) if isinstance(raw_fits, dict) else None
     try:
         return _execute_optimizer_payload_inner(payload)
     finally:
+        if fit_token is not None:
+            reset_experience_fits(fit_token)
         if token is not None:
             reset_sim_loss_files(token)
 

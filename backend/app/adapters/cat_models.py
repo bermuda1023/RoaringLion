@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
+from typing import Any
 
 from pydantic import Field
 
@@ -21,6 +23,39 @@ from app.models.domain import BreadcrumbStep
 from app.models.enums import SimSetFormat
 from app.services.lineage import LineageRegistry
 from app.services.sim_sets import SimSetStore
+
+
+def _filter_yelt_to_perils(table: Any, perils: list[str] | None) -> None:
+    """Restrict a generated mock YELT strictly to the perils requested for this cat model run."""
+    import numpy as np
+    from app.engine.sim_generator import REGION_PERILS
+
+    norm = {"SCS": "CS"}
+    wanted = {norm.get(str(p or "").strip().upper(), str(p or "").strip().upper()) for p in (perils or [])}
+    wanted.discard("")
+    wanted.discard("ALL")
+    if not wanted:
+        return
+    rp_list = list(getattr(table, "region_peril_keys", None) or REGION_PERILS)
+    keep_indices = {
+        idx
+        for idx, rp in enumerate(rp_list)
+        if norm.get(rp.rsplit("-", 1)[-1].upper(), rp.rsplit("-", 1)[-1].upper()) in wanted
+    }
+    if not keep_indices or len(keep_indices) == len(rp_list):
+        return
+    rp_ids = np.asarray(table.rp_ids)
+    mask = np.isin(rp_ids, list(keep_indices))
+    if not bool(np.any(mask)):
+        return
+    table.trial_ids = np.asarray(table.trial_ids)[mask]
+    table.event_ids = np.asarray(table.event_ids)[mask]
+    table.day_of_year = np.asarray(table.day_of_year)[mask]
+    table.rp_ids = rp_ids[mask]
+    table.losses = np.asarray(table.losses, dtype=np.float64)[mask]
+    table.content_hash = hashlib.sha256(
+        f"{table.content_hash}:perils={','.join(sorted(wanted))}:{len(table.losses)}".encode()
+    ).hexdigest()
 
 
 class ModelRunRequest(CamelModel):
@@ -147,6 +182,7 @@ class MockVendorAdapter(CatModelAdapter):
             num_trials=req.num_trials,
             seed=20270000 + self.seed_offset + (abs(hash(req.edm_database_name)) % 10000),
         )
+        _filter_yelt_to_perils(table, req.perils)
         with get_session() as db:
             sim_store._persist(db, table, SimSetFormat.YELT, is_industry=False, vendor=self.vendor_name)
             db.commit()
@@ -359,6 +395,7 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
                 num_trials=req.num_trials,
                 seed=20270000 + self.seed_offset + (abs(hash(f"{req.edm_database_name}:{req.portfolio_id}:{req.catalog_mode}")) % 10000),
             )
+            _filter_yelt_to_perils(table, req.perils)
             if abs(mult - 1.0) > 1e-6 and len(table.losses) > 0:
                 table.losses = np.asarray(table.losses, dtype=np.float64) * mult
 

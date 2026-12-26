@@ -446,6 +446,13 @@ export function StructuringStudio({
       const uMap = Object.fromEntries(uNodes.map((n) => [n.nodeId, n]));
       const aMap = Object.fromEntries(aNodes.map((n) => [n.nodeId, n]));
 
+      const shareByNodeId = new Map<string, number>();
+      for (const dn of draftGraph.nodes) {
+        const raw = Number(dn.params?.placedShare);
+        const eff = Number.isFinite(raw) && raw > 1e-6 ? (raw > 1 + 1e-6 ? raw / 100 : raw) : 1;
+        shareByNodeId.set(dn.nodeId, eff);
+      }
+
       const byNodeId: NonNullable<ReviewModelColumn['byNodeId']> = {};
       const elByLayerPeril: NonNullable<BlendModelViewColumn['elByLayerPeril']> = {};
       for (const nid of new Set([...Object.keys(uMap), ...Object.keys(aMap)])) {
@@ -457,16 +464,17 @@ export function StructuringStudio({
           contributionsU: uNode?.contributions,
           contributionsA: aNode?.contributions,
         };
-        // Aggregate per-peril EL (100% basis) for Experience Mix from real node contributions
+        // Aggregate per-peril EL on 100% basis (divide node share-scaled contributions by placedShare)
+        const nodeShare = shareByNodeId.get(nid) ?? 1;
         const pUnadj: Record<string, number> = {};
         const pAdj: Record<string, number> = {};
         for (const c of uNode?.contributions ?? []) {
           const p = String(c.regionPeril || '').split('-').pop()?.toUpperCase();
-          if (p) pUnadj[p] = (pUnadj[p] ?? 0) + (c.el ?? 0);
+          if (p) pUnadj[p] = (pUnadj[p] ?? 0) + (c.el ?? 0) / nodeShare;
         }
         for (const c of aNode?.contributions ?? []) {
           const p = String(c.regionPeril || '').split('-').pop()?.toUpperCase();
-          if (p) pAdj[p] = (pAdj[p] ?? 0) + (c.el ?? 0);
+          if (p) pAdj[p] = (pAdj[p] ?? 0) + (c.el ?? 0) / nodeShare;
         }
         const allPerils = new Set([...Object.keys(pUnadj), ...Object.keys(pAdj)]);
         for (const p of allPerils) {
@@ -488,7 +496,7 @@ export function StructuringStudio({
     }
 
     return { reviewModelCols: revCols, blendModelViews: mixCols };
-  }, [studioModelSpecs, extraModelEvalQs]);
+  }, [studioModelSpecs, extraModelEvalQs, draftGraph.nodes]);
 
   const refreshAfterGraphSave = () => {
     qc.invalidateQueries({ queryKey: ['programmes'] });
