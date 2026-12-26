@@ -34,6 +34,7 @@ export function SortableTh({
   resizable,
   sortable = true,
   splitSort = false,
+  rowSpan,
 }: {
   column: string;
   sort: TableSort | null;
@@ -50,6 +51,7 @@ export function SortableTh({
   sortable?: boolean;
   /** Header already contains buttons. Sort is a sibling control so those buttons stay valid. */
   splitSort?: boolean;
+  rowSpan?: number;
 }) {
   const thRef = useRef<HTMLTableCellElement>(null);
   const labelId = useId();
@@ -105,6 +107,7 @@ export function SortableTh({
       aria-labelledby={named ? labelId : undefined}
       aria-sort={sortable ? (active ? (sort?.dir === 'asc' ? 'ascending' : 'descending') : 'none') : undefined}
       onMouseDown={onMouseDown}
+      rowSpan={rowSpan}
       style={sized}
     >
       {sortable && splitSort ? (

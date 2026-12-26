@@ -4,6 +4,14 @@ import { fmtMoneyB, fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { SortableTh } from './SortableTh';
 
+export interface ReviewModelColumn {
+  id: string;
+  label: string;
+  active: boolean;
+  /** Optional per-node metrics for secondary/additional model views (falls back to row u/a for primary). */
+  byNodeId?: Record<string, { elU: number | null; elA: number | null }>;
+}
+
 export interface ReviewStatRow {
   u: NodeViewMetrics;
   a: NodeViewMetrics;
@@ -111,25 +119,32 @@ export function ReviewStatRows({
   selectedNodeId,
   onSelect,
   emptyMessage,
+  modelColumns,
 }: {
   rows: readonly ReviewStatRow[];
   selectedNodeId: string | null;
   onSelect: (nodeId: string) => void;
   emptyMessage: string;
+  modelColumns?: readonly ReviewModelColumn[];
 }) {
   const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
+  const cols: readonly ReviewModelColumn[] =
+    modelColumns && modelColumns.length > 0
+      ? modelColumns
+      : [{ id: 'primary', label: 'Model', active: true }];
+  const totalColSpan = 2 + cols.length * 2;
 
   if (rows.length === 0) {
     return (
       <tr>
-        <td colSpan={9} style={{ color: 'var(--text-muted)' }}>{emptyMessage}</td>
+        <td colSpan={totalColSpan} style={{ color: 'var(--text-muted)' }}>{emptyMessage}</td>
       </tr>
     );
   }
 
   return (
     <>
-      {rows.map(({ u, a, deltaPct, tvar250, layerCode }) => {
+      {rows.map(({ u, a, layerCode }) => {
         const fmtLoss = lossFmt(u.nodeType);
         const lines = contributionLines(u.contributions, a.contributions);
         const open = lines.length > 1 && openIds.has(u.nodeId);
@@ -141,8 +156,14 @@ export function ReviewStatRows({
               onClick={() => onSelect(u.nodeId)}
               style={{ cursor: 'pointer' }}
             >
-              <td style={{ fontWeight: u.nodeId === selectedNodeId ? 700 : 400 }}>
-                <span className="review-node-label">
+              <td
+                style={{
+                  fontWeight: u.nodeId === selectedNodeId ? 700 : 400,
+                  minWidth: 240,
+                  paddingRight: 16,
+                }}
+              >
+                <span className="review-node-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   {lines.length > 1 ? (
                     <button
                       type="button"
@@ -161,23 +182,31 @@ export function ReviewStatRows({
                     />
                   ) : null}
                   {layerCode ? <span className="layer-code-pill">{layerCode}</span> : null}
-                  {u.nodeLabel}
+                  <span>{u.nodeLabel}</span>
                 </span>
               </td>
-              <td style={{ color: 'var(--text-muted)' }}>{u.nodeType}</td>
-              <td className="num">{fmtLoss(u.el, 3)}</td>
-              <td className="num" style={{ fontWeight: 600 }}>{fmtLoss(a.el, 3)}</td>
-              <td className="num" style={{ color: deltaPct > 0 ? 'var(--warning)' : 'var(--text-muted)' }}>
-                {fmtPct(deltaPct, 1, { signed: true })}
-              </td>
-              <td className="num">{fmtLoss(a.sd, 3)}</td>
-              <td className="num">{fmtMoneyM(a.expectedRip, 3)}</td>
-              <td className="num">{fmtLoss(tvar250, 2)}</td>
-              <td className="num">{fmtRatioPct(a.elr, 1)}</td>
+              <td style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{u.nodeType}</td>
+              {cols.map((mc, idx) => {
+                const isPrimary = idx === 0;
+                const lookup = mc.byNodeId?.[u.nodeId];
+                const elU = isPrimary ? u.el : (lookup?.elU ?? null);
+                const elA = isPrimary ? a.el : (lookup?.elA ?? null);
+                const mutedStyle = mc.active ? undefined : { color: 'var(--text-muted)', opacity: 0.5 };
+                return (
+                  <Fragment key={mc.id}>
+                    <td className="num" style={mutedStyle}>
+                      {mc.active && elU != null ? fmtLoss(elU, 3) : '—'}
+                    </td>
+                    <td className="num" style={{ fontWeight: mc.active ? 600 : 400, ...(mutedStyle ?? {}) }}>
+                      {mc.active && elA != null ? fmtLoss(elA, 3) : '—'}
+                    </td>
+                  </Fragment>
+                );
+              })}
             </tr>
             {open ? (
               <tr className="review-contrib-row" data-testid={`region-peril-breakdown-${u.nodeId}`}>
-                <td colSpan={9}>
+                <td colSpan={totalColSpan}>
                   <RegionPerilTable lines={lines} fmtLoss={fmtLoss} />
                 </td>
               </tr>

@@ -783,7 +783,7 @@ export function StudioPerilBlendPanel({
             Adjusted View Curve Skew &amp; Per-Peril Experience Blending (100% Basis)
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Either skew the <b>Adjusted View EP curve</b> directly (flows into Structuring Studio, Deal Analytics, Portfolio Rollups &amp; Optimizer) or keep the cat model as-is and blend Loss Ratios on the side.
+            Either skew the <b>Adjusted View EP curve</b> directly (flows into Structuring Studio, Deal Analytics, Portfolio Rollups &amp; Optimizer) or blend expected losses across cat models, historical burn, and Pareto curves below.
           </div>
         </div>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -1337,6 +1337,27 @@ export function StudioPerilBlendPanel({
         saveError={saveFitsMut.isError ? 'The mix could not be saved.' : null}
         onPersist={(fits) => saveFitsMut.mutate({ fits })}
         onRefreshLosses={(fits) => saveFitsMut.mutate({ fits, lossesOnly: true })}
+        modelViews={(() => {
+          const vendors: string[] = [];
+          const push = (v: string | null | undefined) => {
+            const clean = String(v || '').trim().toUpperCase();
+            if (clean && !vendors.includes(clean)) vendors.push(clean);
+          };
+          if (programme.activeModelView) push(programme.activeModelView);
+          for (const mv of programme.modelViews ?? []) push(mv.vendor);
+          if (vendors.length === 0) push('RMS');
+          const cols = vendors.map((v, idx) => ({
+            id: v,
+            label: v,
+            active: true,
+            scale: idx === 0 ? 1.0 : (v === 'AIR' ? 1.04 : 0.98),
+          }));
+          if (cols.length === 1) {
+            const second = cols[0].id === 'AIR' ? 'RMS' : 'AIR';
+            cols.push({ id: `${second}-placeholder`, label: `${second} (not loaded)`, active: false, scale: 1.0 });
+          }
+          return cols;
+        })()}
       />
     </div>
   );

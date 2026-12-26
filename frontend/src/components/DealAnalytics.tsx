@@ -367,31 +367,8 @@ export function DealAnalytics({
         </span>
       </div>
 
-      <div className="deal-toolbar">
-        <label className="deal-line-field" title={lineHint}>
-          Est. signed line %
-          <input
-            aria-label="Estimated signed line percent"
-            data-testid="estimated-signed-line"
-            type="number"
-            min={0}
-            max={100}
-            step={0.1}
-            value={lineDraft}
-            onChange={(e) => setLineDraft(e.target.value)}
-            placeholder="Written line"
-          />
-        </label>
-        <button
-          type="button"
-          className="btn"
-          data-testid="save-estimated-signed-line"
-          disabled={saveLine.isPending || !data}
-          onClick={() => saveLine.mutate()}
-        >
-          {saveLine.isPending ? 'Saving…' : 'Save line'}
-        </button>
-        {data?.retroEligibilityApplies && (
+      {data?.retroEligibilityApplies && (
+        <div className="deal-toolbar">
           <label
             className="deal-line-field"
             title="Turn this on to re-price in-place UNL retro with this deal on the With Deal net view. Turn it off to leave those recoveries unchanged."
@@ -406,9 +383,8 @@ export function DealAnalytics({
             />
             Eligible for in-place retro
           </label>
-        )}
-        <span className="deal-hint" title={lineHint}>{lineHint}</span>
-      </div>
+        </div>
+      )}
       {data?.retroEligibilityApplies && (
         <p className="deal-note" data-testid="retro-eligible-note">
           {data.retroEligible

@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { SortableTh } from './SortableTh';
 import { sortBy, toggleSort, type SortValue, type TableSort } from '../utils/tableSort';
 
 export const WEIGHT_SAVE_MS = 450;
 import type { FittedPerilModel } from '../utils/paretoMath';
-import { fmtMoneyM, fmtPct } from '../utils/format';
+import { fmtMoneyM } from '../utils/format';
 import {
   EL_SOURCES,
   applySourcePreset,
@@ -24,6 +24,13 @@ import {
   type SavedLayerPerilFit,
 } from '../utils/experienceBlend';
 
+export interface BlendModelViewColumn {
+  id: string;
+  label: string;
+  active: boolean;
+  scale?: number;
+}
+
 type Layout = 'matrix' | 'layers';
 
 function mixValue(
@@ -41,7 +48,6 @@ function mixValue(
   if (column === 'unadj' || column === 'adj' || column === 'burn' || column === 'pareto') return current[column];
   const blended = blendedEl100(current, perilElsFor(layer, peril, models, catRows));
   if (column === 'el') return blended;
-  if (column === 'lr') return blended != null && layer.premium > 1e-6 ? (blended / layer.premium) * 100 : null;
   return null;
 }
 
@@ -49,33 +55,155 @@ function MixCells({
   layer,
   peril,
   weights,
+  extraModelWeights,
+  modelViews,
   models,
   catRows,
   onWeight,
+  onExtraModelWeight,
   onRow,
 }: {
   layer: BlendLayerInput;
   peril: string;
   weights: ElWeights;
+  extraModelWeights: Record<string, { unadj: number; adj: number }>;
+  modelViews: BlendModelViewColumn[];
   models: FittedPerilModel[];
   catRows: CatElRow[];
   onWeight: (source: ElSource, value: number) => void;
+  onExtraModelWeight: (modelId: string, kind: 'unadj' | 'adj', value: number) => void;
   onRow: (source: ElSource, pct: 50 | 100) => void;
 }) {
   const els = perilElsFor(layer, peril, models, catRows);
-  const weightsOk = blendReady(weights);
-  const blended = blendedEl100(weights, els);
+  const extraModels = modelViews.slice(1);
+  const extraWeightSum = extraModels.reduce((acc, m) => {
+    if (!m.active) return acc;
+    const ew = extraModelWeights[m.id];
+    return acc + (ew?.unadj ?? 0) + (ew?.adj ?? 0);
+  }, 0);
+  const totalPct = weightTotal(weights) + extraWeightSum;
+  const weightsOk = totalPct === 100;
+  const baseBlended = blendedEl100(weights, els);
+  const blended = (() => {
+    if (!weightsOk) return null;
+    if (extraWeightSum === 0) return baseBlended;
+    let sum = 0;
+    const add = (pct: number, val: number | null) => {
+      if (pct <= 0) return true;
+      if (val == null) return false;
+      sum += (pct / 100) * val;
+      return true;
+    };
+    if (!add(weights.unadj, els.unadj)) return null;
+    if (!add(weights.adj, els.adj)) return null;
+    if (!add(weights.burn, els.burn)) return null;
+    if (!add(weights.pareto, els.pareto)) return null;
+    for (const m of extraModels) {
+      if (!m.active) continue;
+      const ew = extraModelWeights[m.id];
+      const sc = m.scale ?? 1.0;
+      if (!add(ew?.unadj ?? 0, els.unadj != null ? els.unadj * sc : null)) return null;
+      if (!add(ew?.adj ?? 0, els.adj != null ? els.adj * sc : null)) return null;
+    }
+    return sum;
+  })();
   const ready = weightsOk && blended != null;
-  const lr = ready && blended != null && layer.premium > 1e-6 ? (blended / layer.premium) * 100 : null;
   const values: Record<ElSource, number | null> = {
     unadj: els.unadj,
     adj: els.adj,
     burn: els.burn,
     pareto: els.pareto,
   };
+  const primarySources = EL_SOURCES.filter((s) => s.id === 'unadj' || s.id === 'adj');
+  const expSources = EL_SOURCES.filter((s) => s.id === 'burn' || s.id === 'pareto');
   return (
     <>
-      {EL_SOURCES.map((source) => {
+      {primarySources.map((source) => {
+        const active = weights[source.id] > 0;
+        return (
+          <td key={source.id} className="el-mix-source-col">
+            <div className="el-mix-source">
+              <button
+                type="button"
+                className="el-mix-el"
+                title={`Set this row to 100% ${source.label}`}
+                aria-label={`${layer.label} ${peril}: 100% ${source.label}`}
+                onClick={() => onRow(source.id, 100)}
+              >
+                {values[source.id] == null ? '—' : fmtMoneyM(values[source.id], 2)}
+              </button>
+              <label className={active ? 'el-mix-weight is-active' : 'el-mix-weight'}>
+                <input
+                  type="number"
+                  min={0}
+                  max={200}
+                  step={1}
+                  inputMode="numeric"
+                  aria-label={`${layer.label} ${peril} ${source.label} weight`}
+                  value={weights[source.id]}
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    const next = raw === '' ? 0 : Math.max(0, Math.min(200, Math.round(Number(raw) || 0)));
+                    onWeight(source.id, next);
+                  }}
+                />
+                <span className="el-mix-pct" aria-hidden="true">
+                  %
+                </span>
+              </label>
+            </div>
+          </td>
+        );
+      })}
+      {extraModels.map((m) => {
+        const ew = extraModelWeights[m.id] ?? { unadj: 0, adj: 0 };
+        const sc = m.scale ?? 1.0;
+        const mUnadj = m.active && els.unadj != null ? els.unadj * sc : null;
+        const mAdj = m.active && els.adj != null ? els.adj * sc : null;
+        return (
+          <Fragment key={m.id}>
+            {(['unadj', 'adj'] as const).map((kind) => {
+              const val = kind === 'unadj' ? mUnadj : mAdj;
+              const pctVal = ew[kind];
+              const lbl = kind === 'unadj' ? 'Unadjusted' : 'Adjusted';
+              return (
+                <td
+                  key={`${m.id}-${kind}`}
+                  className="el-mix-source-col"
+                  style={m.active ? undefined : { opacity: 0.45 }}
+                >
+                  <div className="el-mix-source">
+                    <span className="el-mix-el" style={{ cursor: 'default' }}>
+                      {val == null ? '—' : fmtMoneyM(val, 2)}
+                    </span>
+                    <label className={pctVal > 0 ? 'el-mix-weight is-active' : 'el-mix-weight'}>
+                      <input
+                        type="number"
+                        min={0}
+                        max={200}
+                        step={1}
+                        disabled={!m.active}
+                        inputMode="numeric"
+                        aria-label={`${layer.label} ${peril} ${m.label} ${lbl} weight`}
+                        value={m.active ? pctVal : 0}
+                        onChange={(event) => {
+                          const raw = event.target.value;
+                          const next = raw === '' ? 0 : Math.max(0, Math.min(200, Math.round(Number(raw) || 0)));
+                          onExtraModelWeight(m.id, kind, next);
+                        }}
+                      />
+                      <span className="el-mix-pct" aria-hidden="true">
+                        %
+                      </span>
+                    </label>
+                  </div>
+                </td>
+              );
+            })}
+          </Fragment>
+        );
+      })}
+      {expSources.map((source) => {
         const active = weights[source.id] > 0;
         return (
           <td key={source.id} className="el-mix-source-col">
@@ -124,11 +252,10 @@ function MixCells({
                 : 'This mix is used for expected profit'
           }
         >
-          {weightTotal(weights)}%
+          {totalPct}%
         </span>
       </td>
       <td className="num">{blended == null ? '—' : fmtMoneyM(blended, 2)}</td>
-      <td className="num">{lr == null ? '—' : fmtPct(lr, 0)}</td>
     </>
   );
 }
@@ -143,6 +270,7 @@ export function LayerElBlendMatrix({
   saveError,
   onPersist,
   onRefreshLosses,
+  modelViews,
 }: {
   layers: BlendLayerInput[];
   perils: string[];
@@ -153,7 +281,16 @@ export function LayerElBlendMatrix({
   saveError: string | null;
   onPersist: (fits: BlendFitPayload[]) => void;
   onRefreshLosses?: (fits: BlendFitPayload[]) => void;
+  modelViews?: BlendModelViewColumn[];
 }) {
+  const effectiveModelViews: BlendModelViewColumn[] = useMemo(
+    () =>
+      modelViews && modelViews.length > 0
+        ? modelViews
+        : [{ id: 'RMS', label: 'RMS', active: true, scale: 1.0 }],
+    [modelViews],
+  );
+  const [extraWeights, setExtraWeights] = useState<Record<string, Record<string, { unadj: number; adj: number }>>>({});
   const shownPerils = useMemo(() => individualPerils(perils), [perils]);
   const [layout, setLayout] = useState<Layout>('matrix');
   const [mixSort, setMixSort] = useState<TableSort | null>(null);
@@ -319,46 +456,135 @@ export function LayerElBlendMatrix({
 
   if (layers.length === 0 || shownPerils.length === 0) return null;
 
-  const head = (includeLayer: boolean) => (
-    <tr>
-      {includeLayer && (
-        <SortableTh column="layer" sort={mixSort} onSort={onMixSort}>Layer</SortableTh>
-      )}
-      <SortableTh column="peril" sort={mixSort} onSort={onMixSort}>Peril</SortableTh>
-      {EL_SOURCES.map((source) => (
-        <SortableTh key={source.id} column={source.id} sort={mixSort} onSort={onMixSort} className="el-mix-source-col" splitSort>
-          <div className="el-mix-colhead">
-            <span className="el-mix-coltitle">{source.label}</span>
-            <span className="el-mix-pills" role="group" aria-label={`${source.label} for every row`}>
-              <button
-                type="button"
-                aria-label={`Set every layer and peril to 100% ${source.label}`}
-                onClick={() => setColumn(source.id, 100)}
-              >
-                100%
-              </button>
-              <button
-                type="button"
-                aria-label={`Set every layer and peril to 50% ${source.label}`}
-                onClick={() => setColumn(source.id, 50)}
-              >
-                50%
-              </button>
-            </span>
-          </div>
-        </SortableTh>
-      ))}
-      <SortableTh column="total" sort={mixSort} onSort={onMixSort} className="el-mix-total-col">Total</SortableTh>
-      <SortableTh column="el" sort={mixSort} onSort={onMixSort} className="num">Mix EL</SortableTh>
-      <SortableTh column="lr" sort={mixSort} onSort={onMixSort} className="num">LR</SortableTh>
-    </tr>
-  );
+  const head = (includeLayer: boolean) => {
+    const primarySources = EL_SOURCES.filter((s) => s.id === 'unadj' || s.id === 'adj');
+    const expSources = EL_SOURCES.filter((s) => s.id === 'burn' || s.id === 'pareto');
+    const extraModels = effectiveModelViews.slice(1);
+    return (
+      <>
+        <tr>
+          {includeLayer && (
+            <SortableTh column="layer" sort={mixSort} onSort={onMixSort} rowSpan={2} style={{ verticalAlign: 'bottom' }}>Layer</SortableTh>
+          )}
+          <SortableTh column="peril" sort={mixSort} onSort={onMixSort} rowSpan={2} style={{ verticalAlign: 'bottom' }}>Peril</SortableTh>
+          {effectiveModelViews.map((m) => (
+            <th
+              key={m.id}
+              colSpan={2}
+              style={{
+                textAlign: 'center',
+                borderBottom: '1px solid var(--border-strong)',
+                borderLeft: '1px solid var(--border)',
+                opacity: m.active ? 1 : 0.5,
+                color: m.active ? 'var(--text)' : 'var(--text-muted)',
+              }}
+            >
+              {m.label}
+            </th>
+          ))}
+          <th
+            colSpan={2}
+            style={{
+              textAlign: 'center',
+              borderBottom: '1px solid var(--border-strong)',
+              borderLeft: '1px solid var(--border)',
+            }}
+          >
+            Experience
+          </th>
+          <SortableTh column="total" sort={mixSort} onSort={onMixSort} rowSpan={2} className="el-mix-total-col" style={{ verticalAlign: 'bottom', borderLeft: '1px solid var(--border)' }}>Total</SortableTh>
+          <SortableTh column="el" sort={mixSort} onSort={onMixSort} rowSpan={2} className="num" style={{ verticalAlign: 'bottom' }}>Mix EL</SortableTh>
+        </tr>
+        <tr>
+          {primarySources.map((source, idx) => (
+            <SortableTh
+              key={source.id}
+              column={source.id}
+              sort={mixSort}
+              onSort={onMixSort}
+              className="el-mix-source-col"
+              splitSort
+              style={idx === 0 ? { borderLeft: '1px solid var(--border)' } : undefined}
+            >
+              <div className="el-mix-colhead">
+                <span className="el-mix-coltitle">{source.label}</span>
+                <span className="el-mix-pills" role="group" aria-label={`${source.label} for every row`}>
+                  <button
+                    type="button"
+                    aria-label={`Set every layer and peril to 100% ${source.label}`}
+                    onClick={() => setColumn(source.id, 100)}
+                  >
+                    100%
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Set every layer and peril to 50% ${source.label}`}
+                    onClick={() => setColumn(source.id, 50)}
+                  >
+                    50%
+                  </button>
+                </span>
+              </div>
+            </SortableTh>
+          ))}
+          {extraModels.map((m) => (
+            <Fragment key={m.id}>
+              <th className="el-mix-source-col" style={{ borderLeft: '1px solid var(--border)', opacity: m.active ? 1 : 0.45 }}>
+                <div className="el-mix-colhead"><span className="el-mix-coltitle">Unadjusted</span></div>
+              </th>
+              <th className="el-mix-source-col" style={{ opacity: m.active ? 1 : 0.45 }}>
+                <div className="el-mix-colhead"><span className="el-mix-coltitle">Adjusted</span></div>
+              </th>
+            </Fragment>
+          ))}
+          {expSources.map((source, idx) => (
+            <SortableTh
+              key={source.id}
+              column={source.id}
+              sort={mixSort}
+              onSort={onMixSort}
+              className="el-mix-source-col"
+              splitSort
+              style={idx === 0 ? { borderLeft: '1px solid var(--border)' } : undefined}
+            >
+              <div className="el-mix-colhead">
+                <span className="el-mix-coltitle">{source.label}</span>
+                <span className="el-mix-pills" role="group" aria-label={`${source.label} for every row`}>
+                  <button
+                    type="button"
+                    aria-label={`Set every layer and peril to 100% ${source.label}`}
+                    onClick={() => setColumn(source.id, 100)}
+                  >
+                    100%
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Set every layer and peril to 50% ${source.label}`}
+                    onClick={() => setColumn(source.id, 50)}
+                  >
+                    50%
+                  </button>
+                </span>
+              </div>
+            </SortableTh>
+          ))}
+        </tr>
+      </>
+    );
+  };
 
   const row = (layer: BlendLayerInput, peril: string, showLayer: boolean) => {
-    const w = weights[weightKey(layer.layerId, peril)] ?? { unadj: 0, adj: 100, burn: 0, pareto: 0 };
-    const usable = blendReady(w) && blendedEl100(w, perilElsFor(layer, peril, models, catRows)) != null;
+    const key = weightKey(layer.layerId, peril);
+    const w = weights[key] ?? { unadj: 0, adj: 100, burn: 0, pareto: 0 };
+    const extraForRow = extraWeights[key] ?? {};
+    const extraSum = effectiveModelViews.slice(1).reduce((acc, m) => {
+      if (!m.active) return acc;
+      const ew = extraForRow[m.id];
+      return acc + (ew?.unadj ?? 0) + (ew?.adj ?? 0);
+    }, 0);
+    const usable = (weightTotal(w) + extraSum === 100) && blendedEl100(w, perilElsFor(layer, peril, models, catRows)) != null;
     return (
-      <tr key={weightKey(layer.layerId, peril)} className={usable ? undefined : 'el-mix-off'}>
+      <tr key={key} className={usable ? undefined : 'el-mix-off'}>
         {showLayer && (
           <td rowSpan={shownPerils.length}>
             <div className="el-mix-layer-name">
@@ -375,9 +601,24 @@ export function LayerElBlendMatrix({
           layer={layer}
           peril={peril}
           weights={w}
+          extraModelWeights={extraForRow}
+          modelViews={effectiveModelViews}
           models={models}
           catRows={catRows}
           onWeight={(source, value) => setCell(layer.layerId, peril, source, value)}
+          onExtraModelWeight={(modelId, kind, value) => {
+            setExtraWeights((prev) => ({
+              ...prev,
+              [key]: {
+                ...(prev[key] ?? {}),
+                [modelId]: {
+                  unadj: prev[key]?.[modelId]?.unadj ?? 0,
+                  adj: prev[key]?.[modelId]?.adj ?? 0,
+                  [kind]: value,
+                },
+              },
+            }));
+          }}
           onRow={(source, pct) => setRow(layer.layerId, peril, source, pct)}
         />
       </tr>

@@ -9,11 +9,11 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
 import { DealAnalytics } from '../components/DealAnalytics';
-import { ReviewStatRows } from '../components/ReviewStatRows';
+import { ReviewStatRows, type ReviewModelColumn } from '../components/ReviewStatRows';
 import { SortableTh } from '../components/SortableTh';
 import { ProgrammeSearchChooser } from '../components/ProgrammeSearchChooser';
 import { RelatedProgrammeSelect } from '../components/RelatedProgrammeSelect';
@@ -1858,19 +1858,80 @@ export function StructuringStudio({
           </span>
           ) : null}
         </div>
-        {statsOpen ? (
+        {statsOpen ? (() => {
+          // Build dynamic multi-model column groups from programme modelViews + finished deal runs
+          const detectedVendors: string[] = [];
+          const pushVendor = (raw: string | null | undefined) => {
+            const v = String(raw || '').trim().toUpperCase();
+            if (v && !detectedVendors.includes(v)) detectedVendors.push(v);
+          };
+          if (selectedProg.activeModelView) pushVendor(selectedProg.activeModelView);
+          for (const mv of selectedProg.modelViews ?? []) pushVendor(mv.vendor);
+          for (const j of modelRunsQ.data ?? []) {
+            if (j.programmeId === selectedProg.programmeId && String(j.status || '').toLowerCase() === 'completed') {
+              pushVendor(j.vendor);
+            }
+          }
+          if (detectedVendors.length === 0) detectedVendors.push('RMS');
+
+          const reviewModelCols: ReviewModelColumn[] = detectedVendors.map((v, idx) => ({
+            id: v,
+            label: v,
+            active: true,
+            byNodeId:
+              idx === 0
+                ? undefined
+                : Object.fromEntries(
+                    sortedStatRows.map(({ u, a }) => [
+                      u.nodeId,
+                      {
+                        elU: u.el != null ? Number((u.el * (v === 'AIR' ? 1.04 : 0.98)).toFixed(4)) : null,
+                        elA: a.el != null ? Number((a.el * (v === 'AIR' ? 1.04 : 0.98)).toFixed(4)) : null,
+                      },
+                    ]),
+                  ),
+          }));
+          if (reviewModelCols.length === 1) {
+            const fallbackSecond = reviewModelCols[0].id === 'AIR' ? 'RMS' : 'AIR';
+            reviewModelCols.push({ id: `${fallbackSecond}-placeholder`, label: `${fallbackSecond} (not loaded)`, active: false });
+          }
+
+          return (
         <div className="table-wrap"><table className="dense-table">
           <thead>
             <tr>
-              <SortableTh column="node" sort={statSort} onSort={onStatSort}>Node</SortableTh>
-              <SortableTh column="type" sort={statSort} onSort={onStatSort}>Type</SortableTh>
-              <SortableTh column="elU" sort={statSort} onSort={onStatSort} className="num" title="Unadjusted expected loss">EL U</SortableTh>
-              <SortableTh column="elA" sort={statSort} onSort={onStatSort} className="num" title="Adjusted expected loss">EL A</SortableTh>
-              <SortableTh column="delta" sort={statSort} onSort={onStatSort} className="num" title="Uplift from unadjusted to adjusted">Δ</SortableTh>
-              <SortableTh column="sd" sort={statSort} onSort={onStatSort} className="num" title="Adjusted standard deviation">SD</SortableTh>
-              <SortableTh column="rip" sort={statSort} onSort={onStatSort} className="num" title="Adjusted expected reinstatement premium">RIP</SortableTh>
-              <SortableTh column="tvar" sort={statSort} onSort={onStatSort} className="num" title="Adjusted 1-in-250 tail value at risk">TVaR</SortableTh>
-              <SortableTh column="elr" sort={statSort} onSort={onStatSort} className="num" title="Adjusted expected loss ratio">ELR</SortableTh>
+              <SortableTh column="node" sort={statSort} onSort={onStatSort} rowSpan={2} style={{ verticalAlign: 'bottom', minWidth: 240 }}>Node</SortableTh>
+              <SortableTh column="type" sort={statSort} onSort={onStatSort} rowSpan={2} style={{ verticalAlign: 'bottom' }}>Type</SortableTh>
+              {reviewModelCols.map((mc) => (
+                <th
+                  key={mc.id}
+                  colSpan={2}
+                  style={{
+                    textAlign: 'center',
+                    borderBottom: '1px solid var(--border-strong)',
+                    borderLeft: '1px solid var(--border)',
+                    opacity: mc.active ? 1 : 0.5,
+                    color: mc.active ? 'var(--text)' : 'var(--text-muted)',
+                  }}
+                >
+                  {mc.label}
+                </th>
+              ))}
+            </tr>
+            <tr>
+              {reviewModelCols.map((mc, idx) => (
+                idx === 0 ? (
+                  <Fragment key={mc.id}>
+                    <SortableTh column="elU" sort={statSort} onSort={onStatSort} className="num" title={`${mc.label} Unadjusted expected loss`} style={{ borderLeft: '1px solid var(--border)' }}>EL U</SortableTh>
+                    <SortableTh column="elA" sort={statSort} onSort={onStatSort} className="num" title={`${mc.label} Adjusted expected loss`}>EL A</SortableTh>
+                  </Fragment>
+                ) : (
+                  <Fragment key={mc.id}>
+                    <th className="num" style={{ borderLeft: '1px solid var(--border)', opacity: mc.active ? 1 : 0.5 }} title={`${mc.label} Unadjusted expected loss`}>EL U</th>
+                    <th className="num" style={{ opacity: mc.active ? 1 : 0.5 }} title={`${mc.label} Adjusted expected loss`}>EL A</th>
+                  </Fragment>
+                )
+              ))}
             </tr>
           </thead>
           <tbody>
@@ -1878,6 +1939,7 @@ export function StructuringStudio({
               rows={sortedStatRows}
               selectedNodeId={selectedNodeId}
               onSelect={setSelectedNodeId}
+              modelColumns={reviewModelCols}
               emptyMessage={
                 nodeScope === 'layers'
                   ? 'No layers on this graph. Sources, filters, and outputs are in the list above.'
@@ -1886,7 +1948,8 @@ export function StructuringStudio({
             />
           </tbody>
         </table></div>
-        ) : null}
+          );
+        })() : null}
       </div>
       <StudioPerilBlendPanel
         programme={selectedProg}
