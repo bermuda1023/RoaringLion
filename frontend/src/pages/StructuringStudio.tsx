@@ -13,6 +13,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { api, apiUrl, fetchJson } from '../api/client';
 import { CMS_LAYER_DRAG_TYPE, CmsSuggestionCard } from '../components/CmsSuggestionCard';
 import { DealAnalytics } from '../components/DealAnalytics';
+import { ModelYoyComparison } from '../components/ModelYoyComparison';
 import { ReviewStatRows, type ReviewModelColumn } from '../components/ReviewStatRows';
 import { SortableTh } from '../components/SortableTh';
 import { ProgrammeSearchChooser } from '../components/ProgrammeSearchChooser';
@@ -750,6 +751,7 @@ export function StructuringStudio({
     qc.invalidateQueries({ queryKey: ['layerPerilFits'] });
     qc.invalidateQueries({ queryKey: ['layerElBlends'] });
     qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+    qc.invalidateQueries({ queryKey: ['model-yoy-ep'] });
     qc.invalidateQueries({ queryKey: ['portfolio'] });
     qc.invalidateQueries({ queryKey: ['staleness'] });
     qc.invalidateQueries({ queryKey: ['contractLayers'] });
@@ -980,6 +982,7 @@ export function StructuringStudio({
       qc.invalidateQueries({ queryKey: ['dagEval'] });
       qc.invalidateQueries({ queryKey: ['dagEvalModel'] });
       qc.invalidateQueries({ queryKey: ['deal-analytics'] });
+    qc.invalidateQueries({ queryKey: ['model-yoy-ep'] });
       qc.invalidateQueries({ queryKey: ['contractLayers'] });
       qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
@@ -2729,6 +2732,7 @@ export function StructuringStudio({
         locked={boundLocked}
       />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
+      <ModelYoyComparison programmeId={selectedProg.programmeId} />
     </div>
   );
 }

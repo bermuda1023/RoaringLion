@@ -2612,6 +2612,39 @@ def create_extended_router(
         draft_g = payload.get("graph") if isinstance(payload, dict) and isinstance(payload.get("graph"), dict) else None
         return _compute_layer_peril_cat_el(programme_id, sim_set_id, vendor, draft_graph_raw=draft_g)
 
+    @router.post("/api/programmes/{programme_id}/model-yoy-ep")
+    def post_model_yoy_ep(
+        programme_id: str,
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        """Year-over-Year raw model EP curves (Total, By Peril, By Region-Peril) for any DAG node."""
+        from app.services.model_yoy_ep import ModelYoyEpRequest, build_model_yoy_ep
+
+        c = contract_store.get_contract(programme_id)
+        if not c:
+            raise HTTPException(status_code=404, detail="Contract not found")
+        try:
+            req = ModelYoyEpRequest.model_validate(payload or {})
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid model YoY EP request: {exc}") from exc
+        prior_c = (
+            contract_store.get_contract(c.prior_contract_id)
+            if getattr(c, "prior_contract_id", None)
+            else None
+        )
+        resp = build_model_yoy_ep(
+            contract=c,
+            prior_contract=prior_c,
+            req=req,
+            sim_store=sim_store,
+            contract_store=contract_store,
+            base_sim_id=base_sim_id,
+            ind_sim_id=ind_sim_id,
+            make_unl_resolver=lambda pid: _make_unl_resolver(exclude_programme_id=pid),
+            unl_snapshot_loader=_load_book_deals,
+        )
+        return resp.model_dump(by_alias=True, mode="json")
+
     # ── Two-Way Seeded YELT Curve Reshaper & Experience Uplift Calibration ──
     @router.post("/api/sim-sets/reshape", response_model=YeltReshapeResponse)
     def post_reshape_sim_set(req: YeltReshapeRequest) -> YeltReshapeResponse:

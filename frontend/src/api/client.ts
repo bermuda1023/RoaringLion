@@ -15,6 +15,7 @@ import type {
   ViewOfRisk,
 } from '../types/contracts';
 import type { DealAnalyticsResponse } from '../types/dealAnalytics';
+import type { ModelYoyEpRequest, ModelYoyEpResponse } from '../types/modelYoyEp';
 import type { BusinessPlanSummary } from '../types/businessPlanning';
 import { actorNameHeaders } from '../audit/rememberedName';
 
@@ -392,6 +393,11 @@ export const api = {
   },
   getDealAnalytics: (id: string) =>
     fetchJson<DealAnalyticsResponse>(`/api/programmes/${encodeURIComponent(id)}/deal-analytics`),
+  getModelYoyEp: (id: string, body?: ModelYoyEpRequest) =>
+    fetchJson<ModelYoyEpResponse>(`/api/programmes/${encodeURIComponent(id)}/model-yoy-ep`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
   updateGraph: (id: string, graph: unknown, expectedVersion?: number) =>
     fetchJson<ProgrammeDeal>(
       `/api/programmes/${id}/graph${expectedVersion == null ? '' : `?expectedVersion=${expectedVersion}`}`,
