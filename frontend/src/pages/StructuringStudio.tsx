@@ -32,7 +32,7 @@ import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
 import { nodeAccent } from '../utils/nodeAccent';
 import { connectNodes, removeEdge } from '../utils/pricingBind';
-import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource } from '../utils/filterOptions';
+import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource, type LossFileRef } from '../utils/filterOptions';
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
 import { canvasLossIsUnknown } from '../utils/layerRollup';
@@ -143,6 +143,9 @@ export function StructuringStudio({
   const [nodeScope, setNodeScope] = useState<StudioNodeScope>('layers');
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [upliftRows, setUpliftRows] = useState<UpliftDraftRow[]>([]);
+  const [upliftRowsByVendor, setUpliftRowsByVendor] = useState<Record<string, UpliftDraftRow[]>>({});
+  const [splitUpliftByModel, setSplitUpliftByModel] = useState(false);
+  const [activeUpliftVendor, setActiveUpliftVendor] = useState<string>('');
   const [upliftDirty, setUpliftDirty] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [connectNotice, setConnectNotice] = useState<string | null>(null);
@@ -398,11 +401,13 @@ export function StructuringStudio({
   }, [draftGraph.nodes, allDealRuns, selectedProg.simSetId, selectedProg.activeModelView]);
 
   const primarySimSetId = studioModelSpecs[0]?.simSetId ?? selectedProg.simSetId ?? undefined;
+  const primaryVendor = studioModelSpecs[0]?.label ?? undefined;
   const dagEvalQ = useQuery({
     queryKey: [
       'dagEval',
       selectedProg.programmeId,
       primarySimSetId ?? '',
+      primaryVendor ?? '',
       selectedProg.graph.version,
       selectedProg.upliftSet.version,
     ],
@@ -410,6 +415,7 @@ export function StructuringStudio({
       api.evaluateProgramme(
         selectedProg.programmeId,
         primarySimSetId && primarySimSetId !== selectedProg.simSetId ? primarySimSetId : undefined,
+        primaryVendor,
       ),
   });
 
@@ -417,7 +423,7 @@ export function StructuringStudio({
   const extraModelEvalQs = useQueries({
     queries: extraModelSpecs.map((spec) => ({
       queryKey: ['dagEvalModel', selectedProg.programmeId, spec.id, spec.simSetId, selectedProg.graph.version, selectedProg.upliftSet.version],
-      queryFn: () => api.evaluateProgramme(selectedProg.programmeId, spec.simSetId ?? undefined),
+      queryFn: () => api.evaluateProgramme(selectedProg.programmeId, spec.simSetId ?? undefined, spec.label),
       enabled: Boolean(spec.simSetId),
     })),
   });
@@ -559,30 +565,112 @@ export function StructuringStudio({
     () => Object.fromEntries((simSetsQ.data ?? []).map((set) => [set.simSetId, set.lossFiles ?? []])),
     [simSetsQ.data],
   );
-  const sourceFiles = useMemo(
-    () => programmeLossFiles(draftGraph, simFiles, selectedProg.simSetId),
-    [draftGraph, simFiles, selectedProg.simSetId],
+
+  const filesForTickedRun = (run: DealModelRunOption): LossFileRef[] => {
+    const raw = run.simSetId ? (simFiles[run.simSetId] ?? []) : [];
+    const runPerils = (run.perils ?? [])
+      .map((p) => String(p || '').trim().toUpperCase())
+      .filter((p) => p && p !== 'ALL');
+    const normPeril = (p: string) => (p === 'SCS' ? 'CS' : p);
+    const perilSet = new Set(runPerils.map(normPeril));
+    const filtered =
+      perilSet.size === 0
+        ? raw
+        : raw.filter((f) => {
+            const rp = String(f.regionPeril || `${f.region}-${f.peril}`).toUpperCase();
+            const fp = normPeril(String(f.peril || '').toUpperCase());
+            return perilSet.has(rp) || perilSet.has(fp);
+          });
+    return filtered.map((f) => ({ ...f, vendor: run.vendor }));
+  };
+
+  const sourceFiles = useMemo(() => {
+    const lossNodes = draftGraph.nodes.filter((n) => n.nodeType === 'LOSS_SOURCE');
+    const hasExplicitSelection = lossNodes.some((n) => Array.isArray(n.params.selectedJobIds));
+    if (!hasExplicitSelection) {
+      return programmeLossFiles(draftGraph, simFiles, selectedProg.simSetId);
+    }
+    const selectedKeys = new Set<string>();
+    for (const ln of lossNodes) {
+      if (Array.isArray(ln.params.selectedJobIds)) {
+        for (const id of ln.params.selectedJobIds) {
+          if (id) selectedKeys.add(String(id));
+        }
+      }
+    }
+    if (selectedKeys.size === 0) return [];
+    const tickedRuns = allDealRuns.filter(
+      (r) =>
+        String(r.status || '').toLowerCase() === 'completed' &&
+        Boolean(r.simSetId) &&
+        (selectedKeys.has(r.runKey) || selectedKeys.has(r.jobId) || (r.simSetId ? selectedKeys.has(r.simSetId) : false)),
+    );
+    if (tickedRuns.length > 0) {
+      const merged: LossFileRef[] = [];
+      const seen = new Set<string>();
+      for (const r of tickedRuns) {
+        for (const f of filesForTickedRun(r)) {
+          const key = f.regionPeril || `${f.region}-${f.peril}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(f);
+          }
+        }
+      }
+      return merged;
+    }
+    return programmeLossFiles(draftGraph, simFiles, selectedProg.simSetId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftGraph, simFiles, allDealRuns, selectedProg.simSetId]);
+
+  const activeModelVendors = useMemo(
+    () => studioModelSpecs.map((s) => s.label),
+    [studioModelSpecs],
   );
+  const activeVendorsKey = activeModelVendors.join('|');
+
   const sourcePairKey = sourceFiles
     .map((file) => file.regionPeril || `${file.region}-${file.peril}`)
     .sort()
     .join('|');
 
   useEffect(() => {
-    setUpliftRows(upliftRowsFromSource(sourceFiles, selectedProg.upliftSet.rules));
+    const shared = upliftRowsFromSource(sourceFiles, selectedProg.upliftSet.rules);
+    setUpliftRows(shared);
+    const byVendor: Record<string, UpliftDraftRow[]> = {};
+    for (const v of activeModelVendors) {
+      byVendor[v] = upliftRowsFromSource(sourceFiles, selectedProg.upliftSet.rules, { modelVendor: v });
+    }
+    setUpliftRowsByVendor(byVendor);
+    const hasSavedPerModel =
+      activeModelVendors.length > 1 &&
+      selectedProg.upliftSet.rules.some((r) => Boolean(r.modelVendor));
+    setSplitUpliftByModel(hasSavedPerModel);
+    setActiveUpliftVendor((prev) =>
+      prev && activeModelVendors.includes(prev) ? prev : (activeModelVendors[0] ?? ''),
+    );
     setUpliftDirty(false);
     // sourcePairKey is the stable identity of the loss-source pairs. Dragging a node must not reset an edit.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedProg.programmeId, selectedProg.upliftSet.version, sourcePairKey]);
+  }, [selectedProg.programmeId, selectedProg.upliftSet.version, sourcePairKey, activeVendorsKey]);
 
   const upliftMut = useMutation({
     mutationFn: async () => {
-      await api.updateUplifts(selectedProg.programmeId, upliftRulesFromRows(upliftRows), versionRef.current);
+      const rulesToSave =
+        splitUpliftByModel && activeModelVendors.length > 1
+          ? activeModelVendors.flatMap((v) =>
+              upliftRulesFromRows(
+                (upliftRowsByVendor[v] ?? upliftRows).map((r) => ({ ...r, modelVendor: v })),
+              ),
+            )
+          : upliftRulesFromRows(upliftRows.map((r) => ({ ...r, modelVendor: null })));
+      await api.updateUplifts(selectedProg.programmeId, rulesToSave, versionRef.current);
     },
     onSuccess: () => {
       setUpliftDirty(false);
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['dagEval'] });
+      qc.invalidateQueries({ queryKey: ['dagEvalModel'] });
       qc.invalidateQueries({ queryKey: ['deal-analytics'] });
       qc.invalidateQueries({ queryKey: ['contractLayers'] });
       qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
@@ -1281,15 +1369,24 @@ export function StructuringStudio({
                               selectedRunKeys.includes(r.runKey),
                           );
                           const primary = chosen[0] ?? null;
-                          const primarySim = primary?.simSetId
-                            ? (simSetsQ.data ?? []).find((s) => s.simSetId === primary.simSetId)
-                            : null;
                           const chosenPerspective =
                             (primary && nextPersp[primary.runKey]) || 'NetOfPreCATLoss';
+                          const chosenFiles: LossFileRef[] = [];
+                          const seenRp = new Set<string>();
+                          for (const r of chosen) {
+                            for (const f of filesForTickedRun(r)) {
+                              const rp = f.regionPeril || `${f.region}-${f.peril}`;
+                              if (!seenRp.has(rp)) {
+                                seenRp.add(rp);
+                                chosenFiles.push(f);
+                              }
+                            }
+                          }
                           updateSelectedNode((n) =>
                             withParams(n, {
                               ...n.params,
                               selectedJobIds: chosen.map((r) => r.runKey),
+                              selectedSimSetIds: chosen.map((r) => r.simSetId).filter(Boolean),
                               perspectiveByRun: nextPersp,
                               groupingByRun: nextGroup,
                               financialPerspective: chosenPerspective,
@@ -1299,7 +1396,7 @@ export function StructuringStudio({
                               edmDatabaseName: primary?.edmDatabaseName ?? '',
                               portfolioId: primary?.portfolioName ?? '',
                               rpxFilename: primary?.rpxFilename ?? '',
-                              lossFiles: primarySim?.lossFiles ?? n.params.lossFiles,
+                              lossFiles: chosenFiles,
                             }),
                           );
                         }}
@@ -2041,15 +2138,52 @@ export function StructuringStudio({
       </div>
 
       <UpliftTable
-        rows={upliftRows}
+        rows={
+          splitUpliftByModel && activeModelVendors.length > 1
+            ? (upliftRowsByVendor[activeUpliftVendor || activeModelVendors[0]] ?? upliftRows)
+            : upliftRows
+        }
         onChange={(update) => {
-          setUpliftRows(update);
+          if (splitUpliftByModel && activeModelVendors.length > 1) {
+            const v = activeUpliftVendor || activeModelVendors[0];
+            setUpliftRowsByVendor((prev) => ({
+              ...prev,
+              [v]: update(prev[v] ?? upliftRows).map((r) => ({ ...r, modelVendor: v })),
+            }));
+          } else {
+            setUpliftRows(update);
+          }
           setUpliftDirty(true);
         }}
         onSave={() => upliftMut.mutate()}
         saving={upliftMut.isPending}
         dirty={upliftDirty}
         error={upliftMut.error instanceof Error ? upliftMut.error.message : null}
+        modelVendors={activeModelVendors}
+        splitByModel={splitUpliftByModel}
+        onSplitByModelChange={(nextSplit) => {
+          if (nextSplit) {
+            const seeded: Record<string, UpliftDraftRow[]> = {};
+            for (const v of activeModelVendors) {
+              seeded[v] = (upliftRowsByVendor[v]?.length ? upliftRowsByVendor[v] : upliftRows).map((r) => ({
+                ...r,
+                modelVendor: v,
+              }));
+            }
+            setUpliftRowsByVendor(seeded);
+            setActiveUpliftVendor((prev) =>
+              prev && activeModelVendors.includes(prev) ? prev : (activeModelVendors[0] ?? ''),
+            );
+          } else {
+            const currentVendor = activeUpliftVendor || activeModelVendors[0];
+            const base = upliftRowsByVendor[currentVendor] ?? upliftRows;
+            setUpliftRows(base.map((r) => ({ ...r, modelVendor: null })));
+          }
+          setSplitUpliftByModel(nextSplit);
+          setUpliftDirty(true);
+        }}
+        activeVendor={activeUpliftVendor || activeModelVendors[0]}
+        onActiveVendorChange={(v) => setActiveUpliftVendor(v)}
       />
 
       <div className={`card review-stats${statsOpen ? ' is-open' : ''}`} data-testid="review-statistics">

@@ -695,13 +695,19 @@ def update_programme_uplifts(
 def evaluate_programme(
     programme_id: str,
     sim_set_id: str | None = Query(default=None, alias="simSetId"),
+    vendor: str | None = Query(default=None, alias="vendor"),
 ) -> DagEvalResponse:
     with heavy_eval():
         c = CONTRACT_STORE.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Programme not found")
+        updates: dict[str, Any] = {}
         if sim_set_id and sim_set_id.strip():
-            c = c.model_copy(update={"sim_set_id": sim_set_id.strip()})
+            updates["sim_set_id"] = sim_set_id.strip()
+        if vendor and vendor.strip():
+            updates["active_model_view"] = vendor.strip().upper()
+        if updates:
+            c = c.model_copy(update=updates)
         try:
             resp, _, _ = _evaluate_contract(c, LINEAGE)
         except ValueError as exc:

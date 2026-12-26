@@ -129,10 +129,36 @@ def _cache_put(key: str, val) -> None:
             _NODE_CACHE.popitem(last=False)
 
 
-def _serialize_uplift_rules(uplift_set: UpliftSet, rp_to_id: dict[str, int] | None = None) -> str:
+def _rules_for_vendor(rules: list[Any], model_vendor: str | None) -> list[Any]:
+    """Select uplift rules for a given model vendor (vendor-specific overrides shared)."""
+    v = (model_vendor or "").strip().upper() or None
+    if not rules:
+        return []
+    shared: list[Any] = []
+    vendor_specific: list[Any] = []
+    vendor_keys: set[str] = set()
+    for r in rules:
+        rv = (getattr(r, "model_vendor", None) or "").strip().upper() or None
+        if rv is None:
+            shared.append(r)
+        elif v is not None and rv == v:
+            vendor_specific.append(r)
+            vendor_keys.add(r.region_peril_key)
+    if not vendor_specific:
+        return shared
+    return [r for r in shared if r.region_peril_key not in vendor_keys] + vendor_specific
+
+
+def _serialize_uplift_rules(
+    uplift_set: UpliftSet,
+    rp_to_id: dict[str, int] | None = None,
+    *,
+    model_vendor: str | None = None,
+) -> str:
     lookup = rp_to_id if rp_to_id is not None else RP_TO_ID
+    effective_rules = _rules_for_vendor(uplift_set.rules, model_vendor)
     payload = []
-    for r in uplift_set.rules:
+    for r in effective_rules:
         rp_id = -1 if r.region_peril_key == "ALL" else lookup.get(r.region_peril_key, -999)
         payload.append({
             "region_peril_id": rp_id,
@@ -148,14 +174,27 @@ def _serialize_uplift_rules(uplift_set: UpliftSet, rp_to_id: dict[str, int] | No
     return json.dumps(payload)
 
 
-def apply_deal_view(yelt: YeltTable, uplift_set: UpliftSet, view: ViewOfRisk) -> np.ndarray:
+def apply_deal_view(
+    yelt: YeltTable,
+    uplift_set: UpliftSet,
+    view: ViewOfRisk,
+    *,
+    model_vendor: str | None = None,
+) -> np.ndarray:
     if view == ViewOfRisk.UNADJUSTED or not uplift_set.rules:
         return yelt.losses
-    rules_json = _serialize_uplift_rules(uplift_set, {k: i for i, k in enumerate(rp_keys_for(yelt))})
+    effective_rules = _rules_for_vendor(uplift_set.rules, model_vendor)
+    if not effective_rules:
+        return yelt.losses
+    rules_json = _serialize_uplift_rules(
+        uplift_set,
+        {k: i for i, k in enumerate(rp_keys_for(yelt))},
+        model_vendor=model_vendor,
+    )
     adjusted = rle.apply_uplifts_yelt(yelt.losses, yelt.rp_ids, rules_json)
     from app.engine.uplift_frequency import thin_losses_for_rules
 
-    return thin_losses_for_rules(adjusted, yelt.event_ids, yelt.rp_ids, uplift_set.rules)
+    return thin_losses_for_rules(adjusted, yelt.event_ids, yelt.rp_ids, effective_rules)
 
 
 def _ep_stats_from_vector(vec: np.ndarray, return_periods: list[float] | None = None) -> dict[str, Any]:
@@ -559,10 +598,20 @@ def evaluate_programme_dag(
 
     for view in target_views:
         view_key = view.value
-        base_losses = apply_deal_view(yelt, programme.uplift_set, view)
+        eval_vendor = (programme.active_model_view or "").strip().upper() or None
+        if not eval_vendor:
+            hint = f"{yelt.sim_set_id} {yelt.name}".upper()
+            if "AIR" in hint or "TOUCHSTONE" in hint or "CEDE" in hint:
+                eval_vendor = "AIR"
+            elif "KCC" in hint:
+                eval_vendor = "KCC"
+            else:
+                eval_vendor = "RMS"
+        base_losses = apply_deal_view(yelt, programme.uplift_set, view, model_vendor=eval_vendor)
         view_source_hash = canonical_hash({
             "sim_set": yelt.content_hash,
             "view": view_key,
+            "vendor": eval_vendor,
             "uplift": programme.uplift_set.content_hash if view == ViewOfRisk.ADJUSTED else "UNADJ",
         })
 

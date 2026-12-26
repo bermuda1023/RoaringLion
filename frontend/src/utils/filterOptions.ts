@@ -57,6 +57,26 @@ export function lossFilesForSource(
 ): LossFileRef[] {
   const explicit = asFiles(params.lossFiles);
   if (explicit.length > 0) return explicit;
+  if (Array.isArray(params.selectedJobIds)) {
+    const rawSids = Array.isArray(params.selectedSimSetIds)
+      ? params.selectedSimSetIds.map((s) => String(s ?? '').trim()).filter(Boolean)
+      : [];
+    const singleSid = typeof params.simSetId === 'string' && params.simSetId.trim() ? params.simSetId.trim() : '';
+    const simIds = rawSids.length > 0 ? rawSids : singleSid ? [singleSid] : [];
+    if (simIds.length === 0) return [];
+    const merged: LossFileRef[] = [];
+    const seen = new Set<string>();
+    for (const sid of simIds) {
+      for (const item of simFiles[sid] ?? []) {
+        const key = item.regionPeril || `${item.region}-${item.peril}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push(item);
+        }
+      }
+    }
+    return merged;
+  }
   const simSetId = typeof params.simSetId === 'string' && params.simSetId.trim() ? params.simSetId.trim() : programmeSimSetId;
   return simFiles[simSetId] ?? [];
 }

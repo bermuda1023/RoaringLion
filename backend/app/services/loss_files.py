@@ -105,13 +105,33 @@ def files_for_loss_source(
 ) -> list[dict[str, Any]]:
     """Files attached to a loss source. An explicit ``lossFiles`` list wins.
 
-    Otherwise use the sim set named on the node, then the programme sim set.
-    That last step covers older graphs whose loss source only knew a sim set id,
-    and graphs whose source node was left blank while the programme still has one.
+    When ``selectedJobIds`` is present on the node, only the explicitly selected
+    sim sets (``selectedSimSetIds`` / ``simSetId``) supply files — an empty
+    selection returns no files instead of falling back to the programme sim set.
     """
     explicit = _explicit_files(params.get("lossFiles"))
     if explicit:
         return explicit
+    if isinstance(params.get("selectedJobIds"), list):
+        raw_sids = params.get("selectedSimSetIds")
+        sim_ids: list[str] = []
+        if isinstance(raw_sids, list):
+            sim_ids = [str(s).strip() for s in raw_sids if str(s).strip()]
+        if not sim_ids:
+            single = str(params.get("simSetId") or "").strip()
+            if single:
+                sim_ids = [single]
+        if not sim_ids:
+            return []
+        merged: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for sid in sim_ids:
+            for item in sim_files.get(sid) or []:
+                rp = str(item.get("regionPeril") or f"{item.get('region')}-{item.get('peril')}")
+                if rp not in seen:
+                    seen.add(rp)
+                    merged.append(item)
+        return merged
     sim_set_id = str(params.get("simSetId") or "").strip() or programme_sim_set_id
     return list(sim_files.get(sim_set_id) or [])
 

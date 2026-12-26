@@ -42,6 +42,8 @@ export interface UpliftRule {
   regionPerilKey: string;
   region?: string | null;
   peril?: string | null;
+  /** Optional vendor scope (e.g. 'RMS', 'AIR'). Absent/null means shared across all models. */
+  modelVendor?: string | null;
   /** Growth or scaling, including a quota share that was not in the cat model. 1 = no change. */
   growthFactor?: number | null;
   /** Insurance-to-value load. 1 = no load. */

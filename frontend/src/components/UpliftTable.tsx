@@ -66,6 +66,11 @@ export function UpliftTable({
   saving,
   dirty,
   error,
+  modelVendors,
+  splitByModel,
+  onSplitByModelChange,
+  activeVendor,
+  onActiveVendorChange,
 }: {
   rows: UpliftDraftRow[];
   onChange: (update: (rows: UpliftDraftRow[]) => UpliftDraftRow[]) => void;
@@ -73,7 +78,13 @@ export function UpliftTable({
   saving: boolean;
   dirty: boolean;
   error: string | null;
+  modelVendors?: string[];
+  splitByModel?: boolean;
+  onSplitByModelChange?: (split: boolean) => void;
+  activeVendor?: string;
+  onActiveVendorChange?: (vendor: string) => void;
 }) {
+  const multiModel = Boolean(modelVendors && modelVendors.length > 1 && onSplitByModelChange);
   const update = (key: string, field: 'growthFactor' | 'itvLoad' | 'leLoad', value: number) => {
     onChange((current) => current.map((row) => (row.regionPerilKey === key ? { ...row, [field]: value } : row)));
   };
@@ -109,6 +120,55 @@ export function UpliftTable({
           {saving ? 'Saving uplift…' : 'Save uplift'}
         </button>
       </div>
+      {open && multiModel ? (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10,
+            padding: '6px 0 10px',
+            borderBottom: '1px solid var(--border)',
+            marginBottom: 8,
+            fontSize: 12,
+          }}
+        >
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', color: 'var(--text)' }}>
+            <input
+              type="checkbox"
+              checked={Boolean(splitByModel)}
+              onChange={(e) => onSplitByModelChange?.(e.target.checked)}
+              data-testid="uplift-split-models-toggle"
+            />
+            Scale models separately
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              {splitByModel
+                ? `(editing ${activeVendor ?? modelVendors?.[0]} independently)`
+                : `(scaling ${modelVendors?.join(' & ')} together)`}
+            </span>
+          </label>
+          {splitByModel && modelVendors && onActiveVendorChange ? (
+            <div style={{ display: 'inline-flex', gap: 4 }} role="tablist" aria-label="Model vendor uplift tabs">
+              {modelVendors.map((v) => {
+                const isSelected = (activeVendor ?? modelVendors[0]) === v;
+                return (
+                  <button
+                    key={v}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    className={`btn btn-sm ${isSelected ? '' : 'btn-ghost'}`}
+                    onClick={() => onActiveVendorChange(v)}
+                  >
+                    {v}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       {open && rows.length === 0 ? (
         <p className="uplift-empty">
           This loss source has no region-peril rows. Connect a loss source that lists its loss files.

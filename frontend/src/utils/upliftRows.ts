@@ -8,6 +8,7 @@ export interface UpliftDraftRow {
   region: string;
   peril: string;
   regionPerilKey: string;
+  modelVendor?: string | null;
   growthFactor: number;
   itvLoad: number;
   leLoad: number;
@@ -119,11 +120,24 @@ export function factorsFromRule(rule: UpliftRule | undefined): {
 }
 
 /** One row per pair on the loss files. A saved rule for a pair that is not on the source is left out. */
-export function upliftRowsFromSource(files: LossFileRef[], rules: UpliftRule[]): UpliftDraftRow[] {
-  const byKey = new Map<string, UpliftRule>();
+export function upliftRowsFromSource(
+  files: LossFileRef[],
+  rules: UpliftRule[],
+  options?: { modelVendor?: string | null },
+): UpliftDraftRow[] {
+  const targetVendor = (options?.modelVendor ?? '').trim().toUpperCase() || null;
+  const sharedByKey = new Map<string, UpliftRule>();
+  const vendorByKey = new Map<string, UpliftRule>();
   for (const rule of rules) {
-    if (!byKey.has(rule.regionPerilKey)) byKey.set(rule.regionPerilKey, rule);
+    const rv = (rule.modelVendor ?? '').trim().toUpperCase() || null;
+    if (!rv) {
+      if (!sharedByKey.has(rule.regionPerilKey)) sharedByKey.set(rule.regionPerilKey, rule);
+    } else if (targetVendor && rv === targetVendor) {
+      if (!vendorByKey.has(rule.regionPerilKey)) vendorByKey.set(rule.regionPerilKey, rule);
+    }
   }
+  const pickRule = (key: string): UpliftRule | undefined =>
+    targetVendor ? (vendorByKey.get(key) ?? sharedByKey.get(key)) : sharedByKey.get(key);
   const seen = new Set<string>();
   const rows: UpliftDraftRow[] = [];
   for (const file of files) {
@@ -132,11 +146,12 @@ export function upliftRowsFromSource(files: LossFileRef[], rules: UpliftRule[]):
     const regionPerilKey = file.regionPeril || `${region}-${peril}`;
     if (seen.has(regionPerilKey)) continue;
     seen.add(regionPerilKey);
-    const rule = byKey.get(regionPerilKey);
+    const rule = pickRule(regionPerilKey);
     rows.push({
       region,
       peril,
       regionPerilKey,
+      ...(targetVendor ? { modelVendor: targetVendor } : {}),
       ...factorsFromRule(rule),
       curvePoints: rule?.curvePoints ?? [],
       additiveLoad: rule?.additiveLoad ?? 0,
@@ -147,12 +162,13 @@ export function upliftRowsFromSource(files: LossFileRef[], rules: UpliftRule[]):
     });
   }
   rows.sort((a, b) => a.region.localeCompare(b.region) || a.peril.localeCompare(b.peril));
-  const allRule = rules.find((rule) => rule.regionPerilKey === 'ALL');
+  const allRule = pickRule('ALL');
   if (allRule) {
     rows.unshift({
       region: 'ALL',
       peril: 'ALL',
       regionPerilKey: 'ALL',
+      ...(targetVendor ? { modelVendor: targetVendor } : {}),
       ...factorsFromRule(allRule),
       curvePoints: allRule.curvePoints ?? [],
       additiveLoad: allRule.additiveLoad ?? 0,
@@ -168,9 +184,11 @@ export function upliftRowsFromSource(files: LossFileRef[], rules: UpliftRule[]):
 export function upliftRulesFromRows(rows: UpliftDraftRow[]): UpliftRule[] {
   return rows.map((row) => {
     const house = row.regionPerilKey === 'ALL';
+    const mv = (row.modelVendor ?? '').trim().toUpperCase() || null;
     return {
       regionPerilKey: house ? 'ALL' : `${row.region}-${row.peril}`,
       ...(house ? {} : { region: row.region, peril: row.peril }),
+      ...(mv ? { modelVendor: mv } : {}),
       growthFactor: row.growthFactor,
       itvLoad: row.itvLoad,
       leLoad: row.leLoad,

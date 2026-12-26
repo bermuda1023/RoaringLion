@@ -87,6 +87,8 @@ class UpliftRule(CamelModel):
     region_peril_key: str = "ALL"
     region: str | None = None
     peril: str | None = None
+    # Optional vendor scope (e.g. "RMS", "AIR"). None means shared across all models (default).
+    model_vendor: str | None = None
     growth_factor: float = Field(default=1.0, ge=0, le=20, allow_inf_nan=False)
     itv_load: float = Field(default=1.0, ge=0, le=20, allow_inf_nan=False)
     le_load: float = Field(default=1.0, ge=0, le=20, allow_inf_nan=False)
@@ -110,6 +112,7 @@ class UpliftRule(CamelModel):
         raw = dict(data)
         for camel, snake in (
             ("regionPerilKey", "region_peril_key"),
+            ("modelVendor", "model_vendor"),
             ("growthFactor", "growth_factor"),
             ("itvLoad", "itv_load"),
             ("leLoad", "le_load"),
@@ -131,6 +134,13 @@ class UpliftRule(CamelModel):
         if isinstance(source, str):
             source = source.strip().upper() or None
         raw["calibration_source"] = "PARETO" if source == "PARETO" else None
+
+        mv = raw.get("model_vendor")
+        if isinstance(mv, str):
+            mv = mv.strip().upper() or None
+            if mv == "ALL":
+                mv = None
+        raw["model_vendor"] = mv
 
         mode = raw.get("calibration_mode")
         if isinstance(mode, str):

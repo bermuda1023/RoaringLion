@@ -377,11 +377,13 @@ export const api = {
     fetchJson<IlwPriceResponse>('/api/ilw/price', { method: 'POST', body: JSON.stringify(payload) }),
   promoteIlw: (payload: IlwPriceRequest) =>
     fetchJson<ContractFull>('/api/ilw/promote', { method: 'POST', body: JSON.stringify(payload) }),
-  evaluateProgramme: (id: string, simSetId?: string) =>
-    fetchJson<DagEvalResponse>(
-      `/api/programmes/${id}/evaluate${simSetId ? `?simSetId=${encodeURIComponent(simSetId)}` : ''}`,
-      { method: 'POST' },
-    ),
+  evaluateProgramme: (id: string, simSetId?: string, vendor?: string) => {
+    const qs = new URLSearchParams();
+    if (simSetId) qs.set('simSetId', simSetId);
+    if (vendor) qs.set('vendor', vendor);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return fetchJson<DagEvalResponse>(`/api/programmes/${id}/evaluate${suffix}`, { method: 'POST' });
+  },
   getDealAnalytics: (id: string) =>
     fetchJson<DealAnalyticsResponse>(`/api/programmes/${encodeURIComponent(id)}/deal-analytics`),
   updateGraph: (id: string, graph: unknown, expectedVersion?: number) =>
