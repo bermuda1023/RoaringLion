@@ -843,43 +843,32 @@ export function StructuringStudio({
             {selectedNode ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {selectedNode.nodeType !== 'PRICING_OUTPUT' && (
-                <div style={{ fontSize: 10, color: 'var(--text-faint)', fontFamily: 'var(--mono)' }}>
-                  ID: {selectedNode.nodeId} ({selectedNode.nodeType})
+                <div style={{ fontSize: 10, color: 'var(--text-faint)', fontFamily: 'var(--mono)', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span>ID: {selectedNode.nodeId} ({selectedNode.nodeType})</span>
+                  {LAYER_NODE_TYPES.includes(selectedNode.nodeType) && (
+                    <input
+                      readOnly
+                      tabIndex={-1}
+                      aria-label="Layer code"
+                      placeholder="e.g. L1"
+                      value={typeof selectedNode.params.layerCode === 'string' ? selectedNode.params.layerCode : ''}
+                      onChange={(e) => updateSelectedNodeParam('layerCode', e.target.value)}
+                      style={{
+                        width: 44,
+                        padding: '1px 6px',
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        fontFamily: 'var(--mono)',
+                        background: 'var(--surface-sunken)',
+                        color: 'var(--text)',
+                        border: '1px solid var(--border)',
+                        borderRadius: 4,
+                        cursor: 'default',
+                      }}
+                    />
+                  )}
                 </div>
                 )}
-                {LAYER_NODE_TYPES.includes(selectedNode.nodeType) && (() => {
-                  const rawCode = typeof selectedNode.params.layerCode === 'string' ? selectedNode.params.layerCode : '';
-                  const trimmed = rawCode.trim();
-                  const duplicate =
-                    Boolean(trimmed) &&
-                    draftGraph.nodes.some(
-                      (n) =>
-                        n.nodeId !== selectedNode.nodeId &&
-                        LAYER_NODE_TYPES.includes(n.nodeType) &&
-                        String(n.params.layerCode ?? '').trim().toLowerCase() === trimmed.toLowerCase(),
-                    );
-                  return (
-                    <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 6 }}>
-                        <span>Layer ID</span>
-                        <span style={{ fontSize: 10, color: duplicate || !trimmed ? 'var(--negative)' : 'var(--text-faint)' }}>
-                          {!trimmed ? 'Required' : duplicate ? 'Duplicate in programme' : 'Unique in programme'}
-                        </span>
-                      </div>
-                      <input
-                        className="mono"
-                        value={rawCode}
-                        placeholder="e.g. L1"
-                        onChange={(e) => updateSelectedNodeParam('layerCode', e.target.value)}
-                        style={{
-                          width: '100%',
-                          marginTop: 3,
-                          borderColor: duplicate || !trimmed ? 'var(--negative)' : undefined,
-                        }}
-                      />
-                    </label>
-                  );
-                })()}
                 {selectedNode.nodeType !== 'PRICING_OUTPUT' && (() => {
                   const terms = nodeTerms(selectedNode.nodeType, selectedNode.params);
                   const auto = isAutoLabel(selectedNode.params);
@@ -1659,23 +1648,13 @@ export function StructuringStudio({
                             ? 'No pricing output attached — attach a Pricing Output node for premium, lines & brokerage'
                             : fmtMoneyM(premium.amount, 2)}
                       </div>
-                      <label style={{ display: 'block', marginTop: 8 }}>
-                        Layer status
-                        <select
-                          className="layer-status-select"
-                          aria-label={`Status for ${String(selectedNode.params.layerCode || selectedNode.label || 'layer')}`}
-                          title={String(selectedNode.params.status || 'QUOTED')}
-                          value={String(selectedNode.params.status || 'QUOTED')}
-                          disabled={selectedNode.params.status === 'BOUND' || selectedNode.params.status === 'BOUND_FOR_OPS'}
-                          onChange={(e) => updateSelectedNodeParam('status', e.target.value)}
-                        >
-                          {['SUBMISSION', 'INDICATIVE', 'QUOTED', 'AUTHORIZED', 'FIRM_ORDER', 'DECLINED', 'NTU', 'EXPIRED', 'PLANNED', 'BOUND', 'BOUND_FOR_OPS'].map((st) => (
-                            <option key={st} value={st} disabled={st === 'BOUND' || st === 'BOUND_FOR_OPS'}>
-                              {st}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
+                      <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span>Status:</span>
+                        <span className="badge" style={{ fontSize: 10.5 }}>
+                          {String(selectedNode.params.status || 'QUOTED')}
+                        </span>
+                        <span style={{ fontSize: 10, color: 'var(--text-faint)' }}>(managed in Programs)</span>
+                      </div>
                     </div>
                   );
                 })()}
@@ -1686,7 +1665,7 @@ export function StructuringStudio({
                       !LABEL_META_KEYS.includes(k) &&
                       !LAYER_META_KEYS.includes(k) &&
                       !OUTPUT_LINK_KEYS.includes(k) &&
-                      !['sourceKind', 'asOfDate', 'triggerType'].includes(k) &&
+                      !['sourceKind', 'asOfDate', 'triggerType', SUGGESTED_FROM_PARAM].includes(k) &&
                       !hiddenScopeParam(k) &&
                       !(selectedNode.nodeType === 'INDUSTRY_INDEX_SOURCE' && k === 'simSetId') &&
                       !(selectedNode.nodeType === 'PORTFOLIO_ROLLUP' && k === 'simSetId') &&
