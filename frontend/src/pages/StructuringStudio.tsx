@@ -745,6 +745,7 @@ export function StructuringStudio({
   const refreshAfterGraphSave = () => {
     qc.invalidateQueries({ queryKey: ['programmes'] });
     qc.invalidateQueries({ queryKey: ['contracts'] });
+    qc.invalidateQueries({ queryKey: ['contractDossier'] });
     qc.invalidateQueries({ queryKey: ['dagEval'] });
     qc.invalidateQueries({ queryKey: ['dagEvalModel'] });
     qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
@@ -979,6 +980,8 @@ export function StructuringStudio({
     onSuccess: () => {
       setUpliftDirty(false);
       qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['contractDossier'] });
       qc.invalidateQueries({ queryKey: ['dagEval'] });
       qc.invalidateQueries({ queryKey: ['dagEvalModel'] });
       qc.invalidateQueries({ queryKey: ['deal-analytics'] });
@@ -2415,6 +2418,11 @@ export function StructuringStudio({
                 >
                   Delete Node
                 </button>
+                {LAYER_NODE_TYPES.includes(selectedNode.nodeType) && (
+                  <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                    Deleting a layer node immediately removes it from Programs (Layer Terms &amp; Lines) and Suggested Layers.
+                  </div>
+                )}
               </div>
             ) : selectedEdge ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

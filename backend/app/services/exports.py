@@ -433,12 +433,32 @@ def build_programme_tearsheet_html(
     """Render an institutional underwriting committee deal tear-sheet mirroring Deal Analytics."""
     esc = html.escape
     missing_loss = _programme_nodes_missing_loss(programme)
+    from app.services.layer_bind import layer_counts_in_bound_totals, layer_status as _layer_status
+    from app.services.tearsheet_excel import _LAYER_NODE_TYPES, _effective_layer_share, _foreign_pricing_feeders
+
+    graph_nodes_by_id = {n.node_id: n for n in programme.graph.nodes}
+    foreign_feeders = _foreign_pricing_feeders(programme)
     unadj = {m.node_id: m for m in dag_eval.views.get("UNADJUSTED", [])}
     adj = dag_eval.views.get("ADJUSTED", [])
     rows = []
     for a in adj:
         u = unadj.get(a.node_id)
         missing = a.node_id in missing_loss
+        is_layer = a.node_type in _LAYER_NODE_TYPES
+        gnode = graph_nodes_by_id.get(a.node_id)
+        params = (gnode.params if gnode is not None else {}) or {}
+        foreign_cid = foreign_feeders.get(a.node_id)
+        counts_in_prog = is_layer and not foreign_cid and layer_counts_in_bound_totals(programme.status, params)
+        st_lbl = _layer_status(params, programme.status).value if is_layer else "—"
+        if foreign_cid:
+            st_lbl = f"{st_lbl} (linked {foreign_cid})"
+        elif is_layer and not counts_in_prog:
+            st_lbl = f"{st_lbl} (excl.)"
+        share_str = (
+            f"{_effective_layer_share(programme, gnode, counts_in_programme=counts_in_prog) * 100.0:.1f}%"
+            if is_layer
+            else "—"
+        )
         u_el = u.el if u else 0.0
         delta = "—" if missing else (f"{((a.el - u_el) / u_el * 100.0):+.1f}%" if u_el > 1e-6 else f"{0.0:+.1f}%")
         tvar250 = next((pt.tvar for pt in a.ep_points if abs(pt.return_period - 250.0) < 1e-6), 0.0)
@@ -452,6 +472,7 @@ def build_programme_tearsheet_html(
             tech_cells = "<td class='num'>—</td><td class='num'>—</td>"
         rows.append(
             f"<tr><td><b>{esc(a.node_label)}</b></td><td><span class='pill'>{esc(a.node_type.value)}</span></td>"
+            f"<td><span class='pill'>{esc(st_lbl)}</span></td><td class='num'>{share_str}</td>"
             f"<td class='num'>{_money_or_unknown(u_el, missing, 3)}</td><td class='num'><b>{_money_or_unknown(a.el, missing, 3)}</b></td>"
             f"<td class='num'>{delta}</td><td class='num'>${a.sd:.3f}m</td>"
             f"<td class='num'>${a.expected_rip:.3f}m</td><td class='num'>${tvar250:.2f}m</td>"
@@ -468,10 +489,8 @@ def build_programme_tearsheet_html(
     line_meta_str = ""
     if deal_analytics is not None:
         da = deal_analytics
-        est_part = f" · Est. Signed: {da.estimated_signed_line * 100.0:.1f}%" if da.estimated_signed_line is not None else ""
         line_meta_str = (
             f" · Line Basis: <b>{esc(da.line_basis_label)}</b>"
-            f" (Written {da.written_line * 100.0:.1f}% · Signed {da.signed_line * 100.0:.1f}%{est_part})"
             f" · Solver Tail: <b>{esc(da.solver_basis)}</b>"
         )
         adj_view = da.views.get("ADJUSTED") or next(iter(da.views.values()), None)
@@ -524,26 +543,32 @@ def build_programme_tearsheet_html(
   </div>
 </div>"""
 
-            # 2. Portfolio Return on Capital (RoC) Profile
+            # 2. Portfolio Return on Capital (RoC) Profile (single Collateral row + High->Low tail RPs)
             roc = m_net.portfolio_roc
             roc_rows_html = []
-            for series in roc.series:
-                if series.tail not in ("AEP", "BOOK"):
-                    continue
-                if series.basis not in ("TVAR", "VAR", "COLLATERAL"):
-                    continue
-                basis_title = (
-                    "Deployed Collateral"
-                    if series.basis == "COLLATERAL"
-                    else f"AEP {series.basis}"
+            coll_s = next((s for s in roc.series if s.basis == "COLLATERAL" and s.points), None)
+            if coll_s is not None:
+                pt = coll_s.points[0]
+                cap_flag = " <span class='pill pill-pos'>Cap. Reducing</span>" if pt.capital_reducing else ""
+                roc_rows_html.append(
+                    f"<tr style='background:#f1f5f9;'><td><b>Book</b></td><td><b>Deployed Collateral</b>{cap_flag}</td>"
+                    f"<td class='num'>{_fmt_opt_money(pt.without_capital, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_money(pt.with_capital, 2)}</td>"
+                    f"<td class='num'>{_fmt_signed_money(pt.delta_capital, 2)}</td>"
+                    f"<td class='num'>{_fmt_opt_pct(pt.without_roc_pct, 2)}</td>"
+                    f"<td class='num'><b>{_fmt_opt_pct(pt.with_roc_pct, 2)}</b></td>"
+                    f"<td class='num'>{_fmt_signed_bps(pt.delta_bps)}</td>"
+                    f"<td class='num'>{_fmt_opt_pct(pt.marginal_roc_pct, 2)}</td></tr>"
                 )
-                for pt in series.points:
-                    rp_lbl = "Book" if series.basis == "COLLATERAL" else f"1-in-{int(round(pt.return_period))}yr"
-                    if series.basis != "COLLATERAL" and int(round(pt.return_period)) not in (10, 50, 100, 250, 500):
-                        continue
+            for basis_code, basis_title in (("TVAR", "AEP TVaR"), ("VAR", "AEP VaR")):
+                series = next((s for s in roc.series if s.tail == "AEP" and s.basis == basis_code), None)
+                if series is None:
+                    continue
+                for pt in sorted(series.points, key=lambda p: p.return_period, reverse=True):
+                    rp_int = int(round(pt.return_period))
                     cap_flag = " <span class='pill pill-pos'>Cap. Reducing</span>" if pt.capital_reducing else ""
                     roc_rows_html.append(
-                        f"<tr><td><b>{esc(basis_title)}</b></td><td>{rp_lbl}{cap_flag}</td>"
+                        f"<tr><td><b>{rp_int:,} yr</b></td><td><b>{esc(basis_title)}</b>{cap_flag}</td>"
                         f"<td class='num'>{_fmt_opt_money(pt.without_capital, 2)}</td>"
                         f"<td class='num'>{_fmt_opt_money(pt.with_capital, 2)}</td>"
                         f"<td class='num'>{_fmt_signed_money(pt.delta_capital, 2)}</td>"
@@ -560,10 +585,10 @@ def build_programme_tearsheet_html(
             roc_html = ""
             if roc_rows_html:
                 roc_html = f"""
-<h2>2. Portfolio Return on Capital (RoC) Impact — Current Book Net (Adjusted)</h2>
+<h2>2. Portfolio Return on Capital (RoC) Impact — Current Book Net (Adjusted, High → Low)</h2>
 <p class="meta">Expected Portfolio Profit: Without <b>{_fmt_opt_money(roc.without_expected_profit, 2)}</b> → With <b>{_fmt_opt_money(roc.with_expected_profit, 2)}</b> (Δ <b>{_fmt_signed_money(roc.delta_expected_profit, 2)}</b>){coll_note}</p>
 <table><thead><tr>
-  <th>Capital Basis</th><th>Return Period</th>
+  <th>Return Period</th><th>Capital Basis</th>
   <th class="num">Without Cap</th><th class="num">With Cap</th><th class="num">Δ Cap</th>
   <th class="num">Without RoC</th><th class="num">With RoC</th><th class="num">Δ RoC</th><th class="num">Marginal RoC</th>
 </tr></thead><tbody>{"".join(roc_rows_html)}</tbody></table>"""
@@ -576,12 +601,12 @@ def build_programme_tearsheet_html(
                 else {}
             )
             standalone_ep_rows = []
-            for pt in p_line.ep_curve:
+            for pt in sorted(p_line.ep_curve, key=lambda x: x.return_period, reverse=True):
                 rp_int = int(round(pt.return_period))
                 f_pt = full_by_rp.get(rp_int)
                 u_pt = unadj_line_by_rp.get(rp_int)
                 standalone_ep_rows.append(
-                    f"<tr><td><b>1-in-{rp_int}yr</b></td><td class='num'>{pt.probability * 100.0:.2f}%</td>"
+                    f"<tr><td><b>{rp_int:,} yr</b></td><td class='num'>{pt.probability * 100.0:.2f}%</td>"
                     f"<td class='num'>{_fmt_opt_money(u_pt.aep if u_pt else None, 2)}</td>"
                     f"<td class='num'>{_fmt_opt_money(pt.oep, 2)}</td>"
                     f"<td class='num'>{_fmt_opt_money(pt.oep_tvar, 2)}</td>"
@@ -604,10 +629,10 @@ def build_programme_tearsheet_html(
 
             # 4. Marginal Portfolio EP Impact Table (With Deal vs Without Deal vs Δ)
             marg_ep_rows = []
-            for dpt in m_net.ep_deltas:
+            for dpt in sorted(m_net.ep_deltas, key=lambda x: x.return_period, reverse=True):
                 rp_int = int(round(dpt.return_period))
                 marg_ep_rows.append(
-                    f"<tr><td><b>1-in-{rp_int}yr</b></td>"
+                    f"<tr><td><b>{rp_int:,} yr</b></td>"
                     f"<td class='num'>{_fmt_opt_money(dpt.aep_b, 2)}</td>"
                     f"<td class='num'>{_fmt_opt_money(dpt.aep_a, 2)}</td>"
                     f"<td class='num'><b>{_fmt_signed_money(dpt.delta_aep, 2)}</b></td>"
@@ -753,7 +778,7 @@ def build_programme_tearsheet_html(
 {analytics_sections}
 {model_yoy_html}
 <h2>Layer Structure &amp; DAG Statistics (Unadjusted vs Adjusted, {esc(programme.currency)} M)</h2>
-<table><thead><tr><th>Node</th><th>Type</th><th class="num">Unadj EL</th><th class="num">Adj EL</th><th class="num">Uplift Δ</th><th class="num">Adj SD</th><th class="num">Exp RIP</th><th class="num">1-in-250 TVaR</th><th class="num">Adj ELR</th><th class="num">Technical price</th><th class="num">Adequacy</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
+<table><thead><tr><th>Node</th><th>Type</th><th>Status</th><th class="num">Our Share</th><th class="num">Unadj EL</th><th class="num">Adj EL</th><th class="num">Uplift Δ</th><th class="num">Adj SD</th><th class="num">Exp RIP</th><th class="num">1-in-250 TVaR</th><th class="num">Adj ELR</th><th class="num">Technical price</th><th class="num">Adequacy</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
 {loss_note}
 <p class="meta">A technical price marked “not a full technical price” has no saved target return, fronting and tax, operating expense, or margin. Those rates are set in Settings. A brokerage stored on the deal is still used.</p>
 </body></html>"""

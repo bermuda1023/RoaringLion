@@ -5,11 +5,12 @@ Produces a transparent, multi-tab underwriting workbook using live Excel formula
 so underwriters and committee reviewers can audit every calculation directly in Excel:
 
   1. Executive Summary   — Deal profile, cross-sheet KPI summary, vendor models & notes
-  2. Layer Structure     — Per-layer 100% & Our Line economics with live ROL / ELR / Profit / Adequacy formulas
+  2. Layer Structure     — Active/bound vs excluded canvas layers with Status, Share & live economics formulas
   3. Experience Mix      — Per-layer / per-peril (and region-peril) weights & blended EL reconciliation formulas
-  4. Marginal & RoC      — Portfolio RoC, Standalone EP (high-to-low), Marginal Tail Impact, Splits & Retro Drag
-  5. Model EP YoY (Unadj)— Raw Loss Source Unadjusted OEP/AEP VaR & TVaR (high-to-low), Total + By Peril + By Region-Peril
-  6. Model EP YoY (Adj)  — Loss Source Adjusted OEP/AEP VaR & TVaR (high-to-low), Total + By Peril + By Region-Peril
+  4. Marginal & RoC      — Portfolio RoC (single Collateral row + High->Low tail RPs linked to Marginal table),
+                           Standalone EP (High->Low), Marginal Tail Impact (High->Low), Splits & Retro Drag
+  5. Model EP YoY (Unadj)— Raw Loss Source Unadjusted OEP/AEP VaR & TVaR (High->Low), Total + By Peril + By Region-Peril
+  6. Model EP YoY (Adj)  — Loss Source Adjusted OEP/AEP VaR & TVaR (High->Low), Total + By Peril + By Region-Peril
 """
 
 from __future__ import annotations
@@ -22,9 +23,11 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from app.models.deal_analytics import DealAnalyticsResponse
-from app.models.domain import DagEvalResponse, ProgrammeDeal
+from app.models.domain import DagEvalResponse, GraphNodeSpec, ProgrammeDeal
 from app.models.enums import NodeType
+from app.services.layer_bind import layer_counts_in_bound_totals, layer_status
 from app.services.model_yoy_ep import ModelYoyEpResponse, ModelYoyEpSlice, ModelYoyVendorComparison
+from app.services.our_share import layer_share
 
 _LAYER_NODE_TYPES = {
     NodeType.OCC_XL,
@@ -43,6 +46,7 @@ _SUBHEADER_FILL = PatternFill("solid", fgColor="E2E8F0")
 _VENDOR_FILL = PatternFill("solid", fgColor="DBEAFE")
 _TOTAL_FILL = PatternFill("solid", fgColor="F1F5F9")
 _ZEBRA_FILL = PatternFill("solid", fgColor="F8FAFC")
+_WARN_FILL = PatternFill("solid", fgColor="FEF3C7")
 
 _FONT_TITLE = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
 _FONT_SUBTITLE = Font(name="Calibri", size=9.5, italic=True, color="CBD5E1")
@@ -152,11 +156,7 @@ def _auto_fit_columns(ws: Any, min_width: float = 11.0, max_width: float = 42.0)
             if cell.value is None:
                 continue
             val = str(cell.value)
-            # Estimate rendered length for formula cells conservatively
-            if val.startswith("="):
-                est = 14.0
-            else:
-                est = float(len(val)) + 3.0
+            est = 14.0 if val.startswith("=") else float(len(val)) + 3.0
             col_idx = cell.column
             if est > widths.get(col_idx, 0.0):
                 widths[col_idx] = est
@@ -175,25 +175,47 @@ def _node_param_float(params: dict[str, Any], *keys: str, default: float = 0.0) 
     return default
 
 
-def _placed_share_for_node(programme: ProgrammeDeal, node_id: str) -> float:
-    node = next((n for n in programme.graph.nodes if n.node_id == node_id), None)
+def _foreign_pricing_feeders(programme: ProgrammeDeal) -> dict[str, str]:
+    """Return {layer_node_id: target_contract_id} for layers feeding a PRICING_OUTPUT of another deal."""
+    out: dict[str, str] = {}
+    nodes_by_id = {n.node_id: n for n in programme.graph.nodes}
+    for px in programme.graph.nodes:
+        if px.node_type != NodeType.PRICING_OUTPUT:
+            continue
+        cid = str((px.params or {}).get("contractId") or "").strip()
+        if not cid or cid == programme.programme_id:
+            continue
+        for edge in programme.graph.edges:
+            if edge.target == px.node_id and edge.source in nodes_by_id:
+                if nodes_by_id[edge.source].node_type in _LAYER_NODE_TYPES:
+                    out[edge.source] = cid
+    return out
+
+
+def _effective_layer_share(
+    programme: ProgrammeDeal,
+    node: GraphNodeSpec | None,
+    *,
+    counts_in_programme: bool,
+) -> float:
+    """Resolve the exact display share for a layer without mis-applying programme signed_line to excluded layers."""
     if node is None:
-        return float(programme.signed_line or programme.written_line or 1.0)
+        return 0.0
     params = node.params or {}
-    if node.node_type == NodeType.CASCADING_TOWER:
-        layers = list(params.get("layers") or [])
-        if layers and isinstance(layers[0], dict):
-            s = _node_param_float(layers[0], "placedShare", "signedLine", default=-1.0)
-            if s >= 0:
-                return s
-    s = _node_param_float(params, "placedShare", "signedLine", default=-1.0)
-    if s >= 0:
-        return s
-    return float(programme.signed_line or programme.written_line or 1.0)
+    if not counts_in_programme:
+        # Excluded / unplaced / non-bound layer on a bound deal: only show an explicit stored share, else 0%.
+        if node.node_type == NodeType.CASCADING_TOWER:
+            layers = [l for l in (params.get("layers") or []) if isinstance(l, dict)]
+            if layers:
+                raw = _node_param_float(layers[0], "placedShare", "signedLine", default=-1.0)
+                return max(0.0, raw) if raw >= 0 else 0.0
+        raw = _node_param_float(params, "placedShare", "signedLine", default=-1.0)
+        return max(0.0, raw) if raw >= 0 else 0.0
+    share, _, _ = layer_share(programme, node)
+    return float(share) if share is not None else 0.0
 
 
-def _limit_100_for_node(programme: ProgrammeDeal, node_id: str) -> float:
-    node = next((n for n in programme.graph.nodes if n.node_id == node_id), None)
+def _limit_100_for_node(node: GraphNodeSpec | None) -> float:
     if node is None:
         return 0.0
     params = node.params or {}
@@ -210,8 +232,7 @@ def _limit_100_for_node(programme: ProgrammeDeal, node_id: str) -> float:
     return _node_param_float(params, "limit", "occLimit", "aggLimit", default=0.0)
 
 
-def _attachment_for_node(programme: ProgrammeDeal, node_id: str) -> float:
-    node = next((n for n in programme.graph.nodes if n.node_id == node_id), None)
+def _attachment_for_node(node: GraphNodeSpec | None) -> float:
     if node is None:
         return 0.0
     params = node.params or {}
@@ -223,8 +244,7 @@ def _attachment_for_node(programme: ProgrammeDeal, node_id: str) -> float:
     return _node_param_float(params, "occAttachment", "attachment", default=0.0)
 
 
-def _premium_100_for_node(programme: ProgrammeDeal, node_id: str) -> float:
-    node = next((n for n in programme.graph.nodes if n.node_id == node_id), None)
+def _premium_100_for_node(node: GraphNodeSpec | None) -> float:
     if node is None:
         return 0.0
     params = node.params or {}
@@ -281,7 +301,6 @@ def _write_yoy_ep_table(
 
     cols_per_vendor = 4 if has_prior else 1
     show_cross = len(vendors) == 2
-    # Col 1: Return Period, Col 2: Prob (=1/RP), then vendor blocks, then optional 2-col cross-vendor diff
     total_cols = 2 + len(vendors) * cols_per_vendor + (2 if show_cross else 0)
 
     r = _write_section_bar(ws, start_row, section_title, total_cols)
@@ -333,7 +352,6 @@ def _write_yoy_ep_table(
     ws.row_dimensions[r].height = 19
     r += 1
 
-    # Row 2 of header (sub-headers when has_prior or show_cross)
     if has_prior or show_cross:
         _set_cell(ws, r, 1, "(High → Low)", font=_FONT_MUTED, fill=_SUBHEADER_FILL, align=_ALIGN_LEFT, border=_BORDER_HEADER)
         _set_cell(ws, r, 2, "= 1 / RP", font=_FONT_MUTED, fill=_SUBHEADER_FILL, align=_ALIGN_RIGHT, border=_BORDER_HEADER)
@@ -507,19 +525,16 @@ def _populate_model_ep_sheet(
         _auto_fit_columns(ws)
         return
 
-    # 1. Total All Perils — OEP VaR, OEP TVaR, AEP VaR, AEP TVaR
     r = _write_yoy_ep_table(ws, r, section_title=f"All Perils — OEP VaR ({view_label}, 100% Basis)", yoy=yoy, kind="TOTAL", slice_key="TOTAL", metric_field="oep")
     r = _write_yoy_ep_table(ws, r, section_title=f"All Perils — OEP TVaR ({view_label}, 100% Basis)", yoy=yoy, kind="TOTAL", slice_key="TOTAL", metric_field="oep_tvar")
     r = _write_yoy_ep_table(ws, r, section_title=f"All Perils — AEP VaR ({view_label}, 100% Basis)", yoy=yoy, kind="TOTAL", slice_key="TOTAL", metric_field="aep")
     r = _write_yoy_ep_table(ws, r, section_title=f"All Perils — AEP TVaR ({view_label}, 100% Basis)", yoy=yoy, kind="TOTAL", slice_key="TOTAL", metric_field="aep_tvar")
 
-    # 2. By Peril — OEP VaR
     for p in yoy.all_perils:
         p_lbl = yoy.peril_labels.get(p, p)
         heading = f"Peril: {p} ({p_lbl}) — OEP VaR ({view_label})" if p_lbl != p else f"Peril: {p} — OEP VaR ({view_label})"
         r = _write_yoy_ep_table(ws, r, section_title=heading, yoy=yoy, kind="PERIL", slice_key=p, metric_field="oep")
 
-    # 3. By Region-Peril — OEP VaR
     for rp_key in yoy.all_region_perils:
         r = _write_yoy_ep_table(ws, r, section_title=f"Region-Peril: {rp_key} — OEP VaR ({view_label})", yoy=yoy, kind="REGION_PERIL", slice_key=rp_key, metric_field="oep")
 
@@ -551,20 +566,17 @@ def build_programme_tearsheet_excel(
         sheet.views.sheetView[0].showGridLines = True
 
     is_hedge = bool(programme.is_hedge)
+    graph_nodes_by_id = {n.node_id: n for n in programme.graph.nodes}
+    foreign_feeders = _foreign_pricing_feeders(programme)
 
     # ═══════════════════════════════════════════════════════════════════════
-    # TAB 2: LAYER STRUCTURE & DAG (built first so Executive Summary links cleanly)
+    # TAB 2: LAYER STRUCTURE & DAG (Active/Bound layers separated from excluded/exploratory layers)
     # ═══════════════════════════════════════════════════════════════════════
-    r = _write_banner(
-        ws_layers,
-        f"ROARING LION — Layer Structure & DAG Statistics ({programme.currency} M)",
-        f"{programme.cedent_name} — {programme.programme_name} ({programme.renewal_period}) · Graph v{dag_eval.graph_version} · Manifest {dag_eval.manifest.manifest_id}",
-        max_col=20,
-    )
-    r = _write_section_bar(ws_layers, r, "Layer & Node Economics (Blue = Model/Contract Inputs · Black = Live Formulas)", 20)
     layer_headers = [
         "Node",
         "Type",
+        "Status",
+        "In Rollup",
         "Limit 100%",
         "Attachment",
         "Our Share",
@@ -584,124 +596,141 @@ def build_programme_tearsheet_excel(
         "Tech Price",
         "Adequacy",
     ]
-    r = _style_header_row(ws_layers, r, layer_headers, num_cols_from=3)
+    n_lcols = len(layer_headers)
+    r = _write_banner(
+        ws_layers,
+        f"ROARING LION — Layer Structure & DAG Statistics ({programme.currency} M)",
+        f"{programme.cedent_name} — {programme.programme_name} ({programme.renewal_period}) · Graph v{dag_eval.graph_version} · Manifest {dag_eval.manifest.manifest_id}",
+        max_col=n_lcols,
+    )
 
     unadj_map = {m.node_id: m for m in dag_eval.views.get("UNADJUSTED", [])}
     adj_list = dag_eval.views.get("ADJUSTED", [])
-    layer_rows: list[int] = []
-    other_rows_start: int | None = None
 
-    # Sort layer nodes first so Totals SUM(start:end) is a clean contiguous range
-    ordered_nodes = sorted(
-        adj_list,
-        key=lambda m: (0 if m.node_type in _LAYER_NODE_TYPES else 1, m.node_label),
-    )
+    active_layer_nodes: list[Any] = []
+    excluded_layer_nodes: list[tuple[Any, str]] = []
+    supporting_nodes: list[Any] = []
 
-    for idx, a in enumerate(ordered_nodes):
-        is_layer = a.node_type in _LAYER_NODE_TYPES
-        if not is_layer and other_rows_start is None and layer_rows:
-            # Insert Layer Totals row right after the layer block before non-layer DAG nodes
-            tot_r = r
-            _set_cell(ws_layers, tot_r, 1, "TOTAL LAYERS", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
-            _set_cell(ws_layers, tot_r, 2, f"{len(layer_rows)} layers", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
-            s_r, e_r = layer_rows[0], layer_rows[-1]
-            for col_i, fmt in (
-                (3, _FMT_MONEY_2),
-                (6, _FMT_MONEY_2),
-                (7, _FMT_MONEY_2),
-                (8, _FMT_MONEY_2),
-                (10, _FMT_MONEY_3),
-                (11, _FMT_MONEY_3),
-                (13, _FMT_MONEY_3),
-                (18, _FMT_MONEY_2),
-                (19, _FMT_MONEY_3),
-            ):
-                col_l = _c(col_i)
-                _set_cell(ws_layers, tot_r, col_i, f"=SUM({col_l}{s_r}:{col_l}{e_r})", num_fmt=fmt, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-            _set_cell(ws_layers, tot_r, 4, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
-            _set_cell(ws_layers, tot_r, 5, f"=IF(C{tot_r}>0,F{tot_r}/C{tot_r},0)", num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-            _set_cell(ws_layers, tot_r, 9, f"=IF(C{tot_r}>0,G{tot_r}/C{tot_r},0)", num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-            _set_cell(ws_layers, tot_r, 12, f"=IF(J{tot_r}>0,(K{tot_r}-J{tot_r})/J{tot_r},0)", num_fmt=_FMT_PCT_SIGNED, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-            _set_cell(ws_layers, tot_r, 14, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
-            _set_cell(ws_layers, tot_r, 15, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
-            _set_cell(ws_layers, tot_r, 16, f"=IF(F{tot_r}>0,K{tot_r}/F{tot_r},0)", num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-            _set_cell(ws_layers, tot_r, 17, f"=IF(H{tot_r}>0,K{tot_r}/H{tot_r},0)", num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-            _set_cell(ws_layers, tot_r, 20, f'=IF(S{tot_r}>0,H{tot_r}/S{tot_r},"")', num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-            layer_tot_row = tot_r
-            r += 2
-            r = _write_section_bar(ws_layers, r, "Upstream / Supporting DAG Nodes (Loss Sources, Filters & Outputs)", 20)
-            r = _style_header_row(ws_layers, r, layer_headers, num_cols_from=3)
-            other_rows_start = r
+    for a in adj_list:
+        if a.node_type not in _LAYER_NODE_TYPES:
+            supporting_nodes.append(a)
+            continue
+        gnode = graph_nodes_by_id.get(a.node_id)
+        params = (gnode.params if gnode is not None else {}) or {}
+        foreign_cid = foreign_feeders.get(a.node_id)
+        if foreign_cid:
+            excluded_layer_nodes.append((a, f"Linked to {foreign_cid}"))
+            continue
+        counts = layer_counts_in_bound_totals(programme.status, params)
+        if not counts:
+            st = layer_status(params, programme.status).value
+            excluded_layer_nodes.append((a, f"Excluded ({st})"))
+            continue
+        active_layer_nodes.append(a)
 
+    def _write_layer_row(row_idx: int, a: Any, *, is_layer: bool, counts_in_prog: bool, status_text: str, rollup_note: str, zebra: bool) -> None:
+        gnode = graph_nodes_by_id.get(a.node_id)
         u = unadj_map.get(a.node_id)
         u_el = float(u.el) if u else 0.0
         a_el = float(a.el)
         tvar250 = next((float(pt.tvar) for pt in a.ep_points if abs(pt.return_period - 250.0) < 1e-6), 0.0)
         tech_price = float(a.pricing.technical_price) if (a.pricing and a.pricing.technical_price is not None) else None
-        lim_100 = _limit_100_for_node(programme, a.node_id) if is_layer else None
-        att_100 = _attachment_for_node(programme, a.node_id) if is_layer else None
-        share = _placed_share_for_node(programme, a.node_id) if is_layer else 1.0
-        prem_100 = _premium_100_for_node(programme, a.node_id) if is_layer else None
-        row_fill = _ZEBRA_FILL if idx % 2 == 1 else None
+        lim_100 = _limit_100_for_node(gnode) if is_layer else None
+        att_100 = _attachment_for_node(gnode) if is_layer else None
+        share = _effective_layer_share(programme, gnode, counts_in_programme=counts_in_prog) if is_layer else None
+        prem_100 = _premium_100_for_node(gnode) if is_layer else None
+        row_fill = _WARN_FILL if (is_layer and not counts_in_prog) else (_ZEBRA_FILL if zebra else None)
 
-        _set_cell(ws_layers, r, 1, a.node_label, font=_FONT_BOLD if is_layer else _FONT_TEXT, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 2, a.node_type.value, font=_FONT_MUTED, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 3, lim_100, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 4, att_100, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 5, share if is_layer else None, num_fmt=_FMT_PCT_1, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 6, f"=C{r}*E{r}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 7, prem_100, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 8, f"=G{r}*E{r}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 9, f"=IF(C{r}>0,G{r}/C{r},0)" if is_layer else None, num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 10, round(u_el, 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 11, round(a_el, 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 12, f"=IF(J{r}>0,(K{r}-J{r})/J{r},0)", num_fmt=_FMT_PCT_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 13, round(float(a.expected_rip), 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 14, round(float(a.sd), 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 15, round(tvar250, 4), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 16, f"=IF(F{r}>0,K{r}/F{r},0)" if is_layer else None, num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 17, f"=IF(H{r}>0,K{r}/H{r},0)" if is_layer else None, num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        profit_formula = (f"=K{r}-H{r}-M{r}" if is_hedge else f"=H{r}+M{r}-K{r}") if is_layer else None
-        _set_cell(ws_layers, r, 18, profit_formula, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 19, round(tech_price, 4) if tech_price is not None else None, num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, r, 20, f'=IF(ISNUMBER(S{r}),IF(S{r}>0,H{r}/S{r},""),"")' if is_layer else None, num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        if is_layer:
-            layer_rows.append(r)
-        r += 1
+        # If a layer is excluded with 0% share, keep its 100% terms visible while showing 0% share & $0 Our Limit/Prem
+        _set_cell(ws_layers, row_idx, 1, a.node_label, font=_FONT_BOLD if is_layer else _FONT_TEXT, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 2, a.node_type.value, font=_FONT_MUTED, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 3, status_text, font=_FONT_BOLD if status_text == "BOUND" else _FONT_MUTED, fill=row_fill, align=_ALIGN_CENTER, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 4, rollup_note, font=_FONT_TEXT if counts_in_prog else _FONT_MUTED, fill=row_fill, align=_ALIGN_CENTER, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 5, lim_100, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 6, att_100, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 7, share, num_fmt=_FMT_PCT_1, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 8, f"=E{row_idx}*G{row_idx}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 9, prem_100, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 10, f"=I{row_idx}*G{row_idx}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 11, f"=IF(E{row_idx}>0,I{row_idx}/E{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 12, round(u_el, 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 13, round(a_el, 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 14, f"=IF(L{row_idx}>0,(M{row_idx}-L{row_idx})/L{row_idx},0)", num_fmt=_FMT_PCT_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 15, round(float(a.expected_rip), 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 16, round(float(a.sd), 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 17, round(tvar250, 4), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 18, f"=IF(H{row_idx}>0,M{row_idx}/H{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 19, f"=IF(J{row_idx}>0,M{row_idx}/J{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        profit_formula = (f"=M{row_idx}-J{row_idx}-O{row_idx}" if is_hedge else f"=J{row_idx}+O{row_idx}-M{row_idx}") if is_layer else None
+        _set_cell(ws_layers, row_idx, 20, profit_formula, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 21, round(tech_price, 4) if tech_price is not None else None, num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 22, f'=IF(ISNUMBER(U{row_idx}),IF(U{row_idx}>0,J{row_idx}/U{row_idx},""),"")' if is_layer else None, num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
 
-    # If all nodes were layers, write the Totals row at the end
-    if other_rows_start is None and layer_rows:
+    # Section 1: Active / Bound Programme Layers (included in totals)
+    r = _write_section_bar(ws_layers, r, "1. Active / Bound Programme Layers (Included in Programme Totals & Rollup)", n_lcols)
+    r = _style_header_row(ws_layers, r, layer_headers, num_cols_from=5)
+    layer_tot_row: int | None = None
+    if active_layer_nodes:
+        s_r = r
+        for idx, a in enumerate(active_layer_nodes):
+            gnode = graph_nodes_by_id.get(a.node_id)
+            st = layer_status((gnode.params if gnode else {}) or {}, programme.status).value
+            _write_layer_row(r, a, is_layer=True, counts_in_prog=True, status_text=st, rollup_note="YES", zebra=idx % 2 == 1)
+            r += 1
+        e_r = r - 1
         tot_r = r
-        _set_cell(ws_layers, tot_r, 1, "TOTAL LAYERS", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 2, f"{len(layer_rows)} layers", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
-        s_r, e_r = layer_rows[0], layer_rows[-1]
+        _set_cell(ws_layers, tot_r, 1, "TOTAL PROGRAMME LAYERS", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 2, f"{len(active_layer_nodes)} active", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 3, programme.status.value, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_CENTER, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 4, "Included", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_CENTER, border=_BORDER_TOTAL)
         for col_i, fmt in (
-            (3, _FMT_MONEY_2),
-            (6, _FMT_MONEY_2),
-            (7, _FMT_MONEY_2),
+            (5, _FMT_MONEY_2),
             (8, _FMT_MONEY_2),
-            (10, _FMT_MONEY_3),
-            (11, _FMT_MONEY_3),
+            (9, _FMT_MONEY_2),
+            (10, _FMT_MONEY_2),
+            (12, _FMT_MONEY_3),
             (13, _FMT_MONEY_3),
-            (18, _FMT_MONEY_2),
-            (19, _FMT_MONEY_3),
+            (15, _FMT_MONEY_3),
+            (20, _FMT_MONEY_2),
+            (21, _FMT_MONEY_3),
         ):
             col_l = _c(col_i)
             _set_cell(ws_layers, tot_r, col_i, f"=SUM({col_l}{s_r}:{col_l}{e_r})", num_fmt=fmt, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 4, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 5, f"=IF(C{tot_r}>0,F{tot_r}/C{tot_r},0)", num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 9, f"=IF(C{tot_r}>0,G{tot_r}/C{tot_r},0)", num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 12, f"=IF(J{tot_r}>0,(K{tot_r}-J{tot_r})/J{tot_r},0)", num_fmt=_FMT_PCT_SIGNED, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 14, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 15, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 16, f"=IF(F{tot_r}>0,K{tot_r}/F{tot_r},0)", num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 17, f"=IF(H{tot_r}>0,K{tot_r}/H{tot_r},0)", num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 20, f'=IF(S{tot_r}>0,H{tot_r}/S{tot_r},"")', num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        for empty_c in (6, 16, 17):
+            _set_cell(ws_layers, tot_r, empty_c, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 7, f"=IF(E{tot_r}>0,H{tot_r}/E{tot_r},0)", num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 11, f"=IF(E{tot_r}>0,I{tot_r}/E{tot_r},0)", num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 14, f"=IF(L{tot_r}>0,(M{tot_r}-L{tot_r})/L{tot_r},0)", num_fmt=_FMT_PCT_SIGNED, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 18, f"=IF(H{tot_r}>0,M{tot_r}/H{tot_r},0)", num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 19, f"=IF(J{tot_r}>0,M{tot_r}/J{tot_r},0)", num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 22, f'=IF(U{tot_r}>0,J{tot_r}/U{tot_r},"")', num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
         layer_tot_row = tot_r
-    elif not layer_rows:
-        layer_tot_row = None
+        r += 2
+    else:
+        _set_cell(ws_layers, r, 1, "No active/bound layers on this programme.", font=_FONT_MUTED)
+        r += 2
 
-    ws_layers.freeze_panes = "C6"
+    # Section 2: Excluded / Non-Bound / Exploratory Layers on Canvas (shown for transparency, NOT in totals)
+    if excluded_layer_nodes:
+        r = _write_section_bar(ws_layers, r, "2. Other Layers on Structuring Canvas (Not Bound / Excluded from Programme Totals)", n_lcols)
+        r = _style_header_row(ws_layers, r, layer_headers, num_cols_from=5)
+        for idx, (a, reason) in enumerate(excluded_layer_nodes):
+            gnode = graph_nodes_by_id.get(a.node_id)
+            st = layer_status((gnode.params if gnode else {}) or {}, programme.status).value
+            _write_layer_row(r, a, is_layer=True, counts_in_prog=False, status_text=st, rollup_note=reason, zebra=idx % 2 == 1)
+            r += 1
+        r += 1
+
+    # Section 3: Supporting Upstream DAG Nodes
+    if supporting_nodes:
+        sec_num = 3 if excluded_layer_nodes else 2
+        r = _write_section_bar(ws_layers, r, f"{sec_num}. Upstream / Supporting DAG Nodes (Loss Sources, Filters & Outputs)", n_lcols)
+        r = _style_header_row(ws_layers, r, layer_headers, num_cols_from=5)
+        for idx, a in enumerate(supporting_nodes):
+            _write_layer_row(r, a, is_layer=False, counts_in_prog=False, status_text="—", rollup_note="—", zebra=idx % 2 == 1)
+            r += 1
+
+    ws_layers.freeze_panes = "E6"
     _auto_fit_columns(ws_layers)
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -778,7 +807,6 @@ def build_programme_tearsheet_excel(
                 ])
                 col += 4
 
-            # Burn & Pareto
             c_burn_el, c_burn_w, c_par_el, c_par_w = col, col + 1, col + 2, col + 3
             _set_cell(ws_mix, mr, c_burn_el, f.hist_burn_el_100_m, num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
             _set_cell(ws_mix, mr, c_burn_w, float(f.hist_burn_weight or 0.0), num_fmt=_FMT_PCT_1, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
@@ -857,8 +885,8 @@ def build_programme_tearsheet_excel(
             m_net = cur.net_line
             m_pln = adj_view.planned.net_line
 
-            # Block A: Programme Economics Summary (100% vs At Line)
-            dr = _write_section_bar(ws_marg, dr, "1. Programme Economics (Adjusted · 100% Basis vs At Line)", 6)
+            # Block 1: Programme Economics Summary (100% vs At Line)
+            dr = _write_section_bar(ws_marg, dr, "1. Programme Economics (Adjusted · Active Rollup Layers · 100% Basis vs At Line)", 6)
             dr = _style_header_row(ws_marg, dr, ["Metric", "100% Basis", "At Line", "Notes"], num_cols_from=2)
             r_prem = dr
             _set_cell(ws_marg, dr, 1, "Deposit Premium", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
@@ -902,10 +930,47 @@ def build_programme_tearsheet_excel(
             marg_refs["elr_full"] = f"'Marginal & RoC'!B{r_elr}"
             marg_refs["elr_line"] = f"'Marginal & RoC'!C{r_elr}"
 
-            # Block B: Portfolio Return on Capital (RoC) Impact
+            # Block 2: Marginal Portfolio Tail Impact FIRST (so RoC table right below links directly to its exact High->Low rows!)
+            marg_rp_row_map: dict[int, int] = {}
+            if m_net.ep_deltas:
+                dr = _write_section_bar(ws_marg, dr, "2. Marginal Portfolio Tail Impact — Current Book Net (High → Low)", 10)
+                dr = _style_header_row(
+                    ws_marg,
+                    dr,
+                    [
+                        "Return Period",
+                        "Without AEP",
+                        "With AEP",
+                        "Δ AEP",
+                        "Without AEP TVaR",
+                        "With AEP TVaR",
+                        "Δ AEP TVaR",
+                        "Without OEP",
+                        "With OEP",
+                        "Δ OEP",
+                    ],
+                    num_cols_from=2,
+                )
+                for idx, dpt in enumerate(sorted(m_net.ep_deltas, key=lambda x: x.return_period, reverse=True)):
+                    row_fill = _ZEBRA_FILL if idx % 2 == 1 else None
+                    rp_int = int(round(dpt.return_period))
+                    marg_rp_row_map[rp_int] = dr
+                    _set_cell(ws_marg, dr, 1, float(dpt.return_period), num_fmt=_FMT_RP, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 2, float(dpt.aep_b), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 3, float(dpt.aep_a), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 4, f"=C{dr}-B{dr}", num_fmt=_FMT_MONEY_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 5, float(dpt.aep_tvar_b), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 6, float(dpt.aep_tvar_a), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 7, f"=F{dr}-E{dr}", num_fmt=_FMT_MONEY_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 8, float(dpt.oep_b), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 9, float(dpt.oep_a), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 10, f"=I{dr}-H{dr}", num_fmt=_FMT_MONEY_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    dr += 1
+                dr += 1
+
+            # Block 3: Portfolio Return on Capital (RoC) Impact — single Collateral row + High->Low tail RPs linked to Section 2
             roc = m_net.portfolio_roc
-            dr = _write_section_bar(ws_marg, dr, "2. Portfolio Return on Capital (RoC) Impact — Current Book Net (Adjusted)", 12)
-            # Portfolio Profit anchor row
+            dr = _write_section_bar(ws_marg, dr, "3. Portfolio Return on Capital (RoC) Impact — Current Book Net (Adjusted, High → Low)", 10)
             _set_cell(ws_marg, dr, 1, "Portfolio Expected Profit (Without Deal)", font=_FONT_BOLD, align=_ALIGN_LEFT)
             _set_cell(ws_marg, dr, 2, float(roc.without_expected_profit), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT)
             _set_cell(ws_marg, dr, 3, "With Deal", font=_FONT_BOLD, align=_ALIGN_RIGHT)
@@ -925,8 +990,8 @@ def build_programme_tearsheet_excel(
                 ws_marg,
                 dr,
                 [
-                    "Capital Basis",
                     "Return Period",
+                    "Capital Basis",
                     "Without Cap",
                     "With Cap",
                     "Δ Cap",
@@ -937,27 +1002,53 @@ def build_programme_tearsheet_excel(
                 ],
                 num_cols_from=3,
             )
-            for series in roc.series:
-                if series.tail not in ("AEP", "BOOK") or series.basis not in ("TVAR", "VAR", "COLLATERAL"):
+
+            # 3a. Single Deployed Collateral row (never repeated per return period)
+            coll_series = next((s for s in roc.series if s.basis == "COLLATERAL" and s.points), None)
+            if coll_series is not None:
+                cpt = coll_series.points[0]
+                _set_cell(ws_marg, dr, 1, "Book", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
+                _set_cell(ws_marg, dr, 2, "Deployed Collateral", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
+                _set_cell(ws_marg, dr, 3, cpt.without_capital, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+                _set_cell(ws_marg, dr, 4, cpt.with_capital, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+                _set_cell(ws_marg, dr, 5, f'=IF(AND(ISNUMBER(C{dr}),ISNUMBER(D{dr})),D{dr}-C{dr},"")', num_fmt=_FMT_MONEY_SIGNED, font=_FONT_FORMULA, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+                _set_cell(ws_marg, dr, 6, f'=IF(ISNUMBER(C{dr}),IF(C{dr}>0,$B${r_port_prof}/C{dr},""),"")', num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+                _set_cell(ws_marg, dr, 7, f'=IF(ISNUMBER(D{dr}),IF(D{dr}>0,$D${r_port_prof}/D{dr},""),"")', num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+                _set_cell(ws_marg, dr, 8, f'=IF(AND(ISNUMBER(G{dr}),ISNUMBER(F{dr})),(G{dr}-F{dr})*10000,"")', num_fmt=_FMT_BPS_SIGNED, font=_FONT_FORMULA, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+                _set_cell(ws_marg, dr, 9, f'=IF(ISNUMBER(E{dr}),IF(E{dr}>0,$F${r_port_prof}/E{dr},""),"")', num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+                dr += 1
+
+            # 3b. AEP TVaR & AEP VaR ordered High -> Low, matching Section 2 return periods & linked by formula
+            for basis_code, basis_title, without_col_l, with_col_l in (
+                ("TVAR", "AEP TVaR", "E", "F"),
+                ("VAR", "AEP VaR", "B", "C"),
+            ):
+                series = next((s for s in roc.series if s.tail == "AEP" and s.basis == basis_code), None)
+                if series is None:
                     continue
-                basis_title = "Deployed Collateral" if series.basis == "COLLATERAL" else f"AEP {series.basis}"
-                for pt in series.points:
-                    if series.basis != "COLLATERAL" and int(round(pt.return_period)) not in (10, 50, 100, 250, 500):
-                        continue
-                    rp_lbl = "Book" if series.basis == "COLLATERAL" else f"1-in-{int(round(pt.return_period))}yr"
-                    _set_cell(ws_marg, dr, 1, basis_title, font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 2, rp_lbl, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 3, pt.without_capital, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 4, pt.with_capital, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 5, f'=IF(AND(ISNUMBER(C{dr}),ISNUMBER(D{dr})),D{dr}-C{dr},"")', num_fmt=_FMT_MONEY_SIGNED, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 6, f'=IF(ISNUMBER(C{dr}),IF(C{dr}>0,$B${r_port_prof}/C{dr},""),"")', num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 7, f'=IF(ISNUMBER(D{dr}),IF(D{dr}>0,$D${r_port_prof}/D{dr},""),"")', num_fmt=_FMT_PCT_2, font=_FONT_BOLD, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 8, f'=IF(AND(ISNUMBER(G{dr}),ISNUMBER(F{dr})),(G{dr}-F{dr})*10000,"")', num_fmt=_FMT_BPS_SIGNED, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 9, f'=IF(ISNUMBER(E{dr}),IF(E{dr}>0,$F${r_port_prof}/E{dr},""),"")', num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                pts_desc = sorted(series.points, key=lambda p: p.return_period, reverse=True)
+                for idx, pt in enumerate(pts_desc):
+                    rp_int = int(round(pt.return_period))
+                    row_fill = _ZEBRA_FILL if idx % 2 == 1 else None
+                    m_row = marg_rp_row_map.get(rp_int)
+                    rp_val: Any = f"=A{m_row}" if m_row is not None else float(pt.return_period)
+                    without_val: Any = f"={without_col_l}{m_row}" if m_row is not None else pt.without_capital
+                    with_val: Any = f"={with_col_l}{m_row}" if m_row is not None else pt.with_capital
+                    cap_font = _FONT_FORMULA if m_row is not None else _FONT_INPUT
+
+                    _set_cell(ws_marg, dr, 1, rp_val, num_fmt=_FMT_RP, font=cap_font, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 2, basis_title, font=_FONT_BOLD, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 3, without_val, num_fmt=_FMT_MONEY_2, font=cap_font, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 4, with_val, num_fmt=_FMT_MONEY_2, font=cap_font, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 5, f'=IF(AND(ISNUMBER(C{dr}),ISNUMBER(D{dr})),D{dr}-C{dr},"")', num_fmt=_FMT_MONEY_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 6, f'=IF(ISNUMBER(C{dr}),IF(C{dr}>0,$B${r_port_prof}/C{dr},""),"")', num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 7, f'=IF(ISNUMBER(D{dr}),IF(D{dr}>0,$D${r_port_prof}/D{dr},""),"")', num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 8, f'=IF(AND(ISNUMBER(G{dr}),ISNUMBER(F{dr})),(G{dr}-F{dr})*10000,"")', num_fmt=_FMT_BPS_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 9, f'=IF(ISNUMBER(E{dr}),IF(E{dr}>0,$F${r_port_prof}/E{dr},""),"")', num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
                     dr += 1
             dr += 1
 
-            # Block C: Standalone Deal Exceedance Curve (High → Low)
+            # Block 4: Standalone Deal Exceedance Curve (High → Low)
             full_by_rp = {round(pt.return_period): pt for pt in p_full.ep_curve}
             unadj_by_rp = (
                 {round(pt.return_period): pt for pt in unadj_view.programme_line.ep_curve}
@@ -965,7 +1056,7 @@ def build_programme_tearsheet_excel(
                 else {}
             )
             if p_line.ep_curve:
-                dr = _write_section_bar(ws_marg, dr, f"3. Standalone Deal Exceedance Curve (High → Low, {da.currency} M)", 10)
+                dr = _write_section_bar(ws_marg, dr, f"4. Standalone Deal Exceedance Curve (High → Low, {da.currency} M)", 10)
                 dr = _style_header_row(
                     ws_marg,
                     dr,
@@ -1001,42 +1092,7 @@ def build_programme_tearsheet_excel(
                     dr += 1
                 dr += 1
 
-            # Block D: Marginal Portfolio Tail Impact (High → Low)
-            if m_net.ep_deltas:
-                dr = _write_section_bar(ws_marg, dr, "4. Marginal Portfolio Tail Impact — Current Book Net (High → Low)", 10)
-                dr = _style_header_row(
-                    ws_marg,
-                    dr,
-                    [
-                        "Return Period",
-                        "Without AEP",
-                        "With AEP",
-                        "Δ AEP",
-                        "Without AEP TVaR",
-                        "With AEP TVaR",
-                        "Δ AEP TVaR",
-                        "Without OEP",
-                        "With OEP",
-                        "Δ OEP",
-                    ],
-                    num_cols_from=2,
-                )
-                for idx, dpt in enumerate(sorted(m_net.ep_deltas, key=lambda x: x.return_period, reverse=True)):
-                    row_fill = _ZEBRA_FILL if idx % 2 == 1 else None
-                    _set_cell(ws_marg, dr, 1, float(dpt.return_period), num_fmt=_FMT_RP, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 2, float(dpt.aep_b), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 3, float(dpt.aep_a), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 4, f"=C{dr}-B{dr}", num_fmt=_FMT_MONEY_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 5, float(dpt.aep_tvar_b), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 6, float(dpt.aep_tvar_a), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 7, f"=F{dr}-E{dr}", num_fmt=_FMT_MONEY_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 8, float(dpt.oep_b), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 9, float(dpt.oep_a), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    _set_cell(ws_marg, dr, 10, f"=I{dr}-H{dr}", num_fmt=_FMT_MONEY_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-                    dr += 1
-                dr += 1
-
-            # Block E: Region-Peril / Peril Loss Contribution
+            # Block 5: Region-Peril / Peril Loss Contribution
             rp_slices = sorted(p_line.ep_by_region_peril, key=lambda s: s.aal, reverse=True)
             peril_slices = sorted(p_line.ep_by_peril, key=lambda s: s.aal, reverse=True)
             chosen_slices = rp_slices if rp_slices else peril_slices
@@ -1066,7 +1122,7 @@ def build_programme_tearsheet_excel(
                     _set_cell(ws_marg, dr, ci, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
                 dr += 2
 
-            # Block F: Outwards Retro Drag & Layer Accretion
+            # Block 6: Outwards Retro Drag & Layer Accretion
             if cur.covers or cur.layers:
                 dr = _write_section_bar(ws_marg, dr, "6. Outwards Retro Purchase & Layer Accretion (At Line)", 6)
                 if cur.covers:
@@ -1123,23 +1179,31 @@ def build_programme_tearsheet_excel(
     _set_cell(ws_exec, er, 4, "Green = Cross-Sheet Formula", font=_FONT_LINK, align=_ALIGN_LEFT)
     er += 2
 
+    total_canvas_layers = len(active_layer_nodes) + len(excluded_layer_nodes)
+    layers_summary_str = (
+        f"{len(active_layer_nodes)} active of {total_canvas_layers} on canvas (see Layer Structure tab for per-layer shares & statuses)"
+        if total_canvas_layers > 0
+        else "0 layers"
+    )
+
     er = _write_section_bar(ws_exec, er, "1. Programme Profile & Lineage", 6)
     profile_pairs = [
         ("Cedent", programme.cedent_name, "Programme ID", programme.programme_id),
         ("Programme", programme.programme_name, "Treaty Year / Renewal", f"{programme.treaty_year} ({programme.renewal_period})"),
         ("Underwriter", programme.underwriter, "Broker", programme.broker),
-        ("Status", programme.status.value, "Direction", "Hedge (Ceded)" if is_hedge else "Long (Assumed)"),
-        ("Written Line", float(programme.written_line), "Signed Line", float(programme.signed_line)),
-        ("Line Basis", deal_analytics.line_basis_label if deal_analytics else "Signed / Written", "Graph Version / Manifest", f"v{dag_eval.graph_version} · {dag_eval.manifest.manifest_id}"),
+        ("Deal Status", programme.status.value, "Direction", "Hedge (Ceded)" if is_hedge else "Long (Assumed)"),
+        ("Line Basis", deal_analytics.line_basis_label if deal_analytics else "Per-Layer Signed / Estimated", "Graph Version / Manifest", f"v{dag_eval.graph_version} · {dag_eval.manifest.manifest_id}"),
     ]
     for lbl1, val1, lbl2, val2 in profile_pairs:
         _set_cell(ws_exec, er, 1, lbl1, font=_FONT_BOLD, fill=_ZEBRA_FILL, align=_ALIGN_LEFT, border=_BORDER_CELL)
-        is_pct1 = lbl1 == "Written Line"
-        _set_cell(ws_exec, er, 2, val1, num_fmt=_FMT_PCT_1 if is_pct1 else None, font=_FONT_INPUT if is_pct1 else _FONT_TEXT, align=_ALIGN_RIGHT if is_pct1 else _ALIGN_LEFT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 2, val1, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, lbl2, font=_FONT_BOLD, fill=_ZEBRA_FILL, align=_ALIGN_LEFT, border=_BORDER_CELL)
-        is_pct2 = lbl2 == "Signed Line"
-        _set_cell(ws_exec, er, 4, val2, num_fmt=_FMT_PCT_1 if is_pct2 else None, font=_FONT_INPUT if is_pct2 else _FONT_TEXT, align=_ALIGN_RIGHT if is_pct2 else _ALIGN_LEFT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 4, val2, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL)
         er += 1
+    _set_cell(ws_exec, er, 1, "Layer Participation", font=_FONT_BOLD, fill=_ZEBRA_FILL, align=_ALIGN_LEFT, border=_BORDER_CELL)
+    ws_exec.merge_cells(start_row=er, start_column=2, end_row=er, end_column=6)
+    _set_cell(ws_exec, er, 2, layers_summary_str, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL)
+    er += 1
     if rate_line:
         _set_cell(ws_exec, er, 1, "Rate Change", font=_FONT_BOLD, fill=_ZEBRA_FILL, align=_ALIGN_LEFT, border=_BORDER_CELL)
         ws_exec.merge_cells(start_row=er, start_column=2, end_row=er, end_column=6)
@@ -1147,19 +1211,19 @@ def build_programme_tearsheet_excel(
         er += 1
     er += 1
 
-    # Cross-sheet Executive KPI Table
-    er = _write_section_bar(ws_exec, er, f"2. Executive Economics Summary (Adjusted · {programme.currency} M)", 6)
+    # Cross-sheet Executive KPI Table (strictly Active / Bound Programme Layers)
+    er = _write_section_bar(ws_exec, er, f"2. Executive Economics Summary (Adjusted · Active Programme Layers · {programme.currency} M)", 6)
     er = _style_header_row(ws_exec, er, ["Metric", "100% Basis", "At Line", "Formula / Source"], num_cols_from=2)
 
     r_lim = er
-    _set_cell(ws_exec, er, 1, "Total Limit", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
+    _set_cell(ws_exec, er, 1, "Total Active Limit", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
     if layer_tot_row is not None:
-        _set_cell(ws_exec, er, 2, f"='Layer Structure'!C{layer_tot_row}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_exec, er, 3, f"='Layer Structure'!F{layer_tot_row}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 2, f"='Layer Structure'!E{layer_tot_row}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, f"='Layer Structure'!H{layer_tot_row}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     else:
-        _set_cell(ws_exec, er, 2, float(programme.limit), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_exec, er, 3, float(programme.limit) * float(programme.signed_line or programme.written_line or 1.0), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-    _set_cell(ws_exec, er, 4, "Linked to Layer Structure totals", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 2, 0.0, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, 0.0, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    _set_cell(ws_exec, er, 4, "Linked to Active/Bound layers on Layer Structure", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
 
     r_eprem = er
@@ -1168,9 +1232,9 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_exec, er, 2, f"={marg_refs['prem_full']}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"={marg_refs['prem_line']}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     elif layer_tot_row is not None:
-        _set_cell(ws_exec, er, 2, f"='Layer Structure'!G{layer_tot_row}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_exec, er, 3, f"='Layer Structure'!H{layer_tot_row}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-    _set_cell(ws_exec, er, 4, "Linked to Deal Analytics / Layer Structure", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 2, f"='Layer Structure'!I{layer_tot_row}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, f"='Layer Structure'!J{layer_tot_row}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    _set_cell(ws_exec, er, 4, "Linked to Deal Analytics / Active Programme Layers", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
 
     _set_cell(ws_exec, er, 1, "Weighted Rate on Line (ROL)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
@@ -1185,7 +1249,7 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_exec, er, 2, f"={marg_refs['el_full']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"={marg_refs['el_line']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     elif layer_tot_row is not None:
-        _set_cell(ws_exec, er, 3, f"='Layer Structure'!K{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, f"='Layer Structure'!M{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     _set_cell(ws_exec, er, 4, "Includes active Experience Mix weights", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
 
@@ -1195,7 +1259,7 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_exec, er, 2, f"={marg_refs['rip_full']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"={marg_refs['rip_line']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     elif layer_tot_row is not None:
-        _set_cell(ws_exec, er, 3, f"='Layer Structure'!M{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, f"='Layer Structure'!O{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     er += 1
 
     r_eprof = er

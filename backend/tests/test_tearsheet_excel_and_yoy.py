@@ -106,6 +106,27 @@ def test_html_and_formula_driven_excel_tearsheet_include_high_to_low_yoy_ep():
         assert rp_nums[0] == 10000.0
         assert rp_nums[-1] == 5.0
         assert rp_nums == sorted(rp_nums, reverse=True)
+
+        # Verify Deployed Collateral appears at most once in Marginal & RoC (never repeated per RP)
+        ws_m = wb["Marginal & RoC"]
+        coll_cells = [
+            v
+            for row in ws_m.iter_rows(values_only=True)
+            for v in row
+            if v == "Deployed Collateral"
+        ]
+        assert len(coll_cells) <= 1
+
+        # Verify Layer Structure includes Status & In Rollup columns, and Executive Summary omits programme-level Written/Signed Line
+        ws_l = wb["Layer Structure"]
+        layer_hdr_vals = [v for row in ws_l.iter_rows(max_row=10, values_only=True) for v in row if isinstance(v, str)]
+        assert "Status" in layer_hdr_vals
+        assert "In Rollup" in layer_hdr_vals
+
+        ws_e = wb["Executive Summary"]
+        exec_labels = [v for row in ws_e.iter_rows(max_row=20, values_only=True) for v in row if isinstance(v, str)]
+        assert "Written Line" not in exec_labels
+        assert "Signed Line" not in exec_labels
     finally:
         client.delete(f"/api/contracts/{cur_id}", params={"purgeCompletely": True, "forceBound": True})
         client.delete(f"/api/contracts/{prior_id}", params={"purgeCompletely": True, "forceBound": True})
