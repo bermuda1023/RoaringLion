@@ -298,7 +298,7 @@ export function StructuringStudio({
 
     for (const mv of selectedProg.modelViews ?? []) {
       const sid = mv.nativeSimSetId || mv.bookSimSetId;
-      if (!sid || seenKeys.has(sid)) continue;
+      if (!sid || sid.startsWith('sim-vmerge-') || seenKeys.has(sid)) continue;
       seenKeys.add(sid);
       const v = String(mv.vendor || 'RMS').toUpperCase();
       runs.push({
@@ -318,7 +318,11 @@ export function StructuringStudio({
       });
     }
 
-    if (selectedProg.simSetId && !seenKeys.has(selectedProg.simSetId)) {
+    if (
+      selectedProg.simSetId &&
+      !selectedProg.simSetId.startsWith('sim-vmerge-') &&
+      !seenKeys.has(selectedProg.simSetId)
+    ) {
       const matchSet = (simSetsQ.data ?? []).find((s) => s.simSetId === selectedProg.simSetId);
       const catHint = `${matchSet?.eventCatalogId ?? ''} ${matchSet?.name ?? ''}`.toUpperCase();
       const v = catHint.includes('AIR') || catHint.includes('TOUCHSTONE') ? 'AIR' : catHint.includes('KCC') ? 'KCC' : 'RMS';
@@ -721,6 +725,10 @@ export function StructuringStudio({
     qc.invalidateQueries({ queryKey: ['staleness'] });
     qc.invalidateQueries({ queryKey: ['contractLayers'] });
     qc.invalidateQueries({ queryKey: ['graphTemplates'] });
+    qc.invalidateQueries({ queryKey: ['exposureDetail'] });
+    qc.invalidateQueries({ queryKey: ['structuringBreadcrumbs'] });
+    qc.invalidateQueries({ queryKey: ['exposureCompareSources'] });
+    qc.invalidateQueries({ queryKey: ['exposurePortfolio'] });
   };
 
   const graphSnapshot = (graph: GraphSpec) => JSON.stringify({ nodes: graph.nodes, edges: graph.edges });
@@ -947,6 +955,8 @@ export function StructuringStudio({
       qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
       qc.invalidateQueries({ queryKey: ['staleness'] });
+      qc.invalidateQueries({ queryKey: ['exposureDetail'] });
+      qc.invalidateQueries({ queryKey: ['structuringBreadcrumbs'] });
     },
   });
 
@@ -1738,8 +1748,8 @@ export function StructuringStudio({
                                     .filter((p) => p && p !== 'ALL'),
                                 ),
                               );
-                          updateSelectedNode((n) =>
-                            withParams(n, {
+                          updateSelectedNode((n) => {
+                            const updated = withParams(n, {
                               ...n.params,
                               selectedJobIds: chosen.map((r) => r.runKey),
                               selectedSimSetIds: chosen.map((r) => r.simSetId).filter(Boolean),
@@ -1754,8 +1764,20 @@ export function StructuringStudio({
                               portfolioId: primary?.portfolioName ?? '',
                               rpxFilename: primary?.rpxFilename ?? '',
                               lossFiles: chosenFiles,
-                            }),
-                          );
+                            });
+                            const isDefaultLabel =
+                              !n.label ||
+                              n.label === 'Loss Source' ||
+                              n.label.startsWith('Loss Source (');
+                            if (!isDefaultLabel) return updated;
+                            const dbLabels = Array.from(
+                              new Set(chosen.map((r) => r.edmDatabaseName).filter(Boolean)),
+                            );
+                            return {
+                              ...updated,
+                              label: dbLabels.length ? `Loss Source (${dbLabels.join(' + ')})` : 'Loss Source',
+                            };
+                          });
                         }}
                       />
                     </div>

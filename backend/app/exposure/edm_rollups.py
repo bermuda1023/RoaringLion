@@ -78,7 +78,21 @@ def _filter_rollup_rows_by_contract(rows: list[dict[str, Any]], contract: Any) -
 
     spec = active_exposure_spec_for_contract(contract)
     if not spec["hasExplicitSelection"]:
-        return rows
+        # Never sum multiple distinct exposure databases (e.g. DEMO_* + RMS EDM + AIR CEDE)
+        # together when no explicit LOSS_SOURCE run is ticked yet; select the single preferred DB.
+        distinct_edms = sorted({str(r.get("edmName") or "").strip() for r in rows if str(r.get("edmName") or "").strip()})
+        if len(distinct_edms) <= 1:
+            return rows
+        default_vendor = str(spec.get("defaultVendor") or "RMS").upper()
+        non_demo = [e for e in distinct_edms if not e.startswith("DEMO_")]
+        candidates = non_demo or distinct_edms
+        preferred = [
+            e
+            for e in candidates
+            if ("AIR" if "cede" in e.lower() else "RMS") == default_vendor
+        ]
+        chosen_edm = preferred[0] if preferred else candidates[0]
+        return [r for r in rows if str(r.get("edmName") or "").strip() == chosen_edm]
     active_dbs = spec["activeExposureDbs"]
     if not active_dbs:
         return []

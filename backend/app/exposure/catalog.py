@@ -726,6 +726,15 @@ def _empty_or_uploaded_exposure_detail(
                 first_run_id = next((d.get("lossRunId") for d in preferred if d.get("lossRunId")), None)
                 if first_run_id:
                     linked_job_id = str(first_run_id)
+        else:
+            disp_dbs = exp_spec.get("displayedExposureDbs") or []
+            disp_names: list[str] = []
+            for d in disp_dbs:
+                nm = str(d.get("edmName") or "").strip()
+                if nm and nm not in disp_names:
+                    disp_names.append(nm)
+            if disp_names:
+                db_name = ", ".join(disp_names)
         from app.exposure.edm_rollups import geography_rows_for_programme, programme_rollup_currencies
 
         geo_rows = geography_rows_for_programme(contract.programme_id, contract=contract)

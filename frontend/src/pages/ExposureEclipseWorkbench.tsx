@@ -1226,6 +1226,14 @@ export function ExposureEclipseWorkbench({
           edmName: string;
           portfolioId: string;
           sourceType: string;
+          vendor?: string;
+          perils: string[];
+        }[];
+        displayedExposureDbs?: {
+          edmName: string;
+          portfolioId: string;
+          sourceType: string;
+          vendor?: string;
           perils: string[];
         }[];
       }>(`/api/exposure/programmes/${encodeURIComponent(selectedProgId)}/structuring-breadcrumbs`),
@@ -2654,6 +2662,10 @@ export function ExposureEclipseWorkbench({
                         <strong>
                           {detail.layers.length} · {fmtRatioPct(detail.signedLine, 1)}
                         </strong>
+                        <span style={{ color: 'var(--ee-ink-500)' }}>Database</span>
+                        <strong data-testid="ee-active-db" style={{ fontSize: 11, wordBreak: 'break-all' }}>
+                          {detail.edmDatabaseName || 'None'}
+                        </strong>
                         <span style={{ color: 'var(--ee-ink-500)' }}>File</span>
                         <strong data-testid="ee-source-file" style={{ fontSize: 11, wordBreak: 'break-all' }}>
                           {detail.sourceFileName || 'Not provided'}
@@ -3541,7 +3553,12 @@ export function ExposureEclipseWorkbench({
           </div>
 
           {/* Structuring Studio Loss-to-Exposure Breadcrumb Bar (Deal View) */}
-          {subView === 'deal' && !industryActive && Boolean(selectedProgId) && (structuringBreadcrumbsQ.data?.sources?.length ?? 0) > 0 && (
+          {subView === 'deal' &&
+            !industryActive &&
+            Boolean(selectedProgId) &&
+            ((structuringBreadcrumbsQ.data?.sources?.length ?? 0) > 0 ||
+              (structuringBreadcrumbsQ.data?.displayedExposureDbs?.length ?? 0) > 0 ||
+              Boolean(detail?.edmDatabaseName)) && (
             <div
               data-testid="ee-structuring-breadcrumbs"
               style={{
@@ -3559,7 +3576,7 @@ export function ExposureEclipseWorkbench({
               <strong style={{ color: 'var(--ee-ink-900)', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
                 Loss → Exposure Lineage:
               </strong>
-              {structuringBreadcrumbsQ.data!.sources.map((src) => (
+              {(structuringBreadcrumbsQ.data?.sources ?? []).map((src) => (
                 <span
                   key={src.nodeId}
                   style={{
@@ -3573,14 +3590,14 @@ export function ExposureEclipseWorkbench({
                         ? 'var(--ee-brand-400)'
                         : src.status === 'clf_results_only'
                           ? 'var(--ee-warn-500)'
-                          : 'var(--ee-ink-300)'
+                          : '#d97706'
                     }`,
                     background:
                       src.status === 'linked'
                         ? 'var(--ee-brand-50)'
                         : src.status === 'clf_results_only'
                           ? 'var(--ee-warn-100)'
-                          : 'var(--ee-ink-0)',
+                          : '#fffbeb',
                   }}
                   title={`Structuring node ${src.nodeName} (${src.simSetId || 'no sim set'})`}
                 >
@@ -3597,12 +3614,63 @@ export function ExposureEclipseWorkbench({
                       {src.edmName} · CLF Results-Only (No Location Exposure)
                     </span>
                   ) : (
-                    <span style={{ color: 'var(--ee-ink-500)' }}>
-                      {src.simSetId || src.nodeName} (Unlinked)
+                    <span style={{ color: '#92400e' }}>
+                      {src.edmName || src.simSetId || src.nodeName} (Not linked to an EDM/CEDE — save a ticked run in Structuring Studio)
                     </span>
                   )}
                 </span>
               ))}
+              {(() => {
+                const linkedCount = structuringBreadcrumbsQ.data?.linkedCount ?? 0;
+                const displayed = structuringBreadcrumbsQ.data?.displayedExposureDbs ?? [];
+                if (linkedCount > 0) return null;
+                if (displayed.length > 0) {
+                  return displayed.map((db) => (
+                    <span
+                      key={`${db.edmName}:${db.portfolioId}`}
+                      data-testid="ee-displayed-db-pill"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        padding: '2px 7px',
+                        borderRadius: 999,
+                        border: '1px solid var(--ee-brand-400)',
+                        background: 'var(--ee-brand-50)',
+                        color: 'var(--ee-ink-900)',
+                      }}
+                    >
+                      <strong>Map DB:</strong>
+                      <span>
+                        {db.edmName}
+                        {db.portfolioId && db.portfolioId !== db.edmName ? ` · ${db.portfolioId}` : ''}
+                        {db.vendor ? ` (${db.vendor})` : ''}
+                      </span>
+                    </span>
+                  ));
+                }
+                if (detail?.edmDatabaseName) {
+                  return (
+                    <span
+                      data-testid="ee-displayed-db-pill"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        padding: '2px 7px',
+                        borderRadius: 999,
+                        border: '1px solid var(--ee-brand-400)',
+                        background: 'var(--ee-brand-50)',
+                        color: 'var(--ee-ink-900)',
+                      }}
+                    >
+                      <strong>Map DB:</strong>
+                      <span>{detail.edmDatabaseName}</span>
+                    </span>
+                  );
+                }
+                return null;
+              })()}
             </div>
           )}
 
