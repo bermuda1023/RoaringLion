@@ -266,12 +266,20 @@ def compare_programme_exposure_sources(
                 "geographyId": gid,
                 "name": r.get("name") or gid,
                 "state": r.get("state") or "",
+                "lat": float(r.get("lat") or 0.0),
+                "lon": float(r.get("lon") or 0.0),
                 "tivM": 0.0,
                 "locationCount": 0,
+                "perils": set(),
             },
         )
         slot["tivM"] += float(r.get("tivM") or 0.0)
         slot["locationCount"] += int(r.get("locationCount") or 0)
+        slot["perils"].add(p)
+        if not slot["lat"] and r.get("lat"):
+            slot["lat"] = float(r.get("lat") or 0.0)
+        if not slot["lon"] and r.get("lon"):
+            slot["lon"] = float(r.get("lon") or 0.0)
 
     # Collapse (gid, peril) -> gid by taking max across perils when peril=ALL
     by_edm_county: dict[str, dict[str, dict[str, Any]]] = {}
@@ -281,8 +289,28 @@ def compare_programme_exposure_sources(
         c_map: dict[str, dict[str, Any]] = {}
         for (gid, _p), val in by_edm_county_peril.get(edm, {}).items():
             prev = c_map.get(gid)
-            if prev is None or val["tivM"] > prev["tivM"]:
-                c_map[gid] = dict(val)
+            if prev is None:
+                c_map[gid] = {
+                    **val,
+                    "perils": set(val["perils"]),
+                }
+            else:
+                merged_perils = set(prev["perils"]) | set(val["perils"])
+                if val["tivM"] > prev["tivM"]:
+                    c_map[gid] = {
+                        **val,
+                        "locationCount": max(int(prev["locationCount"]), int(val["locationCount"])),
+                        "lat": float(val["lat"] or prev["lat"] or 0.0),
+                        "lon": float(val["lon"] or prev["lon"] or 0.0),
+                        "perils": merged_perils,
+                    }
+                else:
+                    prev["locationCount"] = max(int(prev["locationCount"]), int(val["locationCount"]))
+                    if not prev["lat"] and val["lat"]:
+                        prev["lat"] = float(val["lat"])
+                    if not prev["lon"] and val["lon"]:
+                        prev["lon"] = float(val["lon"])
+                    prev["perils"] = merged_perils
         by_edm_county[edm] = c_map
         tot_tiv = sum(v["tivM"] for v in c_map.values())
         tot_locs = sum(v["locationCount"] for v in c_map.values())
@@ -325,8 +353,11 @@ def compare_programme_exposure_sources(
             "rightSourceType": source_type_by_edm.get(resolved_right or "", ""),
             "leftTotalTivM": round(sum(v["tivM"] for v in by_edm_county.get(resolved_left or "", {}).values()), 4),
             "rightTotalTivM": 0.0,
+            "leftTotalLocations": sum(int(v["locationCount"]) for v in by_edm_county.get(resolved_left or "", {}).values()),
+            "rightTotalLocations": 0,
             "deltaTivM": 0.0,
             "deltaPct": 0.0,
+            "geographies": [],
             "topDivergentCounties": [],
             "byState": [],
         }
@@ -342,19 +373,45 @@ def compare_programme_exposure_sources(
         r_row = right_map.get(gid)
         l_tiv = float(l_row["tivM"]) if l_row else 0.0
         r_tiv = float(r_row["tivM"]) if r_row else 0.0
+        l_locs = int(l_row["locationCount"]) if l_row else 0
+        r_locs = int(r_row["locationCount"]) if r_row else 0
         delta = r_tiv - l_tiv
         delta_pct = (delta / l_tiv * 100.0) if l_tiv > 1e-9 else (100.0 if r_tiv > 1e-9 else 0.0)
-        name = (l_row or r_row or {}).get("name") or gid
-        state = (l_row or r_row or {}).get("state") or ""
+        raw_name = str((r_row or l_row or {}).get("name") or gid).strip()
+        state = str((r_row or l_row or {}).get("state") or "").strip()
+        if state and not raw_name.upper().endswith(f", {state.upper()}"):
+            display_name = f"{raw_name}, {state}"
+        else:
+            display_name = raw_name
+        lat = float((r_row or {}).get("lat") or (l_row or {}).get("lat") or 0.0)
+        lon = float((r_row or {}).get("lon") or (l_row or {}).get("lon") or 0.0)
+        if state:
+            country = "US"
+            region = f"US-{state}"
+        elif "-" in gid:
+            region = gid.rsplit("-", 1)[0]
+            country = region.split("-")[0]
+        else:
+            region = gid or "US"
+            country = ""
+        perils = sorted(((l_row or {}).get("perils") or set()) | ((r_row or {}).get("perils") or set()))
         county_diffs.append(
             {
                 "geographyId": gid,
-                "name": name,
+                "name": display_name,
                 "state": state,
+                "country": country,
+                "region": region,
+                "lat": lat,
+                "lon": lon,
+                "perils": perils,
                 "leftTivM": round(l_tiv, 4),
                 "rightTivM": round(r_tiv, 4),
                 "deltaTivM": round(delta, 4),
                 "deltaPct": round(delta_pct, 2),
+                "leftLocationCount": l_locs,
+                "rightLocationCount": r_locs,
+                "deltaLocationCount": r_locs - l_locs,
             }
         )
         if state:
@@ -365,6 +422,8 @@ def compare_programme_exposure_sources(
     county_diffs.sort(key=lambda x: abs(x["deltaTivM"]), reverse=True)
     left_tot = sum(v["tivM"] for v in left_map.values())
     right_tot = sum(v["tivM"] for v in right_map.values())
+    left_tot_locs = sum(int(v["locationCount"]) for v in left_map.values())
+    right_tot_locs = sum(int(v["locationCount"]) for v in right_map.values())
     tot_delta = right_tot - left_tot
     tot_delta_pct = (tot_delta / left_tot * 100.0) if left_tot > 1e-9 else (100.0 if right_tot > 1e-9 else 0.0)
 
@@ -390,8 +449,11 @@ def compare_programme_exposure_sources(
         "rightSourceType": source_type_by_edm.get(resolved_right, "air_cede"),
         "leftTotalTivM": round(left_tot, 4),
         "rightTotalTivM": round(right_tot, 4),
+        "leftTotalLocations": left_tot_locs,
+        "rightTotalLocations": right_tot_locs,
         "deltaTivM": round(tot_delta, 4),
         "deltaPct": round(tot_delta_pct, 2),
+        "geographies": county_diffs,
         "topDivergentCounties": county_diffs[:15],
         "byState": by_state[:20],
     }

@@ -141,6 +141,17 @@ export interface ExposureMapPoint {
   industryTivM?: number | null;
   clientMarketSharePct?: number | null;
   yoyPct?: number | null;
+  baselineTivM?: number | null;
+  deltaTivM?: number | null;
+  baselineLocationCount?: number | null;
+}
+
+export interface ExposureMapDiffConfig {
+  kind: 'YOY' | 'SOURCE_DIFF';
+  unit: 'PCT' | 'USD_M';
+  baselineLabel: string;
+  currentLabel: string;
+  title?: string;
 }
 
 export interface HurricaneLandfall {
@@ -298,6 +309,7 @@ interface ExposureMapProps {
   metric?: ExposureMapMetric;
   mapDisplay?: 'fill' | 'bars';
   yoyMode?: boolean;
+  diffConfig?: ExposureMapDiffConfig | null;
   grainOverride?: 'auto' | 'state' | 'county';
   isIndustryMode?: boolean;
   hurricaneStorm?: HurricaneOverlayStorm | null;
@@ -327,8 +339,12 @@ interface PaintedFeature {
   level: PlaceLevel;
   tileId: string;
   tivM: number;
+  baselineTivM: number | null;
+  deltaTivM: number | null;
+  diffPct: number | null;
   metricValue: number;
   locationCount: number;
+  baselineLocationCount: number | null;
   sharePct: number;
   marketSharePct: number | null;
   industryTivM: number | null;
@@ -348,8 +364,25 @@ function formatTivShort(tivM: number, currency: string): string {
   return currency === 'USD' ? num : `${currency} ${num.replace(/^\$/, '')}`;
 }
 
-function formatMetricVal(val: number, metric: ExposureMapMetric, currency: string, yoyMode: boolean): string {
-  if (yoyMode) return `${val >= 0 ? '+' : ''}${val.toFixed(1)}%`;
+function formatSignedTivShort(deltaM: number, currency: string): string {
+  if (!Number.isFinite(deltaM) || Math.abs(deltaM) < 0.005) {
+    return formatTivShort(0, currency);
+  }
+  const sign = deltaM > 0 ? '+' : '-';
+  const abs = Math.abs(deltaM);
+  return `${sign}${formatTivShort(abs, currency)}`;
+}
+
+function formatMetricVal(
+  val: number,
+  metric: ExposureMapMetric,
+  currency: string,
+  diffConfig: ExposureMapDiffConfig | null,
+): string {
+  if (diffConfig) {
+    if (diffConfig.unit === 'USD_M') return formatSignedTivShort(val, currency);
+    return `${val >= 0 ? '+' : ''}${val.toFixed(1)}%`;
+  }
   if (metric === 'LOCATION_COUNT') return fmtNum(val, 0);
   if (metric === 'CONCENTRATION') return `${val.toFixed(1)}%`;
   if (metric === 'MARKET_SHARE') return `${val.toFixed(2)}%`;
@@ -419,11 +452,21 @@ function stateLabel(stateId: string, stateUsps: string | null, fallback: string)
 }
 
 function pickMetricValue(
-  f: { tivM: number; locationCount: number; sharePct: number; marketSharePct: number | null; yoyPct?: number | null },
+  f: {
+    tivM: number;
+    locationCount: number;
+    sharePct: number;
+    marketSharePct: number | null;
+    yoyPct?: number | null;
+    deltaTivM?: number | null;
+  },
   metric: ExposureMapMetric,
-  yoyMode: boolean,
+  diffConfig: ExposureMapDiffConfig | null,
 ): number {
-  if (yoyMode) return f.yoyPct ?? 0;
+  if (diffConfig) {
+    if (diffConfig.unit === 'USD_M') return f.deltaTivM ?? 0;
+    return f.yoyPct ?? 0;
+  }
   if (metric === 'LOCATION_COUNT') return f.locationCount;
   if (metric === 'CONCENTRATION') return f.sharePct;
   if (metric === 'MARKET_SHARE') return f.marketSharePct ?? 0;
@@ -442,6 +485,7 @@ export function ExposureMap({
   metric = 'TIV',
   mapDisplay = 'fill',
   yoyMode = false,
+  diffConfig = null,
   grainOverride = 'auto',
   isIndustryMode = false,
   hurricaneStorm = null,
@@ -499,6 +543,21 @@ export function ExposureMap({
 
   const grain: Grain = grainOverride === 'auto' ? zoomGrain : grainOverride;
 
+  const activeDiff: ExposureMapDiffConfig | null = useMemo(() => {
+    if (diffConfig) return diffConfig;
+    if (yoyMode) {
+      return {
+        kind: 'YOY',
+        unit: 'PCT',
+        baselineLabel: 'Prior Year',
+        currentLabel: 'Current Year',
+        title: 'YoY Change',
+      };
+    }
+    return null;
+  }, [diffConfig, yoyMode]);
+  const isDiffMode = activeDiff !== null;
+
   const mergedPoints = useMemo(() => {
     const byId = new Map<string, ExposureMapPoint>();
     for (const p of points) {
@@ -508,14 +567,56 @@ export function ExposureMap({
         ...(p.perils ?? []),
         ...(p.peril ? [p.peril] : []),
       ]);
-      if (!prev || p.tivM > prev.tivM) {
+      if (!prev) {
         byId.set(p.geographyId, { ...p, perils: [...perils].sort() });
       } else {
-        byId.set(p.geographyId, { ...prev, perils: [...perils].sort() });
+        const nextTiv = Math.max(prev.tivM, p.tivM);
+        const nextLocs = Math.max(prev.locationCount ?? 0, p.locationCount ?? 0);
+        const hasBase = prev.baselineTivM != null || p.baselineTivM != null;
+        const nextBase = hasBase ? Math.max(prev.baselineTivM ?? 0, p.baselineTivM ?? 0) : null;
+        const nextBaseLocs =
+          prev.baselineLocationCount != null || p.baselineLocationCount != null
+            ? Math.max(prev.baselineLocationCount ?? 0, p.baselineLocationCount ?? 0)
+            : null;
+        const nextDelta =
+          nextBase != null
+            ? nextTiv - nextBase
+            : p.deltaTivM != null || prev.deltaTivM != null
+              ? (p.tivM >= prev.tivM ? p.deltaTivM ?? prev.deltaTivM : prev.deltaTivM ?? p.deltaTivM) ?? null
+              : null;
+        const nextPct =
+          nextBase != null
+            ? nextBase > 1e-9
+              ? ((nextTiv - nextBase) / nextBase) * 100
+              : nextTiv > 1e-9
+                ? 100
+                : 0
+            : (p.tivM >= prev.tivM ? p.yoyPct ?? prev.yoyPct : prev.yoyPct ?? p.yoyPct) ?? null;
+        const winner =
+          p.tivM > prev.tivM || (p.tivM === prev.tivM && (p.baselineTivM ?? 0) > (prev.baselineTivM ?? 0))
+            ? p
+            : prev;
+        byId.set(p.geographyId, {
+          ...winner,
+          tivM: nextTiv,
+          locationCount: nextLocs,
+          baselineTivM: nextBase,
+          baselineLocationCount: nextBaseLocs,
+          deltaTivM: nextDelta,
+          yoyPct: nextPct,
+          perils: [...perils].sort(),
+        });
       }
     }
-    return [...byId.values()].sort((a, b) => b.tivM - a.tivM);
-  }, [points]);
+    return [...byId.values()].sort((a, b) => {
+      if (isDiffMode) {
+        const av = activeDiff?.unit === 'USD_M' ? Math.abs(a.deltaTivM ?? 0) : Math.abs(a.yoyPct ?? 0);
+        const bv = activeDiff?.unit === 'USD_M' ? Math.abs(b.deltaTivM ?? 0) : Math.abs(b.yoyPct ?? 0);
+        return bv - av || b.tivM - a.tivM;
+      }
+      return b.tivM - a.tivM;
+    });
+  }, [points, isDiffMode, activeDiff?.unit]);
 
   const totalTivM = useMemo(
     () => mergedPoints.reduce((acc, p) => acc + Math.max(p.tivM, 0), 0),
@@ -540,6 +641,18 @@ export function ExposureMap({
           : p.industryTivM && p.industryTivM > 0
             ? (p.tivM / p.industryTivM) * 100
             : null;
+      const pBase = p.baselineTivM ?? null;
+      const pDelta = p.deltaTivM != null ? p.deltaTivM : pBase != null ? p.tivM - pBase : null;
+      const pPct =
+        p.yoyPct != null
+          ? p.yoyPct
+          : pBase != null
+            ? pBase > 1e-9
+              ? ((p.tivM - pBase) / pBase) * 100
+              : p.tivM > 1e-9
+                ? 100
+                : 0
+            : null;
       if (parts.level === 'county' && parts.countyGeoid && parts.stateFips) {
         counties.push({
           geographyId: p.geographyId,
@@ -547,12 +660,23 @@ export function ExposureMap({
           level: 'county',
           tileId: parts.countyGeoid,
           tivM: p.tivM,
+          baselineTivM: pBase,
+          deltaTivM: pDelta,
+          diffPct: pPct,
           metricValue: pickMetricValue(
-            { tivM: p.tivM, locationCount: p.locationCount ?? 0, sharePct, marketSharePct: mktShare, yoyPct: p.yoyPct },
+            {
+              tivM: p.tivM,
+              locationCount: p.locationCount ?? 0,
+              sharePct,
+              marketSharePct: mktShare,
+              yoyPct: pPct,
+              deltaTivM: pDelta,
+            },
             metric,
-            yoyMode,
+            activeDiff,
           ),
           locationCount: p.locationCount ?? 0,
+          baselineLocationCount: p.baselineLocationCount ?? null,
           sharePct,
           marketSharePct: mktShare,
           industryTivM: p.industryTivM ?? null,
@@ -571,8 +695,12 @@ export function ExposureMap({
               level: 'state',
               tileId: parts.stateFips,
               tivM: p.tivM,
+              baselineTivM: pBase,
+              deltaTivM: pDelta,
+              diffPct: pPct,
               metricValue: 0,
               locationCount: p.locationCount ?? 0,
+              baselineLocationCount: p.baselineLocationCount ?? null,
               sharePct: 0,
               marketSharePct: null,
               industryTivM: p.industryTivM ?? null,
@@ -583,7 +711,11 @@ export function ExposureMap({
           } else {
             const anchorTiv = prev.point.tivM;
             prev.tivM += p.tivM;
+            if (pBase != null) prev.baselineTivM = (prev.baselineTivM ?? 0) + pBase;
             prev.locationCount += p.locationCount ?? 0;
+            if (p.baselineLocationCount != null) {
+              prev.baselineLocationCount = (prev.baselineLocationCount ?? 0) + p.baselineLocationCount;
+            }
             if (p.industryTivM) prev.industryTivM = (prev.industryTivM ?? 0) + p.industryTivM;
             prev.perils = [...new Set([...prev.perils, ...(p.perils ?? [])])].sort();
             if (prev.name === stateId || /^US-[A-Z]{2}$/.test(prev.name)) prev.name = stateName;
@@ -604,8 +736,12 @@ export function ExposureMap({
             level: 'state',
             tileId: parts.stateFips,
             tivM: p.tivM,
+            baselineTivM: pBase,
+            deltaTivM: pDelta,
+            diffPct: pPct,
             metricValue: 0,
             locationCount: p.locationCount ?? 0,
+            baselineLocationCount: p.baselineLocationCount ?? null,
             sharePct,
             marketSharePct: mktShare,
             industryTivM: p.industryTivM ?? null,
@@ -615,7 +751,11 @@ export function ExposureMap({
           });
         } else {
           prev.tivM += p.tivM;
+          if (pBase != null) prev.baselineTivM = (prev.baselineTivM ?? 0) + pBase;
           prev.locationCount += p.locationCount ?? 0;
+          if (p.baselineLocationCount != null) {
+            prev.baselineLocationCount = (prev.baselineLocationCount ?? 0) + p.baselineLocationCount;
+          }
           if (prev.name === p.geographyId || /^US-[A-Z]{2}$/.test(prev.name)) {
             prev.name = stateName;
             prev.point = { ...prev.point, name: stateName };
@@ -629,39 +769,58 @@ export function ExposureMap({
       feature.sharePct = totalTivM > 0 ? (feature.tivM / totalTivM) * 100 : 0;
       feature.marketSharePct =
         feature.industryTivM && feature.industryTivM > 0 ? (feature.tivM / feature.industryTivM) * 100 : null;
+      if (feature.baselineTivM != null) {
+        feature.deltaTivM = feature.tivM - feature.baselineTivM;
+        feature.diffPct =
+          feature.baselineTivM > 1e-9
+            ? ((feature.tivM - feature.baselineTivM) / feature.baselineTivM) * 100
+            : feature.tivM > 1e-9
+              ? 100
+              : 0;
+      } else {
+        feature.deltaTivM = feature.point.deltaTivM ?? null;
+        feature.diffPct = feature.point.yoyPct ?? null;
+      }
       feature.metricValue = pickMetricValue(
         {
           tivM: feature.tivM,
           locationCount: feature.locationCount,
           sharePct: feature.sharePct,
           marketSharePct: feature.marketSharePct,
-          yoyPct: feature.point.yoyPct,
+          yoyPct: feature.diffPct,
+          deltaTivM: feature.deltaTivM,
         },
         metric,
-        yoyMode,
+        activeDiff,
       );
       feature.point = {
         ...feature.point,
         tivM: feature.tivM,
+        baselineTivM: feature.baselineTivM,
+        deltaTivM: feature.deltaTivM,
+        yoyPct: feature.diffPct,
         locationCount: feature.locationCount,
+        baselineLocationCount: feature.baselineLocationCount,
         industryTivM: feature.industryTivM,
         clientMarketSharePct: feature.marketSharePct,
         shareOfPortfolioPct: feature.sharePct,
       };
     }
     return { stateFeatures: [...states.values()], countyFeatures: counties, outsidePoints: outside };
-  }, [mergedPoints, totalTivM, metric, yoyMode]);
+  }, [mergedPoints, totalTivM, metric, activeDiff]);
 
   const painted = grain === 'county' ? countyFeatures : stateFeatures;
 
   const rampStops = useMemo(() => {
-    const paintedValues = painted.map((f) => f.metricValue).filter((v) => Number.isFinite(v) && (yoyMode || v > 0));
-    if (yoyMode) {
+    const paintedValues = painted
+      .map((f) => f.metricValue)
+      .filter((v) => Number.isFinite(v) && (isDiffMode || v > 0));
+    if (isDiffMode) {
       return divergingStops(paintedValues.length > 0 ? paintedValues : [-10, 0, 10]);
     }
     if (paintedValues.length > 0) return quantileStops(paintedValues);
     return quantileStops(outsidePoints.map((p) => p.tivM).filter((v) => v > 0));
-  }, [painted, outsidePoints, yoyMode]);
+  }, [painted, outsidePoints, isDiffMode]);
 
   const paintedRef = useRef(painted);
   paintedRef.current = painted;
@@ -1399,21 +1558,32 @@ export function ExposureMap({
     targetIds.current = desired;
 
     const src = map.getSource(OUTSIDE_US) as mapboxgl.GeoJSONSource | undefined;
-    const maxOutside = Math.max(...outsidePoints.map((p) => p.tivM), 1);
+    const maxOutside = Math.max(
+      ...outsidePoints.map((p) => Math.max(p.tivM, p.baselineTivM ?? 0)),
+      1,
+    );
     src?.setData({
       type: 'FeatureCollection',
-      features: outsidePoints.map((p) => ({
-        type: 'Feature',
-        geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
-        properties: {
-          geographyId: p.geographyId,
-          name: p.name.split(',')[0] ?? p.name,
-          fill: colorForValue(p.tivM, rampStops),
-          radius: 5.5 + 8.5 * Math.sqrt(Math.max(p.tivM, 0) / maxOutside),
-        },
-      })),
+      features: outsidePoints.map((p) => {
+        const val = activeDiff
+          ? activeDiff.unit === 'USD_M'
+            ? p.deltaTivM ?? (p.baselineTivM != null ? p.tivM - p.baselineTivM : 0)
+            : p.yoyPct ?? 0
+          : p.tivM;
+        const sizeAnchor = Math.max(p.tivM, p.baselineTivM ?? 0);
+        return {
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
+          properties: {
+            geographyId: p.geographyId,
+            name: p.name.split(',')[0] ?? p.name,
+            fill: colorForValue(val, rampStops),
+            radius: 5.5 + 8.5 * Math.sqrt(Math.max(sizeAnchor, 0) / maxOutside),
+          },
+        };
+      }),
     });
-  }, [mapReady, grain, painted, rampStops, outsidePoints]);
+  }, [mapReady, grain, painted, rampStops, outsidePoints, activeDiff]);
 
   // Sync overlay GeoJSON sources (Hurricane, Hazard, Wildfire, Flood)
   useEffect(() => {
@@ -1684,6 +1854,18 @@ export function ExposureMap({
       if (outsideId && outsideById.has(String(outsideId))) {
         const p = outsideById.get(String(outsideId))!;
         const sharePct = p.shareOfPortfolioPct ?? (totalTivM > 0 ? (p.tivM / totalTivM) * 100 : 0);
+        const pBase = p.baselineTivM ?? null;
+        const pDelta = p.deltaTivM != null ? p.deltaTivM : pBase != null ? p.tivM - pBase : null;
+        const pPct =
+          p.yoyPct != null
+            ? p.yoyPct
+            : pBase != null
+              ? pBase > 1e-9
+                ? ((p.tivM - pBase) / pBase) * 100
+                : p.tivM > 1e-9
+                  ? 100
+                  : 0
+              : null;
         setHover({
           feature: {
             geographyId: p.geographyId,
@@ -1691,12 +1873,23 @@ export function ExposureMap({
             level: placeLevel(p.geographyId),
             tileId: p.geographyId,
             tivM: p.tivM,
+            baselineTivM: pBase,
+            deltaTivM: pDelta,
+            diffPct: pPct,
             metricValue: pickMetricValue(
-              { tivM: p.tivM, locationCount: p.locationCount ?? 0, sharePct, marketSharePct: p.clientMarketSharePct ?? null },
+              {
+                tivM: p.tivM,
+                locationCount: p.locationCount ?? 0,
+                sharePct,
+                marketSharePct: p.clientMarketSharePct ?? null,
+                yoyPct: pPct,
+                deltaTivM: pDelta,
+              },
               metric,
-              yoyMode,
+              activeDiff,
             ),
             locationCount: p.locationCount ?? 0,
+            baselineLocationCount: p.baselineLocationCount ?? null,
             sharePct,
             marketSharePct: p.clientMarketSharePct ?? null,
             industryTivM: p.industryTivM ?? null,
@@ -1762,7 +1955,7 @@ export function ExposureMap({
       map.off('mouseleave', onLeave);
       map.off('click', onClick);
     };
-  }, [mapReady, totalTivM, painted, grain, mapDisplay, metric, yoyMode]);
+  }, [mapReady, totalTivM, painted, grain, mapDisplay, metric, activeDiff]);
 
   // Sync custom drawn shape & wildfire radius circle overlays + interactive mode cursor/dblclick
   useEffect(() => {
@@ -1825,8 +2018,15 @@ export function ExposureMap({
   }, [mapReady]);
 
   const zoneLabel = mergedPoints.length === 1 ? 'zone' : 'zones';
-  const metricTitle = yoyMode
-    ? 'YoY Change'
+  const metricTitle = activeDiff
+    ? activeDiff.title ??
+      (activeDiff.kind === 'YOY'
+        ? activeDiff.unit === 'USD_M'
+          ? `YoY Δ TIV (${currency})`
+          : 'YoY Change'
+        : activeDiff.unit === 'USD_M'
+          ? `EDM vs CEDE Δ TIV (${currency})`
+          : 'EDM vs CEDE Δ %')
     : metric === 'LOCATION_COUNT'
       ? 'Location Count'
       : metric === 'CONCENTRATION'
@@ -1943,8 +2143,27 @@ export function ExposureMap({
               <thead>
                 <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
                   <SortableTh column="geo" sort={fallbackSort} onSort={onFallbackSort}>Geography</SortableTh>
-                  <SortableTh column="tiv" sort={fallbackSort} onSort={onFallbackSort} className="num">TIV</SortableTh>
-                  <SortableTh column="locations" sort={fallbackSort} onSort={onFallbackSort} className="num">Locations</SortableTh>
+                  {activeDiff ? (
+                    <>
+                      <SortableTh column="baseline" sort={fallbackSort} onSort={onFallbackSort} className="num">
+                        {activeDiff.baselineLabel}
+                      </SortableTh>
+                      <SortableTh column="tiv" sort={fallbackSort} onSort={onFallbackSort} className="num">
+                        {activeDiff.currentLabel}
+                      </SortableTh>
+                      <SortableTh column="delta" sort={fallbackSort} onSort={onFallbackSort} className="num">
+                        Δ TIV
+                      </SortableTh>
+                      <SortableTh column="pct" sort={fallbackSort} onSort={onFallbackSort} className="num">
+                        Δ %
+                      </SortableTh>
+                    </>
+                  ) : (
+                    <>
+                      <SortableTh column="tiv" sort={fallbackSort} onSort={onFallbackSort} className="num">TIV</SortableTh>
+                      <SortableTh column="locations" sort={fallbackSort} onSort={onFallbackSort} className="num">Locations</SortableTh>
+                    </>
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -1952,27 +2171,71 @@ export function ExposureMap({
                   switch (column) {
                     case 'geo':
                       return p.name;
+                    case 'baseline':
+                      return p.baselineTivM ?? 0;
                     case 'tiv':
                       return p.tivM;
+                    case 'delta':
+                      return p.deltaTivM ?? (p.baselineTivM != null ? p.tivM - p.baselineTivM : 0);
+                    case 'pct':
+                      return p.yoyPct ?? 0;
                     case 'locations':
                       return p.locationCount ?? 0;
                     default:
                       return null;
                   }
-                }).map((p) => (
-                  <tr
-                    key={p.geographyId}
-                    onClick={() => onSelectRef.current?.(p)}
-                    style={{
-                      cursor: onSelectGeo ? 'pointer' : undefined,
-                      background: p.geographyId === selectedGeoId ? '#e0ecff' : undefined,
-                    }}
-                  >
-                    <td style={{ padding: '4px 8px' }}>{p.name}</td>
-                    <td style={{ padding: '4px 8px', textAlign: 'right' }}>{formatTivShort(p.tivM, currency)}</td>
-                    <td style={{ padding: '4px 8px', textAlign: 'right' }}>{fmtNum(p.locationCount ?? 0, 0)}</td>
-                  </tr>
-                ))}
+                }).map((p) => {
+                  const rowDelta = p.deltaTivM ?? (p.baselineTivM != null ? p.tivM - p.baselineTivM : 0);
+                  const rowPct = p.yoyPct ?? 0;
+                  return (
+                    <tr
+                      key={p.geographyId}
+                      onClick={() => onSelectRef.current?.(p)}
+                      style={{
+                        cursor: onSelectGeo ? 'pointer' : undefined,
+                        background: p.geographyId === selectedGeoId ? '#e0ecff' : undefined,
+                      }}
+                    >
+                      <td style={{ padding: '4px 8px' }}>{p.name}</td>
+                      {activeDiff ? (
+                        <>
+                          <td style={{ padding: '4px 8px', textAlign: 'right' }}>
+                            {formatTivShort(p.baselineTivM ?? 0, currency)}
+                          </td>
+                          <td style={{ padding: '4px 8px', textAlign: 'right' }}>
+                            {formatTivShort(p.tivM, currency)}
+                          </td>
+                          <td
+                            style={{
+                              padding: '4px 8px',
+                              textAlign: 'right',
+                              fontWeight: 600,
+                              color: rowDelta > 0.005 ? '#1d4ed8' : rowDelta < -0.005 ? '#b91c1c' : '#475569',
+                            }}
+                          >
+                            {formatSignedTivShort(rowDelta, currency)}
+                          </td>
+                          <td
+                            style={{
+                              padding: '4px 8px',
+                              textAlign: 'right',
+                              fontWeight: 600,
+                              color: rowPct > 0.05 ? '#1d4ed8' : rowPct < -0.05 ? '#b91c1c' : '#475569',
+                            }}
+                          >
+                            {rowPct >= 0 ? '+' : ''}
+                            {rowPct.toFixed(1)}%
+                          </td>
+                        </>
+                      ) : (
+                        <>
+                          <td style={{ padding: '4px 8px', textAlign: 'right' }}>{formatTivShort(p.tivM, currency)}</td>
+                          <td style={{ padding: '4px 8px', textAlign: 'right' }}>{fmtNum(p.locationCount ?? 0, 0)}</td>
+                        </>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -2006,33 +2269,97 @@ export function ExposureMap({
                 {metricTitle}
               </div>
               <div style={{ fontWeight: 700 }}>
-                {formatMetricVal(hover.feature.metricValue, metric, currency, yoyMode)}
+                {formatMetricVal(hover.feature.metricValue, metric, currency, activeDiff)}
               </div>
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 4, marginTop: 6, fontSize: 11 }}>
-              <span>TIV</span>
-              <strong>{formatTivShort(hover.feature.tivM, currency)}</strong>
-              <span>Share</span>
-              <strong>{hover.feature.sharePct.toFixed(1)}%</strong>
-              {hover.feature.locationCount > 0 && (
-                <>
-                  <span>Locations</span>
-                  <strong>{fmtNum(hover.feature.locationCount, 0)}</strong>
-                </>
-              )}
-              {hover.feature.marketSharePct !== null && !isIndustryMode && (
-                <>
-                  <span>Client Market Share</span>
-                  <strong>{hover.feature.marketSharePct.toFixed(2)}%</strong>
-                </>
-              )}
-              {hover.feature.perils.length > 0 && (
-                <>
-                  <span>Perils</span>
-                  <strong>{hover.feature.perils.join(', ')}</strong>
-                </>
-              )}
-            </div>
+            {activeDiff ? (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 4, marginTop: 6, fontSize: 11 }}>
+                {hover.feature.baselineTivM != null && (
+                  <>
+                    <span>{activeDiff.baselineLabel}</span>
+                    <strong>{formatTivShort(hover.feature.baselineTivM, currency)}</strong>
+                  </>
+                )}
+                <span>{activeDiff.currentLabel}</span>
+                <strong>{formatTivShort(hover.feature.tivM, currency)}</strong>
+                {hover.feature.deltaTivM != null && (
+                  <>
+                    <span>Δ TIV</span>
+                    <strong
+                      style={{
+                        color:
+                          hover.feature.deltaTivM > 0.005
+                            ? '#1d4ed8'
+                            : hover.feature.deltaTivM < -0.005
+                              ? '#b91c1c'
+                              : '#0f172a',
+                      }}
+                    >
+                      {formatSignedTivShort(hover.feature.deltaTivM, currency)}
+                    </strong>
+                  </>
+                )}
+                {hover.feature.diffPct != null && (
+                  <>
+                    <span>Δ %</span>
+                    <strong
+                      style={{
+                        color:
+                          hover.feature.diffPct > 0.05
+                            ? '#1d4ed8'
+                            : hover.feature.diffPct < -0.05
+                              ? '#b91c1c'
+                              : '#0f172a',
+                      }}
+                    >
+                      {hover.feature.diffPct >= 0 ? '+' : ''}
+                      {hover.feature.diffPct.toFixed(1)}%
+                    </strong>
+                  </>
+                )}
+                {(hover.feature.locationCount > 0 || (hover.feature.baselineLocationCount ?? 0) > 0) && (
+                  <>
+                    <span>Locations</span>
+                    <strong>
+                      {hover.feature.baselineLocationCount != null
+                        ? `${fmtNum(hover.feature.baselineLocationCount, 0)} → ${fmtNum(hover.feature.locationCount, 0)}`
+                        : fmtNum(hover.feature.locationCount, 0)}
+                    </strong>
+                  </>
+                )}
+                {hover.feature.perils.length > 0 && (
+                  <>
+                    <span>Perils</span>
+                    <strong>{hover.feature.perils.join(', ')}</strong>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 4, marginTop: 6, fontSize: 11 }}>
+                <span>TIV</span>
+                <strong>{formatTivShort(hover.feature.tivM, currency)}</strong>
+                <span>Share</span>
+                <strong>{hover.feature.sharePct.toFixed(1)}%</strong>
+                {hover.feature.locationCount > 0 && (
+                  <>
+                    <span>Locations</span>
+                    <strong>{fmtNum(hover.feature.locationCount, 0)}</strong>
+                  </>
+                )}
+                {hover.feature.marketSharePct !== null && !isIndustryMode && (
+                  <>
+                    <span>Client Market Share</span>
+                    <strong>{hover.feature.marketSharePct.toFixed(2)}%</strong>
+                  </>
+                )}
+                {hover.feature.perils.length > 0 && (
+                  <>
+                    <span>Perils</span>
+                    <strong>{hover.feature.perils.join(', ')}</strong>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -2101,11 +2428,11 @@ export function ExposureMap({
                 <span key={idx} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   <span style={{ width: 11, height: 11, borderRadius: 2, background: s.color, border: '1px solid rgba(15,23,42,0.18)', display: 'inline-block' }} />
                   <span>
-                    {metric === 'TIV' && !yoyMode
+                    {metric === 'TIV' && !activeDiff
                       ? s.value >= 1000
                         ? fmtMoneyB(s.value / 1000, 1)
                         : fmtMoneyM(s.value, 0)
-                      : formatMetricVal(s.value, metric, currency, yoyMode)}
+                      : formatMetricVal(s.value, metric, currency, activeDiff)}
                   </span>
                 </span>
               ))}

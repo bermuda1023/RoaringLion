@@ -302,15 +302,22 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
                 .filter(ExposureGeoRollupRecord.grain == "county")
                 .filter(ExposureGeoRollupRecord.edm_name != edm_name)
                 .filter(~ExposureGeoRollupRecord.edm_name.like("DEMO_%"))
-                .limit(24)
+                .order_by(ExposureGeoRollupRecord.tiv_m.desc())
                 .all()
             )
+            county_seed = []
             if existing_rows:
-                county_seed = [
-                    (r.geography_id, r.geoid, r.name, r.state, float(r.tiv_m or 0.0), int(r.location_count or 100), float(r.lat or 0.0), float(r.lon or 0.0))
-                    for r in existing_rows
-                ]
-            else:
+                seen_gids: set[str] = set()
+                for r in existing_rows:
+                    if not r.geography_id or r.geography_id in seen_gids:
+                        continue
+                    seen_gids.add(r.geography_id)
+                    county_seed.append(
+                        (r.geography_id, r.geoid, r.name, r.state, float(r.tiv_m or 0.0), int(r.location_count or 100), float(r.lat or 0.0), float(r.lon or 0.0))
+                    )
+                    if len(county_seed) >= 24:
+                        break
+            if not county_seed:
                 county_seed = [
                     ("US-FL-12086", "12086", "Miami-Dade", "FL", 1840.0, 4210, 25.7617, -80.1918),
                     ("US-FL-12011", "12011", "Broward", "FL", 1320.0, 3180, 26.1224, -80.1373),

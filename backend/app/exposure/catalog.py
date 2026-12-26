@@ -139,6 +139,10 @@ class ExposureGeoRow(CamelModel):
     coastal_band: str
     industry_tiv_m: float | None = None
     client_market_share_pct: float | None = None
+    prior_tiv_m: float | None = None
+    yoy_delta_tiv_m: float | None = None
+    yoy_pct: float | None = None
+    prior_location_count: int | None = None
     attribute_slices: list[dict[str, Any]] = Field(default_factory=list, exclude=True)
 
 
@@ -161,7 +165,13 @@ class ExposureClientSummary(CamelModel):
     exposure_data_cutoff_date: str
     total_tiv_m: float
     prior_tiv_m: float | None = None
+    yoy_tiv_delta_m: float | None = None
     yoy_tiv_change_pct: float | None = None
+    prior_programme_id: str | None = None
+    prior_programme_name: str | None = None
+    prior_treaty_year: int | None = None
+    prior_unique_code: str | None = None
+    prior_edm_database_name: str | None = None
     location_count: int
     location_count_provided: bool = True
     demo_data: bool = False
@@ -180,6 +190,7 @@ class ExposureClientSummary(CamelModel):
 
 class ExposureClientDetail(ExposureClientSummary):
     geographies: list[ExposureGeoRow]
+    yoy_geographies: list[ExposureGeoRow] = Field(default_factory=list)
     construction_mix: dict[str, float]
     year_built_mix: dict[str, float] = {}
     stories_mix: dict[str, float] = {}
@@ -752,14 +763,106 @@ def _empty_or_uploaded_exposure_detail(
             total_tiv_m = 0.0
             location_count = 0
     prior_tiv_m: float | None = None
+    yoy_tiv_delta_m: float | None = None
     yoy_pct: float | None = None
+    prior_programme_id: str | None = (contract.prior_contract_id or "").strip() or None
+    prior_programme_name: str | None = None
+    prior_treaty_year: int | None = None
+    prior_unique_code: str | None = None
+    prior_edm_database_name: str | None = None
+    yoy_geo_rows: list[ExposureGeoRow] = []
     if prior_contract is not None:
+        prior_programme_id = prior_contract.programme_id
+        prior_programme_name = prior_contract.programme_name
+        prior_treaty_year = prior_contract.treaty_year
+        prior_unique_code = (
+            ((prior_contract.profile.unique_code if prior_contract.profile else "") or "").strip()
+            or None
+        )
         prior_detail = build_client_exposure_detail(prior_contract)
+        prior_edm_database_name = (prior_detail.edm_database_name or "").strip() or None
         prior_tiv_m = prior_detail.total_tiv_m
-        if prior_tiv_m > 0 and total_tiv_m > 0:
-            yoy_pct = round(((total_tiv_m - prior_tiv_m) / prior_tiv_m) * 100.0, 2)
-        elif prior_tiv_m <= 0:
+        has_current_exposure = ert != "NO_EXPOSURE" or total_tiv_m > 0 or bool(geo_rows)
+        if prior_tiv_m > 0:
+            if has_current_exposure:
+                yoy_tiv_delta_m = round(total_tiv_m - prior_tiv_m, 4)
+                yoy_pct = round(((total_tiv_m - prior_tiv_m) / prior_tiv_m) * 100.0, 2)
+        else:
             prior_tiv_m = None
+        if has_current_exposure and (prior_detail.geographies or (prior_detail.total_tiv_m > 0 and geo_rows)):
+            cur_perils = {cg.peril for cg in geo_rows if cg.peril}
+            prior_perils = {pg.peril for pg in prior_detail.geographies if pg.peril}
+            has_peril_overlap = bool(cur_perils & prior_perils)
+            prior_by_key: dict[tuple[str, str], ExposureGeoRow] = {
+                (pg.geography_id, pg.peril): pg for pg in prior_detail.geographies
+            }
+            prior_max_by_gid: dict[str, ExposureGeoRow] = {}
+            for pg in prior_detail.geographies:
+                prev_pg = prior_max_by_gid.get(pg.geography_id)
+                if prev_pg is None or pg.tiv_m > prev_pg.tiv_m:
+                    prior_max_by_gid[pg.geography_id] = pg
+            cur_keys: set[tuple[str, str]] = set()
+            cur_gids: set[str] = set()
+            for cur in geo_rows:
+                k = (cur.geography_id, cur.peril)
+                cur_keys.add(k)
+                cur_gids.add(cur.geography_id)
+                pri = prior_by_key.get(k) if has_peril_overlap else prior_max_by_gid.get(cur.geography_id)
+                p_tiv = float(pri.tiv_m) if pri is not None else 0.0
+                p_locs = int(pri.location_count) if pri is not None else 0
+                d_tiv = round(float(cur.tiv_m) - p_tiv, 4)
+                g_pct = (
+                    round(((float(cur.tiv_m) - p_tiv) / p_tiv) * 100.0, 2)
+                    if p_tiv > 1e-9
+                    else (100.0 if float(cur.tiv_m) > 1e-9 else 0.0)
+                )
+                cur.prior_tiv_m = round(p_tiv, 4)
+                cur.yoy_delta_tiv_m = d_tiv
+                cur.yoy_pct = g_pct
+                cur.prior_location_count = p_locs
+                yoy_geo_rows.append(cur)
+            if has_peril_overlap:
+                dropped_candidates = [
+                    pri
+                    for k, pri in prior_by_key.items()
+                    if k not in cur_keys and (not cur_perils or pri.peril in cur_perils)
+                ]
+            else:
+                dropped_candidates = [
+                    pri for gid, pri in prior_max_by_gid.items() if gid not in cur_gids
+                ]
+            fallback_peril = next(iter(sorted(cur_perils)), None)
+            for pri in dropped_candidates:
+                p_tiv = round(float(pri.tiv_m), 4)
+                if p_tiv <= 0:
+                    continue
+                eff_peril = pri.peril if has_peril_overlap or not fallback_peril else fallback_peril
+                eff_rp = f"{pri.region}-{eff_peril}" if pri.region else eff_peril
+                yoy_geo_rows.append(
+                    ExposureGeoRow.model_construct(
+                        geography_id=pri.geography_id,
+                        name=pri.name,
+                        country=pri.country,
+                        region=pri.region,
+                        lat=pri.lat,
+                        lon=pri.lon,
+                        region_peril=eff_rp,
+                        peril=eff_peril,
+                        tiv_m=0.0,
+                        building_m=0.0,
+                        contents_m=0.0,
+                        bi_m=0.0,
+                        location_count=0,
+                        location_count_provided=pri.location_count_provided,
+                        coastal_band=pri.coastal_band,
+                        industry_tiv_m=pri.industry_tiv_m,
+                        client_market_share_pct=0.0 if pri.industry_tiv_m else None,
+                        prior_tiv_m=p_tiv,
+                        yoy_delta_tiv_m=round(-p_tiv, 4),
+                        yoy_pct=-100.0,
+                        prior_location_count=int(pri.location_count),
+                    )
+                )
     from app.exposure.attribute_filter import AttributeFilters, programme_attribute_result
 
     max_uploaded: dict[str, ExposureGeoRow] = {}
@@ -810,7 +913,13 @@ def _empty_or_uploaded_exposure_detail(
         exposure_data_cutoff_date="",
         total_tiv_m=total_tiv_m,
         prior_tiv_m=prior_tiv_m,
+        yoy_tiv_delta_m=yoy_tiv_delta_m,
         yoy_tiv_change_pct=yoy_pct,
+        prior_programme_id=prior_programme_id,
+        prior_programme_name=prior_programme_name,
+        prior_treaty_year=prior_treaty_year,
+        prior_unique_code=prior_unique_code,
+        prior_edm_database_name=prior_edm_database_name,
         location_count=location_count,
         location_count_provided=location_count > 0,
         demo_data=is_seeded_demo_programme(contract.programme_id),
@@ -825,6 +934,7 @@ def _empty_or_uploaded_exposure_detail(
         linked_edm_database_name=db_name or None,
         linked_via_cat_model_job=linked_job_id,
         geographies=geo_rows,
+        yoy_geographies=yoy_geo_rows,
         construction_mix=uploaded_facts.mixes.get("construction", {}),
         year_built_mix=uploaded_facts.mixes.get("yearBuilt", {}),
         stories_mix=uploaded_facts.mixes.get("stories", {}),
@@ -1191,7 +1301,7 @@ def build_portfolio_exposure_rollup(
             excluded_tiv_m += full_tiv
             continue
 
-        clients.append(ExposureClientSummary(**detail.model_dump(exclude={"geographies", "construction_mix", "year_built_mix", "stories_mix", "distance_to_coast_mix", "layers", "attribute_slices"})))
+        clients.append(ExposureClientSummary(**detail.model_dump(exclude={"geographies", "yoy_geographies", "construction_mix", "year_built_mix", "stories_mix", "distance_to_coast_mix", "layers", "attribute_slices"})))
         prog_scoped_tiv = sum(matched_tiv_m(g, attr_filters) for g in prog_geo_max.values())
         status_totals[c.status.value] = status_totals.get(c.status.value, 0.0) + prog_scoped_tiv
         if detail.demo_data:

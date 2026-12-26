@@ -388,7 +388,10 @@ export function ContractManager({
     setDossierTabState(next);
     onDossierRouteChange?.(activeIdRef.current, next);
   };
-  const [draftProfile, setDraftProfile] = useState<ProgrammeProfile | null>(null);
+  const [draftProfileState, setDraftProfileState] = useState<{
+    programmeId: string;
+    profile: ProgrammeProfile;
+  } | null>(null);
   const [draftDirection, setDraftDirection] = useState<'ASSUMED' | 'EXTERNAL_RETRO' | 'INTERNAL_CEDED'>('ASSUMED');
   const [draftInwardsRetro, setDraftInwardsRetro] = useState(false);
   const [draftRetroEligible, setDraftRetroEligible] = useState(true);
@@ -520,6 +523,16 @@ export function ContractManager({
     queryFn: () => fetchJson<ContractDossier>(`/api/contracts/${activeId}/dossier`),
     enabled: Boolean(activeId),
   });
+
+  const setDraftProfile = (next: ProgrammeProfile | null) => {
+    const pid = dossierQ.data?.contract?.programmeId || activeId || '';
+    setDraftProfileState(next && pid ? { programmeId: pid, profile: next } : null);
+  };
+
+  const draftProfile: ProgrammeProfile | null =
+    (draftProfileState && draftProfileState.programmeId === dossierQ.data?.contract?.programmeId
+      ? draftProfileState.profile
+      : dossierQ.data?.contract?.profile) ?? null;
 
   useEffect(() => {
     if (dossierQ.data?.contract?.profile) {

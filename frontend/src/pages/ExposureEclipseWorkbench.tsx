@@ -1,10 +1,11 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { ActorNameControl } from '../audit/ActorNameControl';
 import {
   ExposureMap,
   SAFFIR_SIMPSON_COLORS,
+  type ExposureMapDiffConfig,
   type ExposureMapMetric,
   type ExposureMapPoint,
   type HazardOverlayData,
@@ -74,6 +75,9 @@ interface ExposureGeoRow extends ExposureMapPoint {
   contentsM: number;
   biM: number;
   coastalBand: string;
+  priorTivM?: number | null;
+  yoyDeltaTivM?: number | null;
+  priorLocationCount?: number | null;
 }
 
 interface ExposureClientDetail {
@@ -93,7 +97,13 @@ interface ExposureClientDetail {
   ertStatus: string;
   totalTivM: number;
   priorTivM: number | null;
+  yoyTivDeltaM?: number | null;
   yoyTivChangePct: number | null;
+  priorProgrammeId?: string | null;
+  priorProgrammeName?: string | null;
+  priorTreatyYear?: number | null;
+  priorUniqueCode?: string | null;
+  priorEdmDatabaseName?: string | null;
   locationCount: number;
   locationCountProvided?: boolean;
   demoData?: boolean;
@@ -107,6 +117,7 @@ interface ExposureClientDetail {
   linkedEdmDatabaseName: string | null;
   linkedViaCatModelJob: string | null;
   geographies: ExposureGeoRow[];
+  yoyGeographies?: ExposureGeoRow[];
   constructionMix: Record<string, number>;
   yearBuiltMix?: Record<string, number>;
   storiesMix?: Record<string, number>;
@@ -893,8 +904,6 @@ export function ExposureEclipseWorkbench({
   onOpenStructure?: (programmeId: string) => void;
   onBackToMenu?: () => void;
 }) {
-  const qc = useQueryClient();
-
   // Shell & panel layout state
   const [subView, setSubViewState] = useState<'deal' | 'portfolio'>(controlledSubView ?? initialSubView);
   const subViewRef = useRef(subView);
@@ -1016,6 +1025,7 @@ export function ExposureEclipseWorkbench({
   const [mapDisplay, setMapDisplay] = useState<'fill' | 'bars'>('fill');
   const [grainOverride, setGrainOverride] = useState<'auto' | 'state' | 'county'>('auto');
   const [yoyMode, setYoyMode] = useState(false);
+  const [diffUnit, setDiffUnit] = useState<'PCT' | 'USD_M'>('PCT');
   const [selectedGeo, setSelectedGeo] = useState<ExposureMapPoint | null>(null);
 
   // Overlays: PerilVista multi-track HURDAT2 Hurricanes, floating Live Storm + Recon, Hazard, Wildfire, Flood
@@ -1088,7 +1098,6 @@ export function ExposureEclipseWorkbench({
   const [exposedFractionPct, setExposedFractionPct] = useState<number>(45);
   const [eventPeril, setEventPeril] = useState<string>('WS');
   const [eventRegion, setEventRegion] = useState<string>('US-FL');
-  const [vendor, setVendor] = useState<string>('RMS');
 
   // Portfolio slice-and-dice filters (multi-select across ALL RoaringLion statuses, perils, regions, offices, cedents)
   const [portStatuses, setPortStatuses] = useState<string[]>(['BOUND']);
@@ -1248,8 +1257,27 @@ export function ExposureEclipseWorkbench({
         rightSourceType: string;
         leftTotalTivM: number;
         rightTotalTivM: number;
+        leftTotalLocations?: number;
+        rightTotalLocations?: number;
         deltaTivM: number;
         deltaPct: number;
+        geographies?: {
+          geographyId: string;
+          name: string;
+          state: string;
+          country?: string;
+          region?: string;
+          lat: number;
+          lon: number;
+          perils?: string[];
+          leftTivM: number;
+          rightTivM: number;
+          deltaTivM: number;
+          deltaPct: number;
+          leftLocationCount?: number;
+          rightLocationCount?: number;
+          deltaLocationCount?: number;
+        }[];
         topDivergentCounties: {
           geographyId: string;
           name: string;
@@ -1518,6 +1546,10 @@ export function ExposureEclipseWorkbench({
   useEffect(() => {
     setPushResult(null);
     setSelectedGeo(null);
+    setCompareLeftEdm('');
+    setCompareRightEdm('');
+    setComparePanelOpen(false);
+    setYoyMode(false);
   }, [selectedProgId]);
 
   useEffect(() => {
@@ -1821,22 +1853,6 @@ export function ExposureEclipseWorkbench({
     }
   };
 
-  const runCatModelMut = useMutation({
-    mutationFn: () =>
-      postJson<{ jobId: string; simSetId: string; linkedTotalTivM: number }>('/api/model-runs', {
-        vendor,
-        programmeId: selectedProgId,
-        edmDatabaseName: detailQ.data?.edmDatabaseName || '',
-        numTrials: 25000,
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['exposureDetail', selectedProgId] });
-      qc.invalidateQueries({ queryKey: ['exposurePortfolio'] });
-      qc.invalidateQueries({ queryKey: ['modelRuns'] });
-      qc.invalidateQueries({ queryKey: ['dossier', selectedProgId] });
-    },
-  });
-
   const detail = detailQ.data?.programmeId === selectedProgId ? detailQ.data : undefined;
   const noUploadedExposure = Boolean(
     detail && detail.totalTivM === 0 && detail.locationCount === 0 && detail.geographies.length === 0,
@@ -2006,18 +2022,120 @@ export function ExposureEclipseWorkbench({
     return new Set(detail?.perils ?? []);
   }, [industryActive, subView, portfolioQ.data?.availablePerils, detail?.perils]);
 
-  // Map points based on active scope (Industry vs Deal vs Portfolio) + PerilSelector filter
+  const hasYoyData = useMemo(
+    () =>
+      Boolean(
+        detail &&
+          (detail.yoyTivChangePct != null || (detail.yoyGeographies?.length ?? 0) > 0),
+      ),
+    [detail],
+  );
+
+  const activeMapDiff: ExposureMapDiffConfig | null = useMemo(() => {
+    if (subView !== 'deal' || industryActive) return null;
+    if (comparePanelOpen && compareSourcesQ.data?.comparable) {
+      const leftLabel = compareSourcesQ.data.leftEdm || 'Left DB';
+      const rightLabel = compareSourcesQ.data.rightEdm || 'Right DB';
+      return {
+        kind: 'SOURCE_DIFF',
+        unit: diffUnit,
+        baselineLabel: leftLabel,
+        currentLabel: rightLabel,
+        title:
+          diffUnit === 'USD_M'
+            ? `Source Diff Δ TIV (${rightLabel} − ${leftLabel})`
+            : `Source Diff Δ % (${rightLabel} vs ${leftLabel})`,
+      };
+    }
+    if (yoyMode && hasYoyData && detail) {
+      const priorLabel = detail.priorTreatyYear
+        ? `${detail.priorTreatyYear} Prior`
+        : 'Prior Year';
+      const curLabel = `${detail.treatyYear} Current`;
+      return {
+        kind: 'YOY',
+        unit: diffUnit,
+        baselineLabel: priorLabel,
+        currentLabel: curLabel,
+        title: diffUnit === 'USD_M' ? `YoY Δ TIV (${detail.currency || 'USD'})` : 'YoY Change',
+      };
+    }
+    return null;
+  }, [subView, industryActive, comparePanelOpen, compareSourcesQ.data, yoyMode, hasYoyData, detail, diffUnit]);
+
+  // Map points based on active scope (Industry vs Deal vs Portfolio vs Map Diff) + PerilSelector filter
   const mapPoints: ExposureMapPoint[] = useMemo(() => {
     if (industryActive) {
       return industryQ.data?.mapFeatures ?? [];
     }
+    if (subView === 'deal' && comparePanelOpen && compareSourcesQ.data?.comparable) {
+      const diffRows = compareSourcesQ.data.geographies?.length
+        ? compareSourcesQ.data.geographies
+        : compareSourcesQ.data.topDivergentCounties.map((c) => ({
+            ...c,
+            country: 'US',
+            region: c.state ? `US-${c.state}` : 'US',
+            lat: 0,
+            lon: 0,
+            perils: [] as string[],
+            leftLocationCount: undefined,
+            rightLocationCount: undefined,
+          }));
+      const mapped: ExposureMapPoint[] = diffRows.map((g) => ({
+        geographyId: g.geographyId,
+        name: g.name,
+        country: g.country || 'US',
+        region: g.region || (g.state ? `US-${g.state}` : 'US'),
+        lat: g.lat,
+        lon: g.lon,
+        tivM: g.rightTivM,
+        baselineTivM: g.leftTivM,
+        deltaTivM: g.deltaTivM,
+        yoyPct: g.deltaPct,
+        locationCount: g.rightLocationCount ?? 0,
+        baselineLocationCount: g.leftLocationCount ?? null,
+        perils: g.perils ?? [],
+      }));
+      if (!activePerils.length) return mapped;
+      const set = new Set(activePerils);
+      return mapped.filter((p) => !p.perils?.length || p.perils.some((pe) => perilMatchesFilter(pe, set)));
+    }
     const base: ExposureMapPoint[] =
       subView === 'portfolio'
         ? (portfolioQ.data?.demoSeed?.running ? [] : (portfolioQ.data?.mapFeatures ?? []))
-        : (detail?.geographies ?? []).map((g) => ({
-            ...g,
-            yoyPct: detail?.yoyTivChangePct ?? null,
-          }));
+        : yoyMode && (detail?.yoyGeographies?.length ?? 0) > 0
+          ? detail!.yoyGeographies!.map((g) => {
+              const prior = g.priorTivM ?? null;
+              const delta = g.yoyDeltaTivM != null ? g.yoyDeltaTivM : prior != null ? g.tivM - prior : null;
+              const pct =
+                g.yoyPct != null
+                  ? g.yoyPct
+                  : prior != null
+                    ? prior > 1e-9
+                      ? ((g.tivM - prior) / prior) * 100
+                      : g.tivM > 1e-9
+                        ? 100
+                        : 0
+                    : detail?.yoyTivChangePct ?? null;
+              return {
+                ...g,
+                baselineTivM: prior,
+                deltaTivM: delta,
+                yoyPct: pct,
+                baselineLocationCount: g.priorLocationCount ?? null,
+              };
+            })
+          : (detail?.geographies ?? []).map((g) => {
+              const prior = g.priorTivM ?? null;
+              const delta = g.yoyDeltaTivM != null ? g.yoyDeltaTivM : prior != null ? g.tivM - prior : null;
+              return {
+                ...g,
+                baselineTivM: prior,
+                deltaTivM: delta,
+                yoyPct: g.yoyPct ?? detail?.yoyTivChangePct ?? null,
+                baselineLocationCount: g.priorLocationCount ?? null,
+              };
+            });
     if (!activePerils.length) return base;
     const set = new Set(activePerils);
     return base
@@ -2027,7 +2145,17 @@ export function ExposureEclipseWorkbench({
         return false;
       })
       .map(({ shareOfPortfolioPct: _staleShare, ...rest }) => rest);
-  }, [industryActive, industryQ.data, subView, portfolioQ.data, detail, activePerils]);
+  }, [
+    industryActive,
+    industryQ.data,
+    subView,
+    comparePanelOpen,
+    compareSourcesQ.data,
+    portfolioQ.data,
+    yoyMode,
+    detail,
+    activePerils,
+  ]);
 
   // Compute overlay-exposed TIV strictly from real geographic overlap with the active programme.
   // Never fall back to a fabricated percentage of totalTivM when there is zero overlap.
@@ -2270,19 +2398,49 @@ export function ExposureEclipseWorkbench({
   };
 
   const handleExportCsv = () => {
-    const rows = [
-      ['Geography ID', 'Name', 'Region', 'TIV ($M)', 'Locations', 'Perils'],
-      ...mapPoints.map((p) => [
-        p.geographyId,
-        `"${p.name.replace(/"/g, '""')}"`,
-        p.region,
-        String(p.tivM),
-        p.locationCount == null || (p as { locationCountProvided?: boolean }).locationCountProvided === false
-          ? 'Not provided'
-          : String(p.locationCount),
-        (p.perils ?? (p.peril ? [p.peril] : [])).join('|'),
-      ]),
-    ];
+    const rows = activeMapDiff
+      ? [
+          [
+            'Geography ID',
+            'Name',
+            'Region',
+            `${activeMapDiff.baselineLabel} ($M)`,
+            `${activeMapDiff.currentLabel} ($M)`,
+            'Delta TIV ($M)',
+            'Delta (%)',
+            'Locations',
+            'Perils',
+          ],
+          ...mapPoints.map((p) => {
+            const base = p.baselineTivM ?? 0;
+            const delta = p.deltaTivM ?? p.tivM - base;
+            const pct = p.yoyPct ?? (base > 1e-9 ? ((p.tivM - base) / base) * 100 : p.tivM > 1e-9 ? 100 : 0);
+            return [
+              p.geographyId,
+              `"${p.name.replace(/"/g, '""')}"`,
+              p.region,
+              base.toFixed(4),
+              p.tivM.toFixed(4),
+              delta.toFixed(4),
+              pct.toFixed(2),
+              String(p.locationCount ?? 0),
+              (p.perils ?? (p.peril ? [p.peril] : [])).join('|'),
+            ];
+          }),
+        ]
+      : [
+          ['Geography ID', 'Name', 'Region', 'TIV ($M)', 'Locations', 'Perils'],
+          ...mapPoints.map((p) => [
+            p.geographyId,
+            `"${p.name.replace(/"/g, '""')}"`,
+            p.region,
+            String(p.tivM),
+            p.locationCount == null || (p as { locationCountProvided?: boolean }).locationCountProvided === false
+              ? 'Not provided'
+              : String(p.locationCount),
+            (p.perils ?? (p.peril ? [p.peril] : [])).join('|'),
+          ]),
+        ];
     const csv = rows.map((r) => r.join(',')).join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -2292,7 +2450,11 @@ export function ExposureEclipseWorkbench({
       ? `exposure-eclipse-industry-${industrySegment.toLowerCase()}.csv`
       : subView === 'portfolio'
         ? 'exposure-eclipse-portfolio.csv'
-        : `exposure-eclipse-${selectedProgId}.csv`;
+        : activeMapDiff?.kind === 'SOURCE_DIFF'
+          ? `exposure-diff-${selectedProgId}.csv`
+          : activeMapDiff?.kind === 'YOY'
+            ? `exposure-yoy-${selectedProgId}.csv`
+            : `exposure-eclipse-${selectedProgId}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -2301,9 +2463,13 @@ export function ExposureEclipseWorkbench({
     ? `Industry (US Windstorm · ${industrySegment})`
     : subView === 'portfolio'
       ? 'Portfolio Exposure Map (Across Book)'
-      : detail
-        ? `${detail.cedentName} — Exposure Footprint`
-        : 'Exposure Footprint';
+      : activeMapDiff?.kind === 'SOURCE_DIFF' && compareSourcesQ.data
+        ? `${detail?.cedentName ?? selectedProgId} — ${compareSourcesQ.data.rightEdm} vs ${compareSourcesQ.data.leftEdm}`
+        : activeMapDiff?.kind === 'YOY' && detail
+          ? `${detail.cedentName} — YoY Exposure (${detail.priorTreatyYear ?? detail.treatyYear - 1} → ${detail.treatyYear})`
+          : detail
+            ? `${detail.cedentName} — Exposure Footprint`
+            : 'Exposure Footprint';
 
   const activeFilterCount =
     portPerils.length + portRegions.length + portOffices.length + (portCedent ? 1 : 0) + (portSearch.trim() ? 1 : 0);
@@ -2493,6 +2659,110 @@ export function ExposureEclipseWorkbench({
                           {detail.sourceFileName || 'Not provided'}
                         </strong>
                       </div>
+
+                      {/* Linked Prior-Year Deal & YoY Exposure Summary */}
+                      <div
+                        data-testid="ee-prior-year-link"
+                        style={{
+                          marginTop: 8,
+                          paddingTop: 7,
+                          borderTop: '1px dashed var(--ee-ink-200)',
+                          fontSize: 11,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <span style={{ color: 'var(--ee-ink-500)', fontWeight: 600 }}>Prior Year (YoY)</span>
+                          {detail.priorProgrammeId ? (
+                            <span style={{ fontWeight: 700, color: 'var(--ee-ink-900)' }}>
+                              {detail.priorTreatyYear ? `${detail.priorTreatyYear} · ` : ''}
+                              {detail.priorUniqueCode || detail.priorProgrammeId}
+                            </span>
+                          ) : (
+                            <span style={{ color: 'var(--ee-ink-400)' }}>Not linked</span>
+                          )}
+                        </div>
+                        {detail.priorProgrammeId && (
+                          <>
+                            {detail.priorProgrammeName && (
+                              <div
+                                style={{
+                                  fontSize: 10.5,
+                                  color: 'var(--ee-ink-600)',
+                                  marginTop: 2,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                                title={`${detail.priorProgrammeName} (${detail.priorProgrammeId})`}
+                              >
+                                {detail.priorProgrammeName}
+                              </div>
+                            )}
+                            {detail.priorTivM != null ? (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  marginTop: 4,
+                                }}
+                              >
+                                <span style={{ color: 'var(--ee-ink-600)' }}>
+                                  Prior:{' '}
+                                  <strong>
+                                    {detail.priorTivM >= 1000
+                                      ? fmtMoneyB(detail.priorTivM / 1000, 2)
+                                      : fmtMoneyM(detail.priorTivM, 1)}
+                                  </strong>
+                                  {detail.yoyTivChangePct != null && (
+                                    <span
+                                      style={{
+                                        marginLeft: 5,
+                                        fontWeight: 700,
+                                        color:
+                                          detail.yoyTivChangePct > 0.05
+                                            ? '#1d4ed8'
+                                            : detail.yoyTivChangePct < -0.05
+                                              ? '#b91c1c'
+                                              : 'var(--ee-ink-700)',
+                                      }}
+                                    >
+                                      ({detail.yoyTivChangePct >= 0 ? '+' : ''}
+                                      {fmtPct(detail.yoyTivChangePct, 1)})
+                                    </span>
+                                  )}
+                                </span>
+                                {hasYoyData && (
+                                  <button
+                                    type="button"
+                                    className={`ee-btn ${yoyMode ? 'ee-btn-primary' : ''}`}
+                                    style={{ padding: '1px 7px', fontSize: 10.5 }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setYoyMode((prev) => {
+                                        const next = !prev;
+                                        if (next) {
+                                          setComparePanelOpen(false);
+                                          setDiffUnit('PCT');
+                                        }
+                                        return next;
+                                      });
+                                    }}
+                                  >
+                                    {yoyMode ? '● YoY Active' : 'Map YoY'}
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <div style={{ fontSize: 10.5, color: 'var(--ee-ink-500)', marginTop: 2 }}>
+                                Linked — no prior-year exposure uploaded
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+
                       {noUploadedExposure && (
                         <p data-testid="no-exposure-uploaded" style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--ee-ink-700)' }}>
                           No exposure uploaded for this programme
@@ -2538,48 +2808,6 @@ export function ExposureEclipseWorkbench({
                             </span>
                           </div>
                         ))}
-                      </div>
-                    </div>
-
-                    {/* Cat Model API Run & EDM Linkage */}
-                    <div className="ee-card">
-                      <div className="ee-section-label">Cat Model API &amp; EDM Link</div>
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <select
-                          className="ee-select"
-                          value={vendor}
-                          onChange={(e) => setVendor(e.target.value)}
-                          aria-label="Cat model vendor"
-                          style={{ flex: 1 }}
-                        >
-                          <option value="RMS">Moody&apos;s RMS IRP</option>
-                          <option value="AIR">Verisk AIR Touchstone</option>
-                          <option value="KCC">KCC RiskInsight</option>
-                          <option value="OASIS">Oasis LMF</option>
-                        </select>
-                        <button
-                          type="button"
-                          className="ee-btn ee-btn-primary"
-                          onClick={() => {
-                            if (detail.edmDatabaseName) runCatModelMut.mutate();
-                          }}
-                          disabled={runCatModelMut.isPending || !detail.edmDatabaseName}
-                        >
-                          {runCatModelMut.isPending ? 'Running…' : 'Run & Link'}
-                        </button>
-                      </div>
-                      <div style={{ fontSize: 10.5, color: 'var(--ee-ink-500)', marginTop: 6 }}>
-                        Server: <strong>{detail.serverName}</strong>
-                        {detail.linkedViaCatModelJob && (
-                          <div style={{ color: 'var(--ee-ok-700)', marginTop: 2 }}>
-                            Linked via <code>{detail.linkedViaCatModelJob}</code>
-                          </div>
-                        )}
-                        {runCatModelMut.isSuccess && (
-                          <div style={{ color: 'var(--ee-ok-700)', marginTop: 2 }}>
-                            Linked {runCatModelMut.data.jobId} ({fmtMoneyM(runCatModelMut.data.linkedTotalTivM, 0)} TIV)
-                          </div>
-                        )}
                       </div>
                     </div>
                   </>
@@ -3251,10 +3479,28 @@ export function ExposureEclipseWorkbench({
               <button
                 type="button"
                 className={`ee-btn ${yoyMode ? 'ee-btn-primary' : ''}`}
-                disabled={subView !== 'deal' || industryActive || detail?.yoyTivChangePct == null}
-                onClick={() => setYoyMode((v) => !v)}
+                disabled={subView !== 'deal' || industryActive || !hasYoyData}
+                onClick={() => {
+                  setYoyMode((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setComparePanelOpen(false);
+                      setDiffUnit('PCT');
+                    }
+                    return next;
+                  });
+                }}
                 style={{ padding: '3px 8px', fontSize: 11 }}
-                title="Toggle Year-over-Year change view"
+                data-testid="ee-yoy-btn"
+                title={
+                  subView !== 'deal' || industryActive
+                    ? 'Switch to Deal Exposure view to inspect Year-over-Year changes'
+                    : !detail?.priorProgrammeId
+                      ? 'No prior-year programme linked to this deal'
+                      : !hasYoyData
+                        ? `Linked to ${detail.priorUniqueCode || detail.priorProgrammeId}, but prior year has no uploaded exposure`
+                        : `Toggle Year-over-Year spatial exposure map vs ${detail.priorTreatyYear ?? ''} ${detail.priorUniqueCode || detail.priorProgrammeId}`.trim()
+                }
               >
                 YoY
               </button>
@@ -3271,9 +3517,18 @@ export function ExposureEclipseWorkbench({
                 <button
                   type="button"
                   className={`ee-btn ${comparePanelOpen ? 'ee-btn-primary' : ''}`}
-                  onClick={() => setComparePanelOpen((v) => !v)}
+                  onClick={() => {
+                    setComparePanelOpen((prev) => {
+                      const next = !prev;
+                      if (next) {
+                        setYoyMode(false);
+                        setDiffUnit('USD_M');
+                      }
+                      return next;
+                    });
+                  }}
                   style={{ padding: '3px 8px', fontSize: 11 }}
-                  title="Compare RMS EDM vs AIR CEDE Net Exposed Limit (EXPLIM_NET) differences on this programme"
+                  title="Map county- and state-level Net Exposed Limit (EXPLIM_NET) differences between RMS EDM and AIR CEDE"
                   data-testid="ee-compare-edm-cede-btn"
                 >
                   Compare EDM vs CEDE
@@ -3351,138 +3606,261 @@ export function ExposureEclipseWorkbench({
             </div>
           )}
 
-          {/* Per-Programme RMS EDM vs AIR CEDE Comparison Drawer */}
+          {/* Compact Map-Driven Diff Control Strip (YoY Mode OR Compare EDM vs CEDE Mode) */}
+          {subView === 'deal' && !industryActive && Boolean(selectedProgId) && yoyMode && detail && hasYoyData && (
+            <div
+              data-testid="ee-yoy-map-banner"
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 10,
+                flexWrap: 'wrap',
+                padding: '6px 12px',
+                background: 'var(--ee-brand-50)',
+                borderBottom: '1px solid var(--ee-brand-300)',
+                fontSize: 11.5,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <strong style={{ color: 'var(--ee-ink-900)' }}>
+                  YoY Spatial Diff ({activePerils.length ? activePerils.join('/') : 'ALL'}):
+                </strong>
+                <span>
+                  <strong>
+                    {detail.priorTreatyYear ?? detail.treatyYear - 1} (
+                    {detail.priorUniqueCode || detail.priorProgrammeId || 'Prior'}):
+                  </strong>{' '}
+                  {detail.priorTivM != null
+                    ? detail.priorTivM >= 1000
+                      ? fmtMoneyB(detail.priorTivM / 1000, 2)
+                      : fmtMoneyM(detail.priorTivM, 1)
+                    : '—'}
+                </span>
+                <span style={{ color: 'var(--ee-ink-400)' }}>→</span>
+                <span>
+                  <strong>{detail.treatyYear} Current:</strong>{' '}
+                  {detail.totalTivM >= 1000
+                    ? fmtMoneyB(detail.totalTivM / 1000, 2)
+                    : fmtMoneyM(detail.totalTivM, 1)}
+                </span>
+                {detail.priorTivM != null && (
+                  <span
+                    style={{
+                      fontWeight: 700,
+                      color:
+                        detail.totalTivM - detail.priorTivM > 0.05
+                          ? '#1d4ed8'
+                          : detail.totalTivM - detail.priorTivM < -0.05
+                            ? '#b91c1c'
+                            : '#15803d',
+                    }}
+                  >
+                    Δ {detail.totalTivM - detail.priorTivM >= 0 ? '+' : '-'}
+                    {Math.abs(detail.totalTivM - detail.priorTivM) >= 1000
+                      ? fmtMoneyB(Math.abs(detail.totalTivM - detail.priorTivM) / 1000, 2)
+                      : fmtMoneyM(Math.abs(detail.totalTivM - detail.priorTivM), 1)}
+                    {detail.yoyTivChangePct != null
+                      ? ` (${detail.yoyTivChangePct >= 0 ? '+' : ''}${fmtPct(detail.yoyTivChangePct, 1)})`
+                      : ''}
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div
+                  role="group"
+                  aria-label="YoY map diff basis"
+                  style={{
+                    display: 'inline-flex',
+                    border: '1px solid var(--ee-ink-300)',
+                    borderRadius: 5,
+                    overflow: 'hidden',
+                  }}
+                >
+                  {(['PCT', 'USD_M'] as const).map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      onClick={() => setDiffUnit(u)}
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        padding: '2px 8px',
+                        border: 'none',
+                        cursor: 'pointer',
+                        background: diffUnit === u ? 'var(--ee-brand-700)' : 'var(--ee-ink-0)',
+                        color: diffUnit === u ? '#fff' : 'var(--ee-ink-700)',
+                      }}
+                    >
+                      {u === 'PCT' ? 'Δ %' : 'Δ $M'}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="ee-btn"
+                  style={{ padding: '2px 7px', fontSize: 11 }}
+                  onClick={() => setYoyMode(false)}
+                >
+                  Exit YoY ✕
+                </button>
+              </div>
+            </div>
+          )}
+
           {subView === 'deal' && !industryActive && Boolean(selectedProgId) && comparePanelOpen && (
             <div
               data-testid="ee-compare-edm-cede-panel"
               style={{
-                padding: '10px 14px',
-                background: 'var(--ee-ink-0)',
-                borderBottom: '1px solid var(--ee-ink-300)',
-                fontSize: 12,
-                maxHeight: 290,
-                overflowY: 'auto',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 10,
+                flexWrap: 'wrap',
+                padding: '6px 12px',
+                background: 'var(--ee-brand-50)',
+                borderBottom: '1px solid var(--ee-brand-300)',
+                fontSize: 11.5,
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
-                <div style={{ fontWeight: 700, color: 'var(--ee-ink-900)' }}>
-                  RMS EDM vs. AIR CEDE Exposure Diff ({comparePerilParam})
-                </div>
-                {(compareSourcesQ.data?.availableSources?.length ?? 0) >= 2 && (
-                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <select
-                      className="ee-select"
-                      value={compareLeftEdm || compareSourcesQ.data?.leftEdm || ''}
-                      onChange={(e) => setCompareLeftEdm(e.target.value)}
-                      aria-label="Left exposure database"
-                    >
-                      {compareSourcesQ.data!.availableSources.map((s) => (
-                        <option key={s.edmName} value={s.edmName}>
-                          {s.edmName} ({s.sourceType === 'air_cede' ? 'AIR CEDE' : 'RMS EDM'})
-                        </option>
-                      ))}
-                    </select>
-                    <span style={{ fontSize: 11, color: 'var(--ee-ink-500)' }}>vs.</span>
-                    <select
-                      className="ee-select"
-                      value={compareRightEdm || compareSourcesQ.data?.rightEdm || ''}
-                      onChange={(e) => setCompareRightEdm(e.target.value)}
-                      aria-label="Right exposure database"
-                    >
-                      {compareSourcesQ.data!.availableSources.map((s) => (
-                        <option key={s.edmName} value={s.edmName}>
-                          {s.edmName} ({s.sourceType === 'air_cede' ? 'AIR CEDE' : 'RMS EDM'})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
-
               {!compareSourcesQ.data?.comparable ? (
-                <div style={{ color: 'var(--ee-ink-600)', fontSize: 11.5 }}>
-                  This programme currently has{' '}
-                  <strong>{compareSourcesQ.data?.availableSources?.length ?? 0}</strong> stored exposure database(s)
-                  {compareSourcesQ.data?.availableSources?.length
-                    ? ` (${compareSourcesQ.data.availableSources.map((s) => s.edmName).join(', ')})`
-                    : ''}
-                  . Ingest both an RMS EDM and an AIR CEDE Location Parquet for this programme to inspect county- and state-level Net Exposed Limit (EXPLIM_NET) differences side by side.
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: 8 }}>
+                  <span style={{ color: 'var(--ee-ink-700)' }}>
+                    <strong>Compare EDM vs. CEDE:</strong>{' '}
+                    {compareSourcesQ.isLoading
+                      ? 'Loading stored exposure databases…'
+                      : `This programme currently has ${compareSourcesQ.data?.availableSources?.length ?? 0} stored exposure database(s)${
+                          compareSourcesQ.data?.availableSources?.length
+                            ? ` (${compareSourcesQ.data.availableSources.map((s) => s.edmName).join(', ')})`
+                            : ''
+                        }. Ingest both an RMS EDM and an AIR CEDE to map spatial differences.`}
+                  </span>
+                  <button
+                    type="button"
+                    className="ee-btn"
+                    style={{ padding: '2px 7px', fontSize: 11 }}
+                    onClick={() => setComparePanelOpen(false)}
+                  >
+                    ✕
+                  </button>
                 </div>
               ) : (
                 <>
-                  <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 8, fontSize: 11.5 }}>
-                    <span>
-                      <strong>{compareSourcesQ.data.leftEdm}:</strong> {fmtMoneyM(compareSourcesQ.data.leftTotalTivM, 1)}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ color: 'var(--ee-ink-900)' }}>
+                      Map Diff ({comparePerilParam}):
+                    </strong>
+                    <select
+                      className="ee-select"
+                      style={{ fontSize: 11, padding: '2px 6px' }}
+                      value={compareLeftEdm || compareSourcesQ.data.leftEdm || ''}
+                      onChange={(e) => setCompareLeftEdm(e.target.value)}
+                      aria-label="Left exposure database"
+                    >
+                      {compareSourcesQ.data.availableSources.map((s) => (
+                        <option key={s.edmName} value={s.edmName}>
+                          {s.edmName} ({s.sourceType === 'air_cede' ? 'AIR CEDE' : 'RMS EDM'})
+                        </option>
+                      ))}
+                    </select>
+                    <span style={{ fontSize: 11, color: 'var(--ee-ink-700)' }}>
+                      <strong>
+                        {compareSourcesQ.data.leftTotalTivM >= 1000
+                          ? fmtMoneyB(compareSourcesQ.data.leftTotalTivM / 1000, 2)
+                          : fmtMoneyM(compareSourcesQ.data.leftTotalTivM, 1)}
+                      </strong>
                     </span>
-                    <span>
-                      <strong>{compareSourcesQ.data.rightEdm}:</strong> {fmtMoneyM(compareSourcesQ.data.rightTotalTivM, 1)}
+                    <button
+                      type="button"
+                      className="ee-btn"
+                      style={{ padding: '1px 6px', fontSize: 11 }}
+                      title="Swap Left and Right databases"
+                      onClick={() => {
+                        const curL = compareLeftEdm || compareSourcesQ.data?.leftEdm || '';
+                        const curR = compareRightEdm || compareSourcesQ.data?.rightEdm || '';
+                        setCompareLeftEdm(curR);
+                        setCompareRightEdm(curL);
+                      }}
+                    >
+                      ⇄
+                    </button>
+                    <select
+                      className="ee-select"
+                      style={{ fontSize: 11, padding: '2px 6px' }}
+                      value={compareRightEdm || compareSourcesQ.data.rightEdm || ''}
+                      onChange={(e) => setCompareRightEdm(e.target.value)}
+                      aria-label="Right exposure database"
+                    >
+                      {compareSourcesQ.data.availableSources.map((s) => (
+                        <option key={s.edmName} value={s.edmName}>
+                          {s.edmName} ({s.sourceType === 'air_cede' ? 'AIR CEDE' : 'RMS EDM'})
+                        </option>
+                      ))}
+                    </select>
+                    <span style={{ fontSize: 11, color: 'var(--ee-ink-700)' }}>
+                      <strong>
+                        {compareSourcesQ.data.rightTotalTivM >= 1000
+                          ? fmtMoneyB(compareSourcesQ.data.rightTotalTivM / 1000, 2)
+                          : fmtMoneyM(compareSourcesQ.data.rightTotalTivM, 1)}
+                      </strong>
                     </span>
                     <span
                       style={{
                         fontWeight: 700,
-                        color: Math.abs(compareSourcesQ.data.deltaPct) > 2 ? '#b91c1c' : '#15803d',
+                        color:
+                          compareSourcesQ.data.deltaTivM > 0.05
+                            ? '#1d4ed8'
+                            : compareSourcesQ.data.deltaTivM < -0.05
+                              ? '#b91c1c'
+                              : '#15803d',
                       }}
                     >
-                      Δ {compareSourcesQ.data.deltaTivM >= 0 ? '+' : ''}
-                      {fmtMoneyM(compareSourcesQ.data.deltaTivM, 1)} ({compareSourcesQ.data.deltaPct >= 0 ? '+' : ''}
+                      Δ {compareSourcesQ.data.deltaTivM >= 0 ? '+' : '-'}
+                      {Math.abs(compareSourcesQ.data.deltaTivM) >= 1000
+                        ? fmtMoneyB(Math.abs(compareSourcesQ.data.deltaTivM) / 1000, 2)
+                        : fmtMoneyM(Math.abs(compareSourcesQ.data.deltaTivM), 1)}{' '}
+                      ({compareSourcesQ.data.deltaPct >= 0 ? '+' : ''}
                       {fmtPct(compareSourcesQ.data.deltaPct, 2)})
                     </span>
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
-                    <div>
-                      <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4, color: 'var(--ee-ink-700)' }}>
-                        Top Divergent Counties
-                      </div>
-                      <table style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}>
-                        <thead>
-                          <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--ee-ink-200)' }}>
-                            <th>County</th>
-                            <th style={{ textAlign: 'right' }}>Left</th>
-                            <th style={{ textAlign: 'right' }}>Right</th>
-                            <th style={{ textAlign: 'right' }}>Δ</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {compareSourcesQ.data.topDivergentCounties.slice(0, 8).map((c) => (
-                            <tr key={c.geographyId} style={{ borderBottom: '1px solid var(--ee-ink-100)' }}>
-                              <td>{c.name}{c.state ? `, ${c.state}` : ''}</td>
-                              <td style={{ textAlign: 'right' }}>{fmtMoneyM(c.leftTivM, 1)}</td>
-                              <td style={{ textAlign: 'right' }}>{fmtMoneyM(c.rightTivM, 1)}</td>
-                              <td style={{ textAlign: 'right', fontWeight: 600, color: c.deltaTivM >= 0 ? '#1d4ed8' : '#b91c1c' }}>
-                                {c.deltaTivM >= 0 ? '+' : ''}{fmtMoneyM(c.deltaTivM, 1)}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div
+                      role="group"
+                      aria-label="Source diff basis"
+                      style={{
+                        display: 'inline-flex',
+                        border: '1px solid var(--ee-ink-300)',
+                        borderRadius: 5,
+                        overflow: 'hidden',
+                      }}
+                    >
+                      {(['USD_M', 'PCT'] as const).map((u) => (
+                        <button
+                          key={u}
+                          type="button"
+                          onClick={() => setDiffUnit(u)}
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 600,
+                            padding: '2px 8px',
+                            border: 'none',
+                            cursor: 'pointer',
+                            background: diffUnit === u ? 'var(--ee-brand-700)' : 'var(--ee-ink-0)',
+                            color: diffUnit === u ? '#fff' : 'var(--ee-ink-700)',
+                          }}
+                        >
+                          {u === 'USD_M' ? 'Δ $M' : 'Δ %'}
+                        </button>
+                      ))}
                     </div>
-                    <div>
-                      <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4, color: 'var(--ee-ink-700)' }}>
-                        State-Level Net TIV Deltas
-                      </div>
-                      <table style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}>
-                        <thead>
-                          <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--ee-ink-200)' }}>
-                            <th>State</th>
-                            <th style={{ textAlign: 'right' }}>Left</th>
-                            <th style={{ textAlign: 'right' }}>Right</th>
-                            <th style={{ textAlign: 'right' }}>Δ %</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {compareSourcesQ.data.byState.slice(0, 8).map((s) => (
-                            <tr key={s.state} style={{ borderBottom: '1px solid var(--ee-ink-100)' }}>
-                              <td>{s.state}</td>
-                              <td style={{ textAlign: 'right' }}>{fmtMoneyM(s.leftTivM, 1)}</td>
-                              <td style={{ textAlign: 'right' }}>{fmtMoneyM(s.rightTivM, 1)}</td>
-                              <td style={{ textAlign: 'right', fontWeight: 600, color: Math.abs(s.deltaPct) > 2 ? '#b91c1c' : '#15803d' }}>
-                                {s.deltaPct >= 0 ? '+' : ''}{fmtPct(s.deltaPct, 1)}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                    <button
+                      type="button"
+                      className="ee-btn"
+                      style={{ padding: '2px 7px', fontSize: 11 }}
+                      onClick={() => setComparePanelOpen(false)}
+                    >
+                      Exit Diff ✕
+                    </button>
                   </div>
                 </>
               )}
@@ -4190,7 +4568,8 @@ export function ExposureEclipseWorkbench({
               }}
               metric={metric}
               mapDisplay={mapDisplay}
-              yoyMode={yoyMode}
+              yoyMode={Boolean(activeMapDiff)}
+              diffConfig={activeMapDiff}
               grainOverride={grainOverride}
               isIndustryMode={industryActive}
               hurricaneStorm={selectedStorm}
@@ -5585,8 +5964,51 @@ export function ExposureEclipseWorkbench({
                       fontSize: 11.5,
                     }}
                   >
-                    <span style={{ color: 'var(--ee-ink-500)' }}>TIV</span>
-                    <strong>{fmtMoneyM(displayTivM, 1)}</strong>
+                    {activeMapDiff && selectedGeo.baselineTivM != null ? (
+                      <>
+                        <span style={{ color: 'var(--ee-ink-500)' }}>{activeMapDiff.baselineLabel}</span>
+                        <strong>{fmtMoneyM(selectedGeo.baselineTivM, 1)}</strong>
+                        <span style={{ color: 'var(--ee-ink-500)' }}>{activeMapDiff.currentLabel}</span>
+                        <strong>{fmtMoneyM(selectedGeo.tivM, 1)}</strong>
+                        <span style={{ color: 'var(--ee-ink-500)' }}>Δ TIV</span>
+                        <strong
+                          style={{
+                            color:
+                              (selectedGeo.deltaTivM ?? selectedGeo.tivM - selectedGeo.baselineTivM) > 0.005
+                                ? '#1d4ed8'
+                                : (selectedGeo.deltaTivM ?? selectedGeo.tivM - selectedGeo.baselineTivM) < -0.005
+                                  ? '#b91c1c'
+                                  : 'var(--ee-ink-900)',
+                          }}
+                        >
+                          {(selectedGeo.deltaTivM ?? selectedGeo.tivM - selectedGeo.baselineTivM) >= 0 ? '+' : '-'}
+                          {fmtMoneyM(Math.abs(selectedGeo.deltaTivM ?? selectedGeo.tivM - selectedGeo.baselineTivM), 1)}
+                        </strong>
+                        {selectedGeo.yoyPct != null && (
+                          <>
+                            <span style={{ color: 'var(--ee-ink-500)' }}>Δ %</span>
+                            <strong
+                              style={{
+                                color:
+                                  selectedGeo.yoyPct > 0.05
+                                    ? '#1d4ed8'
+                                    : selectedGeo.yoyPct < -0.05
+                                      ? '#b91c1c'
+                                      : 'var(--ee-ink-900)',
+                              }}
+                            >
+                              {selectedGeo.yoyPct >= 0 ? '+' : ''}
+                              {fmtPct(selectedGeo.yoyPct, 1)}
+                            </strong>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <span style={{ color: 'var(--ee-ink-500)' }}>TIV</span>
+                        <strong>{fmtMoneyM(displayTivM, 1)}</strong>
+                      </>
+                    )}
                     <span style={{ color: 'var(--ee-ink-500)' }}>Locations</span>
                     <strong>
                       {displayLocations == null ||
