@@ -362,12 +362,15 @@ def test_renewal_does_not_keep_a_prior_year_cms_link():
         t for t in templates.json()
         if t["templateId"].startswith(f"cms-prior-{prior['programmeId']}-")
     )
-    assert prior_tpl.get("pricingOutput")
+    assert prior_tpl.get("pricingOutput") is None
     placed = apply_cms_layer_suggestion(
         GraphSpec.model_validate(body["graph"]),
         GraphTemplate.model_validate(prior_tpl),
     )
-    px = next(n for n in placed.graph.nodes if n.node_id == placed.pricing_node_id)
-    assert px.params.get("contractId") in (None, "", body["programmeId"])
-    assert px.params.get("contractId") != prior["programmeId"]
-    assert px.node_type == NodeType.PRICING_OUTPUT
+    assert placed.pricing_node_id == ""
+    assert placed.linked is False
+    assert all(
+        str(n.params.get("contractId") or "") != prior["programmeId"]
+        for n in placed.graph.nodes
+        if n.node_type == NodeType.PRICING_OUTPUT
+    )

@@ -160,7 +160,7 @@ def test_bound_pricing_output_is_not_offered_or_saved_again():
     assert templates.status_code == 200, templates.text
     prior_cards = [item for item in templates.json() if item["templateId"].startswith(f"cms-prior-{owner['programmeId']}-")]
     assert prior_cards
-    assert all(item.get("pricingBound") is not True and item.get("pricingOutput") for item in prior_cards)
+    assert all(item.get("pricingBound") is not True and item.get("pricingOutput") is None for item in prior_cards)
 
     bindings = client.get("/api/pricing-bindings")
     assert bindings.status_code == 200, bindings.text
@@ -216,7 +216,10 @@ def test_bound_pricing_output_is_not_offered_or_saved_again():
         GraphTemplate.model_validate(prior_template),
         claimed_elsewhere={(owner["programmeId"], owner_layer["nodeId"])},
     )
-    px = next(n for n in placed.graph.nodes if n.node_id == placed.pricing_node_id)
-    assert px.params.get("contractId") in (None, "")
-    assert px.params.get("unlinked") is True
-    assert px.params.get("contractId") != owner["programmeId"]
+    assert placed.pricing_node_id == ""
+    assert placed.linked is False
+    assert all(
+        str(n.params.get("contractId") or "") != owner["programmeId"]
+        for n in placed.graph.nodes
+        if n.node_type == NodeType.PRICING_OUTPUT
+    )
