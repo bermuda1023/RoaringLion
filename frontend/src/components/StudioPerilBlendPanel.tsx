@@ -495,7 +495,8 @@ export function StudioPerilBlendPanel({
       if (!mv.active || !mv.elByLayerPeril) continue;
       for (const rk of Object.keys(mv.elByLayerPeril)) {
         const parts = rk.split('::');
-        if (parts[1]) livePerils.add(parts[1].toUpperCase());
+        const code = parts[1]?.trim().toUpperCase();
+        if (code && !code.includes('-')) livePerils.add(code);
       }
     }
     if (livePerils.size > 0) {

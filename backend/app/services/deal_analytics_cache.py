@@ -95,17 +95,29 @@ def deal_analytics_cache_stats() -> dict[str, int]:
 def _programme_sig(p: ProgrammeDeal) -> dict[str, Any]:
     return {
         "id": p.programme_id,
-        "v": p.version,
-        "h": p.content_hash,
+        "v": getattr(p, "version", 0),
+        "h": getattr(p, "content_hash", ""),
         "st": _status(p),
+        "dir": str(getattr(p.direction, "value", p.direction) or ""),
+        "hg": bool(getattr(p, "is_hedge", False)),
+        "ir": bool(getattr(p, "is_inwards_retro", False)),
         "sl": float(p.signed_line or 0.0),
         "wl": float(p.written_line or 0.0),
         "esl": p.estimated_signed_line,
+        "lim": float(getattr(p, "limit", 0.0) or 0.0),
+        "prem": float(getattr(p, "deposit_premium", 0.0) or 0.0),
+        "rol": float(getattr(p, "rol", 0.0) or 0.0),
+        "col": float(getattr(p, "collateral_required", 0.0) or 0.0),
         "sid": p.sim_set_id,
         "av": str(getattr(p, "active_model_view", "") or ""),
         "re": getattr(p, "retro_eligible", None),
         "gh": getattr(p.graph, "content_hash", ""),
         "uh": getattr(p.uplift_set, "content_hash", ""),
+        "uv": getattr(p.uplift_set, "version", 0),
+        "mv": [
+            (str(getattr(m, "vendor", "")), str(getattr(m, "native_sim_set_id", "")), str(getattr(m, "book_sim_set_id", "")))
+            for m in (getattr(p, "model_views", None) or [])
+        ],
     }
 
 

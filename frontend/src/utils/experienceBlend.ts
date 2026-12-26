@@ -13,13 +13,13 @@ export const EL_SOURCES: { id: ElSource; short: string; label: string }[] = [
 
 export const DEFAULT_EL_WEIGHTS: ElWeights = { unadj: 0, adj: 100, burn: 0, pareto: 0 };
 
-/** Named perils only. The mix table does not show an ALL row. */
+/** Named top-level perils only. Excludes ALL and hyphenated Region-Peril keys (e.g. US-FL-WS). */
 export function individualPerils(codes: Iterable<string>): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const code of codes) {
     const peril = code.trim().toUpperCase();
-    if (!peril || peril === 'ALL' || seen.has(peril)) continue;
+    if (!peril || peril === 'ALL' || peril.includes('-') || seen.has(peril)) continue;
     seen.add(peril);
     out.push(peril);
   }
