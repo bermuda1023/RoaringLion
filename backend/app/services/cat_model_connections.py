@@ -49,6 +49,8 @@ class CatModelConnectionsOut(CamelModel):
     rms_client_id: str = ""
     rms_has_api_key: bool = False
     rms_live_configured: bool = False
+    # Global default when both AIR CEDE and RMS EDM runs are ticked for the same peril
+    default_exposure_source: Literal["RMS", "AIR"] = "RMS"
     updated_at: str = ""
 
 
@@ -76,6 +78,7 @@ class CatModelConnectionsSaveRequest(CamelModel):
     rms_client_id: str = ""
     rms_api_key: str | None = None
     clear_rms_api_key: bool = False
+    default_exposure_source: Literal["RMS", "AIR"] = "RMS"
 
 
 class CatModelConnectionTestRequest(CamelModel):
@@ -135,12 +138,24 @@ def _to_out(doc: dict[str, Any]) -> CatModelConnectionsOut:
         rms_client_id=str(doc.get("rms_client_id") or ""),
         rms_has_api_key=bool(rms_key),
         rms_live_configured=bool(rms_url and rms_key),
+        default_exposure_source=(
+            "AIR" if str(doc.get("default_exposure_source") or "RMS").strip().upper() == "AIR" else "RMS"
+        ),
         updated_at=str(doc.get("updated_at") or ""),
     )
 
 
 def get_cat_model_connections() -> CatModelConnectionsOut:
     return _to_out(_load_raw_doc())
+
+
+def get_default_exposure_source() -> Literal["RMS", "AIR"]:
+    """Global preference for which vendor exposure DB feeds the map when both AIR CEDE & RMS EDM cover a peril."""
+    try:
+        raw = str(_load_raw_doc().get("default_exposure_source") or "RMS").strip().upper()
+        return "AIR" if raw == "AIR" else "RMS"
+    except Exception:
+        return "RMS"
 
 
 def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelConnectionsOut:
@@ -176,6 +191,7 @@ def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelC
         "rms_auth_mode": req.rms_auth_mode,
         "rms_client_id": req.rms_client_id.strip(),
         "rms_api_key": rms_key,
+        "default_exposure_source": "AIR" if req.default_exposure_source == "AIR" else "RMS",
         "updated_at": now,
     }
     with get_session() as db:

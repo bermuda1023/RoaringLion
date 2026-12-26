@@ -436,12 +436,21 @@ def resolve_structuring_exposure_breadcrumbs(contract: Any) -> dict[str, Any]:
                     }
                 )
                 for lk in matched_links:
+                    v_str = matched_run.vendor if matched_run else ("AIR" if src_type == "air_cede" else "RMS")
                     k = (str(lk.get("edmName") or ""), str(lk.get("portfolioId") or ""), str(lk.get("sourceType") or src_type))
                     slot = active_dbs.setdefault(
                         k,
-                        {"edmName": k[0], "portfolioId": k[1], "sourceType": k[2], "perils": set()},
+                        {
+                            "edmName": k[0],
+                            "portfolioId": k[1],
+                            "sourceType": k[2],
+                            "vendor": str(v_str or "RMS").upper(),
+                            "lossRunId": first.get("lossRunId") or (matched_run.job_id if matched_run else None),
+                            "perils": set(),
+                        },
                     )
-                    for p in (inferred_perils or [str(lk.get("peril") or "").upper()]):
+                    run_perils = [str(p).strip().upper() for p in (getattr(matched_run, "perils", None) or []) if str(p).strip()]
+                    for p in (run_perils or inferred_perils or [str(lk.get("peril") or "").upper()]):
                         if p:
                             slot["perils"].add(p)
             elif matched_run is not None:
@@ -452,13 +461,20 @@ def resolve_structuring_exposure_breadcrumbs(contract: Any) -> dict[str, Any]:
                 else:
                     linked_count += 1
                 src_type = "air_clf" if is_clf else ("air_cede" if matched_run.vendor.upper() == "AIR" else SOURCE_ERT_FAST)
-                port_val = str(params.get("portfolioId") or matched_run.edm_database_name or "")
+                port_val = str(
+                    getattr(matched_run, "portfolio_id", None)
+                    or params.get("portfolioId")
+                    or matched_run.edm_database_name
+                    or ""
+                )
+                run_perils = [str(p).strip().upper() for p in (getattr(matched_run, "perils", None) or []) if str(p).strip()]
+                eff_perils = run_perils or inferred_perils
                 sources.append(
                     {
                         "nodeId": f"{nid}:{tkey}",
                         "nodeName": nname,
                         "simSetId": sim_id or "",
-                        "perils": inferred_perils,
+                        "perils": eff_perils,
                         "edmName": matched_run.edm_database_name,
                         "portfolioId": port_val,
                         "sourceType": src_type,
@@ -472,9 +488,16 @@ def resolve_structuring_exposure_breadcrumbs(contract: Any) -> dict[str, Any]:
                     k = (matched_run.edm_database_name, port_val, src_type)
                     slot = active_dbs.setdefault(
                         k,
-                        {"edmName": k[0], "portfolioId": k[1], "sourceType": k[2], "perils": set()},
+                        {
+                            "edmName": k[0],
+                            "portfolioId": k[1],
+                            "sourceType": k[2],
+                            "vendor": str(matched_run.vendor or "RMS").upper(),
+                            "lossRunId": matched_run.job_id,
+                            "perils": set(),
+                        },
                     )
-                    slot["perils"].update(inferred_perils)
+                    slot["perils"].update(eff_perils)
             else:
                 unlinked_count += 1
                 sources.append(
@@ -505,10 +528,30 @@ def resolve_structuring_exposure_breadcrumbs(contract: Any) -> dict[str, Any]:
                 "edmName": v["edmName"],
                 "portfolioId": v["portfolioId"],
                 "sourceType": v["sourceType"],
+                "vendor": v.get("vendor") or ("AIR" if v["sourceType"] == "air_cede" else "RMS"),
+                "lossRunId": v.get("lossRunId"),
                 "perils": sorted(v["perils"]),
             }
             for v in active_dbs.values()
         ],
+    }
+
+
+def active_exposure_spec_for_contract(contract: Any) -> dict[str, Any]:
+    """Full ticked exposure DB/portfolio/peril specification from Structuring Studio LOSS_SOURCE nodes."""
+    from app.services.cat_model_connections import get_default_exposure_source
+
+    if contract is None:
+        return {
+            "hasExplicitSelection": False,
+            "activeExposureDbs": [],
+            "defaultVendor": get_default_exposure_source(),
+        }
+    bc = resolve_structuring_exposure_breadcrumbs(contract)
+    return {
+        "hasExplicitSelection": bool(bc.get("hasExplicitSelection")),
+        "activeExposureDbs": list(bc.get("activeExposureDbs") or []),
+        "defaultVendor": get_default_exposure_source(),
     }
 
 

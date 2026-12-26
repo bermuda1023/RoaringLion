@@ -12,10 +12,12 @@ import {
 function FactorCell({
   label,
   value,
+  disabled,
   onCommit,
 }: {
   label: string;
   value: number;
+  disabled?: boolean;
   onCommit: (next: number) => void;
 }) {
   const [raw, setRaw] = useState(String(value));
@@ -40,6 +42,7 @@ function FactorCell({
       min={0}
       max={20}
       step="0.01"
+      disabled={disabled}
       value={raw}
       onFocus={() => {
         focused.current = true;
@@ -71,6 +74,7 @@ export function UpliftTable({
   onSplitByModelChange,
   activeVendor,
   onActiveVendorChange,
+  locked,
 }: {
   rows: UpliftDraftRow[];
   onChange: (update: (rows: UpliftDraftRow[]) => UpliftDraftRow[]) => void;
@@ -83,6 +87,7 @@ export function UpliftTable({
   onSplitByModelChange?: (split: boolean) => void;
   activeVendor?: string;
   onActiveVendorChange?: (vendor: string) => void;
+  locked?: boolean;
 }) {
   const multiModel = Boolean(modelVendors && modelVendors.length > 1 && onSplitByModelChange);
   const update = (key: string, field: 'growthFactor' | 'itvLoad' | 'leLoad', value: number) => {
@@ -116,7 +121,13 @@ export function UpliftTable({
         >
           House uplift by region and peril
         </button>
-        <button className="btn" type="button" onClick={onSave} disabled={saving || !dirty || overCap || rows.length === 0}>
+        <button
+          className="btn"
+          type="button"
+          onClick={onSave}
+          disabled={Boolean(locked) || saving || !dirty || overCap || rows.length === 0}
+          title={locked ? 'Unlock this bound programme to edit house uplifts' : undefined}
+        >
           {saving ? 'Saving uplift…' : 'Save uplift'}
         </button>
       </div>
@@ -138,6 +149,7 @@ export function UpliftTable({
             <input
               type="checkbox"
               checked={Boolean(splitByModel)}
+              disabled={Boolean(locked)}
               onChange={(e) => onSplitByModelChange?.(e.target.checked)}
               data-testid="uplift-split-models-toggle"
             />
@@ -218,6 +230,7 @@ export function UpliftTable({
                       <FactorCell
                         label={`Growth ${row.regionPerilKey}`}
                         value={row.growthFactor}
+                        disabled={Boolean(locked)}
                         onCommit={(value) => update(row.regionPerilKey, 'growthFactor', value)}
                       />
                     </td>
@@ -225,6 +238,7 @@ export function UpliftTable({
                       <FactorCell
                         label={`ITV ${row.regionPerilKey}`}
                         value={row.itvLoad}
+                        disabled={Boolean(locked)}
                         onCommit={(value) => update(row.regionPerilKey, 'itvLoad', value)}
                       />
                     </td>
@@ -232,6 +246,7 @@ export function UpliftTable({
                       <FactorCell
                         label={`LAE ${row.regionPerilKey}`}
                         value={row.leLoad}
+                        disabled={Boolean(locked)}
                         onCommit={(value) => update(row.regionPerilKey, 'leLoad', value)}
                       />
                     </td>

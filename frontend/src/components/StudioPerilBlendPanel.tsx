@@ -318,6 +318,7 @@ export function StudioPerilBlendPanel({
   modelViews,
   simSetId,
   vendor,
+  locked,
 }: {
   programme: ProgrammeDeal;
   draftGraph: GraphSpec;
@@ -327,6 +328,7 @@ export function StudioPerilBlendPanel({
   modelViews?: BlendModelViewColumn[];
   simSetId?: string;
   vendor?: string;
+  locked?: boolean;
 }) {
   const qc = useQueryClient();
   const programmeId = programme.programmeId;
@@ -850,6 +852,8 @@ export function StudioPerilBlendPanel({
             type="button"
             className="btn"
             style={{ fontSize: 11, padding: '4px 10px' }}
+            disabled={Boolean(locked)}
+            title={locked ? 'Unlock this bound programme to skew the adjusted view' : undefined}
             onClick={() => setSkewOpen((v) => !v)}
           >
             {skewOpen ? 'Close Adjusted View Shaper' : `Skew Adjusted View (${selectedPeril || 'Peril'})…`}
@@ -1368,7 +1372,14 @@ export function StudioPerilBlendPanel({
           cat model expected loss still show in the mix. Fit a curve in Burn &amp; Claims to add burn and Pareto.
         </div>
       )}
-      <div style={{ opacity: blendRecalculating ? 0.55 : 1, transition: 'opacity 0.15s ease' }}>
+      <div
+        style={{
+          opacity: blendRecalculating ? 0.55 : locked ? 0.78 : 1,
+          pointerEvents: locked ? 'none' : undefined,
+          transition: 'opacity 0.15s ease',
+        }}
+        aria-disabled={locked || undefined}
+      >
       <LayerElBlendMatrix
         layers={blendLayers}
         perils={blendPerils}

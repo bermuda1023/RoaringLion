@@ -676,17 +676,45 @@ def _empty_or_uploaded_exposure_detail(
     snapshot was ingested. They are never synthesized from region-peril anchors
     or from another programme's book. Location rows are not loaded here.
     """
+    from app.exposure.edm_lineage import active_exposure_spec_for_contract
     from app.exposure.layer_calc import layers_from_contract
     from app.exposure.stored_exposure import real_exposure_for_programme
 
     uploaded = real_exposure_for_programme(contract.programme_id)
+    exp_spec = active_exposure_spec_for_contract(contract)
     geo_rows: list[ExposureGeoRow] = []
     granular_tiv_m: dict[str, float] = {}
-    if uploaded is None:
+    if uploaded is None and not exp_spec["activeExposureDbs"]:
         db_name, total_tiv_m, location_count, currency, ert = "", 0.0, 0, contract.currency or "USD", "NO_EXPOSURE"
     else:
-        db_name, total_tiv_m, location_count, currency = uploaded
+        if uploaded is not None:
+            db_name, total_tiv_m, location_count, currency = uploaded
+        else:
+            db_name, total_tiv_m, location_count, currency = "", 0.0, 0, contract.currency or "USD"
         ert = "UPLOADED"
+        if exp_spec["hasExplicitSelection"]:
+            active_dbs = exp_spec["activeExposureDbs"]
+            default_vendor = str(exp_spec.get("defaultVendor") or "RMS").upper()
+            if not active_dbs:
+                db_name = ""
+                total_tiv_m = 0.0
+                location_count = 0
+                ert = "NO_EXPOSURE"
+            else:
+                # Prefer the global default vendor when multiple vendors are ticked
+                preferred = [
+                    d for d in active_dbs if str(d.get("vendor") or "").upper() == default_vendor
+                ] or active_dbs
+                unique_names: list[str] = []
+                for d in preferred:
+                    nm = str(d.get("edmName") or "").strip()
+                    if nm and nm not in unique_names:
+                        unique_names.append(nm)
+                if unique_names:
+                    db_name = ", ".join(unique_names)
+                first_run_id = next((d.get("lossRunId") for d in preferred if d.get("lossRunId")), None)
+                if first_run_id:
+                    linked_job_id = str(first_run_id)
         from app.exposure.edm_rollups import geography_rows_for_programme, programme_rollup_currencies
 
         geo_rows = geography_rows_for_programme(contract.programme_id, contract=contract)
@@ -719,6 +747,10 @@ def _empty_or_uploaded_exposure_detail(
                     for gid in max_by_geo
                 )
             )
+        elif exp_spec["hasExplicitSelection"]:
+            # Ticked database has no ingested location rollups — do not fall back to DEMO_* totals
+            total_tiv_m = 0.0
+            location_count = 0
     prior_tiv_m: float | None = None
     yoy_pct: float | None = None
     if prior_contract is not None:

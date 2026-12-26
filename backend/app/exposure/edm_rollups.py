@@ -87,23 +87,55 @@ def geography_rows_for_programme(programme_id: str, *, contract: Any = None) -> 
 
     rows = list_rollups(programme_id=programme_id, grain="county")
     if contract is not None:
-        from app.exposure.edm_lineage import active_exposure_filter_for_contract
+        from app.exposure.edm_lineage import active_exposure_spec_for_contract
 
-        has_explicit, allowed_edms, allowed_pairs = active_exposure_filter_for_contract(contract)
-        if has_explicit:
-            if not allowed_edms:
+        spec = active_exposure_spec_for_contract(contract)
+        if spec["hasExplicitSelection"]:
+            active_dbs = spec["activeExposureDbs"]
+            if not active_dbs:
                 return []
-            filtered = []
+            default_vendor = str(spec.get("defaultVendor") or "RMS").upper()
+            norm_peril = lambda p: "CS" if p == "SCS" else p
+
+            # Build per-row vendor match against ticked (edmName, portfolioId, peril) specs
+            matched_rows: list[tuple[str, dict[str, Any]]] = []
             for r in rows:
                 edm = str(r.get("edmName") or "").strip()
                 port = str(r.get("portfolioId") or "").strip()
-                if edm not in allowed_edms:
-                    continue
-                if allowed_pairs and port and any(ep[0] == edm for ep in allowed_pairs):
-                    if (edm, port) not in allowed_pairs and (edm, edm) not in allowed_pairs:
+                r_peril = norm_peril(str(r.get("peril") or "WS").strip().upper())
+                matched_vendor: str | None = None
+                for db_item in active_dbs:
+                    if str(db_item.get("edmName") or "").strip() != edm:
                         continue
-                filtered.append(r)
-            rows = filtered
+                    req_port = str(db_item.get("portfolioId") or "").strip()
+                    if req_port and port and req_port != edm and req_port.lower() != "all portfolios":
+                        if port != req_port:
+                            continue
+                    req_perils = {
+                        norm_peril(str(p).strip().upper())
+                        for p in (db_item.get("perils") or [])
+                        if str(p).strip() and str(p).strip().upper() != "ALL"
+                    }
+                    if req_perils and r_peril not in req_perils:
+                        continue
+                    matched_vendor = str(db_item.get("vendor") or ("AIR" if db_item.get("sourceType") == "air_cede" else "RMS")).upper()
+                    break
+                if matched_vendor is not None:
+                    matched_rows.append((matched_vendor, r))
+
+            # If BOTH AIR CEDE and RMS EDM are ticked for the same peril, pick the global default vendor
+            # so exposure TIV is never double-counted across vendors.
+            vendors_by_peril: dict[str, set[str]] = {}
+            for v, r in matched_rows:
+                rp = norm_peril(str(r.get("peril") or "WS").strip().upper())
+                vendors_by_peril.setdefault(rp, set()).add(v)
+            rows = [
+                r
+                for v, r in matched_rows
+                if len(vendors_by_peril.get(norm_peril(str(r.get("peril") or "WS").strip().upper()), set())) <= 1
+                or v == default_vendor
+                or default_vendor not in vendors_by_peril.get(norm_peril(str(r.get("peril") or "WS").strip().upper()), set())
+            ]
     acc: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
         tiv = float(r["tivM"] or 0.0)

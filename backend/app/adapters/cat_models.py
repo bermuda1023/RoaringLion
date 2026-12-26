@@ -292,13 +292,14 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
         perils = [p.strip().upper() for p in (req.perils or []) if str(p).strip()] or ["WS"]
 
         with get_session() as db:
-            # Copy baseline county footprints from any existing RMS rollup on this programme,
-            # else fall back to realistic US coastal/metro counties
+            # Copy baseline county footprints from any existing real RMS rollup on this programme
+            # (never from DEMO_* synthetic demo rows), else fall back to realistic US coastal/metro counties
             existing_rows = (
                 db.query(ExposureGeoRollupRecord)
                 .filter(ExposureGeoRollupRecord.programme_id == pid)
                 .filter(ExposureGeoRollupRecord.grain == "county")
                 .filter(ExposureGeoRollupRecord.edm_name != edm_name)
+                .filter(~ExposureGeoRollupRecord.edm_name.like("DEMO_%"))
                 .limit(24)
                 .all()
             )

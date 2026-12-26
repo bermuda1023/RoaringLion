@@ -152,6 +152,8 @@ export function StructuringStudio({
   const [graphSavePending, setGraphSavePending] = useState(0);
   const [graphSaveError, setGraphSaveError] = useState<Error | null>(null);
   const [repricingActive, setRepricingActive] = useState(false);
+  const [boundUnlocked, setBoundUnlocked] = useState(false);
+  const [confirmUnlockOpen, setConfirmUnlockOpen] = useState(false);
   const [statSort, setStatSort] = useState<TableSort | null>(null);
   const [statsOpen, setStatsOpen] = useState(false);
   const onStatSort = (column: string) => setStatSort((current) => toggleSort(current, column));
@@ -937,6 +939,18 @@ export function StructuringStudio({
     }
   }), nodeScope);
 
+  const isBoundDeal =
+    selectedProg.status === 'BOUND' ||
+    draftGraph.nodes.some(
+      (n) => LAYER_NODE_TYPES.includes(n.nodeType) && String(n.params?.status ?? '').toUpperCase() === 'BOUND',
+    );
+  const boundLocked = isBoundDeal && !boundUnlocked;
+
+  useEffect(() => {
+    setBoundUnlocked(false);
+    setConfirmUnlockOpen(false);
+  }, [selectedProg.programmeId]);
+
   const statsLoading =
     graphSavePending > 0 ||
     dagEvalQ.isFetching ||
@@ -1034,10 +1048,12 @@ export function StructuringStudio({
             <button
               className="btn"
               onClick={() => {
+                if (boundLocked) return;
                 setRepricingActive(true);
                 persistGraph(draftRef.current);
               }}
-              disabled={buttonBusy}
+              disabled={buttonBusy || boundLocked}
+              title={boundLocked ? 'Unlock this bound programme above to save changes' : undefined}
               style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
             >
               {buttonBusy ? (
@@ -1062,6 +1078,80 @@ export function StructuringStudio({
           </div>
         </div>
 
+        {isBoundDeal && (
+          <div
+            data-testid="bound-deal-guard-banner"
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 10,
+              padding: '8px 12px',
+              marginBottom: 8,
+              borderRadius: 6,
+              fontSize: 12,
+              background: boundLocked ? 'rgba(217, 119, 6, 0.10)' : 'rgba(220, 38, 38, 0.08)',
+              border: boundLocked ? '1px solid rgba(217, 119, 6, 0.35)' : '1px solid rgba(220, 38, 38, 0.35)',
+              color: boundLocked ? '#92400e' : '#991b1b',
+            }}
+          >
+            <span>
+              <strong>{boundLocked ? 'Bound programme (Locked)' : 'Bound programme unlocked for editing'}:</strong>{' '}
+              {boundLocked
+                ? 'This deal is part of the live in-force portfolio. Saving graph, uplift, or weighting edits is locked until explicitly unlocked.'
+                : 'Any saved changes will immediately update live portfolio rollups, capital, and Deal Analytics.'}
+            </span>
+            <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+              {boundLocked ? (
+                confirmUnlockOpen ? (
+                  <>
+                    <span style={{ fontSize: 11.5, fontWeight: 600 }}>Modify live bound deal?</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger"
+                      data-testid="confirm-unlock-bound-deal"
+                      onClick={() => {
+                        setBoundUnlocked(true);
+                        setConfirmUnlockOpen(false);
+                      }}
+                    >
+                      Yes, unlock for editing
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => setConfirmUnlockOpen(false)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    data-testid="unlock-bound-deal-btn"
+                    onClick={() => setConfirmUnlockOpen(true)}
+                  >
+                    Unlock bound deal…
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  data-testid="relock-bound-deal-btn"
+                  onClick={() => {
+                    setBoundUnlocked(false);
+                    setConfirmUnlockOpen(false);
+                  }}
+                >
+                  Re-lock
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         {dagEvalQ.error && (
           <div className="error-banner" role="alert">
             {String((dagEvalQ.error as Error).message)}
@@ -1993,7 +2083,11 @@ export function StructuringStudio({
                 <button
                   className="btn btn-danger"
                   style={{ marginTop: 6 }}
-                  onClick={deleteSelectedNode}
+                  disabled={boundLocked}
+                  title={boundLocked ? 'Unlock this bound programme to delete nodes' : undefined}
+                  onClick={() => {
+                    if (!boundLocked) deleteSelectedNode();
+                  }}
                 >
                   Delete Node
                 </button>
@@ -2196,6 +2290,7 @@ export function StructuringStudio({
         }}
         activeVendor={activeUpliftVendor || activeModelVendors[0]}
         onActiveVendorChange={(v) => setActiveUpliftVendor(v)}
+        locked={boundLocked}
       />
 
       <div className={`card review-stats${statsOpen ? ' is-open' : ''}`} data-testid="review-statistics">
@@ -2302,6 +2397,7 @@ export function StructuringStudio({
         modelViews={blendModelViews}
         simSetId={primarySimSetId}
         vendor={primaryVendor}
+        locked={boundLocked}
       />
       <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
     </div>

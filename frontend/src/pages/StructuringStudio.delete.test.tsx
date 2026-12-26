@@ -101,7 +101,7 @@ const programme = {
   office: 'BDA',
   underwriter: 'Lead',
   broker: 'Broker A',
-  status: 'BOUND',
+  status: 'QUOTED',
   direction: 'ASSUMED',
   structure: 'OCC_XL',
   instrument: 'UNL',
@@ -484,5 +484,26 @@ describe('StructuringStudio workbench chrome', () => {
     fireEvent.click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByTestId('node-stat-row')).toBeNull();
+  });
+
+  it('locks a BOUND programme by default and unlocks only after explicit confirmation', async () => {
+    const boundProg = { ...programme, status: 'BOUND' } as ProgrammeDeal;
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <StructuringStudio selectedProg={boundProg} onSelectProgramme={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const banner = await screen.findByTestId('bound-deal-guard-banner');
+    expect(banner.textContent).toContain('Bound programme (Locked)');
+    const save = screen.getByRole('button', { name: 'Save & Re-Price DAG' }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId('unlock-bound-deal-btn'));
+    fireEvent.click(screen.getByTestId('confirm-unlock-bound-deal'));
+
+    expect(save.disabled).toBe(false);
+    expect(screen.getByTestId('bound-deal-guard-banner').textContent).toContain('unlocked for editing');
   });
 });

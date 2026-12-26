@@ -111,6 +111,7 @@ interface CatModelConnectionsData {
   rmsClientId: string;
   rmsHasApiKey: boolean;
   rmsLiveConfigured: boolean;
+  defaultExposureSource?: 'RMS' | 'AIR';
   updatedAt: string;
 }
 
@@ -143,6 +144,7 @@ function CatModelConnectionsPanel() {
   const [rmsAuthMode, setRmsAuthMode] = useState<'API_KEY' | 'OAUTH2'>('API_KEY');
   const [rmsClientId, setRmsClientId] = useState('');
   const [rmsApiKey, setRmsApiKey] = useState('');
+  const [defaultExposureSource, setDefaultExposureSource] = useState<'RMS' | 'AIR'>('RMS');
 
   const [notice, setNotice] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{
@@ -173,6 +175,7 @@ function CatModelConnectionsPanel() {
     setRmsTenant(d.rmsTenant || '');
     setRmsAuthMode(d.rmsAuthMode || 'API_KEY');
     setRmsClientId(d.rmsClientId || '');
+    setDefaultExposureSource(d.defaultExposureSource === 'AIR' ? 'AIR' : 'RMS');
   }, [connQ.data]);
 
   const saveMut = useMutation({
@@ -198,9 +201,12 @@ function CatModelConnectionsPanel() {
         rmsAuthMode,
         rmsClientId,
         rmsApiKey: rmsApiKey || null,
+        defaultExposureSource,
       }),
     onSuccess: (saved) => {
       qc.setQueryData(['cat-model-connections'], saved);
+      qc.invalidateQueries({ queryKey: ['exposure'] });
+      qc.invalidateQueries({ queryKey: ['contractDossier'] });
       setAirPassword('');
       setSynergyClientSecret('');
       setRmsApiKey('');
@@ -247,6 +253,42 @@ function CatModelConnectionsPanel() {
           {testResult.detail ? <div style={{ fontSize: 11, marginTop: 3 }}>{testResult.detail}</div> : null}
         </div>
       )}
+
+      <div
+        className="card"
+        style={{
+          padding: 12,
+          border: '1px solid var(--border-strong)',
+          background: 'var(--surface)',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 12,
+        }}
+      >
+        <div style={{ maxWidth: 620 }}>
+          <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 2 }}>
+            Default Exposure Database (When Both RMS EDM &amp; AIR CEDE Are Selected)
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            When a programme&apos;s Loss Source node has both an RMS EDM run and an AIR CEDE run ticked for the same peril,
+            Exposure &amp; Map and the Programs dossier use this vendor&apos;s database by default so TIV is never double-counted.
+          </div>
+        </div>
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 210 }}>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Preferred Exposure Source</span>
+          <select
+            aria-label="Default exposure database"
+            data-testid="default-exposure-source-select"
+            value={defaultExposureSource}
+            onChange={(e) => setDefaultExposureSource(e.target.value === 'AIR' ? 'AIR' : 'RMS')}
+          >
+            <option value="RMS">Moody&apos;s RMS EDM (Default)</option>
+            <option value="AIR">Verisk AIR CEDE (Touchstone)</option>
+          </select>
+        </label>
+      </div>
 
       {/* 1. Verisk AIR Touchstone v13 (WCF SOAP + SQL) */}
       <div className="card">
