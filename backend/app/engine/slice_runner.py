@@ -712,7 +712,44 @@ def evaluate_programme_dag(
                 rip = _ZERO_TRIALS
 
                 if node.node_type == NodeType.LOSS_SOURCE:
-                    ev_out = base_losses
+                    raw_sel = node.params.get("selectedJobIds")
+                    if isinstance(raw_sel, list):
+                        if len(raw_sel) == 0:
+                            ev_out = np.zeros_like(base_losses)
+                        else:
+                            explicit_files = node.params.get("lossFiles")
+                            raw_perils = node.params.get("selectedPerils")
+                            yelt_rp_keys = rp_keys_for(yelt)
+                            mask = None
+                            if isinstance(explicit_files, list) and len(explicit_files) > 0:
+                                allowed_rps = {
+                                    str(f.get("regionPeril") or f"{f.get('region')}-{f.get('peril')}").strip().upper()
+                                    for f in explicit_files
+                                    if isinstance(f, dict)
+                                    and (f.get("regionPeril") or (f.get("region") and f.get("peril")))
+                                }
+                                if allowed_rps:
+                                    allowed_ids = [
+                                        idx for idx, key in enumerate(yelt_rp_keys)
+                                        if key.upper() in allowed_rps
+                                    ]
+                                    mask = np.isin(yelt.rp_ids, allowed_ids)
+                            elif isinstance(raw_perils, list) and len(raw_perils) > 0:
+                                norm_p = lambda p: "CS" if p == "SCS" else p
+                                allowed_p = {
+                                    norm_p(str(p).strip().upper())
+                                    for p in raw_perils
+                                    if str(p).strip() and str(p).strip().upper() != "ALL"
+                                }
+                                if allowed_p:
+                                    allowed_ids = [
+                                        idx for idx, key in enumerate(yelt_rp_keys)
+                                        if norm_p(key.rsplit("-", 1)[-1].upper()) in allowed_p
+                                    ]
+                                    mask = np.isin(yelt.rp_ids, allowed_ids)
+                            ev_out = np.where(mask, base_losses, 0.0) if mask is not None else base_losses
+                    else:
+                        ev_out = base_losses
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.INDUSTRY_INDEX_SOURCE:
                     if industry_yelt is None:

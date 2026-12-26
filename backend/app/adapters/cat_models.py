@@ -25,8 +25,8 @@ from app.services.lineage import LineageRegistry
 from app.services.sim_sets import SimSetStore
 
 
-def _filter_yelt_to_perils(table: Any, perils: list[str] | None) -> None:
-    """Restrict a generated mock YELT strictly to the perils requested for this cat model run."""
+def _filter_yelt_to_perils(table: Any, perils: list[str] | None, *, region_prefix: str | None = None) -> None:
+    """Restrict a generated mock YELT strictly to the perils (and optional region) requested for this cat model run."""
     import numpy as np
     from app.engine.sim_generator import REGION_PERILS
 
@@ -34,13 +34,15 @@ def _filter_yelt_to_perils(table: Any, perils: list[str] | None) -> None:
     wanted = {norm.get(str(p or "").strip().upper(), str(p or "").strip().upper()) for p in (perils or [])}
     wanted.discard("")
     wanted.discard("ALL")
-    if not wanted:
+    reg = (region_prefix or "").strip().upper()
+    if not wanted and not reg:
         return
     rp_list = list(getattr(table, "region_peril_keys", None) or REGION_PERILS)
     keep_indices = {
         idx
         for idx, rp in enumerate(rp_list)
-        if norm.get(rp.rsplit("-", 1)[-1].upper(), rp.rsplit("-", 1)[-1].upper()) in wanted
+        if (not wanted or norm.get(rp.rsplit("-", 1)[-1].upper(), rp.rsplit("-", 1)[-1].upper()) in wanted)
+        and (not reg or rp.upper().startswith(f"{reg}-"))
     }
     if not keep_indices or len(keep_indices) == len(rp_list):
         return
@@ -54,7 +56,7 @@ def _filter_yelt_to_perils(table: Any, perils: list[str] | None) -> None:
     table.rp_ids = rp_ids[mask]
     table.losses = np.asarray(table.losses, dtype=np.float64)[mask]
     table.content_hash = hashlib.sha256(
-        f"{table.content_hash}:perils={','.join(sorted(wanted))}:{len(table.losses)}".encode()
+        f"{table.content_hash}:perils={','.join(sorted(wanted))}:reg={reg}:{len(table.losses)}".encode()
     ).hexdigest()
 
 
@@ -396,7 +398,11 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
                 num_trials=req.num_trials,
                 seed=20270000 + self.seed_offset + (abs(hash(f"{req.edm_database_name}:{req.portfolio_id}:{req.catalog_mode}")) % 10000),
             )
-            _filter_yelt_to_perils(table, req.perils)
+            _filter_yelt_to_perils(
+                table,
+                req.perils,
+                region_prefix="US" if "US" in (req.programme_id or "").upper() or "FARMERS" in (req.edm_database_name or "").upper() else None,
+            )
             if abs(mult - 1.0) > 1e-6 and len(table.losses) > 0:
                 table.losses = np.asarray(table.losses, dtype=np.float64) * mult
 

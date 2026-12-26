@@ -578,10 +578,55 @@ export function StructuringStudio({
       });
   };
 
+  const syncLossSourceFiles = (graph: GraphSpec): GraphSpec => {
+    if (allDealRuns.length === 0) return graph;
+    let changed = false;
+    const nextNodes = graph.nodes.map((n) => {
+      if (n.nodeType !== 'LOSS_SOURCE' || !Array.isArray(n.params.selectedJobIds)) return n;
+      const selKeys = new Set(n.params.selectedJobIds.map((x) => String(x)).filter(Boolean));
+      const ticked = allDealRuns.filter(
+        (r) =>
+          String(r.status || '').toLowerCase() === 'completed' &&
+          Boolean(r.simSetId) &&
+          (selKeys.has(r.runKey) || selKeys.has(r.jobId) || (r.simSetId ? selKeys.has(r.simSetId) : false)),
+      );
+      if (selKeys.size > 0 && ticked.length === 0) return n;
+      const syncedFiles: LossFileRef[] = [];
+      const seenRp = new Set<string>();
+      const perilList = new Set<string>();
+      for (const r of ticked) {
+        for (const p of r.perils ?? []) {
+          const pu = String(p || '').trim().toUpperCase();
+          if (pu && pu !== 'ALL') perilList.add(pu);
+        }
+        for (const f of filesForTickedRun(r)) {
+          const rp = f.regionPeril || `${f.region}-${f.peril}`;
+          if (!seenRp.has(rp)) {
+            seenRp.add(rp);
+            syncedFiles.push(f);
+          }
+        }
+      }
+      changed = true;
+      return withParams(n, {
+        ...n.params,
+        selectedSimSetIds: ticked.map((r) => r.simSetId).filter(Boolean),
+        selectedPerils: Array.from(perilList),
+        lossFiles: syncedFiles,
+      });
+    });
+    return changed ? { ...graph, nodes: nextNodes } : graph;
+  };
+
   const persistGraph = (graph: GraphSpec) => {
+    const synced = syncLossSourceFiles(graph);
+    if (synced !== graph && graph === draftRef.current) {
+      draftRef.current = synced;
+      setDraftGraph(synced);
+    }
     const programmeId = activeProgrammeRef.current;
     saveGeneration.current += 1;
-    pendingByProgramme.current.set(programmeId, { graph, generation: saveGeneration.current });
+    pendingByProgramme.current.set(programmeId, { graph: synced, generation: saveGeneration.current });
     if (flightRef.current.running) return;
     drainSaves();
   };
@@ -1495,11 +1540,20 @@ export function StructuringStudio({
                               }
                             }
                           }
+                          const chosenPerils = Array.from(
+                            new Set(
+                              chosen
+                                .flatMap((r) => r.perils ?? [])
+                                .map((p) => String(p || '').trim().toUpperCase())
+                                .filter((p) => p && p !== 'ALL'),
+                            ),
+                          );
                           updateSelectedNode((n) =>
                             withParams(n, {
                               ...n.params,
                               selectedJobIds: chosen.map((r) => r.runKey),
                               selectedSimSetIds: chosen.map((r) => r.simSetId).filter(Boolean),
+                              selectedPerils: chosenPerils,
                               perspectiveByRun: nextPersp,
                               groupingByRun: nextGroup,
                               financialPerspective: chosenPerspective,
