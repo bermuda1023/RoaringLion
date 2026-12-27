@@ -4132,6 +4132,8 @@ tr.el-mix-off > td { background: rgba(254, 243, 199, 0.45); }
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 .model-yoy-toolbar {
   display: flex;
@@ -4239,11 +4241,23 @@ tr.el-mix-off > td { background: rgba(254, 243, 199, 0.45); }
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
 }
 .yoy-ep-multi-stack {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+.model-yoy-card .table-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: visible;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 4px;
 }
 .yoy-ep-table-heading {
   display: flex;
