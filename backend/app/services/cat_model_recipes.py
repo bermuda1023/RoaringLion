@@ -876,36 +876,6 @@ def run_book_model_revaluation(
         if not touched_any:
             continue
 
-        shadow_job_id: str | None = None
-        if req.launch_shadow_jobs:
-            eff_vendor = used_vendor.upper() if used_vendor.upper() in ("AIR", "RMS") else ("AIR" if target_vendor == "AIR" else "RMS")
-            sub_perils = ["STORM_SURGE"] if used_storm_surge and "WS" in matched_perils else []
-            cat_mode = "WSST" if (req.event_rate_set_override or "") == "MEDIUM_TERM_WARM_SST" else "STANDARD"
-            shadow_job = orch.submit_run(
-                ModelRunRequest(
-                    vendor=eff_vendor,
-                    engine="AIR_TOUCHSTONE" if eff_vendor == "AIR" else "RMS_IRP",
-                    programme_id=c.programme_id,
-                    edm_database_name=used_edm or f"EDM_{c.programme_id.upper()}",
-                    model_version=req.to_version,
-                    num_trials=min(max(int(cur_deal_yelt.num_trials), 1000), 10_000),
-                    portfolio_id=" · ".join(dict.fromkeys(used_portfolios)) or "P1",
-                    portfolio_nums=used_portfolio_nums or [1],
-                    perils=sorted(set(matched_perils)),
-                    catalog_mode=cat_mode,
-                    sub_perils=sub_perils,
-                    enable_demand_surge=used_demand_surge,
-                    is_shadow=True,
-                    campaign_id=campaign_id,
-                    campaign_name=study_name,
-                ),
-                sim_store,
-                lineage,
-                contract_store=contract_store,
-            )
-            shadow_job_id = shadow_job.job_id
-            launched_job_ids.append(shadow_job_id)
-
         reval_sim_id = f"sim-shadow-comp-{campaign_id}-{c.programme_id}"
         reval_yelt = YeltTable(
             sim_set_id=reval_sim_id,
@@ -925,16 +895,31 @@ def run_book_model_revaluation(
             group_losses=new_group_losses,
             peril_vendor_map=dict(cur_deal_yelt.peril_vendor_map) if getattr(cur_deal_yelt, "peril_vendor_map", None) else None,
         )
-        if req.save_as_branch:
-            with get_session() as db:
-                sim_store._persist(
-                    db,
-                    reval_yelt,
-                    SimSetFormat.YELT,
-                    is_industry=False,
-                    vendor=master_settings.master_catalog_vendor.value,
-                )
-                db.commit()
+
+        eff_vendor = used_vendor.upper() if used_vendor.upper() in ("AIR", "RMS") else ("AIR" if target_vendor == "AIR" else "RMS")
+        sub_perils = ["STORM_SURGE"] if used_storm_surge and "WS" in matched_perils else []
+        cat_mode = "WSST" if (req.event_rate_set_override or "") == "MEDIUM_TERM_WARM_SST" else "STANDARD"
+        pending_job_req = (
+            ModelRunRequest(
+                vendor=eff_vendor,
+                engine="AIR_TOUCHSTONE" if eff_vendor == "AIR" else "RMS_IRP",
+                programme_id=c.programme_id,
+                edm_database_name=used_edm or f"EDM_{c.programme_id.upper()}",
+                model_version=req.to_version,
+                num_trials=min(max(int(cur_deal_yelt.num_trials), 1000), 10_000),
+                portfolio_id=" · ".join(dict.fromkeys(used_portfolios)) or "P1",
+                portfolio_nums=used_portfolio_nums or [1],
+                perils=sorted(set(matched_perils)),
+                catalog_mode=cat_mode,
+                sub_perils=sub_perils,
+                enable_demand_surge=used_demand_surge,
+                is_shadow=True,
+                campaign_id=campaign_id,
+                campaign_name=study_name,
+            )
+            if req.launch_shadow_jobs
+            else None
+        )
 
         after_yelts[reval_sim_id] = reval_yelt
         sim_set_overrides[c.programme_id] = reval_sim_id
@@ -946,7 +931,8 @@ def run_book_model_revaluation(
                 "portfolios": " · ".join(dict.fromkeys(used_portfolios)) or "P1",
                 "matched_perils": sorted(set(matched_perils)),
                 "from_version": "/".join(sorted(from_versions)) or "v23.0",
-                "shadow_job_id": shadow_job_id,
+                "pending_job_req": pending_job_req,
+                "shadow_job_id": None,
                 "shadow_sim_set_id": reval_sim_id,
             }
         )
@@ -966,7 +952,7 @@ def run_book_model_revaluation(
     )
     after_deals = apply_branch_overrides(scope_deals, temp_branch)
 
-    # Roll up portfolio BEFORE and AFTER
+    # Roll up portfolio BEFORE and AFTER in memory first (no DB writes until rollup succeeds)
     temp_lineage = LineageRegistry(persist=False)
     after_all_map = {**all_deals_map, **{d.programme_id: d for d in after_deals}}
     combined_after_yelts = {**before_yelts, **after_yelts}
@@ -999,137 +985,201 @@ def run_book_model_revaluation(
     )
 
     before_el_by_prog: dict[str, float] = {}
+    before_missing_loss: set[str] = set()
     before_prem_by_prog: dict[str, float] = {}
     for row in roll_before.layer_allocations:
         if not row.is_hedge:
-            before_el_by_prog[row.programme_id] = before_el_by_prog.get(row.programme_id, 0.0) + float(row.expected_loss)
             before_prem_by_prog[row.programme_id] = before_prem_by_prog.get(row.programme_id, 0.0) + float(row.premium)
+            if row.el is None or row.no_loss_data:
+                before_missing_loss.add(row.programme_id)
+            else:
+                before_el_by_prog[row.programme_id] = before_el_by_prog.get(row.programme_id, 0.0) + float(row.el)
 
     after_el_by_prog: dict[str, float] = {}
+    after_missing_loss: set[str] = set()
     for row in roll_after.layer_allocations:
         if not row.is_hedge:
-            after_el_by_prog[row.programme_id] = after_el_by_prog.get(row.programme_id, 0.0) + float(row.expected_loss)
+            if row.el is None or row.no_loss_data:
+                after_missing_loss.add(row.programme_id)
+            else:
+                after_el_by_prog[row.programme_id] = after_el_by_prog.get(row.programme_id, 0.0) + float(row.el)
 
-    deal_out: list[BookRevaluationDealRow] = []
-    for meta in deal_rows_meta:
-        c = meta["contract"]
-        pid = c.programme_id
-        b_el = round(before_el_by_prog.get(pid, 0.0), 4)
-        a_el = round(after_el_by_prog.get(pid, 0.0), 4)
-        prem = round(before_prem_by_prog.get(pid, float(c.deposit_premium) * float(c.signed_line or 0.0)), 4)
-        d_el = round(a_el - b_el, 4)
-        d_pct = round((d_el / b_el) * 100.0, 2) if b_el > 1e-6 else 0.0
-        deal_out.append(
-            BookRevaluationDealRow(
-                programme_id=pid,
-                cedent_name=c.cedent_name,
-                programme_name=c.programme_name,
-                status=c.status.value,
-                vendor=meta["vendor"],
-                matched_perils=meta["matched_perils"],
-                edm_database_name=meta["edm"],
-                portfolios_used=meta["portfolios"],
-                from_version=meta["from_version"],
-                to_version=req.to_version,
-                before_el_m=b_el,
-                after_el_m=a_el,
-                delta_el_m=d_el,
-                delta_el_pct=d_pct,
-                our_premium_m=prem,
-                before_lr_pct=round((b_el / prem) * 100.0, 1) if prem > 1e-6 else None,
-                after_lr_pct=round((a_el / prem) * 100.0, 1) if prem > 1e-6 else None,
-                shadow_job_id=meta.get("shadow_job_id"),
-                shadow_sim_set_id=meta.get("shadow_sim_set_id"),
-            )
-        )
-    deal_out.sort(key=lambda r: -abs(r.delta_el_m))
-
+    # Now persist shadow jobs, shadow composite YELTs, and the What-If Branch atomically with rollback cleanup
+    persisted_job_ids: list[str] = []
+    persisted_sim_ids: list[str] = []
     saved_branch: BranchOut | None = None
-    if req.save_as_branch and sim_set_overrides:
-        saved_branch = BranchService().create_branch(
-            BranchCreate(
-                name=study_name,
-                parent_portfolio_id="fund-main-j27",
-                description=(
-                    f"Non-destructive shadow model-update study ({req.vendor} · {req.target_peril} → {req.to_version}). "
-                    f"Splices updated {req.target_peril} loss runs across {len(deal_out)} deals while leaving historical bound pricing untouched."
+    try:
+        for meta in deal_rows_meta:
+            jreq = meta.get("pending_job_req")
+            if jreq is not None:
+                shadow_job = orch.submit_run(
+                    jreq,
+                    sim_store,
+                    lineage,
+                    contract_store=contract_store,
+                )
+                meta["shadow_job_id"] = shadow_job.job_id
+                launched_job_ids.append(shadow_job.job_id)
+                persisted_job_ids.append(shadow_job.job_id)
+                if shadow_job.sim_set_id:
+                    persisted_sim_ids.append(shadow_job.sim_set_id)
+
+        if req.save_as_branch and sim_set_overrides:
+            with get_session() as db:
+                for reval_sim_id, reval_yelt in after_yelts.items():
+                    sim_store._persist(
+                        db,
+                        reval_yelt,
+                        SimSetFormat.YELT,
+                        is_industry=False,
+                        vendor=master_settings.master_catalog_vendor.value,
+                    )
+                    persisted_sim_ids.append(reval_sim_id)
+                db.commit()
+
+            saved_branch = BranchService().create_branch(
+                BranchCreate(
+                    name=study_name,
+                    parent_portfolio_id="fund-main-j27",
+                    description=(
+                        f"Non-destructive shadow model-update study ({req.vendor} · {req.target_peril} → {req.to_version}). "
+                        f"Splices updated {req.target_peril} loss runs across {len(deal_rows_meta)} deals while leaving historical bound pricing untouched."
+                    ),
+                    sim_set_overrides=sim_set_overrides,
+                    scope_programme_ids=[c.programme_id for c in scope_contracts],
+                    study_meta={
+                        "kind": "MODEL_UPDATE",
+                        "campaignId": campaign_id,
+                        "vendor": req.vendor,
+                        "targetPeril": req.target_peril,
+                        "toVersion": req.to_version,
+                        "scope": req.scope,
+                        "affectedDealsCount": len(deal_rows_meta),
+                        "jobsLaunched": len(launched_job_ids),
+                    },
                 ),
-                sim_set_overrides=sim_set_overrides,
-                scope_programme_ids=[c.programme_id for c in scope_contracts],
-                study_meta={
-                    "kind": "MODEL_UPDATE",
-                    "campaignId": campaign_id,
-                    "vendor": req.vendor,
-                    "targetPeril": req.target_peril,
-                    "toVersion": req.to_version,
-                    "scope": req.scope,
-                    "affectedDealsCount": len(deal_out),
-                    "jobsLaunched": len(launched_job_ids),
-                },
-            ),
-            lineage,
+                lineage,
+            )
+
+        deal_out: list[BookRevaluationDealRow] = []
+        for meta in deal_rows_meta:
+            c = meta["contract"]
+            pid = c.programme_id
+            b_el_raw = None if pid in before_missing_loss and pid not in before_el_by_prog else before_el_by_prog.get(pid, 0.0)
+            a_el_raw = None if pid in after_missing_loss and pid not in after_el_by_prog else after_el_by_prog.get(pid, 0.0)
+            b_el = round(float(b_el_raw or 0.0), 4)
+            a_el = round(float(a_el_raw or 0.0), 4)
+            prem = round(before_prem_by_prog.get(pid, float(c.deposit_premium) * float(c.signed_line or 0.0)), 4)
+            d_el = round(a_el - b_el, 4)
+            d_pct = round((d_el / b_el) * 100.0, 2) if b_el > 1e-6 else 0.0
+            deal_out.append(
+                BookRevaluationDealRow(
+                    programme_id=pid,
+                    cedent_name=c.cedent_name,
+                    programme_name=c.programme_name,
+                    status=c.status.value,
+                    vendor=meta["vendor"],
+                    matched_perils=meta["matched_perils"],
+                    edm_database_name=meta["edm"],
+                    portfolios_used=meta["portfolios"],
+                    from_version=meta["from_version"],
+                    to_version=req.to_version,
+                    before_el_m=b_el,
+                    after_el_m=a_el,
+                    delta_el_m=d_el,
+                    delta_el_pct=d_pct,
+                    our_premium_m=prem,
+                    before_lr_pct=round((b_el / prem) * 100.0, 1) if (prem > 1e-6 and b_el_raw is not None) else None,
+                    after_lr_pct=round((a_el / prem) * 100.0, 1) if (prem > 1e-6 and a_el_raw is not None) else None,
+                    shadow_job_id=meta.get("shadow_job_id"),
+                    shadow_sim_set_id=meta.get("shadow_sim_set_id"),
+                )
+            )
+        deal_out.sort(key=lambda r: -abs(r.delta_el_m))
+
+        def _ep_at(pts: list[Any], rp: float, attr: str) -> float:
+            pt = next((p for p in pts if abs(float(p.return_period) - rp) < 0.1), None)
+            return round(float(getattr(pt, attr, 0.0)), 3) if pt is not None else 0.0
+
+        b_port_el = round(sum(before_el_by_prog.values()), 3)
+        a_port_el = round(sum(after_el_by_prog.values()), 3)
+        d_port_el = round(a_port_el - b_port_el, 3)
+
+        manifest = lineage.record_manifest(
+            run_type="BOOK_MODEL_UPDATE_REVALUATION",
+            input_hashes={"base_yelt": base_yelt.content_hash, "deals_affected": str(len(deal_out))},
+            parameters=req.model_dump(),
+            output_payload={
+                "before_portfolio_el_m": b_port_el,
+                "after_portfolio_el_m": a_port_el,
+                "before_tvar_250_m": roll_before.portfolio_tvar_250,
+                "after_tvar_250_m": roll_after.portfolio_tvar_250,
+            },
+            breadcrumb=[
+                BreadcrumbStep(
+                    entity_type="BOOK_REVALUATION",
+                    entity_id=f"{req.vendor}:{req.target_peril}->{req.to_version}",
+                    label=f"Book Revaluation ({req.vendor} {req.target_peril} -> {req.to_version})",
+                )
+            ],
         )
 
-    def _ep_at(pts: list[Any], rp: float, attr: str) -> float:
-        pt = next((p for p in pts if abs(float(p.return_period) - rp) < 0.1), None)
-        return round(float(getattr(pt, attr, 0.0)), 3) if pt is not None else 0.0
+        return BookRevaluationResponse(
+            vendor=req.vendor,
+            target_peril=req.target_peril,
+            to_version=req.to_version,
+            scope=req.scope,
+            affected_deals_count=len(deal_out),
+            total_deals_evaluated=len(scope_deals),
+            before_portfolio_el_m=b_port_el,
+            after_portfolio_el_m=a_port_el,
+            delta_portfolio_el_m=d_port_el,
+            delta_portfolio_el_pct=round((d_port_el / b_port_el) * 100.0, 2) if b_port_el > 1e-6 else 0.0,
+            before_expected_profit_m=round(float(roll_before.expected_profit), 3),
+            after_expected_profit_m=round(float(roll_after.expected_profit), 3),
+            before_oep_100_m=_ep_at(roll_before.ep_curve, 100.0, "oep"),
+            after_oep_100_m=_ep_at(roll_after.ep_curve, 100.0, "oep"),
+            before_aep_100_m=_ep_at(roll_before.ep_curve, 100.0, "aep"),
+            after_aep_100_m=_ep_at(roll_after.ep_curve, 100.0, "aep"),
+            before_tvar_250_m=round(float(roll_before.portfolio_tvar_250), 3),
+            after_tvar_250_m=round(float(roll_after.portfolio_tvar_250), 3),
+            delta_tvar_250_m=round(float(roll_after.portfolio_tvar_250 - roll_before.portfolio_tvar_250), 3),
+            manifest_id=manifest.manifest_id,
+            campaign_id=campaign_id,
+            branch_id=saved_branch.branch_id if saved_branch else None,
+            branch_name=saved_branch.name if saved_branch else None,
+            jobs_launched=len(launched_job_ids),
+            deals=deal_out,
+            note=(
+                f"Launched {len(launched_job_ids)} shadow cat-model jobs and saved What-If Portfolio Branch "
+                f"'{saved_branch.name}' ({saved_branch.branch_id}) without modifying bound historical pricing."
+                if saved_branch
+                else f"Replayed {len(deal_out)} matching deal recipes ({req.vendor} · {req.target_peril} → {req.to_version}) non-destructively against locked EDM/CEDE portfolio selections."
+            ),
+        )
+    except Exception:
+        from app.db.models import CatModelRunRecord, PortfolioBranchRecord, SimSetRecord
 
-    b_port_el = round(sum(before_el_by_prog.values()), 3)
-    a_port_el = round(sum(after_el_by_prog.values()), 3)
-    d_port_el = round(a_port_el - b_port_el, 3)
-
-    manifest = lineage.record_manifest(
-        run_type="BOOK_MODEL_UPDATE_REVALUATION",
-        input_hashes={"base_yelt": base_yelt.content_hash, "deals_affected": str(len(deal_out))},
-        parameters=req.model_dump(),
-        output_payload={
-            "before_portfolio_el_m": b_port_el,
-            "after_portfolio_el_m": a_port_el,
-            "before_tvar_250_m": roll_before.portfolio_tvar_250,
-            "after_tvar_250_m": roll_after.portfolio_tvar_250,
-        },
-        breadcrumb=[
-            BreadcrumbStep(
-                entity_type="BOOK_REVALUATION",
-                entity_id=f"{req.vendor}:{req.target_peril}->{req.to_version}",
-                label=f"Book Revaluation ({req.vendor} {req.target_peril} -> {req.to_version})",
-            )
-        ],
-    )
-
-    return BookRevaluationResponse(
-        vendor=req.vendor,
-        target_peril=req.target_peril,
-        to_version=req.to_version,
-        scope=req.scope,
-        affected_deals_count=len(deal_out),
-        total_deals_evaluated=len(scope_deals),
-        before_portfolio_el_m=b_port_el,
-        after_portfolio_el_m=a_port_el,
-        delta_portfolio_el_m=d_port_el,
-        delta_portfolio_el_pct=round((d_port_el / b_port_el) * 100.0, 2) if b_port_el > 1e-6 else 0.0,
-        before_expected_profit_m=round(float(roll_before.expected_net_profit), 3),
-        after_expected_profit_m=round(float(roll_after.expected_net_profit), 3),
-        before_oep_100_m=_ep_at(roll_before.ep_curve, 100.0, "oep"),
-        after_oep_100_m=_ep_at(roll_after.ep_curve, 100.0, "oep"),
-        before_aep_100_m=_ep_at(roll_before.ep_curve, 100.0, "aep"),
-        after_aep_100_m=_ep_at(roll_after.ep_curve, 100.0, "aep"),
-        before_tvar_250_m=round(float(roll_before.portfolio_tvar_250), 3),
-        after_tvar_250_m=round(float(roll_after.portfolio_tvar_250), 3),
-        delta_tvar_250_m=round(float(roll_after.portfolio_tvar_250 - roll_before.portfolio_tvar_250), 3),
-        manifest_id=manifest.manifest_id,
-        campaign_id=campaign_id,
-        branch_id=saved_branch.branch_id if saved_branch else None,
-        branch_name=saved_branch.name if saved_branch else None,
-        jobs_launched=len(launched_job_ids),
-        deals=deal_out,
-        note=(
-            f"Launched {len(launched_job_ids)} shadow cat-model jobs and saved What-If Portfolio Branch "
-            f"'{saved_branch.name}' ({saved_branch.branch_id}) without modifying bound historical pricing."
-            if saved_branch
-            else f"Replayed {len(deal_out)} matching deal recipes ({req.vendor} · {req.target_peril} → {req.to_version}) non-destructively against locked EDM/CEDE portfolio selections."
-        ),
-    )
+        with get_session() as db:
+            if saved_branch is not None:
+                br_rec = db.get(PortfolioBranchRecord, saved_branch.branch_id)
+                if br_rec is not None:
+                    db.delete(br_rec)
+            if persisted_job_ids:
+                db.query(CatModelRunRecord).filter(CatModelRunRecord.job_id.in_(persisted_job_ids)).delete(
+                    synchronize_session=False
+                )
+            if persisted_sim_ids:
+                db.query(SimSetRecord).filter(SimSetRecord.sim_set_id.in_(persisted_sim_ids)).delete(
+                    synchronize_session=False
+                )
+            db.commit()
+        for sid in persisted_sim_ids:
+            try:
+                sim_store.discard_sim_set(sid)
+            except Exception:
+                pass
+        raise
 
 
 def list_detected_assets_for_programme(

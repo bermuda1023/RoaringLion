@@ -116,7 +116,7 @@ Stored on `ProgrammeProfile.rate_change_model_vendor` (`"PRIMARY"` | `"RMS"` | `
   - Resolves `prior_contract_id`, auto-matches the equivalent prior-year node, normalizes cross-vendor peril codes (`SCS` → `CS`, `FR` → `WF`), and aligns active vendors strictly without leaking unticked models.
 - **Formula-Driven 6-Tab Excel Deal Tear-Sheet (`backend/app/services/tearsheet_excel.py`)**:
   - `GET /api/exports/programme-tearsheet/{programme_id}/excel` produces a color-coded `.xlsx` workbook (`Executive Summary`, `Layer Structure`, `Experience Mix`, `Marginal & RoC`, `Model EP YoY (Unadj)`, `Model EP YoY (Adj)`) using live Excel formulas (`SUM`, `SUMIF`, `IF`, and cross-sheet references).
-  - `Layer Structure` separates Active/Bound rollup layers from excluded/unplaced/foreign-linked canvas layers; `Experience Mix` marks overridden parent rows `"RP OVERRIDE"` and totals with `=SUMIF(..., "<>RP OVERRIDE", ...)` to prevent double-counting; `Marginal & RoC` emits a single `Deployed Collateral` row and links High → Low tail RoC capital directly to the Marginal Tail Impact table.
+  - `Layer Structure` separates Active/Bound rollup layers from excluded/unplaced/foreign-linked canvas layers; `Experience Mix` marks overridden parent rows `"RP OVERRIDE"`, marks incomplete rows `"NO"`, and totals `Base`, `Blended`, and `Delta` strictly over active rows with `=SUMIF(..., "YES", ...)` so neither overridden parents nor incomplete leftover rows are counted; `Marginal & RoC` emits a single `Deployed Collateral` row and links High → Low tail RoC capital directly to the Marginal Tail Impact table.
 
 ---
 

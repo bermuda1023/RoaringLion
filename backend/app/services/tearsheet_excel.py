@@ -889,11 +889,11 @@ def build_programme_tearsheet_excel(
         act_l = _c(c_active)
         bld_l = _c(c_blend)
         dlt_l = _c(c_delta)
-        _set_cell(ws_mix, mr, 1, "TOTAL ACTIVE MIX (EXCL. RP-OVERRIDDEN PARENTS)", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
+        _set_cell(ws_mix, mr, 1, "TOTAL ACTIVE MIX (100%-WEIGHTED ACTIVE ROWS ONLY)", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
         for ci in range(2, len(mix_headers) + 1):
             _set_cell(ws_mix, mr, ci, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
-        _set_cell(ws_mix, mr, 3, f'=SUMIF({act_l}{mix_start_r}:{act_l}{mix_end_r},"<>RP OVERRIDE",C{mix_start_r}:C{mix_end_r})', num_fmt=_FMT_MONEY_3, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_mix, mr, c_blend, f'=SUMIF({act_l}{mix_start_r}:{act_l}{mix_end_r},"<>RP OVERRIDE",{bld_l}{mix_start_r}:{bld_l}{mix_end_r})', num_fmt=_FMT_MONEY_3, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_mix, mr, 3, f'=SUMIF({act_l}{mix_start_r}:{act_l}{mix_end_r},"YES",C{mix_start_r}:C{mix_end_r})', num_fmt=_FMT_MONEY_3, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_mix, mr, c_blend, f'=SUMIF({act_l}{mix_start_r}:{act_l}{mix_end_r},"YES",{bld_l}{mix_start_r}:{bld_l}{mix_end_r})', num_fmt=_FMT_MONEY_3, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
         _set_cell(ws_mix, mr, c_delta, f'=SUMIF({act_l}{mix_start_r}:{act_l}{mix_end_r},"YES",{dlt_l}{mix_start_r}:{dlt_l}{mix_end_r})', num_fmt=_FMT_MONEY_SIGNED, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
         ws_mix.freeze_panes = "C6"
         _auto_fit_columns(ws_mix)

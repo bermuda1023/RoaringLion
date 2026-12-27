@@ -669,7 +669,9 @@ def extract_rollup_layers(
                     target_layer, target_prog.signed_line
                 )
             else:
-                target_signed, target_prem_1x = _layer_share_and_premium(target_layer, target_prog.signed_line)
+                target_signed, target_prem_1x = _layer_share_and_premium(
+                    target_layer, target_prog.signed_line, programme=target_prog
+                )
                 target_limit_1x = _layer_limit_1x(target_layer, target_prog.limit)
                 target_prem_placed = target_prem_1x * target_signed
                 target_lim_placed = target_limit_1x * target_signed
@@ -814,7 +816,7 @@ def extract_rollup_layers(
                 book_share, _, prem_placed, lim_1x, lim_placed = cascade_participation(node, prog.signed_line)
             else:
                 kernel_share, prem_1x = _layer_share_and_premium(node, programme=prog)
-                book_share, _ = _layer_share_and_premium(node, prog.signed_line)
+                book_share, _ = _layer_share_and_premium(node, prog.signed_line, programme=prog)
                 lim_1x = _layer_limit_1x(node, prog.limit)
                 prem_placed = prem_1x * book_share
                 lim_placed = lim_1x * book_share

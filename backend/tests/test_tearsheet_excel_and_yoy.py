@@ -171,14 +171,42 @@ def test_quoted_estimated_line_deal_analytics_and_excel_rp_override_no_double_co
     )
 
     try:
-        # 1. Quoted deal with signedLine=0.0 and estimatedSignedLine=0.1 must NOT zero out in Deal Analytics
+        # 1. Quoted deal with signedLine=0.0 and estimatedSignedLine=0.1 must NOT zero out on any surface
+        #    (DAG evaluate, Deal Analytics, Optimizer layers, Portfolio Slice Rollup, and Excel Tear-Sheet).
         da0 = client.get(f"/api/programmes/{pid}/deal-analytics").json()
         base_full_el = float(da0["views"]["ADJUSTED"]["programmeFull"]["expectedLoss"])
         base_line_el = float(da0["views"]["ADJUSTED"]["programmeLine"]["expectedLoss"])
         assert base_full_el > 0.01
         assert abs(base_line_el - base_full_el * 0.1) < 1e-3
 
-        # 2. Save BOTH parent WS (100% Adjusted) and child US-FL-WS (100% Burn = FL base + 2.0)
+        dag0 = client.post(f"/api/programmes/{pid}/evaluate").json()
+        px_node = next(n for n in dag0["views"]["ADJUSTED"] if n["nodeId"].startswith("px-"))
+        assert abs(float(px_node["pricing"]["signedLine"]) - 0.1) < 1e-6
+        assert abs(float(px_node["pricing"]["expectedLoss"]) - base_line_el) < 1e-3
+
+        slice0 = client.post(
+            "/api/portfolio/rollup/slice",
+            json={"portfolioName": "Quoted Est Line Slice", "programmeIds": [pid], "view": "ADJUSTED", "totalCapital": 100.0},
+        )
+        assert slice0.status_code == 200, slice0.text
+        slice0_body = slice0.json()
+        assert abs(float(slice0_body["grossPremium"]) - 0.8) < 1e-4
+        assert abs(float(slice0_body["expectedLoss"]) - base_line_el) < 1e-3
+        assert len(slice0_body["layerAllocations"]) == 1
+        assert abs(float(slice0_body["layerAllocations"][0]["signedLine"]) - 0.1) < 1e-6
+        assert abs(float(slice0_body["layerAllocations"][0]["limit"]) - 4.0) < 1e-4
+
+        opt_rows = [
+            r
+            for r in client.get("/api/optimizer/layers", params={"includedStatuses": ["QUOTED", "BOUND"]}).json()
+            if r.get("programmeId") == pid
+        ]
+        assert len(opt_rows) == 1
+        assert abs(float(opt_rows[0]["currentShare"]) - 0.1) < 1e-6
+        assert abs(float(opt_rows[0]["el1xM"]) * 0.1 - base_line_el) < 1e-3
+
+        # 2. Save parent WS (100% Adjusted), child US-FL-WS (100% Burn = FL base + 2.0),
+        #    plus an incomplete leftover parent EQ row (50% weight -> Active? = "NO")
         el_rows = client.get(f"/api/programmes/{pid}/layer-peril-el").json()
         lrow = next(r for r in el_rows if r["layerId"] == layer_id)
         ws_adj = float(lrow.get("byPeril", {}).get("WS", base_full_el))
@@ -209,6 +237,16 @@ def test_quoted_estimated_line_deal_analytics_and_excel_rp_override_no_double_co
                         "histBurnWeight": 1.0,
                         "paretoWeight": 0.0,
                     },
+                    {
+                        "layerId": layer_id,
+                        "peril": "EQ",
+                        "unadjustedEl100M": 0.5,
+                        "catModelEl100M": 0.5,
+                        "unadjustedWeight": 0.0,
+                        "catModelWeight": 0.5,
+                        "histBurnWeight": 0.0,
+                        "paretoWeight": 0.0,
+                    },
                 ]
             },
         )
@@ -220,7 +258,14 @@ def test_quoted_estimated_line_deal_analytics_and_excel_rp_override_no_double_co
         assert abs(shifted_full_el - (base_full_el + 2.0)) < 0.05
         assert abs(shifted_line_el - (base_line_el + 0.2)) < 0.01
 
-        # 3. Excel Experience Mix tab must mark parent WS with RP OVERRIDE and use SUMIF so WS is not double-counted
+        slice1 = client.post(
+            "/api/portfolio/rollup/slice",
+            json={"portfolioName": "Quoted Est Line Shifted Slice", "programmeIds": [pid], "view": "ADJUSTED", "totalCapital": 100.0},
+        ).json()
+        assert abs(float(slice1["expectedLoss"]) - shifted_line_el) < 1e-3
+
+        # 3. Excel Experience Mix tab must mark parent WS with RP OVERRIDE, mark incomplete EQ with NO,
+        #    and total Base, Blended, and Delta strictly with SUMIF(..., "YES", ...) so neither WS nor incomplete EQ is summed.
         xls_res = client.get(f"/api/exports/programme-tearsheet/{pid}/excel")
         assert xls_res.status_code == 200, xls_res.text
         wb = openpyxl.load_workbook(io.BytesIO(xls_res.content), data_only=False)
@@ -232,7 +277,10 @@ def test_quoted_estimated_line_deal_analytics_and_excel_rp_override_no_double_co
             if isinstance(v, str) and v.startswith("=")
         ]
         assert any('"RP OVERRIDE"' in f for f in mix_formulas)
-        assert any('SUMIF(' in f and '"<>RP OVERRIDE"' in f for f in mix_formulas)
+        sumif_formulas = [f for f in mix_formulas if "SUMIF(" in f]
+        assert len(sumif_formulas) == 3
+        assert all('"YES"' in f for f in sumif_formulas)
+        assert not any('"<>RP OVERRIDE"' in f for f in sumif_formulas)
     finally:
         clear_deal_analytics_cache()
         with get_session() as db:

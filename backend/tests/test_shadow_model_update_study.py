@@ -156,3 +156,37 @@ def test_shadow_model_update_study_saves_what_if_branch_without_mutating_bound_b
     assert abs(cmp_body["delta"]["deltaExpectedLossM"]) > 0.01
     ws_peril_delta = next(r for r in cmp_body["perilDeltas"] if r["key"] == "WS")
     assert abs(ws_peril_delta["deltaAal"]) > 0.01
+
+
+def test_shadow_model_update_study_cleans_up_shadow_rows_if_branch_save_fails(monkeypatch):
+    from app.services.branching import BranchService
+
+    with get_session() as db:
+        sims_before = db.query(SimSetRecord).filter(SimSetRecord.sim_set_id.like("sim-shadow-%")).count()
+        jobs_before = db.query(CatModelRunRecord).count()
+        branches_before = db.query(PortfolioBranchRecord).count()
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated branch persistence failure")
+
+    monkeypatch.setattr(BranchService, "create_branch", _boom)
+
+    with pytest.raises(RuntimeError, match="simulated branch persistence failure"):
+        client.post(
+            "/api/cat-models/book-revaluation",
+            json={
+                "vendor": "ALL",
+                "targetPeril": "WS",
+                "toVersion": "v13.0",
+                "scope": "BOUND_ONLY",
+                "studyName": "Rollback Atomicity Test",
+                "launchShadowJobs": True,
+                "saveAsBranch": True,
+            },
+        )
+
+    with get_session() as db:
+        assert db.query(SimSetRecord).filter(SimSetRecord.sim_set_id.like("sim-shadow-%")).count() == sims_before
+        assert db.query(CatModelRunRecord).count() == jobs_before
+        assert db.query(PortfolioBranchRecord).count() == branches_before
+
