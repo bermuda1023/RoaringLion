@@ -4481,3 +4481,121 @@ tr.el-mix-off > td { background: rgba(254, 243, 199, 0.45); }
   font-size: 11px;
   color: var(--ink-muted);
 }
+
+/* Programme Files — lazy 2x2 bucket dropboxes & grouped folders */
+.file-buckets-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 720px) {
+  .file-buckets-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.file-bucket-drop {
+  border: 1.5px dashed var(--border-strong);
+  background: var(--surface-2);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.file-bucket-drop:hover,
+.file-bucket-drop.is-dragover {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.file-bucket-drop.is-busy {
+  cursor: wait;
+  opacity: 0.85;
+}
+.file-bucket-drop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.file-bucket-drop-title {
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--text-strong);
+}
+.file-bucket-drop-lazy {
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.file-bucket-drop-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.file-folder-group {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow: hidden;
+}
+.file-folder-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.file-folder-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.file-folder-row:last-child {
+  border-bottom: none;
+}
+.file-stage-pills {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.file-stage-pill {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+.file-stage-pill + .file-stage-pill {
+  border-left: 1px solid var(--border);
+}
+.file-stage-pill:hover {
+  background: var(--surface-2);
+  color: var(--text-strong);
+}
+.file-stage-pill.is-active {
+  background: var(--accent);
+  color: #ffffff;
+}
+.file-stage-badge.is-draft {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+.file-stage-badge.is-fot {
+  background: var(--info-bg);
+  color: var(--info);
+}
+.file-stage-badge.is-final {
+  background: var(--positive-bg);
+  color: var(--positive);
+}

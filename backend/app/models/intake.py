@@ -104,6 +104,11 @@ class IntakeExtractedData(CamelModel):
     edited_fields: list[str] = []
 
 
+FileFolderBucket = Literal["SUBMISSION", "LEGAL_CONTRACT", "CORRESPONDENCE", "PRICING"]
+ContractDocumentStage = Literal["DRAFT", "FOT", "FINAL"]
+ContractStageSource = Literal["AI", "HEURISTIC", "MANUAL"]
+
+
 class ProgrammeMatchCandidate(CamelModel):
     programme_id: str
     label: str
@@ -138,10 +143,19 @@ class SubmissionDraftOut(CamelModel):
     match_candidates: list[ProgrammeMatchCandidate] = []
     reused_existing: bool = False
     ignored_for_notes: bool = False
+    folder_bucket: FileFolderBucket | None = None
+    contract_stage: ContractDocumentStage | None = None
+    contract_stage_source: ContractStageSource | None = None
+    stored_rel_path: str | None = None
 
 
 class FileNotesIgnoreRequest(CamelModel):
     ignored: bool
+
+
+class FileBucketUpdateRequest(CamelModel):
+    folder_bucket: FileFolderBucket | None = None
+    contract_stage: ContractDocumentStage | None = None
 
 
 class SubmissionDraftUpdate(CamelModel):

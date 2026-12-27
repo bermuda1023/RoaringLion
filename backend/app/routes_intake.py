@@ -22,6 +22,7 @@ from app.models.intake import (
     IntakeDraftStatus,
     IntakeStatusResponse,
     ProgrammeWatchedFolderUpdate,
+    FileBucketUpdateRequest,
     FileNotesIgnoreRequest,
     SubmissionConfirmRequest,
     SubmissionConfirmResponse,
@@ -100,6 +101,8 @@ def create_intake_router(
         peril: str | None = Form(default=None),
         vendor: str | None = Form(default=None),
         event_rate_file: UploadFile | None = File(default=None),
+        folder_bucket: str | None = Form(default=None),
+        contract_stage: str | None = Form(default=None),
     ) -> SubmissionDraftOut:
         # Take the single ingest slot before reading the body, so a second upload
         # waits without a second copy of the file in memory. The wait is in a
@@ -132,6 +135,8 @@ def create_intake_router(
                         vendor=vendor,
                         event_rate_bytes=rate_raw or None,
                         event_rate_filename=rate_name,
+                        folder_bucket=folder_bucket,
+                        contract_stage=contract_stage,
                     )
                 )
             except KeyError as exc:
@@ -258,6 +263,20 @@ def create_intake_router(
             return svc.set_ignored_for_notes(draft_id, req.ignored)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Submission draft not found") from exc
+
+    @router.patch("/drafts/{draft_id}/bucket", response_model=SubmissionDraftOut)
+    def update_draft_bucket(draft_id: str, req: FileBucketUpdateRequest) -> SubmissionDraftOut:
+        """Move a programme file into a folder bucket and/or override its Draft/FOT/Final contract stage."""
+        try:
+            return svc.update_file_bucket(
+                draft_id,
+                folder_bucket=req.folder_bucket,
+                contract_stage=req.contract_stage,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Submission draft not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/drafts/{draft_id}/reread", response_model=SubmissionDraftOut)
     async def reread_draft(draft_id: str) -> SubmissionDraftOut:

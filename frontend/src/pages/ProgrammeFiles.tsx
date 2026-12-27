@@ -57,6 +57,7 @@ export function ProgrammeFiles({
         <ProgrammeIntakePanel
           programmeId={programme.programmeId}
           programmeLabel={`${programme.cedentName} — ${programme.programmeName}`}
+          treatyYear={programme.treatyYear}
           watchedFolder={watchedFolder}
           onProgrammeUpdated={() => {
             qc.invalidateQueries({ queryKey: ['contractDossier', programme.programmeId] });

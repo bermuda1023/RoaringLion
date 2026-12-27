@@ -5,6 +5,9 @@ import type { GraphSpec, RunManifest } from '../types/contracts';
 export type IntakeDoor = 'DROP_IN' | 'EMAIL' | 'FOLDER';
 export type IntakeDraftStatus = 'PENDING_REVIEW' | 'CONFIRMED' | 'DISCARDED';
 export type IntakeFileKind = 'YELT' | 'ELT' | 'PDF' | 'EXCEL' | 'TEXT' | 'IMAGE';
+export type FileFolderBucket = 'SUBMISSION' | 'LEGAL_CONTRACT' | 'CORRESPONDENCE' | 'PRICING';
+export type ContractDocumentStage = 'DRAFT' | 'FOT' | 'FINAL';
+export type ContractStageSource = 'AI' | 'HEURISTIC' | 'MANUAL';
 
 export interface IntakeLayerDraft {
   layerCode: string;
@@ -91,6 +94,14 @@ export interface SubmissionDraftOut {
   reusedExisting?: boolean;
   /** Left out of underwriting notes when true. */
   ignoredForNotes?: boolean;
+  /** Lazy folder bucket assigned on the programme. */
+  folderBucket?: FileFolderBucket | null;
+  /** Legal contract stage (Draft / FOT / Final) for LEGAL_CONTRACT files. */
+  contractStage?: ContractDocumentStage | null;
+  /** Whether contractStage came from AI, heuristic, or manual override. */
+  contractStageSource?: ContractStageSource | null;
+  /** Relative path materialized under programme_files/. */
+  storedRelPath?: string | null;
 }
 
 export interface SubmissionConfirmRequest {
@@ -313,6 +324,8 @@ export const intakeApi = {
       peril?: string;
       vendor?: string;
       eventRateFile?: File | null;
+      folderBucket?: FileFolderBucket;
+      contractStage?: ContractDocumentStage;
     },
   ): Promise<SubmissionDraftOut> => {
     const fd = new FormData();
@@ -326,6 +339,8 @@ export const intakeApi = {
     if (loss?.peril) fd.append('peril', loss.peril);
     if (loss?.vendor) fd.append('vendor', loss.vendor);
     if (loss?.eventRateFile) fd.append('event_rate_file', loss.eventRateFile);
+    if (loss?.folderBucket) fd.append('folder_bucket', loss.folderBucket);
+    if (loss?.contractStage) fd.append('contract_stage', loss.contractStage);
     const res = await fetch(apiUrl('/api/intake/drop-in'), {
       method: 'POST',
       headers: actorNameHeaders(),
@@ -368,6 +383,16 @@ export const intakeApi = {
 
   setFileIgnored: (draftId: string, ignored: boolean) =>
     postJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}/ignore`, { ignored }),
+
+  setFileBucket: (
+    draftId: string,
+    body: { folderBucket?: FileFolderBucket | null; contractStage?: ContractDocumentStage | null },
+  ) =>
+    fetchJson<SubmissionDraftOut>(`/api/intake/drafts/${draftId}/bucket`, {
+      method: 'PATCH',
+      headers: actorNameHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body),
+    }),
 
   setWatchedFolder: (programmeId: string, watchedFolder: string | null) =>
     putJson<ContractFull>(`/api/intake/programmes/${programmeId}/watched-folder`, { watchedFolder }),

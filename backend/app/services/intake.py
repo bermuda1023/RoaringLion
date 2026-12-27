@@ -102,6 +102,13 @@ from app.services.intake_parsers import (
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.loss_catalogue import resolve_loss_unit
 from app.services.pcs_catalog import PcsEventMatch, PcsMatchInputRow, match_pcs_events
+from app.services.programme_files import (
+    classify_contract_stage,
+    move_programme_bucket_file,
+    normalize_contract_stage,
+    normalize_folder_bucket,
+    write_programme_bucket_file,
+)
 from app.services.sim_sets import SimSetStore
 
 SUPPORTED_INTAKE_EXTS = EXCEL_INTAKE_EXTS | IMAGE_INTAKE_EXTS | TEXT_INTAKE_EXTS | {".pdf", ".csv", ".parquet"}
@@ -1456,6 +1463,10 @@ class SubmissionIntakeService:
             match_status=match_status,
             match_candidates=candidates,
             ignored_for_notes=bool(rec.ignored_for_notes),
+            folder_bucket=rec.folder_bucket,
+            contract_stage=rec.contract_stage,
+            contract_stage_source=rec.contract_stage_source,
+            stored_rel_path=rec.stored_rel_path,
         )
 
     # ─────────────────────────── Core Single Pipeline ───────────────────────────
@@ -1691,6 +1702,8 @@ class SubmissionIntakeService:
         vendor: str | None = None,
         event_rate_bytes: bytes | None = None,
         event_rate_filename: str | None = None,
+        folder_bucket: str | None = None,
+        contract_stage: str | None = None,
     ) -> SubmissionDraftOut:
         """Process one submission file through the unified pipeline and save a PENDING_REVIEW draft.
 
@@ -1726,6 +1739,8 @@ class SubmissionIntakeService:
                 vendor=vendor,
                 event_rate_bytes=event_rate_bytes,
                 event_rate_filename=event_rate_filename,
+                folder_bucket=folder_bucket,
+                contract_stage=contract_stage,
             )
         with ingest_lock:
             return self._ingest_file_holding_gate(
@@ -1753,6 +1768,8 @@ class SubmissionIntakeService:
                 vendor=vendor,
                 event_rate_bytes=event_rate_bytes,
                 event_rate_filename=event_rate_filename,
+                folder_bucket=folder_bucket,
+                contract_stage=contract_stage,
             )
 
     def _ingest_file_holding_gate(
@@ -1782,6 +1799,8 @@ class SubmissionIntakeService:
         vendor: str | None = None,
         event_rate_bytes: bytes | None = None,
         event_rate_filename: str | None = None,
+        folder_bucket: str | None = None,
+        contract_stage: str | None = None,
     ) -> SubmissionDraftOut:
         """Ingest one file. Caller holds the one-at-a-time slot.
 
@@ -2052,6 +2071,27 @@ class SubmissionIntakeService:
                 target_programme_id=target_programme_id,
             )
 
+            norm_bucket = normalize_folder_bucket(folder_bucket)
+            norm_stage = normalize_contract_stage(contract_stage)
+            stage_source: str | None = None
+            if norm_bucket == "LEGAL_CONTRACT":
+                if norm_stage is not None:
+                    stage_source = "MANUAL"
+                else:
+                    norm_stage, stage_source = classify_contract_stage(filename, extracted.raw_excerpt)
+            else:
+                norm_stage = None
+                stage_source = None
+
+            stored_rel_path = write_programme_bucket_file(
+                contract=matched_contract,
+                folder_bucket=norm_bucket,
+                contract_stage=norm_stage,
+                filename=filename,
+                raw_bytes=raw_bytes,
+                draft_id=draft_id,
+            )
+
             resolved_group = group_id or f"grp-drop-{draft_id}"
             rec = SubmissionDraftRecord(
                 draft_id=draft_id,
@@ -2067,6 +2107,10 @@ class SubmissionIntakeService:
                 group_label=(group_label or filename)[:300],
                 match_status=match_status or "",
                 match_candidates_json=json.dumps([item.model_dump() for item in stored_candidates]),
+                folder_bucket=norm_bucket,
+                contract_stage=norm_stage,
+                contract_stage_source=stage_source,
+                stored_rel_path=stored_rel_path,
                 sim_set_id=sim_set_id,
                 overall_confidence=overall_conf,
                 extracted_json=extracted.model_dump_json(),
@@ -3006,6 +3050,58 @@ class SubmissionIntakeService:
             if rec is None:
                 raise KeyError(draft_id)
             rec.ignored_for_notes = bool(ignored)
+            rec.updated_at = _utcnow()
+            db.commit()
+            db.refresh(rec)
+            out = self._record_to_out(rec)
+        return self._apply_group_sizes([out])[0]
+
+    def update_file_bucket(
+        self,
+        draft_id: str,
+        *,
+        folder_bucket: str | None = None,
+        contract_stage: str | None = None,
+    ) -> SubmissionDraftOut:
+        """Move a programme file to a folder bucket and/or override its legal contract stage."""
+        norm_bucket = normalize_folder_bucket(folder_bucket)
+        norm_stage = normalize_contract_stage(contract_stage)
+        with get_session() as db:
+            rec = db.get(SubmissionDraftRecord, draft_id)
+            if rec is None:
+                raise KeyError(draft_id)
+            next_bucket = norm_bucket if folder_bucket is not None else rec.folder_bucket
+            if next_bucket == "LEGAL_CONTRACT":
+                if norm_stage is not None:
+                    next_stage = norm_stage
+                    next_source = "MANUAL"
+                elif rec.folder_bucket == "LEGAL_CONTRACT" and rec.contract_stage:
+                    next_stage = rec.contract_stage
+                    next_source = rec.contract_stage_source or "HEURISTIC"
+                else:
+                    extracted = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
+                    next_stage, next_source = classify_contract_stage(rec.source_filename, extracted.raw_excerpt)
+            else:
+                next_stage = None
+                next_source = None
+
+            prog_id = rec.confirmed_programme_id or rec.target_programme_id
+            contract = self.contract_store.get_contract(prog_id) if prog_id else None
+            fallback_path = find_raw_submission_file(rec.draft_id, rec.source_filename)
+            new_rel_path = move_programme_bucket_file(
+                contract=contract,
+                old_rel_path=rec.stored_rel_path,
+                folder_bucket=next_bucket,
+                contract_stage=next_stage,
+                filename=rec.source_filename,
+                draft_id=rec.draft_id,
+                fallback_bytes_path=fallback_path,
+            )
+
+            rec.folder_bucket = next_bucket
+            rec.contract_stage = next_stage
+            rec.contract_stage_source = next_source
+            rec.stored_rel_path = new_rel_path
             rec.updated_at = _utcnow()
             db.commit()
             db.refresh(rec)

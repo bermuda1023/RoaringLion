@@ -239,6 +239,14 @@ def init_engine(db_url: str | None = None):
                 "ALTER TABLE submission_drafts ADD COLUMN ignored_for_notes "
                 f"BOOLEAN NOT NULL DEFAULT {default_sql}"
             )
+        if "folder_bucket" not in draft_cols:
+            draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN folder_bucket VARCHAR(30)")
+        if "contract_stage" not in draft_cols:
+            draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN contract_stage VARCHAR(20)")
+        if "contract_stage_source" not in draft_cols:
+            draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN contract_stage_source VARCHAR(20)")
+        if "stored_rel_path" not in draft_cols:
+            draft_alters.append("ALTER TABLE submission_drafts ADD COLUMN stored_rel_path VARCHAR(500)")
         if draft_alters:
             with _engine.begin() as conn:
                 for stmt in draft_alters:
