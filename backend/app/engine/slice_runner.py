@@ -86,7 +86,6 @@ _REGION_LABELS: dict[str, str] = {
     "JP": "JP · Japan",
     "EU": "EU · Europe",
     "AU": "AU · Australia",
-    "GL": "GL · Global",
 }
 
 _PERIL_LABELS: dict[str, str] = {
@@ -94,11 +93,10 @@ _PERIL_LABELS: dict[str, str] = {
     "EQ": "EQ · Earthquake",
     "CS": "CS · Convective Storm",
     "WF": "WF · Wildfire",
+    "WT": "WT · Winterstorm",
     "FL": "FL · Flood",
     "FR": "FR · Fire",
-    "WT": "WT · Winterstorm",
     "TR": "TR · Terrorism",
-    "CY": "CY · Cyber",
 }
 
 # Content-addressed LRU cache for DAG intermediate node outputs:

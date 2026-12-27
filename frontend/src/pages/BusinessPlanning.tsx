@@ -20,12 +20,13 @@ import { fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 const REGION_CHOICES = ['ALL', 'US', 'US-FL', 'US-TX', 'US-CA', 'US-SE', 'US-NE', 'US-MW', 'EU-DE', 'JP'];
-const PERIL_CHOICES = ['ALL', 'WS', 'EQ', 'CS', 'WF', 'FL', 'CY'];
+const PERIL_CHOICES = ['ALL', 'WS', 'EQ', 'CS', 'WF', 'WT', 'FL'];
 const REGION_PERIL_CHOICES = [
   'US-FL-WS',
   'US-TX-WS',
   'US-SE-WS',
   'US-NE-WS',
+  'US-NE-WT',
   'US-CA-EQ',
   'US-CA-WF',
   'US-MW-CS',

@@ -112,11 +112,11 @@ REGION_PERIL_GEOS: dict[str, tuple[GeoAnchor, ...]] = {
         GeoAnchor("AU-QLD-CNS", "Cairns / Far North QLD", "AU", "AU-QLD", -16.92, 145.77, 0.30, "a=> At the Coast"),
         GeoAnchor("AU-QLD-TSV", "Townsville, QLD", "AU", "AU-QLD", -19.26, 146.82, 0.26, "a=> At the Coast"),
     ),
-    "GL-CY-CY": (
-        GeoAnchor("US-NY-36061", "New York, NY", "US", "US-NY", 40.71, -74.01, 0.35, "g=> +10 Miles from Coast"),
-        GeoAnchor("US-CA-06075", "San Francisco, CA", "US", "US-CA", 37.77, -122.42, 0.25, "g=> +10 Miles from Coast"),
-        GeoAnchor("EU-UK-LN", "Greater London, UK", "GB", "EU-GB", 51.51, -0.13, 0.22, "g=> +10 Miles from Coast"),
-        GeoAnchor("EU-DE-NW", "Frankfurt / DE Hub", "DE", "EU-DE", 50.11, 8.68, 0.18, "g=> +10 Miles from Coast"),
+    "US-NE-WT": (
+        GeoAnchor("US-NY-36061", "New York Metro, NY", "US", "US-NY", 40.71, -74.01, 0.34, "b=> 0 - 0.5 Miles from Coast"),
+        GeoAnchor("US-MA-25025", "Boston / Suffolk, MA", "US", "US-MA", 42.36, -71.06, 0.28, "a=> At the Coast"),
+        GeoAnchor("US-PA-42101", "Philadelphia, PA", "US", "US-PA", 39.95, -75.17, 0.22, "f=> 5.0 - 10 Miles from Coast"),
+        GeoAnchor("US-CT-09003", "Hartford, CT", "US", "US-CT", 41.76, -72.67, 0.16, "g=> +10 Miles from Coast"),
     ),
 }
 
@@ -369,16 +369,16 @@ SCENARIO_PRESETS: tuple[ScenarioPreset, ...] = (
         description="Severe tropical cyclone impacting Queensland coast from Cairns to Brisbane.",
     ),
     ScenarioPreset(
-        preset_id="preset-gl-cyber",
-        name="Global Cloud Provider 72h Outage",
-        category="Systemic Cyber",
-        peril="CY",
-        region_perils=["GL-CY-CY"],
-        wind_mph=None,
-        default_damage_ratio=0.030,
-        exposed_fraction=0.50,
-        event_date="2027-07-12T08:00:00Z",
-        description="Multi-region cloud outage + systemic business interruption event.",
+        preset_id="preset-us-ne-winterstorm",
+        name="Northeast Nor'easter & Deep Freeze",
+        category="Winterstorm",
+        peril="WT",
+        region_perils=["US-NE-WT"],
+        wind_mph=75.0,
+        default_damage_ratio=0.024,
+        exposed_fraction=0.48,
+        event_date="2027-02-14T06:00:00Z",
+        description="Multi-state Northeast blizzard, snow-load, and pipe-freeze catastrophe event.",
     ),
 )
 
@@ -426,8 +426,8 @@ def _effective_region_perils(contract: ContractFull) -> list[str]:
         out.append("US-MW-CS")
     if "WF" in perils:
         out.append("US-CA-WF")
-    if "CY" in perils:
-        out.append("GL-CY-CY")
+    if "WT" in perils:
+        out.append("US-NE-WT")
     return out or ["US-FL-WS"]
 
 
@@ -516,7 +516,7 @@ def industry_index_tiv_m_for_ilw(contract: ContractFull) -> float:
 
 def _segment_weights_for_contract(contract: ContractFull) -> dict[str, float]:
     name_l = f"{contract.cedent_name} {contract.programme_name} {contract.profile.planning_class}".lower()
-    if "commercial" in name_l or "specialty" in name_l or "cyber" in name_l:
+    if "commercial" in name_l or "specialty" in name_l:
         return {"RESIDENTIAL": 0.15, "COMMERCIAL": 0.65, "INDUSTRIAL": 0.15, "AUTO": 0.05}
     if "homeowners" in name_l or "residential" in name_l or "mutual" in name_l or "farm" in name_l:
         return {"RESIDENTIAL": 0.68, "COMMERCIAL": 0.22, "INDUSTRIAL": 0.05, "AUTO": 0.05}

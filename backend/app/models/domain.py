@@ -574,6 +574,7 @@ class PortfolioSliceSpec(CamelModel):
     programme_ids: list[str] | None = None
     business_plan_id: str | None = None
     business_plan_side: str | None = None  # "PROFORMA" (default) | "SNAPSHOT"
+    branch_id: str | None = None  # Optional What-If Portfolio Branch / Model-Update Study ID
 
 
 class PortfolioCompareRequest(CamelModel):

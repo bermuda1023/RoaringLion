@@ -35,7 +35,7 @@ _PERIL_COLUMNS = {
     "FL": "FL_EXPLIM_NET",
     "FR": "FR_EXPLIM_NET",
     "TR": "TR_EXPLIM_NET",
-    "CY": "CY_EXPLIM_NET",
+    "WT": "WT_EXPLIM_NET",
 }
 
 # code, scheme, weight, low dollars, high dollars.

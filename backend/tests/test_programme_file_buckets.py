@@ -2,14 +2,40 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
+import pytest
 from starlette.testclient import TestClient
 
+from app.db.database import get_session
+from app.db.models import SubmissionDraftRecord
 from app.main import app
 from app.services.programme_files import programme_files_root
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_created_bucket_deals_and_drafts():
+    before_ids = {c["programmeId"] for c in client.get("/api/contracts").json()}
+    with get_session() as db:
+        before_drafts = {d.draft_id for d in db.query(SubmissionDraftRecord).all()}
+    yield
+    after_ids = {c["programmeId"] for c in client.get("/api/contracts").json()}
+    for pid in after_ids - before_ids:
+        client.delete(f"/api/contracts/{pid}")
+    with get_session() as db:
+        for d in db.query(SubmissionDraftRecord).all():
+            if d.draft_id not in before_drafts:
+                db.delete(d)
+        db.commit()
+    root = programme_files_root()
+    yr_dir = root / "2027"
+    if yr_dir.is_dir():
+        for sub in yr_dir.iterdir():
+            if sub.is_dir() and sub.name.startswith("Harbour Mutual"):
+                shutil.rmtree(sub, ignore_errors=True)
 
 
 def _create_deal(name: str = "Bucket Test Tower") -> dict:

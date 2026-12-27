@@ -288,9 +288,8 @@ def ingest_ert_fast_parquet(
     )
 
     peril_cols = _peril_source_columns(names)
-    # Cyber has no ert_fast column. Keep CY_EXPLIM_NET when a file actually has it
-    # so those county dollars are not dropped on the floor.
-    for prefix in ("CY",):
+    # Winterstorm (WT) is outside the 6 ert_fast columns; keep WT_EXPLIM_NET / WT_TOTAL_TIV when present.
+    for prefix in ("WT",):
         net_name = f"{prefix}_EXPLIM_NET"
         gross_name = f"{prefix}_TOTAL_TIV"
         lower = {n.lower(): n for n in names}

@@ -358,14 +358,6 @@ class SubmissionDraftRecord(Base):
     match_candidates_json: Mapped[str] = mapped_column(Text, default="[]")
     # Left out of underwriting-note context. Existing databases gain the column on startup.
     ignored_for_notes: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
-    # Lazy programme file-bucket organization: SUBMISSION | LEGAL_CONTRACT | CORRESPONDENCE | PRICING
-    folder_bucket: Mapped[str | None] = mapped_column(String(30), nullable=True, index=True)
-    # For LEGAL_CONTRACT files: DRAFT | FOT | FINAL
-    contract_stage: Mapped[str | None] = mapped_column(String(20), nullable=True)
-    # How contract_stage was determined: AI | HEURISTIC | MANUAL
-    contract_stage_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
-    # Relative path inside programme_files/ (e.g. "2027/Farmers Group - US Wind/Legal Contract/FOT/file.pdf")
-    stored_rel_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     sim_set_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     overall_confidence: Mapped[float] = mapped_column(Float, default=0.5)
     extracted_json: Mapped[str] = mapped_column(Text, default="{}")

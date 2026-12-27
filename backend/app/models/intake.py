@@ -83,6 +83,11 @@ class YearlyExposureFactor(CamelModel):
     confidence: float = Field(default=0.80, ge=0, le=1)
 
 
+FileFolderBucket = Literal["SUBMISSION", "LEGAL_CONTRACT", "CORRESPONDENCE", "PRICING"]
+ContractDocumentStage = Literal["DRAFT", "FOT", "FINAL"]
+ContractStageSource = Literal["AI", "HEURISTIC", "MANUAL"]
+
+
 class IntakeExtractedData(CamelModel):
     cedent_name: str = ""
     programme_name: str = ""
@@ -102,11 +107,10 @@ class IntakeExtractedData(CamelModel):
     raw_excerpt: str = ""
     # Field names the reviewer saved. A later read must not overwrite them.
     edited_fields: list[str] = []
-
-
-FileFolderBucket = Literal["SUBMISSION", "LEGAL_CONTRACT", "CORRESPONDENCE", "PRICING"]
-ContractDocumentStage = Literal["DRAFT", "FOT", "FINAL"]
-ContractStageSource = Literal["AI", "HEURISTIC", "MANUAL"]
+    folder_bucket: FileFolderBucket | None = None
+    contract_stage: ContractDocumentStage | None = None
+    contract_stage_source: ContractStageSource | None = None
+    stored_rel_path: str | None = None
 
 
 class ProgrammeMatchCandidate(CamelModel):

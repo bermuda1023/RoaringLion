@@ -27,7 +27,7 @@ REGION_PERILS: list[str] = [
     "US-CA-WF",
     "JP-TY-WS",
     "AU-QLD-WS",
-    "GL-CY-CY",
+    "US-NE-WT",
 ]
 
 RP_TO_ID: dict[str, int] = {k: i for i, k in enumerate(REGION_PERILS)}
@@ -109,7 +109,7 @@ def generate_synthetic_sim_set(
         ("US-CA-WF", 0.38, 2.20, 11.5, 280, 32),
         ("JP-TY-WS", 0.42, 2.15, 13.0, 250, 28),
         ("AU-QLD-WS", 0.30, 2.25, 11.0, 45, 45),
-        ("GL-CY-CY", 0.22, 2.05, 14.5, 180, 105),
+        ("US-NE-WT", 0.22, 2.05, 14.5, 40, 35),
     ]
 
     t_parts: list[np.ndarray] = []

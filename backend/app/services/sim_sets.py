@@ -507,7 +507,11 @@ class SimSetStore:
             recs = q.order_by(SimSetRecord.created_at.desc()).all()
             out: list[SimSetDetail] = []
             for r in recs:
-                if is_book_sim_set_id(r.sim_set_id) or str(r.sim_set_id or "").startswith("sim-vmerge-"):
+                if (
+                    is_book_sim_set_id(r.sim_set_id)
+                    or str(r.sim_set_id or "").startswith("sim-vmerge-")
+                    or str(r.sim_set_id or "").startswith("sim-shadow-")
+                ):
                     continue
                 aal = self._aal_cache.get((r.sim_set_id, r.content_hash or ""))
                 if aal is None and r.sim_set_id in self._cache:

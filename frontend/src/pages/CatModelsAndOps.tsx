@@ -67,6 +67,7 @@ const PERIL_OPTIONS: { code: string; label: string }[] = [
   { code: 'EQ', label: 'Earthquake' },
   { code: 'CS', label: 'Severe Thunderstorm' },
   { code: 'WF', label: 'Wildfire' },
+  { code: 'WT', label: 'Winterstorm' },
   { code: 'FL', label: 'Flood' },
   { code: 'TR', label: 'Terrorism' },
 ];
@@ -76,6 +77,7 @@ const SUB_PERILS_BY_PERIL: Record<string, string[]> = {
   EQ: ['FIRE_FOLLOWING', 'SPRINKLER_LEAKAGE', 'LIQUEFACTION', 'LANDSLIDE', 'TSUNAMI'],
   CS: ['TORNADO', 'HAIL', 'STRAIGHT_LINE_WINDS'],
   WF: ['SMOKE'],
+  WT: ['FREEZE', 'SNOW_ICE_LOAD', 'WINTER_WIND'],
   FL: ['INLAND_FLOOD', 'COASTAL_FLOOD'],
   TR: [],
 };
@@ -88,6 +90,7 @@ export interface CatModelsAndOpsProps {
   onSelectProgramme?: (id: string) => void;
   onOpenStructure?: (id: string) => void;
   onOpenExposure?: (id: string) => void;
+  onOpenPortfolioCompare?: (branchId?: string | null) => void;
   subView?: 'workbench' | 'method' | null;
   onSubViewChange?: (next: 'workbench' | 'method') => void;
   mode?: 'deal' | 'ops';
@@ -97,6 +100,7 @@ export function CatModelsAndOps({
   programmes = [],
   selectedProgId = '',
   onSelectProgramme,
+  onOpenPortfolioCompare,
   subView,
   onSubViewChange,
   mode = 'deal',
@@ -484,6 +488,7 @@ export function CatModelsAndOps({
           programmes={programmes}
           selectedProgId={selectedProgId}
           onSelectProgramme={onSelectProgramme}
+          onOpenPortfolioCompare={onOpenPortfolioCompare}
           showRecipe={false}
           showRevaluation={true}
           revaluationDefaultCollapsed={false}
@@ -991,6 +996,29 @@ export function CatModelsAndOps({
                             />
                             Include Smoke Damage
                           </label>
+                        </div>
+                      )}
+
+                      {/* WINTERSTORM OPTIONS */}
+                      {hasPeril('WT') && (
+                        <div style={{ padding: '8px 10px', background: 'var(--surface)', borderRadius: 6, border: '1px solid var(--border)' }}>
+                          <div style={{ fontSize: 11.5, fontWeight: 700, marginBottom: 6 }}>Winterstorm Sub-Perils</div>
+                          <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' }}>
+                            {[
+                              { code: 'FREEZE', label: 'Freeze / Pipe Burst' },
+                              { code: 'SNOW_ICE_LOAD', label: 'Snow & Ice Load' },
+                              { code: 'WINTER_WIND', label: 'Extratropical / Winter Wind' },
+                            ].map((sp) => (
+                              <label key={sp.code} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={subPerils.includes(sp.code)}
+                                  onChange={() => toggleSubPeril(sp.code)}
+                                />
+                                {sp.label}
+                              </label>
+                            ))}
+                          </div>
                         </div>
                       )}
 

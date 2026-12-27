@@ -1090,7 +1090,7 @@ export function ContractManager({
               <option value="JP-TY-WS">JP-TY-WS</option>
               <option value="JP-KANTO-EQ">JP-KANTO-EQ</option>
               <option value="AU-QLD-WS">AU-QLD-WS</option>
-              <option value="GL-CY-CY">GL-CY-CY</option>
+              <option value="US-NE-WT">US-NE-WT</option>
             </select>
             <div style={{ width: '100%', fontSize: 11, color: 'var(--teal)' }}>
               {newDealBasis === 'ILW'

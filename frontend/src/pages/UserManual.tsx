@@ -167,7 +167,7 @@ const MANUAL_SECTIONS: ManualSection[] = [
             <tr>
               <td><code>/{'{id}'}/notes</code> · <code>/{'{id}'}/files</code></td>
               <td>Underwriting Notes &amp; Programme Files</td>
-              <td>AI underwriting memo, timestamped discussion trail, uploads &amp; watched folders</td>
+              <td>AI underwriting memo, timestamped discussion trail, and lazy 4-bucket deal folders (<code>Submission</code>, <code>Legal Contract</code> with AI <code>Draft</code>/<code>FOT</code>/<code>Final</code> triage, <code>Correspondence</code>, <code>Pricing</code>)</td>
             </tr>
             <tr>
               <td><code>/submissions</code></td>
@@ -612,8 +612,8 @@ const MANUAL_SECTIONS: ManualSection[] = [
           <li>
             <strong>Peril Selector:</strong> Top peril bar switches county TIV between <code>ALL</code> (max across
             modelled perils at each location), <code>WS</code> (Hurricane / Windstorm), <code>EQ</code> (Earthquake),{' '}
-            <code>CS</code> (Severe Convective Storm), and <code>WF</code> (Wildfire / Fire, matching both{' '}
-            <code>WF</code> and <code>FR</code> EDM columns). Cyber is excluded from the physical cat map.
+            <code>CS</code> (Severe Convective Storm), <code>WF</code> (Wildfire / Fire, matching both <code>WF</code>{' '}
+            and <code>FR</code> EDM columns), and <code>WT</code> (Winterstorm).
           </li>
         </ul>
 
@@ -1285,11 +1285,11 @@ const MANUAL_SECTIONS: ManualSection[] = [
               <td><strong>Peril Net &amp; Gross TIV</strong></td>
               <td>
                 <code>{'{PERIL}'}_EXPLIM_NET</code> (net limit/TIV) and <code>{'{PERIL}'}_TOTAL_TIV</code> (gross TIV)
-                for <code>PERIL ∈ {'{EQ, WS, CS, FL, FR, TR}'}</code>
+                for core perils <code>WS, EQ, CS, WF, WT</code> and secondary perils <code>FL, FR, TR</code>
               </td>
               <td>
-                <code>HU</code> maps to <code>WS</code>; <code>SCS</code> maps to <code>CS</code>; <code>WF</code>{' '}
-                queries match both <code>WF</code> and <code>FR</code>
+                <code>HU</code> maps to <code>WS</code> (Hurricane/Windstorm); <code>SCS</code> maps to <code>CS</code>;{' '}
+                <code>WF</code> queries match both <code>WF</code> and <code>FR</code>; <code>WT</code> is Winterstorm
               </td>
             </tr>
           </tbody>
@@ -1340,13 +1340,34 @@ const MANUAL_SECTIONS: ManualSection[] = [
             <strong>Method</strong> tab (<code>/models/method</code>) for full charts and worked diagrams.
           </li>
           <li>
-            <strong>EDM / CEDE Model Recipes:</strong> Record which Exposure Database, portfolio numbers, peril mapping,
-            demand surge, storm-surge leakage, and vendor model version were used when pricing and binding each deal.
+            <strong>EDM / CEDE Model Recipes:</strong> Record which Exposure Database, portfolio numbers, peril mapping
+            (across the 5 core perils <code>WS</code>, <code>EQ</code>, <code>CS</code>, <code>WF</code>,{' '}
+            <code>WT</code> plus secondary perils), demand surge, storm-surge leakage, and vendor model version were
+            used when pricing and binding each deal.
           </li>
           <li>
-            <strong>Model-Update Impact Readiness:</strong> Keeping an immutable recipe per bound contract enables
-            systematic book-wide reruns whenever vendor models update (e.g. comparing expiring vs. updated hurricane or
-            SCS vulnerability versions).
+            <strong>Shadow Model-Update Studies &amp; What-If Portfolio Branches (<code>/operations</code> →{' '}
+            <code>/portfolio/compare</code>):</strong> When a vendor releases a new model version (for example, AIR
+            Hurricane <code>v12.0 → v13.0</code>), running <strong>Portfolio-Wide Model Update Impact Rerun</strong> on{' '}
+            <code>/operations</code> launches isolated <strong>Shadow Cat Model Jobs</strong> (badged{' '}
+            <code>SHADOW</code> in the Live Jobs Monitor) that splice only the updated peril&apos;s loss runs into a
+            shadow composite Simulation Set per affected deal while leaving official as-bound pricing, other perils,
+            ticked <code>LOSS_SOURCE</code> runs, and locked bind snapshots completely untouched. Each study is
+            automatically saved as a <strong>What-If Portfolio Branch</strong> so you can click{' '}
+            <strong>Compare Full EP Curves in Portfolio Returns →</strong> (or select it under{' '}
+            <code>/portfolio/compare</code>) to inspect full 100k-trial OEP, AEP, TVaR, and Peril/Region-Peril deltas
+            between the <em>Current As-Bound Book</em> and the updated model view.
+          </li>
+          <li>
+            <strong>Lazy Programme File Buckets &amp; AI Contract Stage Triage (<code>/{'{id}'}/files</code>):</strong>{' '}
+            Each programme organizes files on disk under{' '}
+            <code>programme_files/&lt;TreatyYear&gt;/&lt;Cedent - Programme&gt;/</code> with four dedicated dropboxes:{' '}
+            <code>Submission</code>, <code>Legal Contract</code>, <code>Correspondence</code>, and <code>Pricing</code>.
+            Subfolders are created lazily only when a file is dropped into that bucket (and pruned automatically when
+            emptied). Dropping a document into <strong>Legal Contract</strong> runs AI contract-stage classification
+            (with deterministic keyword fallback) to file it into <code>Legal Contract/Draft</code>,{' '}
+            <code>Legal Contract/FOT</code>, or <code>Legal Contract/Final</code>, with 1-click stage override pills and
+            bucket move selectors on every attachment.
           </li>
         </ul>
 

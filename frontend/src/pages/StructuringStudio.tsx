@@ -213,6 +213,7 @@ export function StructuringStudio({
           settingsSummary?: string[];
           rpxFilename?: string | null;
           hasExposure?: boolean;
+          isShadow?: boolean;
         }[]
       >('/api/model-runs'),
   });
@@ -271,6 +272,7 @@ export function StructuringStudio({
 
     for (const j of modelRunsQ.data ?? []) {
       if (j.programmeId !== selectedProg.programmeId) continue;
+      if (j.isShadow || String(j.simSetId || '').startsWith('sim-shadow-')) continue;
       const key = j.jobId;
       seenKeys.add(key);
       if (j.simSetId) seenKeys.add(j.simSetId);

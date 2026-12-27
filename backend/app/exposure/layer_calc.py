@@ -114,10 +114,10 @@ PERIL_ALIASES: dict[str, str] = {
     "HAIL": "CS",
     "WT": "WT",
     "WINTERSTORM": "WT",
+    "WINTER_STORM": "WT",
+    "FREEZE": "WT",
     "TR": "TR",
     "TERRORISM": "TR",
-    "CY": "CY",
-    "CYBER": "CY",
 }
 
 US_STATE_CODES = frozenset({

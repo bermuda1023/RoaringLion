@@ -355,6 +355,7 @@ export function App() {
   const [totalCapital, setTotalCapitalState] = useState<number>(450);
   const [optimizerPlanId, setOptimizerPlanId] = useState<string | null>(null);
   const [comparePlanId, setComparePlanId] = useState<string | null>(null);
+  const [comparePresetId, setComparePresetId] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -768,6 +769,10 @@ export function App() {
             onOpenExposure={(id) => {
               commitNav({ tab: 'exposure', sessionProgrammeId: id || null, subView: null });
             }}
+            onOpenPortfolioCompare={(branchId) => {
+              setComparePresetId(branchId ? `study-${branchId}` : null);
+              commitNav({ tab: 'portfolio', subView: 'compare' });
+            }}
           />
         )}
 
@@ -836,6 +841,7 @@ export function App() {
             onChangeSubTab={(next) => commitNav({ subView: next === 'live' ? null : next })}
             refreshKey={selectedProg?.upliftSet.version}
             initialComparePlanId={comparePlanId}
+            initialComparePresetId={comparePresetId}
           />
         )}
 

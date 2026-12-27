@@ -128,6 +128,7 @@ class AirPerilBit(IntFlag):
 ERT_PERIL_TO_AIR_BITS: dict[str, int] = {
     "EQ": int(AirPerilBit.EQ | AirPerilBit.FF | AirPerilBit.SL | AirPerilBit.TS | AirPerilBit.LQ),
     "WS": int(AirPerilBit.TC | AirPerilBit.WS | AirPerilBit.SU),
+    "WT": int(AirPerilBit.WS),
     "CS": int(AirPerilBit.ST | AirPerilBit.HL | AirPerilBit.TD | AirPerilBit.SLW),
     "FL": int(AirPerilBit.CF | AirPerilBit.IF | AirPerilBit.PF),
     "FR": int(AirPerilBit.WF | AirPerilBit.SM),
@@ -156,7 +157,7 @@ AIR_PERIL_CODE_TO_ERT: dict[str, str] = {
     "WS": "WS",
     "TC": "WS",
     "HU": "WS",
-    "WT": "WS",
+    "WT": "WT",
     "ST": "CS",
     "SCS": "CS",
     "CS": "CS",

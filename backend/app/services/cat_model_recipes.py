@@ -142,7 +142,7 @@ class ExecuteRecipeRequest(CamelModel):
 
 class BookRevaluationRequest(CamelModel):
     vendor: str = "ALL"  # RMS | AIR | ALL
-    target_peril: str = "WS"  # WS | CS | EQ | WF | ALL
+    target_peril: str = "WS"  # WS | CS | EQ | WF | WT | ALL
     from_version: str | None = None
     to_version: str = "v24.0"
     event_rate_set_override: EventRateSet | None = None
@@ -150,6 +150,9 @@ class BookRevaluationRequest(CamelModel):
     storm_surge_override: bool | None = None
     scope: Literal["BOUND_ONLY", "BOUND_AND_PIPELINE"] = "BOUND_ONLY"
     total_capital_m: float = 450.0
+    study_name: str | None = None
+    launch_shadow_jobs: bool = True
+    save_as_branch: bool = True
 
 
 class BookRevaluationDealRow(CamelModel):
@@ -170,6 +173,8 @@ class BookRevaluationDealRow(CamelModel):
     our_premium_m: float
     before_lr_pct: float | None = None
     after_lr_pct: float | None = None
+    shadow_job_id: str | None = None
+    shadow_sim_set_id: str | None = None
 
 
 class BookRevaluationResponse(CamelModel):
@@ -193,22 +198,28 @@ class BookRevaluationResponse(CamelModel):
     after_tvar_250_m: float
     delta_tvar_250_m: float
     manifest_id: str
+    campaign_id: str | None = None
+    branch_id: str | None = None
+    branch_name: str | None = None
+    jobs_launched: int = 0
     deals: list[BookRevaluationDealRow] = Field(default_factory=list)
     note: str = ""
 
 
 # Deterministic vendor-version & setting hazard multipliers relative to baseline v23.0 / v11.0 Long-Term
 _MODEL_VERSION_HAZARD: dict[str, dict[str, float]] = {
-    "v21.0": {"WS": 0.91, "CS": 0.86, "EQ": 0.96, "WF": 0.84, "DEFAULT": 0.92},
-    "v22.0": {"WS": 0.95, "CS": 0.92, "EQ": 0.98, "WF": 0.90, "DEFAULT": 0.95},
-    "v23": {"WS": 1.00, "CS": 1.00, "EQ": 1.00, "WF": 1.00, "DEFAULT": 1.00},
-    "v23.0": {"WS": 1.00, "CS": 1.00, "EQ": 1.00, "WF": 1.00, "DEFAULT": 1.00},
-    "v24": {"WS": 1.09, "CS": 1.16, "EQ": 1.03, "WF": 1.21, "DEFAULT": 1.10},
-    "v24.0": {"WS": 1.09, "CS": 1.16, "EQ": 1.03, "WF": 1.21, "DEFAULT": 1.10},
-    "v25.0": {"WS": 1.14, "CS": 1.22, "EQ": 1.05, "WF": 1.28, "DEFAULT": 1.15},
-    "v10.0": {"WS": 0.93, "CS": 0.89, "EQ": 0.97, "WF": 0.88, "DEFAULT": 0.93},
-    "v11.0": {"WS": 1.00, "CS": 1.00, "EQ": 1.00, "WF": 1.00, "DEFAULT": 1.00},
-    "v12.0": {"WS": 1.08, "CS": 1.18, "EQ": 1.04, "WF": 1.24, "DEFAULT": 1.12},
+    "v21.0": {"WS": 0.91, "CS": 0.86, "EQ": 0.96, "WF": 0.84, "WT": 0.92, "DEFAULT": 0.92},
+    "v22.0": {"WS": 0.95, "CS": 0.92, "EQ": 0.98, "WF": 0.90, "WT": 0.95, "DEFAULT": 0.95},
+    "v23": {"WS": 1.00, "CS": 1.00, "EQ": 1.00, "WF": 1.00, "WT": 1.00, "DEFAULT": 1.00},
+    "v23.0": {"WS": 1.00, "CS": 1.00, "EQ": 1.00, "WF": 1.00, "WT": 1.00, "DEFAULT": 1.00},
+    "v24": {"WS": 1.09, "CS": 1.16, "EQ": 1.03, "WF": 1.21, "WT": 1.08, "DEFAULT": 1.10},
+    "v24.0": {"WS": 1.09, "CS": 1.16, "EQ": 1.03, "WF": 1.21, "WT": 1.08, "DEFAULT": 1.10},
+    "v25.0": {"WS": 1.14, "CS": 1.22, "EQ": 1.05, "WF": 1.28, "WT": 1.12, "DEFAULT": 1.15},
+    "v10.0": {"WS": 0.93, "CS": 0.89, "EQ": 0.97, "WF": 0.88, "WT": 0.93, "DEFAULT": 0.93},
+    "v11.0": {"WS": 1.00, "CS": 1.00, "EQ": 1.00, "WF": 1.00, "WT": 1.00, "DEFAULT": 1.00},
+    "v12.0": {"WS": 1.08, "CS": 1.18, "EQ": 1.04, "WF": 1.24, "WT": 1.07, "DEFAULT": 1.12},
+    "v13.0": {"WS": 1.13, "CS": 1.21, "EQ": 1.06, "WF": 1.27, "WT": 1.11, "DEFAULT": 1.14},
+    "v14.0": {"WS": 1.17, "CS": 1.25, "EQ": 1.08, "WF": 1.31, "WT": 1.15, "DEFAULT": 1.18},
 }
 
 _RATE_SET_MULT: dict[str, dict[str, float]] = {
@@ -674,11 +685,32 @@ def run_book_model_revaluation(
     lineage: LineageRegistry,
     base_sim_id: str,
     ind_sim_id: str,
+    cat_orchestrator: Any | None = None,
 ) -> BookRevaluationResponse:
-    """Replay the bound/active portfolio under a vendor model version or rate-set update using each deal's recorded Peril x Portfolio recipe."""
+    """Replay the bound/active portfolio under a vendor model version or rate-set update using each deal's recorded Peril x Portfolio recipe.
+
+    Non-destructively launches shadow cat-model jobs per affected deal, splices only the updated
+    peril(s) into a persisted shadow composite YELT, and saves a What-If Portfolio Branch for
+    full side-by-side OEP/AEP/TVaR comparison in Portfolio Returns -> Compare without altering
+    historical bound deal pricing.
+    """
+    from app.adapters.cat_models import CatModelOrchestrator, ModelRunRequest
+    from app.engine.sim_generator import blank_yelt, rp_keys_for
+    from app.models.enums import SimSetFormat
+    from app.services.branching import BranchCreate, BranchOut, BranchService, apply_branch_overrides
+    from app.services.master_catalog import get_master_catalog_settings
+    from app.services.vendor_yelts import has_explicit_loss_source
+
+    orch = cat_orchestrator if cat_orchestrator is not None else CatModelOrchestrator()
+    campaign_id = f"study-{uuid.uuid4().hex[:8]}"
+    scope_label = "Bound Book" if req.scope == "BOUND_ONLY" else "Bound + Pipeline"
+    default_study_name = f"Model Study: {req.vendor} {req.target_peril} → {req.to_version} ({scope_label})"
+    study_name = (req.study_name or "").strip() or default_study_name
+
     all_contracts = contract_store.list_contracts()
-    edms = {e.db_name: e for e in ensure_exposure_databases_seeded(all_contracts)}
+    edms_by_name = {e.db_name: e for e in ensure_exposure_databases_seeded(all_contracts)}
     all_deals_map = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
+    master_settings = get_master_catalog_settings()
 
     allowed_statuses = (
         {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS}
@@ -698,41 +730,78 @@ def run_book_model_revaluation(
 
     before_yelts: dict[str, YeltTable] = {}
     after_yelts: dict[str, YeltTable] = {}
-    after_deals: list[ProgrammeDeal] = []
+    sim_set_overrides: dict[str, str] = {}
     deal_rows_meta: list[dict[str, Any]] = []
+    launched_job_ids: list[str] = []
 
     target_vendor = req.vendor.upper()
     target_peril = req.target_peril.upper()
 
     for c in scope_contracts:
         deal = all_deals_map[c.programme_id]
-        from app.engine.sim_generator import blank_yelt
 
         sid = (deal.sim_set_id or "").strip()
-        if not sid:
+        source_sid = sid
+        if not has_explicit_loss_source(getattr(deal, "graph", None)):
+            for mv in getattr(deal, "model_views", None) or []:
+                if mv.vendor == master_settings.master_catalog_vendor and mv.native_sim_set_id:
+                    source_sid = mv.native_sim_set_id
+                    break
+        if not source_sid:
             cur_deal_yelt = blank_yelt(num_trials=base_yelt.num_trials)
+        elif source_sid == base_sim_id:
+            cur_deal_yelt = base_yelt
         else:
             try:
-                cur_deal_yelt = sim_store.get_yelt(sid)
+                cur_deal_yelt = sim_store.get_book_yelt(source_sid, fallback_master_id=base_sim_id)
             except KeyError:
-                cur_deal_yelt = blank_yelt(num_trials=base_yelt.num_trials, sim_set_id=sid)
-        if deal.sim_set_id != base_sim_id:
-            before_yelts[deal.sim_set_id] = cur_deal_yelt
+                try:
+                    cur_deal_yelt = sim_store.get_yelt(source_sid)
+                except KeyError:
+                    cur_deal_yelt = blank_yelt(num_trials=base_yelt.num_trials, sim_set_id=source_sid)
+        if sid and sid != base_sim_id:
+            before_yelts[sid] = cur_deal_yelt
 
         if is_hedge_direction(c.direction):
-            after_deals.append(deal)
             continue
 
         recipe = get_or_init_programme_recipe(c, all_contracts, lineage=None)
         source_runs = recipe.bound_snapshot.peril_runs if recipe.bound_snapshot else recipe.peril_runs
+        if not source_runs and len(cur_deal_yelt.losses) > 0:
+            deal_edm = _resolve_edm(edms_by_name, "", c.programme_id)
+            deal_perils = [str(p.value if hasattr(p, "value") else p).upper() for p in (c.perils or []) if str(p).strip()]
+            if not deal_perils:
+                deal_perils = [rp.rsplit("-", 1)[-1].upper() for rp in (c.region_perils or []) if "-" in str(rp)]
+            if not deal_perils:
+                rp_list_init = rp_keys_for(cur_deal_yelt)
+                active_rp_ids = set(int(x) for x in np.unique(cur_deal_yelt.rp_ids) if 0 <= int(x) < len(rp_list_init))
+                deal_perils = sorted({rp_list_init[i].rsplit("-", 1)[-1].upper() for i in active_rp_ids})
+            inferred_vendor = (
+                "AIR"
+                if (deal_edm is not None and deal_edm.vendor_format == "AIR_CEDE") or "air" in source_sid.lower()
+                else "RMS"
+            )
+            inferred_version = "v12.0" if inferred_vendor == "AIR" else "v23.0"
+            pnums = [p.portfolio_num for p in deal_edm.portfolios] if (deal_edm and deal_edm.portfolios) else [1]
+            source_runs = [
+                PerilPortfolioRunSpec(
+                    perils=sorted(set(deal_perils)) or ["WS"],
+                    vendor=inferred_vendor,
+                    edm_database_name=deal_edm.db_name if deal_edm else f"EDM_{c.programme_id.upper()}",
+                    portfolio_nums=pnums or [1],
+                    model_version=inferred_version,
+                )
+            ]
 
         matched_perils: list[str] = []
         from_versions: set[str] = set()
         used_portfolios: list[str] = []
+        used_portfolio_nums: list[int] = []
         used_edm = source_runs[0].edm_database_name if source_runs else ""
         used_vendor = source_runs[0].vendor if source_runs else "RMS"
+        used_demand_surge = True
+        used_storm_surge = True
 
-        # Compute peril-level ratio between updated settings and recorded settings
         peril_delta_ratio: dict[str, float] = {}
         for r in source_runs:
             v_match = target_vendor == "ALL" or r.vendor.upper() == target_vendor
@@ -765,7 +834,7 @@ def run_book_model_revaluation(
                 )
                 ratio = new_h / max(1e-6, old_h)
                 if pu == "ALL" and target_peril == "ALL":
-                    for ap in ("WS", "CS", "EQ", "WF", "FL"):
+                    for ap in ("WS", "CS", "EQ", "WF", "WT", "FL"):
                         peril_delta_ratio[ap] = ratio
                 else:
                     peril_delta_ratio[eff_p] = ratio
@@ -774,30 +843,73 @@ def run_book_model_revaluation(
                 used_vendor = r.vendor
                 used_edm = r.edm_database_name
                 used_portfolios.append(f"P{','.join(str(n) for n in r.portfolio_nums)}")
+                for n in r.portfolio_nums:
+                    if n not in used_portfolio_nums:
+                        used_portfolio_nums.append(n)
+                used_demand_surge = req.demand_surge_override if req.demand_surge_override is not None else r.demand_surge
+                used_storm_surge = req.storm_surge_override if req.storm_surge_override is not None else r.storm_surge
 
         if not peril_delta_ratio:
-            after_deals.append(deal)
             continue
 
-        # Scale matching region-peril events in cur_deal_yelt by peril_delta_ratio
+        # Splice updated peril losses while keeping all non-updated perils untouched on the deal's YELT
+        rp_list = rp_keys_for(cur_deal_yelt)
         new_losses = np.asarray(cur_deal_yelt.losses, dtype=np.float64).copy()
+        new_group_losses = (
+            {gk: np.asarray(gv, dtype=np.float64).copy() for gk, gv in cur_deal_yelt.group_losses.items()}
+            if getattr(cur_deal_yelt, "group_losses", None)
+            else None
+        )
         touched_any = False
-        for rp_idx, rp_name in enumerate(REGION_PERILS):
+        for rp_idx, rp_name in enumerate(rp_list):
             p_code = rp_name.rsplit("-", 1)[-1].upper()
             if p_code in peril_delta_ratio:
                 mask = cur_deal_yelt.rp_ids == rp_idx
                 if np.any(mask):
-                    new_losses[mask] *= peril_delta_ratio[p_code]
+                    factor = peril_delta_ratio[p_code]
+                    new_losses[mask] *= factor
+                    if new_group_losses is not None:
+                        for gv in new_group_losses.values():
+                            gv[mask] *= factor
                     touched_any = True
 
         if not touched_any:
-            after_deals.append(deal)
             continue
 
-        reval_sim_id = f"sim-reval-{c.programme_id}"
+        shadow_job_id: str | None = None
+        if req.launch_shadow_jobs:
+            eff_vendor = used_vendor.upper() if used_vendor.upper() in ("AIR", "RMS") else ("AIR" if target_vendor == "AIR" else "RMS")
+            sub_perils = ["STORM_SURGE"] if used_storm_surge and "WS" in matched_perils else []
+            cat_mode = "WSST" if (req.event_rate_set_override or "") == "MEDIUM_TERM_WARM_SST" else "STANDARD"
+            shadow_job = orch.submit_run(
+                ModelRunRequest(
+                    vendor=eff_vendor,
+                    engine="AIR_TOUCHSTONE" if eff_vendor == "AIR" else "RMS_IRP",
+                    programme_id=c.programme_id,
+                    edm_database_name=used_edm or f"EDM_{c.programme_id.upper()}",
+                    model_version=req.to_version,
+                    num_trials=min(max(int(cur_deal_yelt.num_trials), 1000), 10_000),
+                    portfolio_id=" · ".join(dict.fromkeys(used_portfolios)) or "P1",
+                    portfolio_nums=used_portfolio_nums or [1],
+                    perils=sorted(set(matched_perils)),
+                    catalog_mode=cat_mode,
+                    sub_perils=sub_perils,
+                    enable_demand_surge=used_demand_surge,
+                    is_shadow=True,
+                    campaign_id=campaign_id,
+                    campaign_name=study_name,
+                ),
+                sim_store,
+                lineage,
+                contract_store=contract_store,
+            )
+            shadow_job_id = shadow_job.job_id
+            launched_job_ids.append(shadow_job_id)
+
+        reval_sim_id = f"sim-shadow-comp-{campaign_id}-{c.programme_id}"
         reval_yelt = YeltTable(
             sim_set_id=reval_sim_id,
-            name=f"{cur_deal_yelt.name} -> {req.to_version}",
+            name=f"[Shadow] {c.cedent_name} -> {req.to_version}",
             event_catalog_id=cur_deal_yelt.event_catalog_id,
             num_trials=cur_deal_yelt.num_trials,
             currency=cur_deal_yelt.currency,
@@ -806,25 +918,53 @@ def run_book_model_revaluation(
             day_of_year=cur_deal_yelt.day_of_year,
             rp_ids=cur_deal_yelt.rp_ids,
             losses=np.ascontiguousarray(new_losses, dtype=np.float64),
-            content_hash=canonical_hash({"p": c.programme_id, "to": req.to_version, "ratios": peril_delta_ratio}),
+            content_hash=canonical_hash(
+                {"campaign": campaign_id, "p": c.programme_id, "to": req.to_version, "ratios": peril_delta_ratio}
+            ),
+            region_peril_keys=list(cur_deal_yelt.region_peril_keys) if cur_deal_yelt.region_peril_keys else None,
+            group_losses=new_group_losses,
+            peril_vendor_map=dict(cur_deal_yelt.peril_vendor_map) if getattr(cur_deal_yelt, "peril_vendor_map", None) else None,
         )
+        if req.save_as_branch:
+            with get_session() as db:
+                sim_store._persist(
+                    db,
+                    reval_yelt,
+                    SimSetFormat.YELT,
+                    is_industry=False,
+                    vendor=master_settings.master_catalog_vendor.value,
+                )
+                db.commit()
+
         after_yelts[reval_sim_id] = reval_yelt
-        reval_deal = deal.model_copy(update={"sim_set_id": reval_sim_id})
-        after_deals.append(reval_deal)
+        sim_set_overrides[c.programme_id] = reval_sim_id
         deal_rows_meta.append(
             {
                 "contract": c,
-                "deal_before": deal,
-                "deal_after": reval_deal,
-                "yelt_before": cur_deal_yelt,
-                "yelt_after": reval_yelt,
                 "vendor": used_vendor,
                 "edm": used_edm,
                 "portfolios": " · ".join(dict.fromkeys(used_portfolios)) or "P1",
                 "matched_perils": sorted(set(matched_perils)),
                 "from_version": "/".join(sorted(from_versions)) or "v23.0",
+                "shadow_job_id": shadow_job_id,
+                "shadow_sim_set_id": reval_sim_id,
             }
         )
+
+    # Apply the exact same branch override engine used by Portfolio Returns -> Compare
+    temp_branch = BranchOut(
+        branch_id=f"br-{campaign_id}",
+        name=study_name,
+        parent_portfolio_id="fund-main-j27",
+        description=study_name,
+        signed_line_overrides={},
+        excluded_programme_ids=[],
+        sim_set_overrides=sim_set_overrides,
+        scope_programme_ids=[c.programme_id for c in scope_contracts],
+        content_hash=campaign_id,
+        created_at=datetime.now(timezone.utc),
+    )
+    after_deals = apply_branch_overrides(scope_deals, temp_branch)
 
     # Roll up portfolio BEFORE and AFTER
     temp_lineage = LineageRegistry(persist=False)
@@ -898,9 +1038,37 @@ def run_book_model_revaluation(
                 our_premium_m=prem,
                 before_lr_pct=round((b_el / prem) * 100.0, 1) if prem > 1e-6 else None,
                 after_lr_pct=round((a_el / prem) * 100.0, 1) if prem > 1e-6 else None,
+                shadow_job_id=meta.get("shadow_job_id"),
+                shadow_sim_set_id=meta.get("shadow_sim_set_id"),
             )
         )
     deal_out.sort(key=lambda r: -abs(r.delta_el_m))
+
+    saved_branch: BranchOut | None = None
+    if req.save_as_branch and sim_set_overrides:
+        saved_branch = BranchService().create_branch(
+            BranchCreate(
+                name=study_name,
+                parent_portfolio_id="fund-main-j27",
+                description=(
+                    f"Non-destructive shadow model-update study ({req.vendor} · {req.target_peril} → {req.to_version}). "
+                    f"Splices updated {req.target_peril} loss runs across {len(deal_out)} deals while leaving historical bound pricing untouched."
+                ),
+                sim_set_overrides=sim_set_overrides,
+                scope_programme_ids=[c.programme_id for c in scope_contracts],
+                study_meta={
+                    "kind": "MODEL_UPDATE",
+                    "campaignId": campaign_id,
+                    "vendor": req.vendor,
+                    "targetPeril": req.target_peril,
+                    "toVersion": req.to_version,
+                    "scope": req.scope,
+                    "affectedDealsCount": len(deal_out),
+                    "jobsLaunched": len(launched_job_ids),
+                },
+            ),
+            lineage,
+        )
 
     def _ep_at(pts: list[Any], rp: float, attr: str) -> float:
         pt = next((p for p in pts if abs(float(p.return_period) - rp) < 0.1), None)
@@ -950,8 +1118,17 @@ def run_book_model_revaluation(
         after_tvar_250_m=round(float(roll_after.portfolio_tvar_250), 3),
         delta_tvar_250_m=round(float(roll_after.portfolio_tvar_250 - roll_before.portfolio_tvar_250), 3),
         manifest_id=manifest.manifest_id,
+        campaign_id=campaign_id,
+        branch_id=saved_branch.branch_id if saved_branch else None,
+        branch_name=saved_branch.name if saved_branch else None,
+        jobs_launched=len(launched_job_ids),
         deals=deal_out,
-        note=f"Replayed {len(deal_out)} matching deal recipes ({req.vendor} · {req.target_peril} → {req.to_version}) non-destructively against locked EDM/CEDE portfolio selections.",
+        note=(
+            f"Launched {len(launched_job_ids)} shadow cat-model jobs and saved What-If Portfolio Branch "
+            f"'{saved_branch.name}' ({saved_branch.branch_id}) without modifying bound historical pricing."
+            if saved_branch
+            else f"Replayed {len(deal_out)} matching deal recipes ({req.vendor} · {req.target_peril} → {req.to_version}) non-destructively against locked EDM/CEDE portfolio selections."
+        ),
     )
 
 

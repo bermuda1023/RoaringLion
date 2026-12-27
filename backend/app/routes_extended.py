@@ -221,7 +221,13 @@ from app.models.phase1 import (
     RenewProgrammeRequest,
     SimSetDetail,
 )
-from app.services.branching import BranchCreate, BranchDiffResponse, BranchOut, BranchService
+from app.services.branching import (
+    BranchCreate,
+    BranchDiffResponse,
+    BranchOut,
+    BranchService,
+    apply_branch_overrides,
+)
 from app.services.business_planning import (
     BusinessPlanEvaluateResponse,
     BusinessPlanOut,
@@ -1159,6 +1165,7 @@ def create_extended_router(
         if not br:
             raise HTTPException(status_code=404, detail="Branch not found")
         bound_for_branch = _bound_deals()
+        branch_deals = apply_branch_overrides(bound_for_branch, br)
         with calculation("Run pressed"):
             return branch_svc.diff_branch(
                 branch=br,
@@ -1167,7 +1174,7 @@ def create_extended_router(
                 view=view,
                 total_capital=total_capital,
                 lineage=lineage,
-                yelt_by_sim_id=_yelts_for(bound_for_branch) or None,
+                yelt_by_sim_id=_yelts_for([*bound_for_branch, *branch_deals]) or None,
             )
 
     @router.post("/api/backtest/matrix", response_model=BacktestMatrixResponse)
@@ -3023,6 +3030,7 @@ def create_extended_router(
             lineage=lineage,
             base_sim_id=base_sim_id,
             ind_sim_id=ind_sim_id,
+            cat_orchestrator=cat_orch,
         )
 
     @router.post("/api/cat-models/detect-files")

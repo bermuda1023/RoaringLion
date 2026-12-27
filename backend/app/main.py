@@ -66,6 +66,7 @@ from app.services.actor_identity import (
     set_request_identity,
     validate_actor_name,
 )
+from app.services.branching import BranchService, apply_branch_overrides
 from app.services.business_planning import BusinessPlanStore, build_business_plan_portfolios
 from app.services.contract_version import StaleContractVersion
 from app.services.contracts import (
@@ -1531,6 +1532,31 @@ def get_portfolio_compare_options() -> dict:
             },
         )
 
+    saved_branches = BranchService().list_branches()
+    for br in saved_branches:
+        if br.sim_set_overrides or br.study_meta:
+            scope_ids = br.scope_programme_ids or None
+            presets.insert(
+                0,
+                {
+                    "id": f"study-{br.branch_id}",
+                    "name": br.name,
+                    "description": br.description or "Shadow Model-Update Study vs Current As-Bound Book",
+                    "portfolioA": {
+                        "label": "Current As-Bound Book",
+                        "treatyYears": [latest_year] if (years and not scope_ids) else None,
+                        "statuses": bound_statuses if not scope_ids else None,
+                        "programmeIds": scope_ids,
+                        "includeHedges": True,
+                    },
+                    "portfolioB": {
+                        "label": br.name,
+                        "includeHedges": True,
+                        "branchId": br.branch_id,
+                    },
+                },
+            )
+
     return {
         "treatyYears": years,
         "statuses": statuses_out,
@@ -1538,6 +1564,7 @@ def get_portfolio_compare_options() -> dict:
         "regionPerils": region_perils,
         "presets": presets,
         "businessPlans": [bp.model_dump(by_alias=True) for bp in saved_plans],
+        "branches": [br.model_dump(by_alias=True) for br in saved_branches],
         "contracts": [
             {
                 "programmeId": c.programme_id,
@@ -1561,6 +1588,38 @@ def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse
     plan_store = BusinessPlanStore()
 
     def _select_for(spec, side_name: str) -> list[ProgrammeDeal]:
+        if getattr(spec, "branch_id", None):
+            branch = BranchService().get_branch(spec.branch_id)
+            if not branch:
+                raise HTTPException(status_code=404, detail=f"Portfolio branch '{spec.branch_id}' not found")
+            if branch.scope_programme_ids:
+                scope_set = set(branch.scope_programme_ids)
+                base_contracts = [c for c in all_contracts if c.programme_id in scope_set]
+            else:
+                slice_req = SliceRollupRequest(
+                    portfolio_name=spec.label,
+                    view=spec.view,
+                    total_capital=spec.total_capital,
+                    include_hedges=spec.include_hedges,
+                    statuses=spec.statuses or ["BOUND", "BOUND_FOR_OPS"],
+                    treaty_years=spec.treaty_years,
+                    renewal_periods=spec.renewal_periods,
+                    inception_from=spec.inception_from,
+                    inception_to=spec.inception_to,
+                    region_perils=spec.region_perils,
+                    programme_ids=spec.programme_ids,
+                )
+                base_contracts = CONTRACT_STORE.select_slice(slice_req)
+            if not spec.include_hedges:
+                base_contracts = [c for c in base_contracts if not is_hedge_direction(c.direction)]
+            if not base_contracts:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{side_name} ('{spec.label}') matched 0 contracts in What-If Branch '{branch.name}'.",
+                )
+            base_deals = [all_deals[c.programme_id] for c in base_contracts]
+            return apply_branch_overrides(base_deals, branch)
+
         if spec.business_plan_id:
             plan = plan_store.get_plan(spec.business_plan_id)
             if not plan:
@@ -1610,7 +1669,7 @@ def compare_portfolios(req: PortfolioCompareRequest) -> PortfolioCompareResponse
 
     yelt = _active_master_yelt()
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)
-    custom_yelts = _book_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id)
+    custom_yelts = _book_yelts_for_deals([*all_deals.values(), *progs_a, *progs_b], yelt.sim_set_id)
     from app.services.calc_cache import calculation, content_hash_of, deal_stamp, result_key, serve_cached, yelt_stamp
     from app.services.fund_assumptions import rollup_rate_kwargs
 

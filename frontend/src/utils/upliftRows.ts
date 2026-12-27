@@ -35,7 +35,6 @@ const REGION_LABEL: Record<string, string> = {
   'JP-KANTO': 'Japan',
   'EU-DE': 'Germany',
   'AU-QLD': 'Queensland',
-  'GL-CY': 'Global',
   ALL: 'All regions',
 };
 
@@ -46,9 +45,8 @@ const PERIL_NAME: Record<string, string> = {
   FL: 'Flood',
   WF: 'Wildfire',
   FR: 'Fire',
-  WT: 'Winter storm',
+  WT: 'Winterstorm',
   TR: 'Terrorism',
-  CY: 'Cyber',
   ALL: 'All perils',
 };
 

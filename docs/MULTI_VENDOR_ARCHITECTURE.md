@@ -101,7 +101,7 @@ Stored on `ProgrammeProfile.rate_change_model_vendor` (`"PRIMARY"` | `"RMS"` | `
 ## 6. Region-Peril Experience Mix & Quoted Estimated-Line Scaling
 
 - **Expandable Peril → Region-Peril Blending (`experience_blend.py`, `pareto_burn.py`, `LayerElBlendMatrix.tsx`)**:
-  - `LayerPerilElFitRecord.peril` stores either a canonical parent peril code (`WS`, `EQ`, `CS`, `WF`, `CY`) or a hyphenated Region-Peril key (`US-FL-WS`, `US-TX-WS`, etc.).
+  - `LayerPerilElFitRecord.peril` stores either a canonical parent peril code (`WS`, `EQ`, `CS`, `WF`, `WT`) or a hyphenated Region-Peril key (`US-FL-WS`, `US-TX-WS`, `US-NE-WT`, etc.).
   - When any child Region-Peril fit for `(layer_id, parent_peril)` sums to `100% ± 0.5%`, `_experience_delta` adds `parent_peril` to `rp_covered_perils` and skips the parent row so losses are never double-counted.
   - Full weight saves (`save_layer_peril_fits(..., losses_only=False)`) automatically prune omitted hyphenated Region-Peril rows for the saved layers so switching back to a parent peril takes effect immediately.
 - **Quoted Estimated-Line `1x` Event Scaling (`pricing_link.py`, `deal_analytics.py`)**:
@@ -117,3 +117,20 @@ Stored on `ProgrammeProfile.rate_change_model_vendor` (`"PRIMARY"` | `"RMS"` | `
 - **Formula-Driven 6-Tab Excel Deal Tear-Sheet (`backend/app/services/tearsheet_excel.py`)**:
   - `GET /api/exports/programme-tearsheet/{programme_id}/excel` produces a color-coded `.xlsx` workbook (`Executive Summary`, `Layer Structure`, `Experience Mix`, `Marginal & RoC`, `Model EP YoY (Unadj)`, `Model EP YoY (Adj)`) using live Excel formulas (`SUM`, `SUMIF`, `IF`, and cross-sheet references).
   - `Layer Structure` separates Active/Bound rollup layers from excluded/unplaced/foreign-linked canvas layers; `Experience Mix` marks overridden parent rows `"RP OVERRIDE"` and totals with `=SUMIF(..., "<>RP OVERRIDE", ...)` to prevent double-counting; `Marginal & RoC` emits a single `Deployed Collateral` row and links High → Low tail RoC capital directly to the Marginal Tail Impact table.
+
+---
+
+## 8. Shadow Model-Update Campaigns, What-If Portfolio Branches & Lazy Deal File Buckets
+
+- **Core 5 Peril Taxonomy (`docs/CONTRACTS.md`, `enums.py`, `sim_generator.py`)**:
+  - Core catastrophe perils across simulation catalogues, cat-model recipes, exposure rollups, burn/PCS catalogs, and optimizer tail constraints are `WS` (Hurricane / Windstorm), `EQ` (Earthquake), `CS` (Severe Convective Storm / SCS), `WF` (Wildfire), and `WT` (Winterstorm, e.g. `US-NE-WT`), alongside secondary perils `FL`, `FR`, and `TR` (`CY` Cyber removed).
+- **Non-Destructive Shadow Model-Update Campaigns (`cat_models.py`, `cat_model_recipes.py`, `branching.py`, `main.py`)**:
+  - `POST /api/cat-models/book-revaluation` executes a non-destructive model-update study (e.g. `AIR WS → v13.0`):
+    1. Resolves each evaluated deal's active 100k-master-aligned `YeltTable` and records real shadow jobs (`is_shadow=True`, `campaign_id`, `sim-shadow-job-...`) in `CatModelOrchestrator` (`GET /api/model-runs`) without mutating contract `sim_set_id`, `exposure_eclipse_programme_id`, `lineage_links`, `programme_model_recipes`, or ticked `LOSS_SOURCE` runs.
+    2. Splices **only** the updated peril's events into a persisted shadow composite `SimSet` (`sim-shadow-comp-{campaign_id}-{programme_id}`, filtered out of user-facing `/api/sim-sets` listings alongside `sim-vmerge-*`) while keeping all other perils, layer structures, signed lines, and experience blends identical to the as-bound deal.
+    3. Saves a **What-If Portfolio Branch** (`PortfolioBranchRecord.overrides_json` storing `simSetOverrides`, `scopeProgrammeIds`, and `studyMeta`). `apply_branch_overrides` deep-copies affected `ProgrammeDeal`s and rewrites `LOSS_SOURCE` nodes on the shadow copy to point to the spliced shadow `SimSet`.
+    4. Exposes saved studies as 1-click presets (`study-{branchId}`) and selectable What-If Branches in `GET /api/portfolio/compare/options` and `POST /api/portfolio/compare` (`/portfolio/compare`) for full side-by-side 100k-trial OEP, AEP, TVaR, and Region/Peril/Region-Peril comparison against the untouched `Current As-Bound Book`.
+- **Lazy Programme File Buckets & AI Legal Contract Stage Triage (`programme_files.py`, `routes_intake.py`, `ProgrammeIntakePanel.tsx`)**:
+  - Files dropped on `/<programmeId>/files` target four canonical buckets (`SUBMISSION`, `LEGAL_CONTRACT`, `CORRESPONDENCE`, `PRICING`) stored under `<data_dir>/programme_files/<TreatyYear>/<Cedent - Programme>/<Bucket>[/<Stage>]/`.
+  - Directories are created lazily on disk only when the first file is placed into a bucket and pruned automatically via `prune_empty_bucket_dirs` whenever files are moved or deleted.
+  - Files dropped into `LEGAL_CONTRACT` run `classify_legal_contract_stage` (LLM JSON classification via `complete_json_agnostic` with deterministic filename/text keyword fallback) to route into `Draft`, `FOT`, or `Final`, with manual 1-click stage/bucket relocation via `PATCH /api/programmes/{id}/files/{draft_id}/{att_idx}/location`.

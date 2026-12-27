@@ -47,8 +47,8 @@ def test_portfolio_rollup_includes_live_ep_curve_and_region_peril_splits():
 
         region_keys = {s["key"] for s in regions}
         peril_keys = {s["key"] for s in perils}
-        assert {"US", "JP", "EU", "AU", "GL"}.issubset(region_keys)
-        assert {"WS", "EQ", "CS", "WF", "CY"}.issubset(peril_keys)
+        assert {"US", "JP", "EU", "AU"}.issubset(region_keys)
+        assert {"WS", "EQ", "CS", "WF", "WT"}.issubset(peril_keys)
         assert len(rps) == 13
 
         # Expected loss (AAL) additivity across every split dimension

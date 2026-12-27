@@ -29,19 +29,18 @@ The applied severity factor is growth × ITV × LAE (`growthFactor × itvLoad ×
 
 ## 2. Granular Region-Peril & Peril Codes (`PerilCode`)
 
-Canonical peril codes (superset of ExposureEclipse):
+Canonical peril codes (5 core perils: `WS`, `EQ`, `CS`, `WF`, `WT`, plus secondary perils):
 - `WS` — Windstorm / Hurricane / Typhoon
 - `EQ` — Earthquake
 - `CS` — Convective Storm (SCS)
-- `FL` — Flood
 - `WF` — Wildfire
-- `FR` — Fire
 - `WT` — Winterstorm
+- `FL` — Flood
+- `FR` — Fire
 - `TR` — Terrorism
-- `CY` — Cyber
 - `ALL` — Filter wildcard only
 
-Granular region-peril keys follow `<COUNTRY>-<SUB_REGION>-<PERIL>` (e.g. `US-FL-WS`, `US-FL-TRI-WS`, `US-TX-WS`, `US-SE-WS`, `US-CA-EQ`, `JP-KANTO-EQ`, `EU-DE-WS`).
+Granular region-peril keys follow `<COUNTRY>-<SUB_REGION>-<PERIL>` (e.g. `US-FL-WS`, `US-FL-TRI-WS`, `US-TX-WS`, `US-SE-WS`, `US-CA-EQ`, `JP-KANTO-EQ`, `EU-DE-WS`, `US-NE-WT`).
 
 ## 3. Canonical YELT Schema
 

@@ -375,6 +375,7 @@ export interface PortfolioSliceSpec {
   programmeIds?: string[] | null;
   businessPlanId?: string | null;
   businessPlanSide?: 'PROFORMA' | 'SNAPSHOT' | null;
+  branchId?: string | null;
 }
 
 export interface PortfolioCompareRequest {
@@ -476,6 +477,15 @@ export interface PortfolioCompareContractMeta {
   renewalPeriod: string;
 }
 
+export interface PortfolioBranchOption {
+  branchId: string;
+  name: string;
+  description?: string;
+  simSetOverrides?: Record<string, string>;
+  scopeProgrammeIds?: string[];
+  studyMeta?: Record<string, unknown> | null;
+}
+
 export interface PortfolioCompareOptionsResponse {
   treatyYears: number[];
   statuses: { status: string; count: number }[];
@@ -489,6 +499,7 @@ export interface PortfolioCompareOptionsResponse {
     targetDate: string;
     targetCapitalM: number;
   }[];
+  branches?: PortfolioBranchOption[];
   contracts: PortfolioCompareContractMeta[];
 }
 

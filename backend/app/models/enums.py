@@ -24,7 +24,6 @@ class PerilCode(str, Enum):
     FR = "FR"
     WT = "WT"
     TR = "TR"
-    CY = "CY"
     ALL = "ALL"
 
 

@@ -67,6 +67,7 @@ export function PortfolioReturnsView({
   onChangeSubTab,
   refreshKey,
   initialComparePlanId,
+  initialComparePresetId = null,
 }: {
   data: PortfolioHedgeComparisonResponse | null;
   liveError?: string | null;
@@ -79,6 +80,7 @@ export function PortfolioReturnsView({
   onChangeSubTab?: (next: PortfolioSubTab) => void;
   refreshKey?: number | string;
   initialComparePlanId?: string | null;
+  initialComparePresetId?: string | null;
 }) {
   const [subTab, setSubTabState] = useState<PortfolioSubTab>(controlledSubTab ?? initialSubTab);
   const subTabRef = useRef(subTab);
@@ -124,6 +126,7 @@ export function PortfolioReturnsView({
             defaultCapital={totalCapital}
             defaultView={portfolioView}
             refreshKey={refreshKey}
+            initialPresetId={initialComparePresetId}
           />
         ) : liveError ? (
           <div className="error-banner">{liveError}</div>
@@ -1027,6 +1030,7 @@ export function PortfolioReturns({
   onChangeSubTab,
   refreshKey,
   initialComparePlanId,
+  initialComparePresetId = null,
 }: {
   portfolioView: ViewOfRisk;
   onChangeView: (v: ViewOfRisk) => void;
@@ -1036,6 +1040,7 @@ export function PortfolioReturns({
   onChangeSubTab?: (next: PortfolioSubTab) => void;
   refreshKey?: number | string;
   initialComparePlanId?: string | null;
+  initialComparePresetId?: string | null;
 }) {
   const live = (subTab ?? 'live') === 'live';
   const compQ = useQuery({
@@ -1058,6 +1063,7 @@ export function PortfolioReturns({
       onChangeSubTab={onChangeSubTab}
       refreshKey={refreshKey}
       initialComparePlanId={initialComparePlanId}
+      initialComparePresetId={initialComparePresetId}
     />
   );
 }

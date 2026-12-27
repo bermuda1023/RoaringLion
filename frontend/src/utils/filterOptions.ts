@@ -29,12 +29,11 @@ const PERIL_LABEL: Record<string, string> = {
   WS: 'WS (Windstorm)',
   EQ: 'EQ (Earthquake)',
   CS: 'CS (Convective Storm)',
-  FL: 'FL (Flood)',
   WF: 'WF (Wildfire)',
-  FR: 'FR (Fire)',
   WT: 'WT (Winterstorm)',
+  FL: 'FL (Flood)',
+  FR: 'FR (Fire)',
   TR: 'TR (Terrorism)',
-  CY: 'CY (Cyber)',
 };
 
 function asFiles(raw: unknown): LossFileRef[] {

@@ -1463,10 +1463,10 @@ class SubmissionIntakeService:
             match_status=match_status,
             match_candidates=candidates,
             ignored_for_notes=bool(rec.ignored_for_notes),
-            folder_bucket=rec.folder_bucket,
-            contract_stage=rec.contract_stage,
-            contract_stage_source=rec.contract_stage_source,
-            stored_rel_path=rec.stored_rel_path,
+            folder_bucket=extracted.folder_bucket,
+            contract_stage=extracted.contract_stage,
+            contract_stage_source=extracted.contract_stage_source,
+            stored_rel_path=extracted.stored_rel_path,
         )
 
     # ─────────────────────────── Core Single Pipeline ───────────────────────────
@@ -2091,6 +2091,10 @@ class SubmissionIntakeService:
                 raw_bytes=raw_bytes,
                 draft_id=draft_id,
             )
+            extracted.folder_bucket = norm_bucket
+            extracted.contract_stage = norm_stage
+            extracted.contract_stage_source = stage_source
+            extracted.stored_rel_path = stored_rel_path
 
             resolved_group = group_id or f"grp-drop-{draft_id}"
             rec = SubmissionDraftRecord(
@@ -2107,10 +2111,6 @@ class SubmissionIntakeService:
                 group_label=(group_label or filename)[:300],
                 match_status=match_status or "",
                 match_candidates_json=json.dumps([item.model_dump() for item in stored_candidates]),
-                folder_bucket=norm_bucket,
-                contract_stage=norm_stage,
-                contract_stage_source=stage_source,
-                stored_rel_path=stored_rel_path,
                 sim_set_id=sim_set_id,
                 overall_confidence=overall_conf,
                 extracted_json=extracted.model_dump_json(),
@@ -3016,6 +3016,11 @@ class SubmissionIntakeService:
                     if getattr(incoming, name) != getattr(extracted, name):
                         edited.add(name)
                 incoming.edited_fields = sorted(edited)
+                if incoming.folder_bucket is None and extracted.folder_bucket is not None:
+                    incoming.folder_bucket = extracted.folder_bucket
+                    incoming.contract_stage = extracted.contract_stage
+                    incoming.contract_stage_source = extracted.contract_stage_source
+                    incoming.stored_rel_path = extracted.stored_rel_path
                 extracted = incoming
                 rec.extracted_json = extracted.model_dump_json()
                 re_sketch = True
@@ -3070,16 +3075,16 @@ class SubmissionIntakeService:
             rec = db.get(SubmissionDraftRecord, draft_id)
             if rec is None:
                 raise KeyError(draft_id)
-            next_bucket = norm_bucket if folder_bucket is not None else rec.folder_bucket
+            extracted = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
+            next_bucket = norm_bucket if folder_bucket is not None else extracted.folder_bucket
             if next_bucket == "LEGAL_CONTRACT":
                 if norm_stage is not None:
                     next_stage = norm_stage
                     next_source = "MANUAL"
-                elif rec.folder_bucket == "LEGAL_CONTRACT" and rec.contract_stage:
-                    next_stage = rec.contract_stage
-                    next_source = rec.contract_stage_source or "HEURISTIC"
+                elif extracted.folder_bucket == "LEGAL_CONTRACT" and extracted.contract_stage:
+                    next_stage = extracted.contract_stage
+                    next_source = extracted.contract_stage_source or "HEURISTIC"
                 else:
-                    extracted = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
                     next_stage, next_source = classify_contract_stage(rec.source_filename, extracted.raw_excerpt)
             else:
                 next_stage = None
@@ -3090,7 +3095,7 @@ class SubmissionIntakeService:
             fallback_path = find_raw_submission_file(rec.draft_id, rec.source_filename)
             new_rel_path = move_programme_bucket_file(
                 contract=contract,
-                old_rel_path=rec.stored_rel_path,
+                old_rel_path=extracted.stored_rel_path,
                 folder_bucket=next_bucket,
                 contract_stage=next_stage,
                 filename=rec.source_filename,
@@ -3098,10 +3103,11 @@ class SubmissionIntakeService:
                 fallback_bytes_path=fallback_path,
             )
 
-            rec.folder_bucket = next_bucket
-            rec.contract_stage = next_stage
-            rec.contract_stage_source = next_source
-            rec.stored_rel_path = new_rel_path
+            extracted.folder_bucket = next_bucket
+            extracted.contract_stage = next_stage
+            extracted.contract_stage_source = next_source
+            extracted.stored_rel_path = new_rel_path
+            rec.extracted_json = extracted.model_dump_json()
             rec.updated_at = _utcnow()
             db.commit()
             db.refresh(rec)
@@ -3135,7 +3141,13 @@ class SubmissionIntakeService:
             if (rec.match_status or "") == IntakeMatchStatus.AMBIGUOUS.value and not req.reviewed_match:
                 raise ValueError("Ambiguous programme match must be reviewed before confirm.")
 
-            extracted = req.extracted or IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
+            stored_extracted = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
+            extracted = req.extracted or stored_extracted
+            if extracted is not stored_extracted and extracted.folder_bucket is None and stored_extracted.folder_bucket is not None:
+                extracted.folder_bucket = stored_extracted.folder_bucket
+                extracted.contract_stage = stored_extracted.contract_stage
+                extracted.contract_stage_source = stored_extracted.contract_stage_source
+                extracted.stored_rel_path = stored_extracted.stored_rel_path
             target_id = req.target_programme_id if "target_programme_id" in req.model_fields_set else rec.target_programme_id
             sim_id = rec.sim_set_id or ""
 

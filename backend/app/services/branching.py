@@ -27,6 +27,12 @@ class BranchCreate(CamelModel):
     # Map programmeId -> new absolute signed-line share (0.5 = take a 50% line)
     signed_line_overrides: dict[str, float] = {}
     excluded_programme_ids: list[str] = []
+    # Map programmeId -> shadow/study composite SimSet ID (replaces loss runs non-destructively)
+    sim_set_overrides: dict[str, str] = {}
+    # Optional explicit programme scope captured when the study/branch was created
+    scope_programme_ids: list[str] = []
+    # Optional metadata for Model-Update What-If Studies
+    study_meta: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _check_overrides(self):
@@ -46,6 +52,9 @@ class BranchOut(CamelModel):
     description: str
     signed_line_overrides: dict[str, float]
     excluded_programme_ids: list[str]
+    sim_set_overrides: dict[str, str] = {}
+    scope_programme_ids: list[str] = []
+    study_meta: dict[str, Any] | None = None
     content_hash: str
     created_at: datetime
 
@@ -70,18 +79,39 @@ class BranchDiffResponse(CamelModel):
 
 
 def apply_branch_overrides(programmes: list[ProgrammeDeal], branch: BranchOut) -> list[ProgrammeDeal]:
-    """Return deep-copied programmes with branch signed-line & exclusion overrides applied (never mutates baseline)."""
+    """Return deep-copied programmes with branch signed-line, exclusion & shadow SimSet overrides applied (never mutates baseline)."""
     out: list[ProgrammeDeal] = []
     for p in programmes:
         if p.programme_id in branch.excluded_programme_ids:
             continue
         p_copy = copy.deepcopy(p)
+        graph_touched = False
         if p.programme_id in branch.signed_line_overrides:
             new_line = float(branch.signed_line_overrides[p.programme_id])
             p_copy.signed_line = new_line
             for node in p_copy.graph.nodes:
                 if "placedShare" in node.params:
                     node.params["placedShare"] = new_line
+            graph_touched = True
+        if p.programme_id in branch.sim_set_overrides:
+            shadow_sim_id = str(branch.sim_set_overrides[p.programme_id]).strip()
+            if shadow_sim_id:
+                p_copy.sim_set_id = shadow_sim_id
+                p_copy.model_views = []
+                p_copy.active_model_view = None
+                for node in p_copy.graph.nodes:
+                    if node.node_type.value == "LOSS_SOURCE" or str(node.node_type) == "LOSS_SOURCE":
+                        node.params["simSetId"] = shadow_sim_id
+                        for k in (
+                            "selectedJobIds",
+                            "selectedSimSetIds",
+                            "selectedPerils",
+                            "selectedRunIds",
+                            "runConfigs",
+                        ):
+                            node.params.pop(k, None)
+                graph_touched = True
+        if graph_touched:
             p_copy.graph.content_hash = canonical_hash({"nodes": [n.model_dump() for n in p_copy.graph.nodes]})
         out.append(p_copy)
     return out
@@ -97,6 +127,9 @@ class BranchService:
             description=rec.description,
             signed_line_overrides=ov.get("signedLineOverrides", {}),
             excluded_programme_ids=ov.get("excludedProgrammeIds", []),
+            sim_set_overrides=ov.get("simSetOverrides", {}),
+            scope_programme_ids=ov.get("scopeProgrammeIds", []),
+            study_meta=ov.get("studyMeta"),
             content_hash=rec.content_hash,
             created_at=rec.created_at,
         )
@@ -113,10 +146,16 @@ class BranchService:
 
     def create_branch(self, payload: BranchCreate, lineage: LineageRegistry) -> BranchOut:
         bid = f"br-{uuid.uuid4().hex[:8]}"
-        ov = {
+        ov: dict[str, Any] = {
             "signedLineOverrides": payload.signed_line_overrides,
             "excludedProgrammeIds": payload.excluded_programme_ids,
         }
+        if payload.sim_set_overrides:
+            ov["simSetOverrides"] = payload.sim_set_overrides
+        if payload.scope_programme_ids:
+            ov["scopeProgrammeIds"] = payload.scope_programme_ids
+        if payload.study_meta:
+            ov["studyMeta"] = payload.study_meta
         chash = canonical_hash({"parent": payload.parent_portfolio_id, "overrides": ov})
         rec = PortfolioBranchRecord(
             branch_id=bid,

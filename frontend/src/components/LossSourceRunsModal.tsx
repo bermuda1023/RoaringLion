@@ -64,7 +64,7 @@ const DEFAULT_COL_WIDTHS: Record<ColKey, number> = {
   grouping: 145,
 };
 
-const PERIL_ORDER = ['WS', 'EQ', 'SCS', 'WF', 'FL', 'TR'];
+const PERIL_ORDER = ['WS', 'EQ', 'SCS', 'WF', 'WT', 'FL', 'TR'];
 
 /** Collapse raw peril or region-peril codes (e.g. `US-FL-WS`, `US-MW-CS`) into deduplicated peril acronyms. */
 function normalizePerilAcronyms(rawPerils: string[]): string[] {
@@ -78,6 +78,7 @@ function normalizePerilAcronyms(rawPerils: string[]): string[] {
     else if (token === 'EQ' || token === 'EARTHQUAKE') found.add('EQ');
     else if (token === 'CS' || token === 'SCS' || token === 'ST') found.add('SCS');
     else if (token === 'WF' || token === 'FR' || token === 'WILDFIRE') found.add('WF');
+    else if (token === 'WT' || token === 'WINTERSTORM' || token === 'FREEZE') found.add('WT');
     else if (token === 'FL' || token === 'FLOOD') found.add('FL');
     else if (token === 'TR' || token === 'TERRORISM') found.add('TR');
     else if (token.length <= 4) found.add(token);

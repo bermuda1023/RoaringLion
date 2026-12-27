@@ -93,6 +93,8 @@ interface BookRevaluationDealRow {
   ourPremiumM: number;
   beforeLrPct?: number | null;
   afterLrPct?: number | null;
+  shadowJobId?: string | null;
+  shadowSimSetId?: string | null;
 }
 
 interface BookRevaluationResponse {
@@ -100,6 +102,10 @@ interface BookRevaluationResponse {
   targetPeril: string;
   toVersion: string;
   scope: string;
+  campaignId?: string | null;
+  branchId?: string | null;
+  branchName?: string | null;
+  jobsLaunched?: number;
   affectedDealsCount: number;
   totalDealsEvaluated: number;
   beforePortfolioElM: number;
@@ -120,12 +126,13 @@ interface BookRevaluationResponse {
   note: string;
 }
 
-const PERIL_OPTIONS = ['WS', 'CS', 'EQ', 'WF', 'FL', 'ALL'];
+const PERIL_OPTIONS = ['WS', 'CS', 'EQ', 'WF', 'WT', 'FL', 'ALL'];
 
 export function CatModelRecipeWorkbench({
   programmes,
   selectedProgId,
   onSelectProgramme,
+  onOpenPortfolioCompare,
   showRecipe = true,
   showRevaluation = true,
   recipeDefaultCollapsed = false,
@@ -134,6 +141,7 @@ export function CatModelRecipeWorkbench({
   programmes: ProgrammeDeal[];
   selectedProgId: string;
   onSelectProgramme?: (id: string) => void;
+  onOpenPortfolioCompare?: (branchId?: string | null) => void;
   showRecipe?: boolean;
   showRevaluation?: boolean;
   recipeDefaultCollapsed?: boolean;
@@ -159,6 +167,7 @@ export function CatModelRecipeWorkbench({
   const [recipeNotice, setRecipeNotice] = useState<string | null>(null);
 
   // Book-wide revaluation controls
+  const [revalStudyName, setRevalStudyName] = useState('');
   const [revalVendor, setRevalVendor] = useState('ALL');
   const [revalPeril, setRevalPeril] = useState('WS');
   const [revalToVersion, setRevalToVersion] = useState('v24.0');
@@ -236,8 +245,16 @@ export function CatModelRecipeWorkbench({
         toVersion: revalToVersion,
         eventRateSetOverride: revalRateSet || null,
         scope: revalScope,
+        studyName: revalStudyName.trim() || null,
+        launchShadowJobs: true,
+        saveAsBranch: true,
       }),
-    onSuccess: (res) => setRevalResult(res),
+    onSuccess: (res) => {
+      setRevalResult(res);
+      qc.invalidateQueries({ queryKey: ['modelRuns'] });
+      qc.invalidateQueries({ queryKey: ['branches'] });
+      qc.invalidateQueries({ queryKey: ['portfolio', 'compare-options'] });
+    },
   });
 
   const togglePortfolio = (runIdx: number, portNum: number) => {
@@ -682,10 +699,20 @@ export function CatModelRecipeWorkbench({
         {!revalCollapsed && (
         <>
         <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 10 }}>
-          Non-destructively replays every bound (or pipeline) deal’s recorded EDM/CEDE portfolio recipe against an updated vendor model version or SST event-rate catalog and diffs full portfolio rollups (EL, Profit, 100yr OEP/AEP, 250yr TVaR).
+          Non-destructively launches shadow cat-model runs per affected deal (replacing only the selected peril’s loss runs while keeping historical as-bound pricing, other perils, and locked bind snapshots untouched), saves a What-If Portfolio Branch, and diffs full portfolio rollups (EL, Profit, 100yr OEP/AEP, 250yr TVaR).
         </div>
 
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 10 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
+            Study Name (optional)
+            <input
+              aria-label="Study Name"
+              placeholder="Auto-named (e.g. AIR WS → v13.0)"
+              value={revalStudyName}
+              onChange={(e) => setRevalStudyName(e.target.value)}
+              style={{ width: 205 }}
+            />
+          </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
             Vendor Filter
             <select value={revalVendor} onChange={(e) => setRevalVendor(e.target.value)} style={{ width: 125 }}>
@@ -701,14 +728,17 @@ export function CatModelRecipeWorkbench({
               <option value="CS">CS (SCS / Hail)</option>
               <option value="EQ">EQ (Earthquake)</option>
               <option value="WF">WF (Wildfire)</option>
+              <option value="WT">WT (Winterstorm)</option>
               <option value="ALL">ALL Perils</option>
             </select>
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
             Target Model Version
-            <select value={revalToVersion} onChange={(e) => setRevalToVersion(e.target.value)} style={{ width: 135 }}>
+            <select value={revalToVersion} onChange={(e) => setRevalToVersion(e.target.value)} style={{ width: 155 }}>
               <option value="v24.0">RMS / HD v24.0</option>
               <option value="v25.0">RMS / HD v25.0</option>
+              <option value="v13.0">AIR Touchstone v13.0</option>
+              <option value="v14.0">AIR Touchstone v14.0</option>
               <option value="v12.0">AIR Touchstone v12.0</option>
               <option value="v22.0">Prior v22.0 Backtest</option>
             </select>
@@ -743,6 +773,46 @@ export function CatModelRecipeWorkbench({
 
         {revalResult && (
           <div>
+            <div
+              data-testid="shadow-study-banner"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                padding: '8px 12px',
+                marginBottom: 10,
+                borderRadius: 8,
+                background: 'var(--surface-2)',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
+                <span className="badge status-bound">SHADOW STUDY · Official As-Bound Book Untouched</span>
+                {(revalResult.jobsLaunched ?? 0) > 0 && (
+                  <span className="badge" data-testid="shadow-jobs-count">
+                    {revalResult.jobsLaunched} Shadow {revalResult.jobsLaunched === 1 ? 'Job' : 'Jobs'} Launched
+                  </span>
+                )}
+                {revalResult.branchName && (
+                  <span style={{ color: 'var(--text-strong)' }}>
+                    What-If Portfolio Saved: <strong data-testid="shadow-branch-name">{revalResult.branchName}</strong>
+                  </span>
+                )}
+              </div>
+              {onOpenPortfolioCompare && revalResult.branchId && (
+                <button
+                  type="button"
+                  className="btn"
+                  data-testid="open-study-in-portfolio-compare"
+                  onClick={() => onOpenPortfolioCompare(revalResult.branchId)}
+                >
+                  Compare Full EP Curves in Portfolio Returns →
+                </button>
+              )}
+            </div>
+
             <div className="grid-kpi" style={{ marginBottom: 10 }}>
               <div className="kpi">
                 <div className="kpi-label">Affected / Total Deals</div>
@@ -781,6 +851,7 @@ export function CatModelRecipeWorkbench({
                       <SortableTh column="deal" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))}>Deal</SortableTh>
                       <SortableTh column="edm" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))}>EDM / Portfolios Replayed</SortableTh>
                       <SortableTh column="shift" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))}>Model Shift</SortableTh>
+                      <SortableTh column="job" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))}>Shadow Job</SortableTh>
                       <SortableTh column="before" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">Before EL</SortableTh>
                       <SortableTh column="after" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">After EL</SortableTh>
                       <SortableTh column="delta" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">Δ EL</SortableTh>
@@ -792,6 +863,7 @@ export function CatModelRecipeWorkbench({
                       if (column === 'deal') return `${d.cedentName} ${d.programmeName}`;
                       if (column === 'edm') return `${d.edmDatabaseName} ${d.portfoliosUsed}`;
                       if (column === 'shift') return `${d.vendor} ${d.fromVersion} ${d.toVersion}`;
+                      if (column === 'job') return d.shadowJobId ?? '';
                       if (column === 'before') return d.beforeElM;
                       if (column === 'after') return d.afterElM;
                       if (column === 'delta') return d.deltaElM;
@@ -807,6 +879,9 @@ export function CatModelRecipeWorkbench({
                         </td>
                         <td>
                           {d.vendor} {d.matchedPerils.join('+')} ({d.fromVersion} → <b>{d.toVersion}</b>)
+                        </td>
+                        <td className="mono" style={{ fontSize: 10.5 }}>
+                          {d.shadowJobId ? <span className="badge">{d.shadowJobId}</span> : '—'}
                         </td>
                         <td className="num">{fmtMoneyM(d.beforeElM, 2)}</td>
                         <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(d.afterElM, 2)}</td>

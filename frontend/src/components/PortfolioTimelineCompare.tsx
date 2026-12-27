@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type {
   EpSplitDeltaRow,
+  PortfolioBranchOption,
   PortfolioCompareContractMeta,
   PortfolioCompareOptionsResponse,
   PortfolioComparePreset,
@@ -29,6 +30,7 @@ interface EditableSlice {
   programmeIds: string[] | null;
   businessPlanId: string | null;
   businessPlanSide: 'PROFORMA' | 'SNAPSHOT' | null;
+  branchId: string | null;
 }
 
 function fromPresetSlice(spec: PortfolioSliceSpec, fallbackCapital: number, fallbackView: ViewOfRisk): EditableSlice {
@@ -44,26 +46,48 @@ function fromPresetSlice(spec: PortfolioSliceSpec, fallbackCapital: number, fall
     programmeIds: spec.programmeIds ? [...spec.programmeIds] : null,
     businessPlanId: spec.businessPlanId ?? null,
     businessPlanSide: spec.businessPlanSide ?? null,
+    branchId: spec.branchId ?? null,
   };
 }
 
 function toApiSpec(s: EditableSlice): PortfolioSliceSpec {
+  const locked = Boolean(s.businessPlanId || s.branchId);
   return {
     label: s.label.trim() || 'Portfolio',
     view: s.view,
     totalCapital: s.totalCapital,
     includeHedges: s.includeHedges,
-    treatyYears: s.businessPlanId ? null : s.treatyYears.length > 0 ? s.treatyYears : null,
-    statuses: s.businessPlanId ? null : s.statuses.length > 0 ? s.statuses : null,
-    inceptionFrom: s.businessPlanId ? null : s.inceptionFrom.trim() || null,
-    inceptionTo: s.businessPlanId ? null : s.inceptionTo.trim() || null,
-    programmeIds: s.businessPlanId ? null : s.programmeIds && s.programmeIds.length > 0 ? s.programmeIds : null,
-    businessPlanId: s.businessPlanId || null,
-    businessPlanSide: s.businessPlanId ? s.businessPlanSide ?? 'PROFORMA' : null,
+    treatyYears: locked ? null : s.treatyYears.length > 0 ? s.treatyYears : null,
+    statuses: locked ? null : s.statuses.length > 0 ? s.statuses : null,
+    inceptionFrom: locked ? null : s.inceptionFrom.trim() || null,
+    inceptionTo: locked ? null : s.inceptionTo.trim() || null,
+    programmeIds: locked ? null : s.programmeIds && s.programmeIds.length > 0 ? s.programmeIds : null,
+    businessPlanId: s.branchId ? null : s.businessPlanId || null,
+    businessPlanSide: !s.branchId && s.businessPlanId ? s.businessPlanSide ?? 'PROFORMA' : null,
+    branchId: s.branchId || null,
   };
 }
 
-function countMatchingContracts(slice: EditableSlice, contracts: PortfolioCompareContractMeta[]): number {
+function countMatchingContracts(
+  slice: EditableSlice,
+  contracts: PortfolioCompareContractMeta[],
+  branches?: PortfolioBranchOption[],
+): number {
+  if (slice.branchId) {
+    const br = branches?.find((b) => b.branchId === slice.branchId);
+    if (br?.scopeProgrammeIds && br.scopeProgrammeIds.length > 0) {
+      const matched = contracts.filter(
+        (c) => (slice.includeHedges || !c.isHedge) && br.scopeProgrammeIds!.includes(c.programmeId),
+      ).length;
+      return matched || br.scopeProgrammeIds.length;
+    }
+    return Math.max(
+      1,
+      contracts.filter(
+        (c) => (slice.includeHedges || !c.isHedge) && (c.status === 'BOUND' || c.status === 'BOUND_FOR_OPS'),
+      ).length,
+    );
+  }
   if (slice.businessPlanId) {
     return Math.max(1, contracts.filter((c) => slice.includeHedges || !c.isHedge).length);
   }
@@ -102,13 +126,13 @@ function SliceBuilderCard({
   const toggleYear = (yr: number) => {
     const exists = slice.treatyYears.includes(yr);
     const nextYears = exists ? slice.treatyYears.filter((y) => y !== yr) : [...slice.treatyYears, yr];
-    onChange({ ...slice, treatyYears: nextYears, programmeIds: null });
+    onChange({ ...slice, treatyYears: nextYears, programmeIds: null, branchId: null });
   };
 
   const toggleStatus = (st: string) => {
     const exists = slice.statuses.includes(st);
     const nextStatuses = exists ? slice.statuses.filter((x) => x !== st) : [...slice.statuses, st];
-    onChange({ ...slice, statuses: nextStatuses, programmeIds: null });
+    onChange({ ...slice, statuses: nextStatuses, programmeIds: null, branchId: null });
   };
 
   return (
@@ -161,6 +185,37 @@ function SliceBuilderCard({
           </label>
         </div>
 
+        {(options.branches?.length ?? 0) > 0 && (
+          <div className="compare-plan">
+            <label style={{ fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              What-If Model Study / Branch (optional)
+              <select
+                aria-label={`${title} what-if branch`}
+                value={slice.branchId ?? ''}
+                onChange={(e) => {
+                  const bid = e.target.value || null;
+                  const found = options.branches?.find((br) => br.branchId === bid);
+                  onChange({
+                    ...slice,
+                    branchId: bid,
+                    businessPlanId: bid ? null : slice.businessPlanId,
+                    businessPlanSide: bid ? null : slice.businessPlanSide,
+                    label: found ? found.name : slice.label,
+                  });
+                }}
+                style={{ height: 30, fontSize: 12 }}
+              >
+                <option value="">Live CMS Contracts (Filter Slice)</option>
+                {(options.branches ?? []).map((br) => (
+                  <option key={br.branchId} value={br.branchId}>
+                    {br.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
+
         {(options.businessPlans?.length ?? 0) > 0 && (
           <div className="compare-plan">
             <label style={{ fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -173,6 +228,7 @@ function SliceBuilderCard({
                   const found = options.businessPlans?.find((bp) => bp.planId === pid);
                   onChange({
                     ...slice,
+                    branchId: pid ? null : slice.branchId,
                     businessPlanId: pid,
                     businessPlanSide: pid ? slice.businessPlanSide ?? 'PROFORMA' : null,
                     label: found ? `${found.name} · Pro-Forma (${found.targetDate})` : slice.label,
@@ -223,7 +279,7 @@ function SliceBuilderCard({
             <button
               type="button"
               className={`status-option ${slice.treatyYears.length === 0 ? 'on' : ''}`}
-              onClick={() => onChange({ ...slice, treatyYears: [], programmeIds: null })}
+              onClick={() => onChange({ ...slice, treatyYears: [], programmeIds: null, branchId: null })}
               style={{ fontSize: 11.5, padding: '3px 9px' }}
             >
               All Years
@@ -251,7 +307,7 @@ function SliceBuilderCard({
             <button
               type="button"
               className={`status-option ${slice.statuses.length === 0 ? 'on' : ''}`}
-              onClick={() => onChange({ ...slice, statuses: [], programmeIds: null })}
+              onClick={() => onChange({ ...slice, statuses: [], programmeIds: null, branchId: null })}
               style={{ fontSize: 11, padding: '3px 8px' }}
             >
               All
@@ -324,6 +380,7 @@ export function PortfolioTimelineCompareView({
   error,
   defaultCapital,
   defaultView,
+  initialPresetId = null,
   onRunCompare,
 }: {
   options: PortfolioCompareOptionsResponse;
@@ -332,13 +389,15 @@ export function PortfolioTimelineCompareView({
   error: string | null;
   defaultCapital: number;
   defaultView: ViewOfRisk;
+  initialPresetId?: string | null;
   onRunCompare: (req: { portfolioA: PortfolioSliceSpec; portfolioB: PortfolioSliceSpec }) => void;
 }) {
-  const firstPreset = options.presets[0];
-  const [activePresetId, setActivePresetId] = useState<string>(firstPreset?.id ?? 'custom');
+  const initialPreset =
+    (initialPresetId ? options.presets.find((p) => p.id === initialPresetId) : undefined) ?? options.presets[0];
+  const [activePresetId, setActivePresetId] = useState<string>(initialPreset?.id ?? 'custom');
   const [sliceA, setSliceA] = useState<EditableSlice>(() =>
-    firstPreset
-      ? fromPresetSlice(firstPreset.portfolioA, defaultCapital, defaultView)
+    initialPreset
+      ? fromPresetSlice(initialPreset.portfolioA, defaultCapital, defaultView)
       : {
           label: 'Portfolio A',
           view: defaultView,
@@ -351,11 +410,12 @@ export function PortfolioTimelineCompareView({
           programmeIds: null,
           businessPlanId: null,
           businessPlanSide: null,
+          branchId: null,
         },
   );
   const [sliceB, setSliceB] = useState<EditableSlice>(() =>
-    firstPreset
-      ? fromPresetSlice(firstPreset.portfolioB, defaultCapital, defaultView)
+    initialPreset
+      ? fromPresetSlice(initialPreset.portfolioB, defaultCapital, defaultView)
       : {
           label: 'Portfolio B',
           view: defaultView,
@@ -368,6 +428,7 @@ export function PortfolioTimelineCompareView({
           programmeIds: null,
           businessPlanId: null,
           businessPlanSide: null,
+          branchId: null,
         },
   );
   const [curveMode, setCurveMode] = useState<CompareCurveMode>('oep_aep');
@@ -380,8 +441,14 @@ export function PortfolioTimelineCompareView({
   const onEpSort = (column: string) => setEpSort((current) => toggleSort(current, column));
   const onSplitSort = (column: string) => setSplitSort((current) => toggleSort(current, column));
 
-  const countA = useMemo(() => countMatchingContracts(sliceA, options.contracts), [sliceA, options.contracts]);
-  const countB = useMemo(() => countMatchingContracts(sliceB, options.contracts), [sliceB, options.contracts]);
+  const countA = useMemo(
+    () => countMatchingContracts(sliceA, options.contracts, options.branches),
+    [sliceA, options.contracts, options.branches],
+  );
+  const countB = useMemo(
+    () => countMatchingContracts(sliceB, options.contracts, options.branches),
+    [sliceB, options.contracts, options.branches],
+  );
 
   const applyPreset = (preset: PortfolioComparePreset) => {
     const nextA = fromPresetSlice(preset.portfolioA, defaultCapital, defaultView);
@@ -396,6 +463,16 @@ export function PortfolioTimelineCompareView({
     setRanKey(JSON.stringify(request));
     onRunCompare(request);
   };
+
+  const appliedInitialPresetRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialPresetId || appliedInitialPresetRef.current === initialPresetId) return;
+    const matched = options.presets.find((p) => p.id === initialPresetId);
+    if (!matched) return;
+    appliedInitialPresetRef.current = initialPresetId;
+    applyPreset(matched);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialPresetId, options.presets]);
 
   const handleSwap = () => {
     setActivePresetId('custom');
@@ -925,10 +1002,12 @@ export function PortfolioTimelineCompare({
   defaultCapital,
   defaultView,
   refreshKey,
+  initialPresetId = null,
 }: {
   defaultCapital: number;
   defaultView: ViewOfRisk;
   refreshKey?: number | string;
+  initialPresetId?: string | null;
 }) {
   const optionsQ = useQuery({
     queryKey: ['portfolio', 'compare-options', refreshKey],
@@ -966,6 +1045,7 @@ export function PortfolioTimelineCompare({
       error={compareMut.isError ? String((compareMut.error as Error).message) : null}
       defaultCapital={defaultCapital}
       defaultView={defaultView}
+      initialPresetId={initialPresetId}
       onRunCompare={(req) => compareMut.mutate(req)}
     />
   );

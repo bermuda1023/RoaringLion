@@ -307,9 +307,10 @@ interface HurricaneListResponse {
 const EVENT_PERIL_OPTIONS: { code: string; label: string }[] = [
   { code: 'WS', label: 'WS · Hurricane / Windstorm' },
   { code: 'EQ', label: 'EQ · Earthquake' },
-  { code: 'WF', label: 'WF · Wildfire' },
-  { code: 'FL', label: 'FL · Flood' },
   { code: 'CS', label: 'CS · Convective Storm / Tornado' },
+  { code: 'WF', label: 'WF · Wildfire' },
+  { code: 'WT', label: 'WT · Winterstorm' },
+  { code: 'FL', label: 'FL · Flood' },
 ];
 
 const EVENT_REGION_OPTIONS: { code: string; label: string }[] = [
@@ -654,7 +655,7 @@ function computeDealFallbackMixes(
   };
 }
 
-const ALL_PERILS = ['WS', 'EQ', 'CS', 'WF'];
+const ALL_PERILS = ['WS', 'EQ', 'CS', 'WF', 'WT'];
 
 function perilMatchesFilter(stored: string | undefined, selected: Set<string>): boolean {
   if (!stored) return false;
@@ -2915,7 +2916,6 @@ export function ExposureEclipseWorkbench({
                   <div className="ee-section-label">Peril</div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                     {(portfolioQ.data?.availablePerils ?? ALL_PERILS)
-                      .filter((p) => p !== 'CY')
                       .map((p) => (
                       <button
                         key={p}

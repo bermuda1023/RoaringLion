@@ -213,7 +213,7 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
               onChange={(e) => setRetroRp(e.target.value)}
               title="Industry-index region-peril for the indicative retro ILW waterfall."
             >
-              {['US-FL-WS', 'US-TX-WS', 'US-SE-WS', 'US-CA-EQ', 'US-CA-WF', 'EU-DE-WS', 'JP-KANTO-EQ'].map((rp) => (
+              {['US-FL-WS', 'US-TX-WS', 'US-SE-WS', 'US-NE-WT', 'US-MW-CS', 'US-CA-EQ', 'US-CA-WF', 'EU-DE-WS', 'JP-KANTO-EQ'].map((rp) => (
                 <option key={rp} value={rp}>{rp}</option>
               ))}
             </select>
@@ -455,7 +455,7 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
               onChange={(e) => setStressRp(e.target.value)}
               title="Region-peril event to scale up until the fund breaches the target ROC."
             >
-              {['US-FL-WS', 'US-TX-WS', 'US-SE-WS', 'US-CA-EQ', 'US-CA-WF', 'US-MW-CS', 'EU-DE-WS', 'JP-KANTO-EQ'].map((rp) => (
+              {['US-FL-WS', 'US-TX-WS', 'US-SE-WS', 'US-NE-WT', 'US-CA-EQ', 'US-CA-WF', 'US-MW-CS', 'EU-DE-WS', 'JP-KANTO-EQ'].map((rp) => (
                 <option key={rp} value={rp}>{rp}</option>
               ))}
             </select>

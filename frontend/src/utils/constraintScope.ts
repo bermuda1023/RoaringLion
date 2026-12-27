@@ -20,7 +20,7 @@ export const BOOK_REGION_PERILS = [
   'US-CA-WF',
   'JP-TY-WS',
   'AU-QLD-WS',
-  'GL-CY-CY',
+  'US-NE-WT',
 ] as const;
 
 const REGION_LABEL: Record<string, string> = {
@@ -35,7 +35,6 @@ const REGION_LABEL: Record<string, string> = {
   'JP-TY': 'JP-TY · Japan Wind',
   'JP-KANTO': 'JP-KANTO · Japan Kanto',
   'AU-QLD': 'AU-QLD · Australia QLD',
-  'GL-CY': 'GL-CY · Global',
 };
 
 /** Same peril names the exposure workbench and the structuring filter already use. */
@@ -44,10 +43,9 @@ const PERIL_LABEL: Record<string, string> = {
   EQ: 'EQ · Earthquake',
   CS: 'CS · Convective Storm',
   WF: 'WF · Wildfire',
-  CY: 'CY · Cyber',
+  WT: 'WT · Winterstorm',
   FL: 'FL · Flood',
   FR: 'FR · Fire',
-  WT: 'WT · Winterstorm',
   TR: 'TR · Terrorism',
 };
 

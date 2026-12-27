@@ -236,7 +236,7 @@ const STRUCTURING_REGION_PERILS = [
   'US-CA-WF',
   'JP-TY-WS',
   'AU-QLD-WS',
-  'GL-CY-CY',
+  'US-NE-WT',
 ];
 
 function structuringPairs(data: unknown): string[] {

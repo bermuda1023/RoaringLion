@@ -88,6 +88,9 @@ class ModelRunRequest(CamelModel):
     apply_disaggregation: bool = True
     is_ngm: bool = True
     run_exposure_concentration: bool = True
+    is_shadow: bool = False
+    campaign_id: str | None = None
+    campaign_name: str | None = None
 
 
 class ModelRunJob(CamelModel):
@@ -109,6 +112,8 @@ class ModelRunJob(CamelModel):
     file_kind: str | None = None
     rpx_filename: str | None = None
     has_exposure: bool = True
+    is_shadow: bool = False
+    campaign_id: str | None = None
     settings_summary: list[str] = Field(default_factory=list)
     created_at: datetime
 
@@ -116,6 +121,9 @@ class ModelRunJob(CamelModel):
 def _build_settings_summary(params: dict) -> list[str]:
     """Build concise, human-readable pills summarizing all cat-model run settings."""
     pills: list[str] = []
+    if params.get("is_shadow"):
+        cname = str(params.get("campaign_name") or "").strip()
+        pills.append(f"SHADOW · {cname[:28]}" if cname else "SHADOW STUDY")
     engine = str(params.get("engine") or "").upper()
     if engine == "AIR_TOUCHSTONE_RE" or str(params.get("file_kind") or "").upper() == "CLF":
         pills.append("Touchstone Re · CLF")
@@ -139,6 +147,9 @@ def _build_settings_summary(params: dict) -> list[str]:
         "HAIL": "Hail",
         "STRAIGHT_LINE_WINDS": "SLW",
         "SMOKE": "Smoke",
+        "FREEZE": "Freeze",
+        "SNOW_ICE_LOAD": "Snow/Ice",
+        "WINTER_WIND": "Winter Wind",
         "COASTAL_FLOOD": "Coastal Flood",
         "INLAND_FLOOD": "Inland Flood",
     }
@@ -177,12 +188,13 @@ class MockVendorAdapter(CatModelAdapter):
 
     def run_analysis(self, req: ModelRunRequest, sim_store: SimSetStore, lineage: LineageRegistry) -> ModelRunJob:
         job_id = f"job-{self.vendor_name.lower()}-{uuid.uuid4().hex[:8]}"
-        sim_id = f"sim-{self.vendor_name.lower()}-{uuid.uuid4().hex[:8]}"
+        sim_prefix = f"sim-shadow-job-{self.vendor_name.lower()}" if req.is_shadow else f"sim-{self.vendor_name.lower()}"
+        sim_id = f"{sim_prefix}-{uuid.uuid4().hex[:8]}"
         table = generate_synthetic_sim_set(
             sim_set_id=sim_id,
-            name=f"{self.vendor_name} {req.model_version} — {req.edm_database_name}",
+            name=f"{'[Shadow] ' if req.is_shadow else ''}{self.vendor_name} {req.model_version} — {req.edm_database_name}",
             num_trials=req.num_trials,
-            seed=20270000 + self.seed_offset + (abs(hash(req.edm_database_name)) % 10000),
+            seed=20270000 + self.seed_offset + (abs(hash(f"{req.edm_database_name}:{req.model_version}")) % 10000),
         )
         _filter_yelt_to_perils(table, req.perils)
         with get_session() as db:
@@ -220,6 +232,8 @@ class MockVendorAdapter(CatModelAdapter):
             file_kind=(req.file_kind or ("CLF" if is_clf else "")).strip().upper() or None,
             rpx_filename=req.rpx_filename,
             has_exposure=not is_clf,
+            is_shadow=bool(req.is_shadow),
+            campaign_id=req.campaign_id,
             settings_summary=_build_settings_summary(req.model_dump()),
             created_at=datetime.now(timezone.utc),
         )
@@ -396,7 +410,11 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
             import numpy as np
 
             job_id = f"job-air-{uuid.uuid4().hex[:8]}"
-            sim_id = f"sim-air-{uuid.uuid4().hex[:8]}"
+            sim_id = (
+                f"sim-shadow-job-air-{uuid.uuid4().hex[:8]}"
+                if req.is_shadow
+                else f"sim-air-{uuid.uuid4().hex[:8]}"
+            )
             is_clf = (req.file_kind or "").strip().upper() == "CLF" or bool(req.clf_filename)
             mult = self._mock_touchstone_multiplier(req)
             table = generate_synthetic_sim_set(
@@ -417,7 +435,7 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
                 sim_store._persist(db, table, SimSetFormat.YELT, is_industry=False, vendor="AIR")
                 db.commit()
 
-            if not is_clf and req.run_exposure_concentration:
+            if not req.is_shadow and not is_clf and req.run_exposure_concentration:
                 try:
                     self._seed_mock_air_cede_rollups(req)
                 except Exception:
@@ -453,6 +471,8 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
                 file_kind=(req.file_kind or ("CLF" if is_clf else "CEDE")).strip().upper(),
                 rpx_filename=req.rpx_filename,
                 has_exposure=not is_clf,
+                is_shadow=bool(req.is_shadow),
+                campaign_id=req.campaign_id,
                 settings_summary=_build_settings_summary(req.model_dump()),
                 created_at=datetime.now(timezone.utc),
             )
@@ -518,6 +538,8 @@ class VeriskTouchstoneAdapter(MockVendorAdapter):
             file_kind=(req.file_kind or ("CLF" if is_clf else "CEDE")).strip().upper(),
             rpx_filename=req.rpx_filename,
             has_exposure=not is_clf,
+            is_shadow=bool(req.is_shadow),
+            campaign_id=req.campaign_id,
             settings_summary=_build_settings_summary(req.model_dump()),
             created_at=datetime.now(timezone.utc),
         )
@@ -560,6 +582,8 @@ class CatModelOrchestrator:
             file_kind=(str(params.get("file_kind") or "").strip().upper() or ("CLF" if is_clf else None)),
             rpx_filename=(str(params.get("rpx_filename") or "").strip() or None),
             has_exposure=not is_clf,
+            is_shadow=bool(params.get("is_shadow")) or str(rec.sim_set_id or "").startswith("sim-shadow-"),
+            campaign_id=(str(params.get("campaign_id") or "").strip() or None),
             settings_summary=_build_settings_summary(params),
             created_at=rec.created_at,
         )
@@ -579,6 +603,8 @@ class CatModelOrchestrator:
             )
             out: dict[str, tuple[str, str]] = {}
             for rec in rows:
+                if str(rec.sim_set_id or "").startswith("sim-shadow-"):
+                    continue
                 if rec.programme_id and rec.programme_id not in out and rec.edm_database_name:
                     out[rec.programme_id] = (rec.edm_database_name, rec.job_id)
             return out
@@ -594,6 +620,31 @@ class CatModelOrchestrator:
         if vendor not in self.adapters:
             raise ValueError(f"Unsupported vendor: {vendor}. Supported: {list(self.adapters.keys())}")
         job = self.adapters[vendor].run_analysis(req, sim_store, lineage)
+
+        if req.is_shadow:
+            if contract_store is not None:
+                c_for_name = contract_store.get_contract(req.programme_id)
+                if c_for_name is not None:
+                    job.cedent_name = c_for_name.cedent_name
+            with get_session() as db:
+                db.add(
+                    CatModelRunRecord(
+                        job_id=job.job_id,
+                        vendor=job.vendor,
+                        model_version=job.model_version,
+                        programme_id=job.programme_id,
+                        edm_database_name=job.edm_database_name,
+                        status=job.status,
+                        mode=job.mode,
+                        sim_set_id=job.sim_set_id,
+                        manifest_id=job.manifest_id,
+                        exposure_eclipse_programme_id=None,
+                        linked_total_tiv_m=None,
+                        created_at=job.created_at,
+                    )
+                )
+                db.commit()
+            return job
 
         # Link Exposure Eclipse exposure data for this programme & EDM without bumping
         # contract version or content_hash (read-safe: never binds, amends, or stales manifests)
@@ -653,11 +704,11 @@ class CatModelOrchestrator:
                     from app.services.cat_model_recipes import (
                         PerilPortfolioRunSpec,
                         ProgrammeModelRecipeSaveRequest,
-                        get_programme_recipe,
+                        get_or_init_programme_recipe,
                         save_programme_recipe,
                     )
 
-                    existing = get_programme_recipe(contract, contract_store.list_contracts())
+                    existing = get_or_init_programme_recipe(contract, contract_store.list_contracts())
                     rate_set = "MEDIUM_TERM_WARM_SST" if (req.catalog_mode or "").upper() == "WSST" else "LONG_TERM"
                     pnums = [int(n) for n in req.portfolio_nums if int(n) >= 1] or [1]
                     target_perils = [p.strip().upper() for p in req.perils if str(p).strip()] or ["WS"]
