@@ -55,6 +55,7 @@ import {
 } from '../components/HurricaneImpactPanel';
 import { LiveStormPanel, type LiveStormsListResponse } from '../components/LiveStormPanel';
 import { ProgrammeBreadcrumb, type WorkflowTab } from '../components/ProgrammeBreadcrumb';
+import { ProgrammeHeader } from '../components/ProgrammeHeader';
 import {
   customCountyLoss,
   fetchSshws,
@@ -3125,32 +3126,45 @@ export function ExposureEclipseWorkbench({
         {/* ────────────────── CENTER MAP + BOTTOM WORKBENCH ────────────────── */}
         <section className="ee-center" ref={centerRef}>
           {(onNavigateTab || onOpenStructure) && (
-            <div className="ee-topstrip" data-testid="ee-topstrip">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
-                <ActorNameControl />
-                {onNavigateTab ? (
-                  <ProgrammeBreadcrumb
-                    current="exposure"
-                    variant="ee"
-                    programmeId={selectedProgId}
-                    cedentName={detail?.cedentName ?? activeProgMeta?.cedentName}
-                    programmeName={detail?.programmeName ?? activeProgMeta?.programmeName}
-                    status={detail?.status ?? activeProgMeta?.status}
-                    onNavigate={onNavigateTab}
-                  />
-                ) : null}
+            <>
+              <div className="ee-topstrip" data-testid="ee-topstrip">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, flex: '1 1 auto' }}>
+                  <ActorNameControl />
+                  {onNavigateTab ? (
+                    <ProgrammeBreadcrumb
+                      current="exposure"
+                      variant="ee"
+                      onNavigate={onNavigateTab}
+                    />
+                  ) : null}
+                </div>
+                {onOpenStructure && selectedProgId && (
+                  <button
+                    type="button"
+                    className="ee-btn ee-btn-primary"
+                    style={{ fontSize: 11.5, padding: '3px 10px', flexShrink: 0 }}
+                    onClick={() => onOpenStructure(selectedProgId)}
+                  >
+                    Open Structure →
+                  </button>
+                )}
               </div>
-              {onOpenStructure && selectedProgId && (
-                <button
-                  type="button"
-                  className="ee-btn ee-btn-primary"
-                  style={{ fontSize: 11.5, padding: '3px 10px' }}
-                  onClick={() => onOpenStructure(selectedProgId)}
-                >
-                  Open Structure →
-                </button>
-              )}
-            </div>
+              <ProgrammeHeader
+                variant="ee"
+                programme={
+                  activeProgMeta ??
+                  (detail && selectedProgId
+                    ? ({
+                        programmeId: selectedProgId,
+                        cedentName: detail.cedentName,
+                        programmeName: detail.programmeName,
+                        status: detail.status,
+                      } as ProgrammeDeal)
+                    : null)
+                }
+                pageTitle="Exposure & Map"
+              />
+            </>
           )}
           {/* Exposure Eclipse MapToolbar */}
           <div className="ee-toolbar" data-testid="ee-map-toolbar">

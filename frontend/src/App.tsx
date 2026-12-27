@@ -9,18 +9,21 @@ import { ProgrammeSearchChooser } from './components/ProgrammeSearchChooser';
 import { AuditTrail } from './components/AuditTrail';
 import { ActorNameControl } from './audit/ActorNameControl';
 import { ProgrammeBreadcrumb, type WorkflowTab } from './components/ProgrammeBreadcrumb';
+import { ProgrammeHeader } from './components/ProgrammeHeader';
 import { AllocationAndBranches } from './pages/AllocationAndBranches';
 import { BurnAndClaims } from './pages/BurnAndClaims';
 import { BusinessPlanning } from './pages/BusinessPlanning';
-import { CatModelsAndOps } from './pages/CatModelsAndOps';
+import { CatModelsAndOps, ModelsAndOperations } from './pages/CatModelsAndOps';
 import { SettingsPage, type SettingsSection } from './pages/SettingsPage';
 import { ContractManager, type DossierTab } from './pages/ContractManager';
 import { ExposureEclipseWorkbench } from './pages/ExposureEclipseWorkbench';
 import { PortfolioOptimizer, type OptimizerSubTab } from './pages/PortfolioOptimizer';
 import { PortfolioReturns, type PortfolioSubTab } from './pages/PortfolioReturns';
+import { ProgrammeFiles } from './pages/ProgrammeFiles';
 import { SimSetCatalog } from './pages/SimSetCatalog';
 import { StructuringStudio } from './pages/StructuringStudio';
 import { SubmissionsInbox } from './pages/SubmissionsInbox';
+import { UnderwritingNotes } from './pages/UnderwritingNotes';
 import { UserManual } from './pages/UserManual';
 import type { HealthStatus, ViewOfRisk } from './types/contracts';
 import { openProgrammeId } from './utils/browserSelection';
@@ -45,9 +48,12 @@ const NAV_GROUPS: { label: string; className?: string; items: { key: TabKey; lab
     label: 'Underwriting',
     items: [
       { key: 'cms', label: 'Programs', icon: 'ledger' },
-      { key: 'exposure', label: 'Exposure & Map', icon: 'globe' },
+      { key: 'modelsops', label: 'Cat Modeling', icon: 'cpu' },
+      { key: 'notes', label: 'Underwriting Notes', icon: 'notes' },
       { key: 'burn', label: 'Burn & Claims', icon: 'branch' },
       { key: 'dag', label: 'Structuring Studio', icon: 'graph' },
+      { key: 'exposure', label: 'Exposure & Map', icon: 'globe' },
+      { key: 'files', label: 'Files', icon: 'file' },
     ],
   },
   {
@@ -63,7 +69,7 @@ const NAV_GROUPS: { label: string; className?: string; items: { key: TabKey; lab
     label: 'Data & Models',
     items: [
       { key: 'simsets', label: 'Simulation Sets', icon: 'database' },
-      { key: 'modelsops', label: 'Models & Operations', icon: 'cpu' },
+      { key: 'ops', label: 'Models & Operations', icon: 'cpu' },
     ],
   },
   {
@@ -80,17 +86,20 @@ const NAV_GROUPS: { label: string; className?: string; items: { key: TabKey; lab
 ];
 
 const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
-  cms: { title: 'Programs', subtitle: 'Programme ledger (Treaty, ILW & Retro), dossiers, burn & claims, and renewal history' },
+  cms: { title: 'Programs', subtitle: 'Programme ledger (Treaty, ILW & Retro), dossiers, layers, and renewal history' },
   submissions: { title: 'Submissions', subtitle: 'Review each draft before it is written to a programme.' },
-  exposure: { title: 'Exposure & Impact', subtitle: 'Maps, TIV analytics, HURDAT2 & parametric wind fields, live recon hunters, and deal/book stress testing' },
-  burn: { title: 'Burn, Claims & Experience Rating', subtitle: 'Historical claims, PCS matching, exposure trending, Pareto/GPD curve fitting, and optional per-layer EL blending' },
+  exposure: { title: 'Exposure & Map', subtitle: 'Maps, TIV analytics, HURDAT2 & parametric wind fields, live recon hunters, and deal/book stress testing' },
+  notes: { title: 'Underwriting Notes', subtitle: 'AI underwriting memo and timestamped programme discussion trail' },
+  files: { title: 'Files', subtitle: 'Uploaded documents, slips, and watched folder attachments for this programme' },
+  burn: { title: 'Burn & Claims', subtitle: 'Historical claims, PCS matching, exposure trending, Pareto/GPD curve fitting, and optional per-layer EL blending' },
   dag: { title: 'Structuring Studio', subtitle: 'Build layer structures and review loss statistics' },
   portfolio: { title: 'Portfolio Returns', subtitle: 'Live EP curves, return-period analytics, timeline comparisons, and capital allocation' },
   planning: { title: 'Business Planning', subtitle: 'Project a point-in-time book snapshot to a target pro-forma date with renewal roll-forwards, market rate changes, line scaling, and layer edits' },
   optimizer: { title: 'Portfolio Optimizer', subtitle: 'Explore efficient frontiers with layer constraints' },
   allocation: { title: 'Retro & Scenarios', subtitle: 'Retrocession, branching, and historical backtests' },
   simsets: { title: 'Simulation Sets', subtitle: 'Event loss tables and synthetic catalogues' },
-  modelsops: { title: 'Models & Operations', subtitle: 'Model jobs, exposure sync, and fund ops' },
+  modelsops: { title: 'Cat Modeling', subtitle: 'Deal run builder, live AIR & RMS jobs, and saved modeling recipes' },
+  ops: { title: 'Models & Operations', subtitle: 'Book-wide job monitor, master catalog, and model revaluation' },
   benchmarks: { title: 'Audit & Benchmarks', subtitle: 'Run history, freshness, and performance' },
   aisettings: {
     title: 'Settings',
@@ -101,6 +110,19 @@ const PAGE_INFO: Record<TabKey, { title: string; subtitle: string }> = {
     subtitle: 'Complete reference guide for underwriting, exposure mapping, structuring, optimization, and governance',
   },
 };
+
+function forwardLegacyDossierRoute(route: AppRoute): { route: AppRoute; forwarded: boolean } {
+  if (route.tab === 'cms' && route.subView === 'notes') {
+    return { route: { tab: 'notes', programmeId: route.programmeId, subView: null }, forwarded: true };
+  }
+  if (route.tab === 'cms' && route.subView === 'burnclaims') {
+    return { route: { tab: 'burn', programmeId: route.programmeId, subView: null }, forwarded: true };
+  }
+  if (route.tab === 'cms' && route.subView === 'intake') {
+    return { route: { tab: 'files', programmeId: route.programmeId, subView: null }, forwarded: true };
+  }
+  return { route, forwarded: false };
+}
 
 interface NavState {
   tab: TabKey;
@@ -132,7 +154,14 @@ function routeFromNavState(nav: NavState): AppRoute {
 }
 
 export function App() {
-  const [initialParsed] = useState(() => parseAppLocation(window.location));
+  const [initialParsed] = useState(() => {
+    const parsed = parseAppLocation(window.location);
+    const { route, forwarded } = forwardLegacyDossierRoute(parsed.route);
+    return {
+      route,
+      redirectTo: forwarded ? buildAppPath(route) : parsed.redirectTo,
+    };
+  });
   const [tab, setTabState] = useState<TabKey>(initialParsed.route.tab);
   const [lastMainTab, setLastMainTab] = useState<TabKey>(() =>
     initialParsed.route.tab === 'exposure' ? 'dag' : initialParsed.route.tab,
@@ -264,7 +293,9 @@ export function App() {
 
   useEffect(() => {
     const syncFromLocation = () => {
-      const { route, redirectTo } = parseAppLocation(window.location);
+      const parsed = parseAppLocation(window.location);
+      const { route, forwarded } = forwardLegacyDossierRoute(parsed.route);
+      const redirectTo = forwarded ? buildAppPath(route) : parsed.redirectTo;
       if (redirectTo) {
         window.history.replaceState(null, '', redirectTo);
       }
@@ -411,8 +442,12 @@ export function App() {
   const computeLabel = apiUp ? fmtOptimizerCompute(compute?.cpuCores, compute?.memoryGb) : null;
   const statusLabel = healthQ.isPending ? 'Connecting…' : apiUp ? 'Systems online' : 'Systems offline';
 
-  const WORKFLOW_TABS: WorkflowTab[] = ['cms', 'modelsops', 'burn', 'dag', 'exposure'];
+  const WORKFLOW_TABS: WorkflowTab[] = ['cms', 'modelsops', 'notes', 'burn', 'dag', 'exposure', 'files'];
   const isWorkflowTab = WORKFLOW_TABS.includes(tab as WorkflowTab);
+  const headerProgramme =
+    tab === 'cms'
+      ? (dossierId ? programmesQ.data?.find((p) => p.programmeId === dossierId) : undefined) ?? selectedProg ?? null
+      : selectedProg ?? null;
 
   const openAskSource = (destination: SourceDestination, programmeId: string) => {
     setFocusNoteId(destination.noteId ?? null);
@@ -424,8 +459,16 @@ export function App() {
       commitNav({ tab: 'modelsops', sessionProgrammeId: programmeId, subView: null });
       return;
     }
-    if (destination.tab === 'burn') {
+    if (destination.tab === 'burn' || (destination.tab === 'cms' && destination.subView === 'burnclaims')) {
       commitNav({ tab: 'burn', sessionProgrammeId: programmeId, subView: null });
+      return;
+    }
+    if (destination.tab === 'notes' || (destination.tab === 'cms' && destination.subView === 'notes')) {
+      commitNav({ tab: 'notes', sessionProgrammeId: programmeId, subView: null });
+      return;
+    }
+    if (destination.tab === 'files' || (destination.tab === 'cms' && destination.subView === 'intake')) {
+      commitNav({ tab: 'files', sessionProgrammeId: programmeId, subView: null });
       return;
     }
     commitNav({
@@ -547,23 +590,28 @@ export function App() {
         <header className="page-header">
           <div className="page-heading">
             {isWorkflowTab ? (
-              <ProgrammeBreadcrumb
-                current={tab as WorkflowTab}
-                programmeId={selectedProg?.programmeId ?? selectedProgId}
-                cedentName={selectedProg?.cedentName}
-                programmeName={selectedProg?.programmeName}
-                status={selectedProg?.status}
-                onNavigate={(next) => navigateWorkflowTab(next)}
-              />
+              <>
+                <ProgrammeBreadcrumb
+                  current={tab as WorkflowTab}
+                  onNavigate={(next) => navigateWorkflowTab(next)}
+                />
+                <ProgrammeHeader
+                  programme={headerProgramme}
+                  pageTitle={page.title}
+                  pageSubtitle={page.subtitle}
+                />
+              </>
             ) : (
-              <nav className="crumb" aria-label="Breadcrumb">
-                <span>{navGroup}</span>
-                <span className="crumb-sep" aria-hidden="true">/</span>
-                <span aria-current="page">{page.title}</span>
-              </nav>
+              <>
+                <nav className="crumb" aria-label="Breadcrumb">
+                  <span>{navGroup}</span>
+                  <span className="crumb-sep" aria-hidden="true">/</span>
+                  <span aria-current="page">{page.title}</span>
+                </nav>
+                <h1 className="page-title">{page.title}</h1>
+                <p className="page-subtitle">{page.subtitle}</p>
+              </>
             )}
-            <h1 className="page-title">{page.title}</h1>
-            <p className="page-subtitle">{page.subtitle}</p>
           </div>
           <div className="page-meta">
             <span className="meta-chip">
@@ -603,7 +651,28 @@ export function App() {
             onOpenExposure={(id) => {
               commitNav({ tab: 'exposure', sessionProgrammeId: id || null, subView: null });
             }}
+          />
+        )}
+
+        {tab === 'notes' && (
+          <UnderwritingNotes
+            programme={selectedProg ?? null}
+            programmes={programmesQ.data ?? []}
+            isLoading={programmesQ.isPending}
             focusNoteId={focusNoteId}
+            onSelectProgramme={(id) => commitNav({ tab: 'notes', sessionProgrammeId: id, subView: null })}
+            onClearProgramme={() => commitNav({ tab: 'notes', sessionProgrammeId: null, subView: null })}
+            onOpenStudio={(id) => commitNav({ tab: 'dag', sessionProgrammeId: id, subView: null })}
+          />
+        )}
+
+        {tab === 'files' && (
+          <ProgrammeFiles
+            programme={selectedProg ?? null}
+            programmes={programmesQ.data ?? []}
+            isLoading={programmesQ.isPending}
+            onSelectProgramme={(id) => commitNav({ tab: 'files', sessionProgrammeId: id, subView: null })}
+            onClearProgramme={() => commitNav({ tab: 'files', sessionProgrammeId: null, subView: null })}
           />
         )}
 
@@ -671,6 +740,7 @@ export function App() {
 
         {tab === 'modelsops' && (
           <CatModelsAndOps
+            mode="deal"
             programmes={programmesQ.data ?? []}
             selectedProgId={selectedProgId || pendingUrlProgId}
             onSelectProgramme={setSelectedProgId}
@@ -678,6 +748,20 @@ export function App() {
             onSubViewChange={(next) => {
               commitNav({ tab: 'modelsops', subView: next === 'method' ? 'method' : null });
             }}
+            onOpenStructure={(id) => {
+              commitNav({ tab: 'dag', sessionProgrammeId: id || null, subView: null });
+            }}
+            onOpenExposure={(id) => {
+              commitNav({ tab: 'exposure', sessionProgrammeId: id || null, subView: null });
+            }}
+          />
+        )}
+
+        {tab === 'ops' && (
+          <ModelsAndOperations
+            programmes={programmesQ.data ?? []}
+            selectedProgId={selectedProgId || pendingUrlProgId}
+            onSelectProgramme={setSelectedProgId}
             onOpenStructure={(id) => {
               commitNav({ tab: 'dag', sessionProgrammeId: id || null, subView: null });
             }}

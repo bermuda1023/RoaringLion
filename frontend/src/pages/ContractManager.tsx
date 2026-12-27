@@ -5,12 +5,9 @@ import { CedentSuggestInput } from '../components/CedentSuggestInput';
 import { CreatableCombobox } from '../components/CreatableCombobox';
 import { CreditRatingSelect, StrictNameSelect } from '../components/StrictNameSelect';
 import { ContractLayersEditor } from '../components/ContractLayersEditor';
-import { UwMemoPanel } from '../components/UwMemoPanel';
 import { SortableTh } from '../components/SortableTh';
 import { ExposureMap, type ExposureMapPoint } from '../components/ExposureMap';
-import { ProgrammeIntakePanel } from '../components/ProgrammeIntakePanel';
 import { ProgrammeRateChange, type RateChangeComparison } from '../components/ProgrammeRateChange';
-import { BurnAndClaims } from './BurnAndClaims';
 import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
 import { displayedProgrammeRarc, NO_LOSS_FILE_NOTE } from '../utils/layerRollup';
 import '../styles/kraken-workflows.css';
@@ -28,7 +25,7 @@ import {
 } from '../settings/directory';
 import { programmeBrokerName, programmeBrokerSearchText } from '../utils/programmeBroker';
 
-export type DossierTab = 'profile' | 'layers' | 'notes' | 'pricing' | 'burnclaims' | 'exposure' | 'intake' | 'history';
+export type DossierTab = 'profile' | 'layers' | 'pricing' | 'exposure' | 'history';
 
 interface LedgerColumn {
   key: string;
@@ -310,7 +307,6 @@ export function ContractManager({
   activeDossierId,
   activeDossierTab,
   onDossierRouteChange,
-  focusNoteId,
 }: {
   onSelectProgramme: (id: string) => void;
   onOpenExposure?: (id: string) => void;
@@ -318,7 +314,6 @@ export function ContractManager({
   activeDossierId?: string | null;
   activeDossierTab?: DossierTab;
   onDossierRouteChange?: (dossierId: string | null, tab: DossierTab) => void;
-  focusNoteId?: string | null;
 }) {
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
@@ -409,12 +404,6 @@ export function ContractManager({
   const [draftSnapshotDate, setDraftSnapshotDate] = useState<string>('');
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [estimatedDrafts, setEstimatedDrafts] = useState<Record<string, string>>({});
-
-  // Underwriting notes composer
-  const [noteScope, setNoteScope] = useState<'programme' | 'cedent'>('programme');
-  const [noteCategory, setNoteCategory] = useState('UNDERWRITING');
-  const [noteAuthor, setNoteAuthor] = useState('');
-  const [noteBody, setNoteBody] = useState('');
   const [modelVendor, setModelVendor] = useState('RMS');
 
   const resetNewDeal = () => {
@@ -786,19 +775,6 @@ export function ContractManager({
     });
   };
 
-  const addNoteMut = useMutation({
-    mutationFn: () =>
-      postJson(`/api/contracts/${activeId}/notes`, {
-        author: noteAuthor,
-        category: noteCategory,
-        body: noteBody,
-      }),
-    onSuccess: () => {
-      setNoteBody('');
-      qc.invalidateQueries({ queryKey: ['contractDossier', activeId] });
-    },
-  });
-
   const triggerModelMut = useMutation({
     mutationFn: () => {
       if (!activeId) return Promise.resolve(null);
@@ -864,15 +840,6 @@ export function ContractManager({
   const dossierOurs = d?.contract ? programmeOurAmount(d.contract) : null;
   const dealStatusPreview = d?.contract ? previewDealStatusChange(d.contract, draftStatus) : null;
   const dossierLeftOut = d?.contract ? layersLeftOutOfDealTotal(d.contract) : [];
-  const visibleNotes =
-    d?.notes.filter((n) => (noteScope === 'cedent' ? true : n.programmeId === activeId)) ?? [];
-  const visibleNoteKey = visibleNotes.map((n) => n.noteId).join('\0');
-
-  useEffect(() => {
-    if (!focusNoteId || dossierTab !== 'notes') return;
-    const node = document.querySelector(`[data-note-id="${CSS.escape(focusNoteId)}"]`);
-    if (node instanceof HTMLElement) node.scrollIntoView({ block: 'nearest' });
-  }, [focusNoteId, dossierTab, visibleNoteKey]);
 
   const termAdjNodes = (d?.pricingLink.adjustedNodes ?? []).filter((n) =>
     ['OCC_XL', 'AGG_XL', 'QUOTA_SHARE', 'AGG_QUOTA_SHARE', 'SURPLUS_SHARE', 'CASCADING_TOWER', 'ILW_OPTION'].includes(n.nodeType),
@@ -947,10 +914,10 @@ export function ContractManager({
           </div>
         )}
 
-        {(createMut.error || saveEstimatedMut.error || addNoteMut.error || linkPriorMut.error) && (
+        {(createMut.error || saveEstimatedMut.error || linkPriorMut.error) && (
           <div className="error-banner" role="alert">
             {String(
-              ((createMut.error ?? saveEstimatedMut.error ?? addNoteMut.error ?? linkPriorMut.error) as Error)
+              ((createMut.error ?? saveEstimatedMut.error ?? linkPriorMut.error) as Error)
                 .message,
             )}
           </div>
@@ -1651,28 +1618,10 @@ export function ContractManager({
                 Layers &amp; Lines
               </button>
               <button
-                className={`tab ${dossierTab === 'notes' ? 'active' : ''}`}
-                onClick={() => setDossierTab('notes')}
-              >
-                Underwriting Notes ({d.notes.length})
-              </button>
-              <button
-                className={`tab ${dossierTab === 'burnclaims' ? 'active' : ''}`}
-                onClick={() => setDossierTab('burnclaims')}
-              >
-                Burn &amp; Claims{d.claimsCount > 0 ? ` (${d.claimsCount})` : ''}
-              </button>
-              <button
                 className={`tab ${dossierTab === 'exposure' ? 'active' : ''}`}
                 onClick={() => setDossierTab('exposure')}
               >
                 Exposure &amp; Audit
-              </button>
-              <button
-                className={`tab ${dossierTab === 'intake' ? 'active' : ''}`}
-                onClick={() => setDossierTab('intake')}
-              >
-                Files
               </button>
               <button
                 className={`tab ${dossierTab === 'history' ? 'active' : ''}`}
@@ -1787,9 +1736,7 @@ export function ContractManager({
             );
           })()}
 
-          {/* Executive Programme KPI Ribbon. The Files tab stays on the files themselves. */}
-          {dossierTab !== 'intake' && (
-          <>
+          {/* Executive Programme KPI Ribbon */}
           <div className="grid-kpi" data-testid="programme-summary-metrics">
             <div className="kpi" title={dossierOurs ? ourShareTitle(dossierOurs, 'limit') : undefined}>
               <div className="kpi-label">Our Limit</div>
@@ -1856,8 +1803,6 @@ export function ContractManager({
                 .map((row) => `${row.label} · ${row.statusLabel} · 100% ${fmtMoneyM(row.limit100, 2)} / ${fmtMoneyM(row.premium100, 2)}`)
                 .join('; ')}
             </p>
-          )}
-          </>
           )}
 
           {(dossierTab === 'layers' || dossierTab === 'pricing') && (
@@ -2556,102 +2501,6 @@ export function ContractManager({
             </>
           )}
 
-          {/* ── Sub-tab 2: Underwriting & Discussion Notes ── */}
-          {dossierTab === 'notes' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <UwMemoPanel programmeId={d.contract.programmeId} />
-              <div className="grid-2">
-                <div className="panel">
-                <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 8 }}>
-                  Add Underwriting / Pricing / Broker Note
-                </div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
-                  <select value={noteCategory} onChange={(e) => setNoteCategory(e.target.value)}>
-                    <option value="UNDERWRITING">UNDERWRITING</option>
-                    <option value="PRICING">PRICING</option>
-                    <option value="BROKER">BROKER</option>
-                    <option value="MODELING">MODELING</option>
-                    <option value="CLAIMS">CLAIMS</option>
-                  </select>
-                  <input
-                    value={noteAuthor}
-                    onChange={(e) => setNoteAuthor(e.target.value)}
-                    placeholder="Author"
-                    autoComplete="off"
-                    style={{ width: 140 }}
-                  />
-                </div>
-                <textarea
-                  rows={4}
-                  value={noteBody}
-                  onChange={(e) => setNoteBody(e.target.value)}
-                  placeholder="Record underwriting rationale, broker call notes, attachment/reinstatement negotiations, or model adjustments..."
-                  style={{ width: '100%', marginBottom: 8 }}
-                />
-                <button
-                  className="btn"
-                  onClick={() => addNoteMut.mutate()}
-                  disabled={!noteBody.trim() || addNoteMut.isPending}
-                >
-                  {addNoteMut.isPending ? 'Posting…' : 'Post Timestamped Note'}
-                </button>
-              </div>
-
-              <div className="panel">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                  <span style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)' }}>Discussion Trail</span>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      className={`tab ${noteScope === 'programme' ? 'active' : ''}`}
-                      onClick={() => setNoteScope('programme')}
-                    >
-                      This Programme
-                    </button>
-                    <button
-                      className={`tab ${noteScope === 'cedent' ? 'active' : ''}`}
-                      onClick={() => setNoteScope('cedent')}
-                    >
-                      Same Cedent
-                    </button>
-                  </div>
-                </div>
-                {visibleNotes.length === 0 ? (
-                  <div style={{ color: 'var(--text-faint)', fontSize: 12 }}>No notes recorded yet.</div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {visibleNotes.map((n) => (
-                      <div
-                        key={n.noteId}
-                        data-note-id={n.noteId}
-                        data-note-focus={n.noteId === focusNoteId ? 'true' : 'false'}
-                        style={{
-                          background: 'var(--surface)',
-                          border: '1px solid var(--border-strong)',
-                          borderRadius: 6,
-                          padding: 10,
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 4 }}>
-                          <span>
-                            <span className="badge" style={{ marginRight: 6 }}>
-                              {n.category}
-                            </span>
-                            <strong>{n.author}</strong>
-                          </span>
-                          <span style={{ color: 'var(--text-faint)' }}>
-                            {new Date(n.createdAt).toLocaleString()}
-                          </span>
-                        </div>
-                        <div style={{ fontSize: 12, lineHeight: 1.45 }}>{n.body}</div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-              </div>
-            </div>
-          )}
-
           {/* Pricing & Modeling tab merged into Layers & Lines */}
 
           {dossierTab === 'history' && (
@@ -2799,30 +2648,6 @@ export function ContractManager({
                 )}
               </div>
             </div>
-          )}
-
-          {dossierTab === 'burnclaims' && (
-            <BurnAndClaims
-              programme={{
-                programmeId: d.contract.programmeId,
-                cedentName: d.contract.cedentName,
-                programmeName: d.contract.programmeName,
-                regionPerils: d.contract.regionPerils ?? [],
-                currency: d.contract.currency,
-              }}
-            />
-          )}
-
-          {dossierTab === 'intake' && (
-            <ProgrammeIntakePanel
-              programmeId={d.contract.programmeId}
-              programmeLabel={`${d.contract.cedentName} — ${d.contract.programmeName}`}
-              watchedFolder={d.contract.watchedFolder}
-              onProgrammeUpdated={() => {
-                qc.invalidateQueries({ queryKey: ['contractDossier', activeId] });
-                qc.invalidateQueries({ queryKey: ['contracts'] });
-              }}
-            />
           )}
                           </div>
                         ) : null}

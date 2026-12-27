@@ -1,4 +1,4 @@
-export type WorkflowTab = 'cms' | 'modelsops' | 'burn' | 'dag' | 'exposure';
+export type WorkflowTab = 'cms' | 'modelsops' | 'notes' | 'burn' | 'dag' | 'exposure' | 'files';
 
 interface ProgrammeBreadcrumbProps {
   current: WorkflowTab;
@@ -10,9 +10,10 @@ interface ProgrammeBreadcrumbProps {
   onNavigate: (tab: WorkflowTab) => void;
 }
 
-const STEPS: { key: WorkflowTab; label: string }[] = [
+const LEFT_STEPS: { key: WorkflowTab; label: string }[] = [
   { key: 'cms', label: 'Programs' },
   { key: 'modelsops', label: 'Cat Modeling' },
+  { key: 'notes', label: 'Underwriting Notes' },
   { key: 'burn', label: 'Burn & Claims' },
   { key: 'dag', label: 'Structuring Studio' },
   { key: 'exposure', label: 'Exposure & Map' },
@@ -20,10 +21,6 @@ const STEPS: { key: WorkflowTab; label: string }[] = [
 
 export function ProgrammeBreadcrumb({
   current,
-  programmeId,
-  cedentName,
-  programmeName,
-  status,
   variant = 'dark',
   onNavigate,
 }: ProgrammeBreadcrumbProps) {
@@ -35,7 +32,7 @@ export function ProgrammeBreadcrumb({
       data-testid="programme-breadcrumb"
     >
       <div className="rl-breadcrumb-track">
-        {STEPS.map((step) => (
+        {LEFT_STEPS.map((step) => (
           <button
             key={step.key}
             type="button"
@@ -48,14 +45,17 @@ export function ProgrammeBreadcrumb({
         ))}
       </div>
 
-      {cedentName && !isEe && (
-        <div className="rl-breadcrumb-meta">
-          <strong>{cedentName}</strong>
-          {programmeName && <span>· {programmeName}</span>}
-          {status && <span className="rl-breadcrumb-status">{status}</span>}
-          {programmeId && <code>{programmeId}</code>}
-        </div>
-      )}
+      <div className="rl-breadcrumb-right">
+        <button
+          type="button"
+          className={`rl-breadcrumb-step rl-breadcrumb-files ${current === 'files' ? 'active' : ''}`}
+          aria-current={current === 'files' ? 'step' : undefined}
+          onClick={() => onNavigate('files')}
+          data-testid="breadcrumb-files-step"
+        >
+          Files
+        </button>
+      </div>
     </nav>
   );
 }

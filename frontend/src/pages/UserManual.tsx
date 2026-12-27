@@ -111,8 +111,12 @@ const MANUAL_SECTIONS: ManualSection[] = [
           </li>
           <li>
             <strong>Programs / Deal Dossier (<code>/contracts</code>)</strong> — Manage programme metadata, workflow
-            status stages, per-layer written/estimated-signed/signed lines, AI underwriting notes, RARC rate-change
-            metrics, and per-layer binding.
+            status stages, per-layer written/estimated-signed/signed lines, RARC rate-change metrics, and per-layer
+            binding. Use the workflow bar for <strong>Cat Modeling</strong> (<code>/models</code>),{' '}
+            <strong>Underwriting Notes</strong> (<code>/notes</code>), <strong>Burn &amp; Claims</strong> (
+            <code>/burn</code>), <strong>Structuring Studio</strong> (<code>/structuring</code>),{' '}
+            <strong>Exposure &amp; Map</strong> (<code>/exposuremap</code>), and <strong>Files</strong> (
+            <code>/files</code>).
           </li>
           <li>
             <strong>Exposure &amp; Map (<code>/exposuremap</code>)</strong> — Upload RMS <code>ert_fast</code> Location
@@ -156,9 +160,14 @@ const MANUAL_SECTIONS: ManualSection[] = [
           </thead>
           <tbody>
             <tr>
-              <td><code>/contracts</code> · <code>/contracts/{'{id}'}/layers</code></td>
+              <td><code>/contracts</code> · <code>/{'{id}'}/contracts/layers</code></td>
               <td>Programs Ledger &amp; Dossier Tabs</td>
-              <td>Sub-tabs include <code>overview</code>, <code>layers</code>, <code>notes</code>, <code>documents</code>, <code>history</code></td>
+              <td>Sub-tabs include <code>profile</code>, <code>layers</code>, <code>exposure</code>, <code>history</code></td>
+            </tr>
+            <tr>
+              <td><code>/{'{id}'}/notes</code> · <code>/{'{id}'}/files</code></td>
+              <td>Underwriting Notes &amp; Programme Files</td>
+              <td>AI underwriting memo, timestamped discussion trail, uploads &amp; watched folders</td>
             </tr>
             <tr>
               <td><code>/submissions</code></td>
@@ -201,9 +210,9 @@ const MANUAL_SECTIONS: ManualSection[] = [
               <td>Gross-vs-Net layer economics, trapped collateral &amp; ILW profit attribution</td>
             </tr>
             <tr>
-              <td><code>/simulations</code> · <code>/models</code> · <code>/audit</code></td>
-              <td>Simulations, Cat Models &amp; Audit</td>
-              <td>YELT/ELT catalogues, EDM/CEDE model recipes &amp; SHA-256 lineage ledger</td>
+              <td><code>/simulations</code> · <code>/models</code> · <code>/operations</code> · <code>/audit</code></td>
+              <td>Simulations, Cat Modeling, Models &amp; Operations, Audit</td>
+              <td>YELT/ELT catalogues, deal cat-model runs &amp; recipes, book-wide job monitor, master catalog &amp; revaluation, and SHA-256 lineage ledger</td>
             </tr>
             <tr>
               <td><code>/settings</code> · <code>/manual</code></td>
@@ -271,9 +280,9 @@ const MANUAL_SECTIONS: ManualSection[] = [
             </ul>
           </li>
           <li>
-            <strong>Generate AI Notes &amp; Advance Stage:</strong> In <strong>Programs → Underwriting Notes</strong>,
-            generate AI notes grounded in the deal documents, exposure deltas, EP curves, and RARC figures. Update
-            workflow stage to <em>Waiting for FOT</em> → <em>FOT Received</em>.
+            <strong>Generate AI Notes &amp; Advance Stage:</strong> In <strong>Underwriting Notes</strong> (
+            <code>/{'{id}'}/notes</code>), generate AI notes grounded in the deal documents, exposure deltas, EP curves,
+            and RARC figures. Update workflow stage to <em>Waiting for FOT</em> → <em>FOT Received</em>.
           </li>
           <li>
             <strong>Authorize &amp; Bind Specific Layers:</strong> Move authorized layers to <code>AUTHORIZED</code> or{' '}

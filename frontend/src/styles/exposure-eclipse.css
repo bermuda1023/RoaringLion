@@ -682,6 +682,49 @@
   color: var(--text-faint);
 }
 
+.rl-breadcrumb-ee {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.rl-breadcrumb-ee .rl-breadcrumb-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--ee-ink-300, #c5d4df);
+  border-radius: 6px;
+  background: var(--ee-ink-0, #f7fafc);
+  overflow: hidden;
+}
+
+.ee-programme-band {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 5px 12px;
+  background: var(--ee-ink-0, #f7fafc);
+  border-bottom: 1px solid var(--ee-ink-200, #d8e3ec);
+  flex-shrink: 0;
+}
+
+.ee-programme-band .programme-header-title {
+  font-size: 15px;
+}
+
+.ee-programme-band .programme-header-empty {
+  font-size: 14px;
+}
+
+.ee-programme-band .programme-header-page {
+  font-size: 11.5px;
+}
+
 .rl-breadcrumb-ee .rl-breadcrumb-track {
   border-color: var(--ee-ink-300, #c5d4df);
   background: var(--ee-ink-0, #f7fafc);

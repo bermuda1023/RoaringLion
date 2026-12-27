@@ -10,7 +10,6 @@ import { CatModelRecipeWorkbench } from '../components/CatModelRecipeCard';
 import { MasterCatalogCard } from '../components/MasterCatalogCard';
 import { SortableTh } from '../components/SortableTh';
 import type { ProgrammeDeal } from '../types/contracts';
-import { fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 const CANONICAL_EDM_BY_PROGRAMME: Record<string, string> = {
@@ -83,13 +82,7 @@ const SUB_PERILS_BY_PERIL: Record<string, string[]> = {
 
 const ALL_DEFAULT_SUB_PERILS: string[] = Object.values(SUB_PERILS_BY_PERIL).flat();
 
-export function CatModelsAndOps({
-  programmes = [],
-  selectedProgId = '',
-  onSelectProgramme,
-  subView,
-  onSubViewChange,
-}: {
+export interface CatModelsAndOpsProps {
   programmes?: ProgrammeDeal[];
   selectedProgId?: string;
   onSelectProgramme?: (id: string) => void;
@@ -97,7 +90,18 @@ export function CatModelsAndOps({
   onOpenExposure?: (id: string) => void;
   subView?: 'workbench' | 'method' | null;
   onSubViewChange?: (next: 'workbench' | 'method') => void;
-} = {}) {
+  mode?: 'deal' | 'ops';
+}
+
+export function CatModelsAndOps({
+  programmes = [],
+  selectedProgId = '',
+  onSelectProgramme,
+  subView,
+  onSubViewChange,
+  mode = 'deal',
+}: CatModelsAndOpsProps = {}) {
+  const isOpsMode = mode === 'ops';
   const qc = useQueryClient();
   const [localSubTab, setLocalSubTab] = useState<'workbench' | 'method'>(subView === 'method' ? 'method' : 'workbench');
   const activeSubTab: 'workbench' | 'method' = subView === 'method' || subView === 'workbench' ? subView : localSubTab;
@@ -135,19 +139,13 @@ export function CatModelsAndOps({
   const [runExposureConcentration, setRunExposureConcentration] = useState(true);
 
   // Global Jobs Monitor filter + sort
+  const [showAllDealsJobs, setShowAllDealsJobs] = useState<boolean>(false);
   const [jobVendorFilter, setJobVendorFilter] = useState<'ALL' | 'AIR' | 'RMS'>('ALL');
   const [jobStatusFilter, setJobStatusFilter] = useState<'ALL' | 'ACTIVE' | 'COMPLETED'>('ALL');
   const [jobSort, setJobSort] = useState<TableSort | null>(null);
-  const [invSort, setInvSort] = useState<TableSort | null>(null);
   const [launchNotice, setLaunchNotice] = useState<string | null>(null);
 
-  // Collapsible bottom utility panels
-  const [showBottomOps, setShowBottomOps] = useState(false);
-  const [synthRp, setSynthRp] = useState('US-CA-WF');
-  const [slipText, setSlipText] = useState('');
-
   const onJobSort = (column: string) => setJobSort((current) => toggleSort(current, column));
-  const onInvSort = (column: string) => setInvSort((current) => toggleSort(current, column));
 
   const jobsQ = useQuery({
     queryKey: ['modelRuns'],
@@ -158,10 +156,8 @@ export function CatModelsAndOps({
     queryKey: ['detectedCatAssets', selectedProgId],
     queryFn: () =>
       fetchJson<DetectedAssetsResponse>(`/api/cat-models/programmes/${encodeURIComponent(selectedProgId)}/detected-assets`),
-    enabled: Boolean(selectedProgId),
+    enabled: !isOpsMode && Boolean(selectedProgId),
   });
-  const invQ = useQuery({ queryKey: ['investors'], queryFn: () => fetchJson<any[]>('/api/fund-ops/investors') });
-  const marksQ = useQuery({ queryKey: ['marks'], queryFn: () => fetchJson<any[]>('/api/market-marks') });
 
   const availableDbs: DetectedDatabase[] = useMemo(() => {
     if (!assetsQ.data) return [];
@@ -301,34 +297,23 @@ export function CatModelsAndOps({
     },
   });
 
-  const synthMut = useMutation({
-    mutationFn: () =>
-      postJson<any>('/api/synthetic/generate', {
-        name: `${synthRp} Synthetic Freq-Sev`,
-        regionPerilKey: synthRp,
-        numTrials: 20000,
-        meanFrequency: 2.0,
-        severityDist: 'LOGNORMAL',
-        paramMu: 18,
-        paramSigma: 24,
-      }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['simSets'] }),
-  });
+  const filterJobsToDeal = !isOpsMode && Boolean(selectedProgId) && !showAllDealsJobs;
 
-  const slipMut = useMutation({
-    mutationFn: () => postJson<any>('/api/intake/parse-slip', { rawText: slipText }),
-  });
+  const scopeJobs = useMemo(() => {
+    const raw = Array.isArray(jobsQ.data) ? jobsQ.data : [];
+    if (!filterJobsToDeal) return raw;
+    return raw.filter((j) => j.programmeId === selectedProgId);
+  }, [jobsQ.data, filterJobsToDeal, selectedProgId]);
 
   const filteredJobs = useMemo(() => {
-    const raw = Array.isArray(jobsQ.data) ? jobsQ.data : [];
-    return raw.filter((j) => {
+    return scopeJobs.filter((j) => {
       if (jobVendorFilter !== 'ALL' && String(j.vendor || '').toUpperCase() !== jobVendorFilter) return false;
       const st = String(j.status || '').toLowerCase();
       if (jobStatusFilter === 'ACTIVE' && st !== 'queued' && st !== 'running') return false;
       if (jobStatusFilter === 'COMPLETED' && st !== 'completed') return false;
       return true;
     });
-  }, [jobsQ.data, jobVendorFilter, jobStatusFilter]);
+  }, [scopeJobs, jobVendorFilter, jobStatusFilter]);
 
   const jobs = sortBy(filteredJobs, jobSort, (j, column) => {
     switch (column) {
@@ -348,31 +333,167 @@ export function CatModelsAndOps({
   });
 
   const activeJobsCount = useMemo(
-    () => (Array.isArray(jobsQ.data) ? jobsQ.data : []).filter((j) => ['queued', 'running'].includes(String(j.status || '').toLowerCase())).length,
-    [jobsQ.data],
+    () => scopeJobs.filter((j) => ['queued', 'running'].includes(String(j.status || '').toLowerCase())).length,
+    [scopeJobs],
   );
-
-  const investors = sortBy(Array.isArray(invQ.data) ? invQ.data : [], invSort, (inv, column) => {
-    switch (column) {
-      case 'series':
-        return inv.seriesId;
-      case 'investor':
-        return inv.investorName;
-      case 'class':
-        return inv.shareClass;
-      case 'nav':
-        return inv.navM;
-      case 'pocket':
-        return inv.trappedSidePocketM;
-      default:
-        return null;
-    }
-  });
 
   const hasPeril = (p: string) => selectedPerils.includes(p);
 
+  const jobsMonitorCard = (
+    <div className="card" style={{ marginBottom: 14 }} data-testid="global-cat-jobs-monitor">
+      <div className="card-title" style={{ flexWrap: 'wrap', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span>Live Cat Model Jobs Monitor · AIR &amp; RMS</span>
+          <span className="badge" style={{ fontSize: 11 }}>
+            {activeJobsCount} active · {scopeJobs.length} {filterJobsToDeal ? 'this deal' : 'total'}
+          </span>
+        </div>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          {!isOpsMode && selectedProgId && (
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                fontSize: 11.5,
+                color: 'var(--text-muted)',
+                marginRight: 4,
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={showAllDealsJobs}
+                onChange={(e) => setShowAllDealsJobs(e.target.checked)}
+                data-testid="jobs-show-all-deals-toggle"
+              />
+              Show all deals
+            </label>
+          )}
+          {(['ALL', 'AIR', 'RMS'] as const).map((v) => (
+            <button
+              key={v}
+              type="button"
+              className="btn btn-ghost"
+              style={{
+                padding: '2px 8px',
+                fontSize: 11,
+                borderColor: jobVendorFilter === v ? 'var(--teal)' : undefined,
+                color: jobVendorFilter === v ? 'var(--teal)' : undefined,
+              }}
+              onClick={() => setJobVendorFilter(v)}
+            >
+              {v === 'ALL' ? 'All Vendors' : v}
+            </button>
+          ))}
+          {(['ALL', 'ACTIVE', 'COMPLETED'] as const).map((st) => (
+            <button
+              key={st}
+              type="button"
+              className="btn btn-ghost"
+              style={{
+                padding: '2px 8px',
+                fontSize: 11,
+                borderColor: jobStatusFilter === st ? 'var(--teal)' : undefined,
+                color: jobStatusFilter === st ? 'var(--teal)' : undefined,
+              }}
+              onClick={() => setJobStatusFilter(st)}
+            >
+              {st === 'ALL' ? 'All Statuses' : st === 'ACTIVE' ? 'Running / Queued' : 'Completed'}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <SortableTh column="client" sort={jobSort} onSort={onJobSort}>Client / Deal</SortableTh>
+              <SortableTh column="vendor" sort={jobSort} onSort={onJobSort}>Engine</SortableTh>
+              <SortableTh column="edm" sort={jobSort} onSort={onJobSort}>CEDE / EDM / CLF &amp; Portfolio</SortableTh>
+              <th>Saved Settings</th>
+              <SortableTh column="status" sort={jobSort} onSort={onJobSort}>Status</SortableTh>
+              <SortableTh column="simset" sort={jobSort} onSort={onJobSort}>Output SimSet</SortableTh>
+            </tr>
+          </thead>
+          <tbody>
+            {jobs.length === 0 && (
+              <tr>
+                <td colSpan={6} className="empty-cell">
+                  {filterJobsToDeal
+                    ? 'No model runs for this programme yet. Launch a run above or toggle "Show all deals".'
+                    : 'No model runs match the current filter.'}
+                </td>
+              </tr>
+            )}
+            {jobs.map((j) => (
+              <tr key={j.jobId}>
+                <td style={{ fontWeight: 600 }}>{j.cedentName || j.programmeId}</td>
+                <td>
+                  <span className="badge" style={{ fontSize: 10.5 }}>
+                    {j.engine === 'AIR_TOUCHSTONE_RE'
+                      ? 'Touchstone Re'
+                      : j.vendor === 'AIR'
+                        ? 'AIR Touchstone'
+                        : j.vendor}{' '}
+                    {j.modelVersion}
+                  </span>
+                </td>
+                <td style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>
+                  <div>{j.edmDatabaseName}</div>
+                  {j.portfolioId && j.portfolioId !== j.edmDatabaseName && (
+                    <div style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>Portfolio: {j.portfolioId}</div>
+                  )}
+                </td>
+                <td>
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                    {(j.settingsSummary ?? []).length > 0 ? (
+                      (j.settingsSummary as string[]).map((pill) => (
+                        <span key={pill} className="badge" style={{ fontSize: 10 }}>
+                          {pill}
+                        </span>
+                      ))
+                    ) : (
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Standard</span>
+                    )}
+                  </div>
+                </td>
+                <td>
+                  <span className="pass">{j.status}</span>{' '}
+                  <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>({j.mode})</span>
+                </td>
+                <td style={{ fontFamily: 'var(--mono)', color: 'var(--teal)', fontSize: 11 }}>
+                  {j.simSetId || '—'}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+
+  if (isOpsMode) {
+    return (
+      <div data-testid="models-operations-page">
+        {jobsMonitorCard}
+
+        <MasterCatalogCard defaultCollapsed={false} />
+
+        <CatModelRecipeWorkbench
+          programmes={programmes}
+          selectedProgId={selectedProgId}
+          onSelectProgramme={onSelectProgramme}
+          showRecipe={false}
+          showRevaluation={true}
+          revaluationDefaultCollapsed={false}
+        />
+      </div>
+    );
+  }
+
   return (
-    <>
+    <div data-testid="cat-modeling-deal-page">
       <div
         style={{
           display: 'flex',
@@ -994,235 +1115,24 @@ export function CatModelsAndOps({
             )}
           </div>
 
-          {/* 2. GLOBAL CAT MODEL JOBS MONITOR (AIR & RMS) — REPLACES EXPOSURE ECLIPSE BRIDGE */}
-          <div className="card" style={{ marginBottom: 14 }} data-testid="global-cat-jobs-monitor">
-            <div className="card-title" style={{ flexWrap: 'wrap', gap: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span>Live Cat Model Jobs Monitor · AIR &amp; RMS</span>
-                <span className="badge" style={{ fontSize: 11 }}>
-                  {activeJobsCount} active · {(jobsQ.data ?? []).length} total
-                </span>
-              </div>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                {(['ALL', 'AIR', 'RMS'] as const).map((v) => (
-                  <button
-                    key={v}
-                    type="button"
-                    className="btn btn-ghost"
-                    style={{
-                      padding: '2px 8px',
-                      fontSize: 11,
-                      borderColor: jobVendorFilter === v ? 'var(--teal)' : undefined,
-                      color: jobVendorFilter === v ? 'var(--teal)' : undefined,
-                    }}
-                    onClick={() => setJobVendorFilter(v)}
-                  >
-                    {v === 'ALL' ? 'All Vendors' : v}
-                  </button>
-                ))}
-                {(['ALL', 'ACTIVE', 'COMPLETED'] as const).map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    className="btn btn-ghost"
-                    style={{
-                      padding: '2px 8px',
-                      fontSize: 11,
-                      borderColor: jobStatusFilter === st ? 'var(--teal)' : undefined,
-                      color: jobStatusFilter === st ? 'var(--teal)' : undefined,
-                    }}
-                    onClick={() => setJobStatusFilter(st)}
-                  >
-                    {st === 'ALL' ? 'All Statuses' : st === 'ACTIVE' ? 'Running / Queued' : 'Completed'}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <SortableTh column="client" sort={jobSort} onSort={onJobSort}>Client / Deal</SortableTh>
-                    <SortableTh column="vendor" sort={jobSort} onSort={onJobSort}>Engine</SortableTh>
-                    <SortableTh column="edm" sort={jobSort} onSort={onJobSort}>CEDE / EDM / CLF &amp; Portfolio</SortableTh>
-                    <th>Saved Settings</th>
-                    <SortableTh column="status" sort={jobSort} onSort={onJobSort}>Status</SortableTh>
-                    <SortableTh column="simset" sort={jobSort} onSort={onJobSort}>Output SimSet</SortableTh>
-                  </tr>
-                </thead>
-                <tbody>
-                  {jobs.length === 0 && (
-                    <tr>
-                      <td colSpan={6} className="empty-cell">
-                        No model runs match the current filter. Launch a run above to track AIR and RMS jobs here.
-                      </td>
-                    </tr>
-                  )}
-                  {jobs.map((j) => (
-                    <tr key={j.jobId}>
-                      <td style={{ fontWeight: 600 }}>{j.cedentName || j.programmeId}</td>
-                      <td>
-                        <span className="badge" style={{ fontSize: 10.5 }}>
-                          {j.engine === 'AIR_TOUCHSTONE_RE'
-                            ? 'Touchstone Re'
-                            : j.vendor === 'AIR'
-                              ? 'AIR Touchstone'
-                              : j.vendor}{' '}
-                          {j.modelVersion}
-                        </span>
-                      </td>
-                      <td style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>
-                        <div>{j.edmDatabaseName}</div>
-                        {j.portfolioId && j.portfolioId !== j.edmDatabaseName && (
-                          <div style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>Portfolio: {j.portfolioId}</div>
-                        )}
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                          {(j.settingsSummary ?? []).length > 0 ? (
-                            (j.settingsSummary as string[]).map((pill) => (
-                              <span key={pill} className="badge" style={{ fontSize: 10 }}>
-                                {pill}
-                              </span>
-                            ))
-                          ) : (
-                            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Standard</span>
-                          )}
-                        </div>
-                      </td>
-                      <td>
-                        <span className="pass">{j.status}</span>{' '}
-                        <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>({j.mode})</span>
-                      </td>
-                      <td style={{ fontFamily: 'var(--mono)', color: 'var(--teal)', fontSize: 11 }}>
-                        {j.simSetId || '—'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          {/* 2. LIVE CAT MODEL JOBS MONITOR (FILTERED TO OPEN PROGRAMME WITH ALL-DEALS TOGGLE) */}
+          {jobsMonitorCard}
 
-          {/* 3. COLLAPSIBLE BOTTOM ADMIN & BOOK-WIDE TOOLS (MINIMIZED BY DEFAULT) */}
+          {/* 3. DEAL MODELING RECIPE & BIND SNAPSHOT */}
           <CatModelRecipeWorkbench
             programmes={programmes}
             selectedProgId={selectedProgId}
             onSelectProgramme={onSelectProgramme}
             showRecipe={true}
             showRevaluation={false}
-            recipeDefaultCollapsed={true}
+            recipeDefaultCollapsed={false}
           />
-
-          <MasterCatalogCard defaultCollapsed={true} />
-
-          <CatModelRecipeWorkbench
-            programmes={programmes}
-            selectedProgId={selectedProgId}
-            onSelectProgramme={onSelectProgramme}
-            showRecipe={false}
-            showRevaluation={true}
-            revaluationDefaultCollapsed={true}
-          />
-
-          {/* Collapsible Fund Ops, Slip Intake & Dev Synthetic Utility */}
-          <div className="card" style={{ marginBottom: 14 }}>
-            <div className="card-title">
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => setShowBottomOps((v) => !v)}
-                style={{ padding: '2px 8px', fontSize: 12, fontWeight: 700, border: 'none' }}
-                aria-expanded={showBottomOps}
-              >
-                {showBottomOps ? '▾' : '▸'} Fund Operations, Slip Intake &amp; Synthetic Test Generator
-              </button>
-            </div>
-            {showBottomOps && (
-              <div className="grid-2" style={{ marginTop: 10 }}>
-                <div>
-                  <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>Fund Operations · NAV &amp; Side Pockets</div>
-                  <div className="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <SortableTh column="series" sort={invSort} onSort={onInvSort}>Series</SortableTh>
-                          <SortableTh column="investor" sort={invSort} onSort={onInvSort}>Investor</SortableTh>
-                          <SortableTh column="class" sort={invSort} onSort={onInvSort}>Class</SortableTh>
-                          <SortableTh column="nav" sort={invSort} onSort={onInvSort} className="num">NAV ($M)</SortableTh>
-                          <SortableTh column="pocket" sort={invSort} onSort={onInvSort} className="num">Side Pocket</SortableTh>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {investors.map((inv) => (
-                          <tr key={inv.seriesId}>
-                            <td style={{ fontFamily: 'var(--mono)' }}>{inv.seriesId}</td>
-                            <td>{inv.investorName}</td>
-                            <td><span className="badge">{inv.shareClass}</span></td>
-                            <td className="num">{fmtMoneyM(inv.navM, 1)}</td>
-                            <td className="num">{fmtMoneyM(inv.trappedSidePocketM, 1)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                  <div style={{ marginTop: 8, fontSize: 11, color: 'var(--text-muted)' }}>
-                    Market Marks: {marksQ.data?.map((m) => `${m.name} (${fmtPct(m.indicativeSpreadPct, 2)})`).join(' | ')}
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gap: 12 }}>
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                      <span style={{ fontSize: 12, fontWeight: 700 }}>Slip Intake</span>
-                      <button className="btn" disabled={!slipText.trim() || slipMut.isPending} onClick={() => slipMut.mutate()}>
-                        Extract Draft Terms
-                      </button>
-                    </div>
-                    <textarea
-                      value={slipText}
-                      autoComplete="off"
-                      placeholder="Paste slip wording"
-                      onChange={(e) => setSlipText(e.target.value)}
-                      rows={3}
-                      style={{
-                        width: '100%',
-                        background: 'var(--surface-sunken)',
-                        color: 'var(--text)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 6,
-                        padding: 8,
-                        fontSize: 12,
-                      }}
-                    />
-                    {slipMut.data && (
-                      <div style={{ marginTop: 8, padding: 8, background: 'var(--surface-sunken)', borderRadius: 6, fontSize: 12, color: 'var(--teal)' }}>
-                        Extracted Draft: <strong>{slipMut.data.cedentName}</strong> · {fmtMoneyM(slipMut.data.limitM, 1)} xs {fmtMoneyM(slipMut.data.attachmentM, 1)} · ROL {fmtRatioPct(slipMut.data.rol, 1)} · {slipMut.data.hoursClause}h · {slipMut.data.regionPerils.join(', ')}
-                      </div>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Synthetic Freq-Sev Utility:</span>
-                    <select
-                      aria-label="Synthetic generator region-peril"
-                      value={synthRp}
-                      onChange={(e) => setSynthRp(e.target.value)}
-                      style={{ width: 120 }}
-                    >
-                      {['US-CA-WF', 'US-FL-WS', 'US-MW-CS', 'US-CA-EQ', 'EU-DE-WS', 'JP-KANTO-EQ'].map((rp) => (
-                        <option key={rp} value={rp}>{rp}</option>
-                      ))}
-                    </select>
-                    <button className="btn btn-ghost" onClick={() => synthMut.mutate()}>
-                      + Generate Synthetic SimSet
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
         </>
       )}
-    </>
+    </div>
   );
+}
+
+export function ModelsAndOperations(props: Omit<CatModelsAndOpsProps, 'mode'> = {}) {
+  return <CatModelsAndOps {...props} mode="ops" />;
 }

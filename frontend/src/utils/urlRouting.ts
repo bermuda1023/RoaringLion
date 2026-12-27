@@ -3,6 +3,8 @@ export type TabKey =
   | 'submissions'
   | 'exposure'
   | 'burn'
+  | 'notes'
+  | 'files'
   | 'simsets'
   | 'dag'
   | 'portfolio'
@@ -10,6 +12,7 @@ export type TabKey =
   | 'allocation'
   | 'optimizer'
   | 'modelsops'
+  | 'ops'
   | 'benchmarks'
   | 'aisettings'
   | 'manual';
@@ -30,8 +33,11 @@ export const CANONICAL_TAB_SLUG: Record<TabKey, string> = {
   dag: 'structuring',
   exposure: 'exposuremap',
   burn: 'burn',
+  notes: 'notes',
+  files: 'files',
   cms: 'contracts',
   modelsops: 'models',
+  ops: 'operations',
   submissions: 'submissions',
   portfolio: 'portfolio',
   planning: 'planning',
@@ -73,12 +79,26 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
   ilw: { tab: 'cms' },
   burnclaims: { tab: 'cms', implicitSubView: 'burnclaims' },
 
-  // Cat Models & Operations
+  // Underwriting Notes
+  notes: { tab: 'notes' },
+  'underwriting-notes': { tab: 'notes' },
+  'uw-notes': { tab: 'notes' },
+
+  // Programme Files
+  files: { tab: 'files' },
+  documents: { tab: 'files' },
+
+  // Cat Modeling (deal-scoped; /models stays the canonical link)
   models: { tab: 'modelsops' },
   modelsops: { tab: 'modelsops' },
   'models-ops': { tab: 'modelsops' },
   catmodels: { tab: 'modelsops' },
   'cat-modeling': { tab: 'modelsops' },
+
+  // Models & Operations (book-scoped)
+  operations: { tab: 'ops' },
+  ops: { tab: 'ops' },
+  'models-operations': { tab: 'ops' },
 
   // Submissions. /intake remains a legacy alias.
   submissions: { tab: 'submissions' },
@@ -127,7 +147,7 @@ const SLUG_TO_TAB: Record<string, { tab: TabKey; implicitSubView?: string }> = {
   help: { tab: 'manual' },
 };
 
-const PROGRAMME_SCOPED_TABS = new Set<TabKey>(['dag', 'exposure', 'burn', 'cms', 'modelsops']);
+const PROGRAMME_SCOPED_TABS = new Set<TabKey>(['dag', 'exposure', 'burn', 'cms', 'modelsops', 'notes', 'files']);
 
 const DOSSIER_SUB_TABS = new Set<string>(['profile', 'layers', 'notes', 'pricing', 'burnclaims', 'exposure', 'intake', 'history']);
 const EXPOSURE_SUB_VIEWS = new Set<string>(['deal', 'portfolio']);

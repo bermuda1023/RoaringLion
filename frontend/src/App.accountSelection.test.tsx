@@ -241,8 +241,12 @@ describe('opening the app', () => {
     expect(screen.queryByTestId('programme-chooser')).toBeNull();
     expect(window.location.pathname).toBe('/prog-farmers-us-27/structuring');
 
-    // Switching to Models & Operations preserves the programme in the URL
-    fireEvent.click(screen.getByRole('button', { name: /Models & Operations/ }));
+    // Switching to Cat Modeling preserves the programme in the URL
+    const sidebar = screen.getByTestId('kraken-sidebar');
+    const catModelBtn = Array.from(sidebar.querySelectorAll('button')).find((b) =>
+      /Cat Modeling/.test(b.textContent ?? ''),
+    )!;
+    fireEvent.click(catModelBtn);
     expect(window.location.pathname).toBe('/prog-farmers-us-27/models');
 
     // Browser Back returns to Structuring Studio with the programme still active

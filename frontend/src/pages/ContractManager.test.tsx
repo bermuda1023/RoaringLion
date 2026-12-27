@@ -667,15 +667,15 @@ describe('ContractManager ILW, Retro Hedge, and Long direction support', () => {
     expect(secondRow.nextElementSibling).toBe(secondExpanded);
     expect(screen.queryByTestId('dossier-row-prog-farmers-us-27')).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Files' }));
-    expect(await screen.findByText(/attached to this programme and read on the platform/)).toBeTruthy();
-    expect(screen.queryByTestId('submission-review-card')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Watched folder' })).toBeNull();
-
-    // Burn & Claims tab is embedded right inside the deal dossier
-    fireEvent.click(await screen.findByRole('button', { name: /Burn & Claims/ }));
-    expect(await screen.findByTestId('burn-claims-prog-pacific-27')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Pull Claims from Submissions' })).toBeTruthy();
+    // Programme dossier keeps Programme Profile, Layers & Lines, Exposure & Audit, and History.
+    // Underwriting Notes, Burn & Claims, and Files now live in the top workflow bar.
+    expect(screen.getByRole('button', { name: 'Programme Profile' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Layers & Lines' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Exposure & Audit' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'History' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Files' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Burn & Claims/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Underwriting Notes/ })).toBeNull();
 
     // Clicking the open row again collapses it cleanly
     fireEvent.click(secondRow);
@@ -1189,29 +1189,12 @@ describe('ContractManager Files tab', () => {
     expect(metrics.textContent).toContain('Our Limit');
     expect(metrics.textContent).toContain('Our Premium');
     expect(screen.queryByRole('button', { name: 'Watched folder' })).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Files' }));
-
-    expect(await screen.findByTestId('programme-files-section')).toBeTruthy();
-    expect(screen.queryByTestId('programme-summary-metrics')).toBeNull();
-    expect(screen.queryByText('ROL / Loss Ratio')).toBeNull();
-    expect(screen.queryByText('Rate change')).toBeNull();
-    expect(screen.queryByText('Modelled EL (Adj)')).toBeNull();
-    expect(screen.queryByText('Signed / Written')).toBeNull();
-    expect(screen.queryByText(/Create a new programme/i)).toBeNull();
-    const section = screen.getByTestId('programme-files-section');
-    expect(section.textContent).toContain('the platform');
-    expect(section.textContent?.toLowerCase()).not.toMatch(/\bdesk\b/);
-    const input = screen.getByTestId('submission-file-input') as HTMLInputElement;
-    expect(input.accept).toContain('.png');
-    expect(input.accept).toContain('.xls');
-    expect(input.accept).toContain('.md');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Programme Profile' }));
-    expect((await screen.findByTestId('programme-summary-metrics')).textContent).toContain('Our Limit');
+    expect(screen.queryByRole('button', { name: 'Files' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Underwriting Notes/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Burn & Claims/ })).toBeNull();
   });
 
-  it('shows empty exposure, notes, and pricing for a programme with no uploads', async () => {
+  it('shows empty exposure and pricing for a programme with no uploads', async () => {
     const emptyContract = {
       ...contractFixture,
       programmeId: 'prog-amfam',
@@ -1273,10 +1256,7 @@ describe('ContractManager Files tab', () => {
     fireEvent.click((await screen.findByText('American Family')).closest('tr')!);
     expect(await screen.findByTestId('dossier-row-prog-amfam')).toBeTruthy();
 
-    fireEvent.click(await screen.findByRole('button', { name: /Underwriting Notes/ }));
-    expect(await screen.findByText('No notes recorded yet.')).toBeTruthy();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Exposure & Audit' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Exposure & Audit' }));
     expect((await screen.findByTestId('dossier-no-exposure')).textContent).toContain(
       'No exposure uploaded for this programme',
     );
