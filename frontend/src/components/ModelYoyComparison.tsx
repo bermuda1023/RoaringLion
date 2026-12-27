@@ -14,10 +14,18 @@ type ViewMode = 'UNADJUSTED' | 'ADJUSTED';
 type RiskMetric = 'VAR' | 'TVAR';
 type CurveBasis = 'OEP' | 'AEP';
 type BreakdownMode = 'TOTAL' | 'PERIL' | 'REGION_PERIL';
+type LayoutMode = 'COMPACT' | 'HORIZONTAL';
 
 function formatRpLabel(rp: number): string {
   if (Number.isInteger(rp)) return rp.toLocaleString('en-US');
   return String(rp);
+}
+
+function cleanPerilName(code: string, rawLabel?: string): string {
+  if (!rawLabel) return '';
+  const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const stripped = rawLabel.replace(new RegExp(`^${escaped}\\s*[·—:\\-]\\s*`, 'i'), '').trim();
+  return stripped && stripped.toUpperCase() !== code.toUpperCase() ? stripped : '';
 }
 
 function formatLoss(val: number | null | undefined): string {
@@ -166,7 +174,7 @@ function ModelYoyEpTable({
         </div>
       )}
       <div className="table-scroll">
-        <table className="dense-table yoy-ep-table" data-testid={`yoy-ep-table-${sliceKey}`}>
+        <table className="dense-table yoy-ep-table yoy-ep-compact" data-testid={`yoy-ep-table-${sliceKey}`}>
           <thead>
             {hasPrior ? (
               <>
@@ -419,6 +427,667 @@ function ModelYoyEpTable({
   );
 }
 
+interface MultiSliceMatrixProps {
+  vendors: ModelYoyVendorComparison[];
+  hasPrior: boolean;
+  treatyYear: number;
+  priorTreatyYear: number | null;
+  returnPeriods: number[];
+  basis: CurveBasis;
+  metric: RiskMetric;
+  breakdown: 'PERIL' | 'REGION_PERIL';
+  slices: string[];
+  perilLabels: Record<string, string>;
+  rpSortDir: 'desc' | 'asc';
+  onToggleRpSort: () => void;
+  onReplaceRp: (oldRp: number, nextRp: number) => void;
+  onRemoveRp: (rp: number) => void;
+}
+
+/**
+ * Compact side-by-side matrix: Return Periods down the left, all Perils (or Region-Perils)
+ * arranged horizontally as tight columns right beside Return Period.
+ */
+function ModelYoyMultiSliceMatrix({
+  vendors,
+  hasPrior,
+  treatyYear,
+  priorTreatyYear,
+  returnPeriods,
+  basis,
+  metric,
+  breakdown,
+  slices,
+  perilLabels,
+  rpSortDir,
+  onToggleRpSort,
+  onReplaceRp,
+  onRemoveRp,
+}: MultiSliceMatrixProps) {
+  const [editingRp, setEditingRp] = useState<number | null>(null);
+  const [draftRpText, setDraftRpText] = useState('');
+
+  const orderedRps = useMemo(
+    () => [...returnPeriods].sort((a, b) => (rpSortDir === 'desc' ? b - a : a - b)),
+    [returnPeriods, rpSortDir],
+  );
+
+  const commitRpEdit = (oldRp: number) => {
+    const parsed = parseRpValue(draftRpText);
+    setEditingRp(null);
+    if (parsed != null && Math.abs(parsed - oldRp) > 1e-6) {
+      onReplaceRp(oldRp, parsed);
+    }
+  };
+
+  // When a prior year is linked, render one compact horizontal multi-peril matrix per vendor
+  // so every peril shows [2027 | 2026 | YoY Δ] cleanly side-by-side.
+  if (hasPrior) {
+    return (
+      <div className="yoy-ep-multi-stack">
+        {vendors.map((vc, vIdx) => (
+          <div key={vc.vendor} className="yoy-ep-table-block">
+            <div className="yoy-ep-table-heading">
+              <strong>{vc.vendor}</strong>
+              <span className="yoy-ep-table-sub">
+                {treatyYear} vs {priorTreatyYear ?? 'Prior'}
+                {vc.current && !vc.prior ? ` (no ${priorTreatyYear ?? 'prior'} run)` : ''}
+              </span>
+            </div>
+            <div className="table-scroll">
+              <table
+                className="dense-table yoy-ep-table yoy-ep-compact"
+                data-testid={`yoy-ep-matrix-${breakdown}-${vc.vendor}`}
+              >
+                <thead>
+                  <tr>
+                    <th
+                      rowSpan={2}
+                      className="yoy-ep-rp-col yoy-ep-sticky-col"
+                      aria-sort={rpSortDir === 'desc' ? 'descending' : 'ascending'}
+                    >
+                      <button
+                        type="button"
+                        className="th-sort yoy-ep-rp-sort-btn"
+                        onClick={onToggleRpSort}
+                        title="Toggle return period order"
+                      >
+                        Return Period {rpSortDir === 'desc' ? '↓' : '↑'}
+                      </button>
+                    </th>
+                    {slices.map((s) => {
+                      const sub = breakdown === 'PERIL' ? cleanPerilName(s, perilLabels[s]) : '';
+                      return (
+                        <th key={s} colSpan={3} className="yoy-ep-vendor-group">
+                          <span className="yoy-ep-col-code">{s}</span>
+                          {sub && <span className="yoy-ep-col-sub">{sub}</span>}
+                        </th>
+                      );
+                    })}
+                  </tr>
+                  <tr>
+                    {slices.map((s) => (
+                      <Fragment key={s}>
+                        <th className="num yoy-ep-sub-col">{treatyYear}</th>
+                        <th className="num yoy-ep-sub-col">{priorTreatyYear ?? 'Prior'}</th>
+                        <th className="num yoy-ep-sub-col">YoY Δ</th>
+                      </Fragment>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="yoy-ep-aal-row" data-testid="yoy-ep-row-AAL">
+                    <td className="yoy-ep-rp-cell yoy-ep-sticky-col">
+                      <span className="yoy-ep-rp-badge is-aal">AAL</span>
+                    </td>
+                    {slices.map((s) => {
+                      const curVal = sliceFor(vc, 'current', breakdown, s)?.aal ?? null;
+                      const priVal = sliceFor(vc, 'prior', breakdown, s)?.aal ?? null;
+                      const d = yoyDeltaCell(curVal, priVal);
+                      return (
+                        <Fragment key={s}>
+                          <td className="num mono yoy-ep-group-start">{formatLoss(curVal)}</td>
+                          <td className="num mono yoy-ep-prior-val">{formatLoss(priVal)}</td>
+                          <td className={`num mono ${d.cls}`} title={d.title}>
+                            {d.text}
+                          </td>
+                        </Fragment>
+                      );
+                    })}
+                  </tr>
+                  {orderedRps.map((rp) => {
+                    const isEditing = vIdx === 0 && editingRp === rp;
+                    return (
+                      <tr key={rp} data-testid={`yoy-ep-row-${rp}`}>
+                        <td className="yoy-ep-rp-cell yoy-ep-sticky-col">
+                          {isEditing ? (
+                            <input
+                              type="text"
+                              className="yoy-ep-rp-input"
+                              autoFocus
+                              aria-label={`Edit return period ${rp} years`}
+                              value={draftRpText}
+                              onChange={(e) => setDraftRpText(e.target.value)}
+                              onBlur={() => commitRpEdit(rp)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') commitRpEdit(rp);
+                                if (e.key === 'Escape') setEditingRp(null);
+                              }}
+                            />
+                          ) : (
+                            <div className="yoy-ep-rp-display">
+                              {vIdx === 0 ? (
+                                <button
+                                  type="button"
+                                  className="yoy-ep-rp-btn"
+                                  title="Click to edit this return period"
+                                  aria-label={`Edit ${rp}-year return period`}
+                                  onClick={() => {
+                                    setEditingRp(rp);
+                                    setDraftRpText(String(rp));
+                                  }}
+                                >
+                                  {formatRpLabel(rp)} yr
+                                </button>
+                              ) : (
+                                <span>{formatRpLabel(rp)} yr</span>
+                              )}
+                              {vIdx === 0 && returnPeriods.length > 1 && (
+                                <button
+                                  type="button"
+                                  className="yoy-ep-rp-remove"
+                                  title={`Remove ${rp}-year row`}
+                                  aria-label={`Remove ${rp}-year return period`}
+                                  onClick={() => onRemoveRp(rp)}
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        {slices.map((s) => {
+                          const curS = sliceFor(vc, 'current', breakdown, s);
+                          const priS = sliceFor(vc, 'prior', breakdown, s);
+                          const curVal = pointValue(
+                            curS?.epPoints.find((p) => Math.abs(p.returnPeriod - rp) < 1e-4),
+                            basis,
+                            metric,
+                          );
+                          const priVal = pointValue(
+                            priS?.epPoints.find((p) => Math.abs(p.returnPeriod - rp) < 1e-4),
+                            basis,
+                            metric,
+                          );
+                          const d = yoyDeltaCell(curVal, priVal);
+                          return (
+                            <Fragment key={s}>
+                              <td className="num mono yoy-ep-group-start">{formatLoss(curVal)}</td>
+                              <td className="num mono yoy-ep-prior-val">{formatLoss(priVal)}</td>
+                              <td className={`num mono ${d.cls}`} title={d.title}>
+                                {d.text}
+                              </td>
+                            </Fragment>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  // No prior year: ONE compact horizontal table with Return Period on the left
+  // and all perils side-by-side right next to it (grouped by vendor if 2+ vendors).
+  return (
+    <div className="yoy-ep-table-block">
+      <div className="table-scroll">
+        <table
+          className="dense-table yoy-ep-table yoy-ep-compact"
+          data-testid={`yoy-ep-matrix-${breakdown}`}
+        >
+          <thead>
+            <tr>
+              <th
+                rowSpan={2}
+                className="yoy-ep-rp-col yoy-ep-sticky-col"
+                aria-sort={rpSortDir === 'desc' ? 'descending' : 'ascending'}
+              >
+                <button
+                  type="button"
+                  className="th-sort yoy-ep-rp-sort-btn"
+                  onClick={onToggleRpSort}
+                  title="Toggle return period order"
+                >
+                  Return Period {rpSortDir === 'desc' ? '↓' : '↑'}
+                </button>
+              </th>
+              {vendors.map((vc) => (
+                <th key={vc.vendor} colSpan={slices.length} className="yoy-ep-vendor-group">
+                  {vc.vendor} ({treatyYear})
+                </th>
+              ))}
+            </tr>
+            <tr>
+              {vendors.map((vc) =>
+                slices.map((s, sIdx) => {
+                  const sub = breakdown === 'PERIL' ? cleanPerilName(s, perilLabels[s]) : '';
+                  return (
+                    <th
+                      key={`${vc.vendor}-${s}`}
+                      className={`num yoy-ep-peril-col${sIdx === 0 ? ' yoy-ep-group-start' : ''}`}
+                    >
+                      <div className="yoy-ep-col-head">
+                        <span className="yoy-ep-col-code">{s}</span>
+                        {sub && <span className="yoy-ep-col-sub">{sub}</span>}
+                      </div>
+                    </th>
+                  );
+                }),
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            <tr className="yoy-ep-aal-row" data-testid="yoy-ep-row-AAL">
+              <td className="yoy-ep-rp-cell yoy-ep-sticky-col">
+                <span className="yoy-ep-rp-badge is-aal">AAL</span>
+              </td>
+              {vendors.map((vc) =>
+                slices.map((s, sIdx) => {
+                  const val = sliceFor(vc, 'current', breakdown, s)?.aal ?? null;
+                  return (
+                    <td
+                      key={`${vc.vendor}-${s}`}
+                      className={`num mono${sIdx === 0 ? ' yoy-ep-group-start' : ''}`}
+                      title={val != null ? `${fmtMoneyM(val, 4)} AAL` : undefined}
+                    >
+                      {formatLoss(val)}
+                    </td>
+                  );
+                }),
+              )}
+            </tr>
+            {orderedRps.map((rp) => {
+              const isEditing = editingRp === rp;
+              return (
+                <tr key={rp} data-testid={`yoy-ep-row-${rp}`}>
+                  <td className="yoy-ep-rp-cell yoy-ep-sticky-col">
+                    {isEditing ? (
+                      <input
+                        type="text"
+                        className="yoy-ep-rp-input"
+                        autoFocus
+                        aria-label={`Edit return period ${rp} years`}
+                        value={draftRpText}
+                        onChange={(e) => setDraftRpText(e.target.value)}
+                        onBlur={() => commitRpEdit(rp)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') commitRpEdit(rp);
+                          if (e.key === 'Escape') setEditingRp(null);
+                        }}
+                      />
+                    ) : (
+                      <div className="yoy-ep-rp-display">
+                        <button
+                          type="button"
+                          className="yoy-ep-rp-btn"
+                          title="Click to edit this return period"
+                          aria-label={`Edit ${rp}-year return period`}
+                          onClick={() => {
+                            setEditingRp(rp);
+                            setDraftRpText(String(rp));
+                          }}
+                        >
+                          {formatRpLabel(rp)} yr
+                        </button>
+                        {returnPeriods.length > 1 && (
+                          <button
+                            type="button"
+                            className="yoy-ep-rp-remove"
+                            title={`Remove ${rp}-year row`}
+                            aria-label={`Remove ${rp}-year return period`}
+                            onClick={() => onRemoveRp(rp)}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </td>
+                  {vendors.map((vc) =>
+                    slices.map((s, sIdx) => {
+                      const curS = sliceFor(vc, 'current', breakdown, s);
+                      const val = pointValue(
+                        curS?.epPoints.find((p) => Math.abs(p.returnPeriod - rp) < 1e-4),
+                        basis,
+                        metric,
+                      );
+                      return (
+                        <td
+                          key={`${vc.vendor}-${s}`}
+                          className={`num mono${sIdx === 0 ? ' yoy-ep-group-start' : ''}`}
+                          title={val != null ? `${fmtMoneyM(val, 4)} (${basis} ${metric})` : undefined}
+                        >
+                          {formatLoss(val)}
+                        </td>
+                      );
+                    }),
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+interface HorizontalTableProps {
+  vendors: ModelYoyVendorComparison[];
+  hasPrior: boolean;
+  treatyYear: number;
+  priorTreatyYear: number | null;
+  returnPeriods: number[];
+  basis: CurveBasis;
+  metric: RiskMetric;
+  breakdown: BreakdownMode;
+  slices: string[];
+  perilLabels: Record<string, string>;
+  rpSortDir: 'desc' | 'asc';
+  onToggleRpSort: () => void;
+  onReplaceRp: (oldRp: number, nextRp: number) => void;
+  onRemoveRp: (rp: number) => void;
+}
+
+/**
+ * Wide horizontal layout: Return Periods run across the top (AAL, 10,000 yr ... 5 yr),
+ * and each Peril / Vendor / Year (2027, 2026, YoY Δ) lines up vertically underneath.
+ */
+function ModelYoyHorizontalTable({
+  vendors,
+  hasPrior,
+  treatyYear,
+  priorTreatyYear,
+  returnPeriods,
+  basis,
+  metric,
+  breakdown,
+  slices,
+  perilLabels,
+  rpSortDir,
+  onToggleRpSort,
+  onReplaceRp,
+  onRemoveRp,
+}: HorizontalTableProps) {
+  const [editingRp, setEditingRp] = useState<number | null>(null);
+  const [draftRpText, setDraftRpText] = useState('');
+
+  const orderedRps = useMemo(
+    () => [...returnPeriods].sort((a, b) => (rpSortDir === 'desc' ? b - a : a - b)),
+    [returnPeriods, rpSortDir],
+  );
+
+  const commitRpEdit = (oldRp: number) => {
+    const parsed = parseRpValue(draftRpText);
+    setEditingRp(null);
+    if (parsed != null && Math.abs(parsed - oldRp) > 1e-6) {
+      onReplaceRp(oldRp, parsed);
+    }
+  };
+
+  const activeSlices = breakdown === 'TOTAL' ? ['TOTAL'] : slices;
+  const showCrossVendorDiff = !hasPrior && vendors.length === 2;
+
+  return (
+    <div className="yoy-ep-table-block">
+      <div className="table-scroll">
+        <table
+          className="dense-table yoy-ep-table yoy-ep-wide"
+          data-testid={`yoy-ep-horizontal-${breakdown}`}
+        >
+          <thead>
+            <tr>
+              <th
+                className="yoy-ep-wide-label-col yoy-ep-sticky-col"
+                aria-sort={rpSortDir === 'desc' ? 'descending' : 'ascending'}
+              >
+                <div className="yoy-ep-wide-corner">
+                  <span>
+                    {breakdown === 'TOTAL'
+                      ? 'Model / Year'
+                      : breakdown === 'PERIL'
+                        ? 'Peril / Model'
+                        : 'Region-Peril / Model'}
+                  </span>
+                  <button
+                    type="button"
+                    className="th-sort yoy-ep-rp-sort-btn"
+                    onClick={onToggleRpSort}
+                    title="Flip return period order across columns"
+                  >
+                    RPs {rpSortDir === 'desc' ? '→↓' : '→↑'}
+                  </button>
+                </div>
+              </th>
+              <th className="num yoy-ep-wide-aal-col">AAL</th>
+              {orderedRps.map((rp) => {
+                const isEditing = editingRp === rp;
+                return (
+                  <th key={rp} className="num yoy-ep-wide-rp-col" data-testid={`yoy-ep-col-${rp}`}>
+                    {isEditing ? (
+                      <input
+                        type="text"
+                        className="yoy-ep-rp-input"
+                        style={{ width: 62 }}
+                        autoFocus
+                        aria-label={`Edit return period ${rp} years`}
+                        value={draftRpText}
+                        onChange={(e) => setDraftRpText(e.target.value)}
+                        onBlur={() => commitRpEdit(rp)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') commitRpEdit(rp);
+                          if (e.key === 'Escape') setEditingRp(null);
+                        }}
+                      />
+                    ) : (
+                      <div className="yoy-ep-rp-display yoy-ep-rp-display-right">
+                        <button
+                          type="button"
+                          className="yoy-ep-rp-btn"
+                          title="Click to edit this return period"
+                          aria-label={`Edit ${rp}-year return period`}
+                          onClick={() => {
+                            setEditingRp(rp);
+                            setDraftRpText(String(rp));
+                          }}
+                        >
+                          {formatRpLabel(rp)} yr
+                        </button>
+                        {returnPeriods.length > 1 && (
+                          <button
+                            type="button"
+                            className="yoy-ep-rp-remove"
+                            title={`Remove ${rp}-year column`}
+                            aria-label={`Remove ${rp}-year return period`}
+                            onClick={() => onRemoveRp(rp)}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody>
+            {activeSlices.map((sliceKey, sliceIdx) => {
+              const subName = breakdown === 'PERIL' ? cleanPerilName(sliceKey, perilLabels[sliceKey]) : '';
+              const sliceHeading =
+                breakdown === 'TOTAL'
+                  ? 'All Perils'
+                  : subName
+                    ? `${sliceKey} · ${subName}`
+                    : sliceKey;
+              return (
+                <Fragment key={sliceKey}>
+                  {vendors.map((vc, vIdx) => {
+                    const curS = sliceFor(vc, 'current', breakdown, sliceKey);
+                    const priS = sliceFor(vc, 'prior', breakdown, sliceKey);
+                    const isSectionStart = sliceIdx > 0 && vIdx === 0;
+                    const rowLabelPrefix =
+                      breakdown === 'TOTAL'
+                        ? vc.vendor
+                        : vendors.length > 1
+                          ? `${sliceHeading} · ${vc.vendor}`
+                          : sliceHeading;
+
+                    const curAal = curS?.aal ?? null;
+                    const priAal = priS?.aal ?? null;
+                    const aalDelta = yoyDeltaCell(curAal, priAal);
+
+                    return (
+                      <Fragment key={`${sliceKey}-${vc.vendor}`}>
+                        <tr
+                          className={isSectionStart ? 'yoy-ep-section-start' : undefined}
+                          data-testid={`yoy-ep-hrow-${sliceKey}-${vc.vendor}-cur`}
+                        >
+                          <td className="yoy-ep-wide-label-cell yoy-ep-sticky-col">
+                            <strong>{rowLabelPrefix}</strong>
+                            <span className="yoy-ep-row-yr">{treatyYear}</span>
+                          </td>
+                          <td className="num mono yoy-ep-wide-aal-cell">{formatLoss(curAal)}</td>
+                          {orderedRps.map((rp) => {
+                            const val = pointValue(
+                              curS?.epPoints.find((p) => Math.abs(p.returnPeriod - rp) < 1e-4),
+                              basis,
+                              metric,
+                            );
+                            return (
+                              <td key={rp} className="num mono">
+                                {formatLoss(val)}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                        {hasPrior && (
+                          <>
+                            <tr
+                              className="yoy-ep-wide-prior-row"
+                              data-testid={`yoy-ep-hrow-${sliceKey}-${vc.vendor}-prior`}
+                            >
+                              <td className="yoy-ep-wide-label-cell yoy-ep-sticky-col">
+                                <span className="yoy-ep-prior-val">{rowLabelPrefix}</span>
+                                <span className="yoy-ep-row-yr">{priorTreatyYear ?? 'Prior'}</span>
+                              </td>
+                              <td className="num mono yoy-ep-wide-aal-cell yoy-ep-prior-val">
+                                {formatLoss(priAal)}
+                              </td>
+                              {orderedRps.map((rp) => {
+                                const val = pointValue(
+                                  priS?.epPoints.find((p) => Math.abs(p.returnPeriod - rp) < 1e-4),
+                                  basis,
+                                  metric,
+                                );
+                                return (
+                                  <td key={rp} className="num mono yoy-ep-prior-val">
+                                    {formatLoss(val)}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                            <tr
+                              className="yoy-ep-wide-delta-row"
+                              data-testid={`yoy-ep-hrow-${sliceKey}-${vc.vendor}-delta`}
+                            >
+                              <td className="yoy-ep-wide-label-cell yoy-ep-sticky-col">
+                                <span className="yoy-ep-delta-label">YoY Δ</span>
+                              </td>
+                              <td
+                                className={`num mono yoy-ep-wide-aal-cell ${aalDelta.cls}`}
+                                title={aalDelta.title}
+                              >
+                                {aalDelta.text}
+                              </td>
+                              {orderedRps.map((rp) => {
+                                const curVal = pointValue(
+                                  curS?.epPoints.find((p) => Math.abs(p.returnPeriod - rp) < 1e-4),
+                                  basis,
+                                  metric,
+                                );
+                                const priVal = pointValue(
+                                  priS?.epPoints.find((p) => Math.abs(p.returnPeriod - rp) < 1e-4),
+                                  basis,
+                                  metric,
+                                );
+                                const d = yoyDeltaCell(curVal, priVal);
+                                return (
+                                  <td key={rp} className={`num mono ${d.cls}`} title={d.title}>
+                                    {d.text}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          </>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                  {showCrossVendorDiff && (() => {
+                    const s0 = sliceFor(vendors[0], 'current', breakdown, sliceKey);
+                    const s1 = sliceFor(vendors[1], 'current', breakdown, sliceKey);
+                    const aalDiff = yoyDeltaCell(s1?.aal ?? null, s0?.aal ?? null);
+                    return (
+                      <tr className="yoy-ep-wide-delta-row">
+                        <td className="yoy-ep-wide-label-cell yoy-ep-sticky-col">
+                          <span className="yoy-ep-delta-label">
+                            {vendors[1].vendor} vs {vendors[0].vendor}
+                          </span>
+                        </td>
+                        <td
+                          className={`num mono yoy-ep-wide-aal-cell ${aalDiff.cls}`}
+                          title={aalDiff.title}
+                        >
+                          {aalDiff.text}
+                        </td>
+                        {orderedRps.map((rp) => {
+                          const v0 = pointValue(
+                            s0?.epPoints.find((p) => Math.abs(p.returnPeriod - rp) < 1e-4),
+                            basis,
+                            metric,
+                          );
+                          const v1 = pointValue(
+                            s1?.epPoints.find((p) => Math.abs(p.returnPeriod - rp) < 1e-4),
+                            basis,
+                            metric,
+                          );
+                          const d = yoyDeltaCell(v1, v0);
+                          return (
+                            <td key={rp} className={`num mono ${d.cls}`} title={d.title}>
+                              {d.text}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })()}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
   const [expanded, setExpanded] = useState(true);
   const [nodeId, setNodeId] = useState<string | null>(null);
@@ -427,10 +1096,11 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
   const [metric, setMetric] = useState<RiskMetric>('VAR');
   const [basis, setBasis] = useState<CurveBasis>('OEP');
   const [breakdown, setBreakdown] = useState<BreakdownMode>('TOTAL');
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>('COMPACT');
+  // Empty string means "All side-by-side" when multiple perils / region-perils exist.
   const [selectedPeril, setSelectedPeril] = useState<string>('');
   const [selectedRegionPeril, setSelectedRegionPeril] = useState<string>('');
   const [rpPerilFilter, setRpPerilFilter] = useState<string>('ALL');
-  const [showAllStacked, setShowAllStacked] = useState(false);
   const [returnPeriods, setReturnPeriods] = useState<number[]>(() => [...DEFAULT_MODEL_YOY_RETURN_PERIODS]);
   const [rpSortDir, setRpSortDir] = useState<'desc' | 'asc'>('desc');
   const [addRpInput, setAddRpInput] = useState('');
@@ -478,17 +1148,14 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
   }, [allRegionPerils, rpPerilFilter]);
 
   useEffect(() => {
-    if (allPerils.length > 0 && (!selectedPeril || !allPerils.includes(selectedPeril))) {
-      setSelectedPeril(allPerils[0]);
+    if (selectedPeril && !allPerils.includes(selectedPeril)) {
+      setSelectedPeril('');
     }
   }, [allPerils, selectedPeril]);
 
   useEffect(() => {
-    if (
-      filteredRegionPerils.length > 0 &&
-      (!selectedRegionPeril || !filteredRegionPerils.includes(selectedRegionPeril))
-    ) {
-      setSelectedRegionPeril(filteredRegionPerils[0]);
+    if (selectedRegionPeril && !filteredRegionPerils.includes(selectedRegionPeril)) {
+      setSelectedRegionPeril('');
     }
   }, [filteredRegionPerils, selectedRegionPeril]);
 
@@ -520,6 +1187,9 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
   const primaryVendor = vendors[0];
   const activeNodeId = nodeId ?? data?.selectedNodeId ?? '';
   const activePriorNodeId = priorNodeId ?? data?.matchedPriorNodeId ?? '';
+
+  const visiblePerils = selectedPeril ? [selectedPeril] : allPerils;
+  const visibleRegionPerils = selectedRegionPeril ? [selectedRegionPeril] : filteredRegionPerils;
 
   return (
     <div className="card model-yoy-card" data-testid="model-yoy-comparison">
@@ -672,6 +1342,25 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
               </button>
             </div>
 
+            <div className="yoy-ep-seg-group" role="group" aria-label="Table orientation">
+              <button
+                type="button"
+                className={layoutMode === 'COMPACT' ? 'btn' : 'btn btn-ghost'}
+                onClick={() => setLayoutMode('COMPACT')}
+                title="Compact columns: Return Periods down the left, Perils side-by-side"
+              >
+                Compact
+              </button>
+              <button
+                type="button"
+                className={layoutMode === 'HORIZONTAL' ? 'btn' : 'btn btn-ghost'}
+                onClick={() => setLayoutMode('HORIZONTAL')}
+                title="Wide horizontal table: Return Periods across the top, Perils and YoY stacked below"
+              >
+                RPs Across
+              </button>
+            </div>
+
             <div className="yoy-ep-add-rp">
               <input
                 type="text"
@@ -715,65 +1404,75 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
           {data && vendors.length > 0 && (
             <>
               {/* Sub-selector for Peril or Region-Peril */}
-              {breakdown === 'PERIL' && (
+              {breakdown === 'PERIL' && allPerils.length > 0 && (
                 <div className="yoy-ep-slice-bar">
                   <div className="yoy-ep-slice-pills">
+                    {allPerils.length > 1 && (
+                      <button
+                        type="button"
+                        className={!selectedPeril ? 'yoy-ep-slice-pill is-active' : 'yoy-ep-slice-pill'}
+                        onClick={() => setSelectedPeril('')}
+                      >
+                        <span className="yoy-ep-pill-code">All ({allPerils.length})</span>
+                      </button>
+                    )}
                     {allPerils.map((p) => {
                       const curAal = primaryVendor ? sliceFor(primaryVendor, 'current', 'PERIL', p)?.aal ?? null : null;
                       const priAal = primaryVendor ? sliceFor(primaryVendor, 'prior', 'PERIL', p)?.aal ?? null : null;
                       const d = hasPrior ? yoyDeltaCell(curAal, priAal) : null;
-                      const active = !showAllStacked && selectedPeril === p;
+                      const active = selectedPeril === p;
+                      const cleanName = cleanPerilName(p, perilLabels[p]);
                       return (
                         <button
                           key={p}
                           type="button"
                           className={active ? 'yoy-ep-slice-pill is-active' : 'yoy-ep-slice-pill'}
-                          onClick={() => {
-                            setShowAllStacked(false);
-                            setSelectedPeril(p);
-                          }}
+                          onClick={() => setSelectedPeril((cur) => (cur === p && allPerils.length > 1 ? '' : p))}
                         >
                           <span className="yoy-ep-pill-code">{p}</span>
-                          {perilLabels[p] && perilLabels[p] !== p && (
-                            <span className="yoy-ep-pill-name">{perilLabels[p]}</span>
-                          )}
+                          {cleanName && <span className="yoy-ep-pill-name">{cleanName}</span>}
                           {curAal != null && <span className="mono">{formatLoss(curAal)}</span>}
                           {d && d.text !== '—' && <span className={`mono ${d.cls}`}>{d.text}</span>}
                         </button>
                       );
                     })}
                   </div>
-                  {allPerils.length > 1 && (
-                    <button
-                      type="button"
-                      className={showAllStacked ? 'btn' : 'btn btn-ghost'}
-                      style={{ fontSize: 11, padding: '3px 9px' }}
-                      onClick={() => setShowAllStacked((v) => !v)}
-                    >
-                      {showAllStacked ? 'Single Peril View' : 'Show All Perils'}
-                    </button>
-                  )}
                 </div>
               )}
 
-              {breakdown === 'REGION_PERIL' && (
+              {breakdown === 'REGION_PERIL' && allRegionPerils.length > 0 && (
                 <div className="yoy-ep-slice-bar">
                   {allPerils.length > 1 && (
                     <select
                       aria-label="Filter region-perils by peril"
                       className="yoy-ep-rp-filter-select"
                       value={rpPerilFilter}
-                      onChange={(e) => setRpPerilFilter(e.target.value)}
+                      onChange={(e) => {
+                        setRpPerilFilter(e.target.value);
+                        setSelectedRegionPeril('');
+                      }}
                     >
                       <option value="ALL">All Perils ({allRegionPerils.length})</option>
-                      {allPerils.map((p) => (
-                        <option key={p} value={p}>
-                          {p} · {perilLabels[p] ?? p}
-                        </option>
-                      ))}
+                      {allPerils.map((p) => {
+                        const cleanName = cleanPerilName(p, perilLabels[p]);
+                        return (
+                          <option key={p} value={p}>
+                            {cleanName ? `${p} · ${cleanName}` : p}
+                          </option>
+                        );
+                      })}
                     </select>
                   )}
                   <div className="yoy-ep-slice-pills">
+                    {filteredRegionPerils.length > 1 && (
+                      <button
+                        type="button"
+                        className={!selectedRegionPeril ? 'yoy-ep-slice-pill is-active' : 'yoy-ep-slice-pill'}
+                        onClick={() => setSelectedRegionPeril('')}
+                      >
+                        <span className="yoy-ep-pill-code">All ({filteredRegionPerils.length})</span>
+                      </button>
+                    )}
                     {filteredRegionPerils.map((rp) => {
                       const curAal = primaryVendor
                         ? sliceFor(primaryVendor, 'current', 'REGION_PERIL', rp)?.aal ?? null
@@ -782,16 +1481,17 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                         ? sliceFor(primaryVendor, 'prior', 'REGION_PERIL', rp)?.aal ?? null
                         : null;
                       const d = hasPrior ? yoyDeltaCell(curAal, priAal) : null;
-                      const active = !showAllStacked && selectedRegionPeril === rp;
+                      const active = selectedRegionPeril === rp;
                       return (
                         <button
                           key={rp}
                           type="button"
                           className={active ? 'yoy-ep-slice-pill is-active' : 'yoy-ep-slice-pill'}
-                          onClick={() => {
-                            setShowAllStacked(false);
-                            setSelectedRegionPeril(rp);
-                          }}
+                          onClick={() =>
+                            setSelectedRegionPeril((cur) =>
+                              cur === rp && filteredRegionPerils.length > 1 ? '' : rp,
+                            )
+                          }
                         >
                           <span className="yoy-ep-pill-code">{rp}</span>
                           {curAal != null && <span className="mono">{formatLoss(curAal)}</span>}
@@ -800,49 +1500,17 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                       );
                     })}
                   </div>
-                  {filteredRegionPerils.length > 1 && (
-                    <button
-                      type="button"
-                      className={showAllStacked ? 'btn' : 'btn btn-ghost'}
-                      style={{ fontSize: 11, padding: '3px 9px' }}
-                      onClick={() => setShowAllStacked((v) => !v)}
-                    >
-                      {showAllStacked ? 'Single Region-Peril' : 'Show All'}
-                    </button>
-                  )}
                 </div>
               )}
 
               {/* EP Table(s) */}
-              {breakdown === 'TOTAL' && (
-                <ModelYoyEpTable
-                  vendors={vendors}
-                  hasPrior={hasPrior}
-                  treatyYear={data.treatyYear}
-                  priorTreatyYear={data.priorTreatyYear}
-                  returnPeriods={data.returnPeriods}
-                  basis={basis}
-                  metric={metric}
-                  breakdown="TOTAL"
-                  sliceKey="TOTAL"
-                  editableRps
-                  rpSortDir={rpSortDir}
-                  onToggleRpSort={toggleRpSort}
-                  onReplaceRp={handleReplaceRp}
-                  onRemoveRp={handleRemoveRp}
-                />
-              )}
-
-              {breakdown === 'PERIL' && allPerils.length === 0 && (
-                <p className="deal-note">No peril-level event losses on this node.</p>
-              )}
-
-              {breakdown === 'PERIL' &&
-                allPerils.length > 0 &&
-                (showAllStacked ? allPerils : [selectedPeril || allPerils[0]]).map((p, idx) => (
-                  <ModelYoyEpTable
-                    key={p}
-                    title={perilLabels[p] && perilLabels[p] !== p ? `${p} — ${perilLabels[p]}` : p}
+              {layoutMode === 'HORIZONTAL' ? (
+                breakdown === 'PERIL' && visiblePerils.length === 0 ? (
+                  <p className="deal-note">No peril-level event losses on this node.</p>
+                ) : breakdown === 'REGION_PERIL' && visibleRegionPerils.length === 0 ? (
+                  <p className="deal-note">No region-peril event losses on this node.</p>
+                ) : (
+                  <ModelYoyHorizontalTable
                     vendors={vendors}
                     hasPrior={hasPrior}
                     treatyYear={data.treatyYear}
@@ -850,27 +1518,90 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                     returnPeriods={data.returnPeriods}
                     basis={basis}
                     metric={metric}
-                    breakdown="PERIL"
-                    sliceKey={p}
-                    editableRps={idx === 0}
+                    breakdown={breakdown}
+                    slices={breakdown === 'PERIL' ? visiblePerils : visibleRegionPerils}
+                    perilLabels={perilLabels}
                     rpSortDir={rpSortDir}
                     onToggleRpSort={toggleRpSort}
                     onReplaceRp={handleReplaceRp}
                     onRemoveRp={handleRemoveRp}
                   />
-                ))}
-
-              {breakdown === 'REGION_PERIL' && filteredRegionPerils.length === 0 && (
-                <p className="deal-note">No region-peril event losses on this node.</p>
-              )}
-
-              {breakdown === 'REGION_PERIL' &&
-                filteredRegionPerils.length > 0 &&
-                (showAllStacked ? filteredRegionPerils : [selectedRegionPeril || filteredRegionPerils[0]]).map(
-                  (rp, idx) => (
+                )
+              ) : (
+                <>
+                  {breakdown === 'TOTAL' && (
                     <ModelYoyEpTable
-                      key={rp}
-                      title={rp}
+                      vendors={vendors}
+                      hasPrior={hasPrior}
+                      treatyYear={data.treatyYear}
+                      priorTreatyYear={data.priorTreatyYear}
+                      returnPeriods={data.returnPeriods}
+                      basis={basis}
+                      metric={metric}
+                      breakdown="TOTAL"
+                      sliceKey="TOTAL"
+                      editableRps
+                      rpSortDir={rpSortDir}
+                      onToggleRpSort={toggleRpSort}
+                      onReplaceRp={handleReplaceRp}
+                      onRemoveRp={handleRemoveRp}
+                    />
+                  )}
+
+                  {breakdown === 'PERIL' && allPerils.length === 0 && (
+                    <p className="deal-note">No peril-level event losses on this node.</p>
+                  )}
+
+                  {breakdown === 'PERIL' && visiblePerils.length === 1 && (() => {
+                    const p = visiblePerils[0];
+                    const cleanName = cleanPerilName(p, perilLabels[p]);
+                    return (
+                      <ModelYoyEpTable
+                        title={cleanName ? `${p} — ${cleanName}` : p}
+                        vendors={vendors}
+                        hasPrior={hasPrior}
+                        treatyYear={data.treatyYear}
+                        priorTreatyYear={data.priorTreatyYear}
+                        returnPeriods={data.returnPeriods}
+                        basis={basis}
+                        metric={metric}
+                        breakdown="PERIL"
+                        sliceKey={p}
+                        editableRps
+                        rpSortDir={rpSortDir}
+                        onToggleRpSort={toggleRpSort}
+                        onReplaceRp={handleReplaceRp}
+                        onRemoveRp={handleRemoveRp}
+                      />
+                    );
+                  })()}
+
+                  {breakdown === 'PERIL' && visiblePerils.length > 1 && (
+                    <ModelYoyMultiSliceMatrix
+                      vendors={vendors}
+                      hasPrior={hasPrior}
+                      treatyYear={data.treatyYear}
+                      priorTreatyYear={data.priorTreatyYear}
+                      returnPeriods={data.returnPeriods}
+                      basis={basis}
+                      metric={metric}
+                      breakdown="PERIL"
+                      slices={visiblePerils}
+                      perilLabels={perilLabels}
+                      rpSortDir={rpSortDir}
+                      onToggleRpSort={toggleRpSort}
+                      onReplaceRp={handleReplaceRp}
+                      onRemoveRp={handleRemoveRp}
+                    />
+                  )}
+
+                  {breakdown === 'REGION_PERIL' && filteredRegionPerils.length === 0 && (
+                    <p className="deal-note">No region-peril event losses on this node.</p>
+                  )}
+
+                  {breakdown === 'REGION_PERIL' && visibleRegionPerils.length === 1 && (
+                    <ModelYoyEpTable
+                      title={visibleRegionPerils[0]}
                       vendors={vendors}
                       hasPrior={hasPrior}
                       treatyYear={data.treatyYear}
@@ -879,18 +1610,38 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                       basis={basis}
                       metric={metric}
                       breakdown="REGION_PERIL"
-                      sliceKey={rp}
-                      editableRps={idx === 0}
+                      sliceKey={visibleRegionPerils[0]}
+                      editableRps
                       rpSortDir={rpSortDir}
                       onToggleRpSort={toggleRpSort}
                       onReplaceRp={handleReplaceRp}
                       onRemoveRp={handleRemoveRp}
                     />
-                  ),
-                )}
+                  )}
+
+                  {breakdown === 'REGION_PERIL' && visibleRegionPerils.length > 1 && (
+                    <ModelYoyMultiSliceMatrix
+                      vendors={vendors}
+                      hasPrior={hasPrior}
+                      treatyYear={data.treatyYear}
+                      priorTreatyYear={data.priorTreatyYear}
+                      returnPeriods={data.returnPeriods}
+                      basis={basis}
+                      metric={metric}
+                      breakdown="REGION_PERIL"
+                      slices={visibleRegionPerils}
+                      perilLabels={perilLabels}
+                      rpSortDir={rpSortDir}
+                      onToggleRpSort={toggleRpSort}
+                      onReplaceRp={handleReplaceRp}
+                      onRemoveRp={handleRemoveRp}
+                    />
+                  )}
+                </>
+              )}
 
               <p className="yoy-ep-footnote">
-                Click any return period in the first column to edit it inline, or add a custom return period above.
+                Click any return period to edit it inline, or add a custom return period above.
                 Showing {view === 'UNADJUSTED' ? 'Unadjusted' : 'Adjusted'} {basis} {metric} at 100% raw modeling basis
                 {data.selectedNodeLabel ? ` out of "${data.selectedNodeLabel}"` : ''}.
               </p>
