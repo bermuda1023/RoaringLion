@@ -492,6 +492,23 @@ class ContractFull(CamelModel):
     region_perils: list[str] = []
     perils: list[PerilCode] = []
     custom_tags: list[str] = []
+
+    @field_validator("perils", mode="before")
+    @classmethod
+    def _normalize_legacy_perils(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        valid = {p.value for p in PerilCode}
+        out: list[PerilCode] = []
+        seen: set[str] = set()
+        for item in value:
+            code = item.value if isinstance(item, PerilCode) else str(item or "").strip().upper()
+            if code == "CY":
+                code = "WT"
+            if code in valid and code not in seen:
+                seen.add(code)
+                out.append(PerilCode(code))
+        return out
     uplift_set: UpliftSet
     graph: GraphSpec
     ilw_spec: dict[str, Any] | None = None

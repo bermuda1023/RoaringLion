@@ -876,12 +876,110 @@ def remove_layer_from_graph(graph: GraphSpec, node_id: str, *, programme_id: str
                 n.params = p
 
 
+_VALID_PERIL_VALUES = frozenset(p.value for p in PerilCode)
+_PERIL_LIST_KEYS = frozenset({"perils", "supportedPerils", "supported_perils", "selectedPerils", "matchedPerils", "matched_perils"})
+_PERIL_SINGLE_KEYS = frozenset({"peril", "perilCode", "peril_code", "targetPeril", "target_peril"})
+
+
+def _sanitize_cyber_in_obj(obj: Any) -> tuple[Any, bool]:
+    """Recursively replace retired Cyber (`CY` / `GL-CY-CY` / `GL-CY`) tokens in parsed JSON structures with `WT` / `US-NE-WT`."""
+    if isinstance(obj, str):
+        u = obj.strip().upper()
+        if u == "GL-CY-CY":
+            return "US-NE-WT", True
+        if u == "GL-CY":
+            return "US-NE", True
+        if "GL-CY-CY" in obj:
+            return obj.replace("GL-CY-CY", "US-NE-WT"), True
+        if "gl-cy-cy" in obj.lower():
+            return re.sub(r"gl-cy-cy", "US-NE-WT", obj, flags=re.IGNORECASE), True
+        return obj, False
+    if isinstance(obj, list):
+        changed = False
+        out_list: list[Any] = []
+        for item in obj:
+            new_item, item_changed = _sanitize_cyber_in_obj(item)
+            changed = changed or item_changed
+            if isinstance(new_item, str) and new_item == "US-NE-WT" and "US-NE-WT" in out_list:
+                continue
+            if isinstance(new_item, str) and new_item == "US-NE" and "US-NE" in out_list:
+                continue
+            out_list.append(new_item)
+        return (out_list, True) if changed else (obj, False)
+    if isinstance(obj, dict):
+        changed = False
+        out_dict: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _PERIL_SINGLE_KEYS and isinstance(v, str) and v.strip().upper() == "CY":
+                out_dict[k] = "WT"
+                changed = True
+                continue
+            if k in _PERIL_LIST_KEYS and isinstance(v, list):
+                new_perils: list[Any] = []
+                list_changed = False
+                for pv in v:
+                    if isinstance(pv, str) and pv.strip().upper() == "CY":
+                        list_changed = True
+                        if "WT" not in new_perils:
+                            new_perils.append("WT")
+                    else:
+                        if pv not in new_perils:
+                            new_perils.append(pv)
+                if list_changed:
+                    out_dict[k] = new_perils
+                    changed = True
+                    continue
+            new_v, v_changed = _sanitize_cyber_in_obj(v)
+            changed = changed or v_changed
+            out_dict[k] = new_v
+        return (out_dict, True) if changed else (obj, False)
+    return obj, False
+
+
+def _normalize_legacy_region_perils(raw_json: str | None) -> list[str]:
+    items = json.loads(raw_json or "[]")
+    if not isinstance(items, list):
+        return []
+    out: list[str] = []
+    for item in items:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        if s.upper() == "GL-CY-CY":
+            s = "US-NE-WT"
+        elif s.upper().endswith("-CY"):
+            s = f"{s[:-3]}-WT"
+        if s not in out:
+            out.append(s)
+    return out
+
+
+def _deserialize_peril_codes(raw_json: str | None) -> list[PerilCode]:
+    items = json.loads(raw_json or "[]")
+    if not isinstance(items, list):
+        return []
+    out: list[PerilCode] = []
+    seen: set[str] = set()
+    for item in items:
+        code = str(item or "").strip().upper()
+        if not code:
+            continue
+        if code == "CY":
+            code = "WT"
+        if code in _VALID_PERIL_VALUES and code not in seen:
+            seen.add(code)
+            out.append(PerilCode(code))
+    return out
+
+
 def _uplift_from_stored_json(raw: str | None, programme_id: str) -> UpliftSet:
     """The column default `{}` still loads. Anything else that is not an uplift set is left unread."""
     text = (raw or "").strip()
     if text in ("", "{}"):
         return UpliftSet(uplift_set_id=f"upl-{programme_id}", name="Unspecified")
     data = json.loads(text)
+    if "CY" in text:
+        data, _ = _sanitize_cyber_in_obj(data)
     if isinstance(data, dict) and (
         (data.get("upliftSetId") and data.get("name")) or (data.get("uplift_set_id") and data.get("name"))
     ):
@@ -899,6 +997,12 @@ def _graph_from_stored_json(raw: str | None, programme_id: str, programme_name: 
             edges=[],
         )
     data = json.loads(text)
+    if "CY" in text:
+        data, _ = _sanitize_cyber_in_obj(data)
+        if isinstance(data, dict):
+            for n in data.get("nodes") or []:
+                if isinstance(n, dict) and isinstance(n.get("label"), str) and "GL-CY-CY" in n["label"]:
+                    n["label"] = n["label"].replace("GL-CY-CY", "US-NE-WT")
     if isinstance(data, dict) and (
         (data.get("graphId") or data.get("graph_id")) and "nodes" in data and "edges" in data
     ):
@@ -1012,12 +1116,12 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         collateral_required=r.collateral_required,
         currency=r.currency,
         sim_set_id=r.sim_set_id,
-        model_views=parse_model_views(getattr(r, "model_views_json", "[]")),
+        model_views=parse_model_views((getattr(r, "model_views_json", "[]") or "[]").replace("GL-CY-CY", "US-NE-WT")),
         active_model_view=getattr(r, "active_model_view", None) or None,
         exposure_eclipse_programme_id=r.exposure_eclipse_programme_id,
         watched_folder=getattr(r, "watched_folder", None),
-        region_perils=json.loads(r.region_perils_json),
-        perils=[PerilCode(p) for p in json.loads(r.perils_json)],
+        region_perils=_normalize_legacy_region_perils(r.region_perils_json),
+        perils=_deserialize_peril_codes(r.perils_json),
         custom_tags=json.loads(r.custom_tags_json),
         uplift_set=_uplift_from_stored_json(r.uplift_set_json, r.programme_id),
         graph=_graph_from_stored_json(r.graph_json, r.programme_id, r.programme_name),
@@ -1893,11 +1997,211 @@ class ContractStore:
     def _locked_contract(self, db, programme_id: str):
         return db.get(ContractRecord, programme_id, with_for_update=True)
 
+    def _migrate_legacy_cyber_records(self, db, default_sim_set_id: str, *, allow_demo_upgrade: bool) -> None:
+        """Idempotently migrate pre-WT persisted databases containing retired `CY` / `GL-CY-CY` perils."""
+        from app.db.models import (
+            BusinessPlanRecord,
+            ExposureDatabaseRecord,
+            ExposureGeoRollupRecord,
+            ExposureSnapshotRecord,
+            LayerPerilElFitRecord,
+            ProgrammeModelRecipeRecord,
+            SubmissionDraftRecord,
+        )
+
+        changed_any = False
+        all_recs = db.query(ContractRecord).all()
+
+        # 1. If seeded demo deals prog-syn-022 / prog-syn-023 still carry legacy Cyber metadata, upgrade them to WT
+        if allow_demo_upgrade:
+            legacy_demo_targets = [
+                r
+                for r in all_recs
+                if r.programme_id in ("prog-syn-022", "prog-syn-023")
+                and (
+                    "CY" in (r.perils_json or "")
+                    or "GL-CY" in (r.region_perils_json or "")
+                    or "cyber" in (r.cedent_name or "").lower()
+                )
+            ]
+            if legacy_demo_targets:
+                sim_files = _sim_loss_files(db)
+                non_target_full = [
+                    _record_to_full(r)
+                    for r in all_recs
+                    if r.programme_id not in ("prog-syn-022", "prog-syn-023")
+                ]
+                fresh_recs, fresh_notes = build_synthetic_book_records(
+                    default_sim_set_id=default_sim_set_id,
+                    base_loss_files=sim_files.get(default_sim_set_id, []),
+                    ind_loss_files=sim_files.get(DEFAULT_INDUSTRY_SIM_SET_ID, []),
+                    existing_contracts=non_target_full,
+                    roll_up_layers_fn=_roll_up_layers,
+                )
+                fresh_by_id = {r.programme_id: r for r in fresh_recs}
+                notes_by_prog = {n.programme_id: n for n in fresh_notes}
+                for rec in legacy_demo_targets:
+                    repl = fresh_by_id.get(rec.programme_id)
+                    if repl is None:
+                        continue
+                    rec.cedent_name = repl.cedent_name
+                    rec.programme_name = repl.programme_name
+                    rec.office = repl.office
+                    rec.underwriter = repl.underwriter
+                    rec.broker = repl.broker
+                    rec.structure = repl.structure
+                    rec.limit = repl.limit
+                    rec.attachment = repl.attachment
+                    rec.deposit_premium = repl.deposit_premium
+                    rec.rol = repl.rol
+                    rec.written_line = repl.written_line
+                    rec.signed_line = repl.signed_line
+                    rec.brokerage_pct = repl.brokerage_pct
+                    rec.region_perils_json = repl.region_perils_json
+                    rec.perils_json = repl.perils_json
+                    rec.custom_tags_json = repl.custom_tags_json
+                    rec.uplift_set_json = repl.uplift_set_json
+                    rec.graph_json = repl.graph_json
+                    rec.profile_json = repl.profile_json
+                    rec.content_hash = repl.content_hash
+                    note = notes_by_prog.get(rec.programme_id)
+                    if note is not None:
+                        db.merge(note)
+                    demo_db_names = [
+                        f"DEMO_{rec.programme_id}",
+                        f"DEMO_{rec.programme_id.upper().replace('-', '_')}",
+                    ]
+                    db.query(ExposureDatabaseRecord).filter(
+                        (ExposureDatabaseRecord.programme_id == rec.programme_id)
+                        | (ExposureDatabaseRecord.db_name.in_(demo_db_names))
+                    ).delete(synchronize_session=False)
+                    db.query(ExposureGeoRollupRecord).filter(
+                        ExposureGeoRollupRecord.programme_id == rec.programme_id
+                    ).delete(synchronize_session=False)
+                    db.query(ExposureSnapshotRecord).filter(
+                        ExposureSnapshotRecord.programme_id == rec.programme_id
+                    ).delete(synchronize_session=False)
+                    changed_any = True
+                upgraded_ids = {r.programme_id for r in legacy_demo_targets}
+                seed_pref = db.get(DeskPreferenceRecord, "demo_location_seed_v2")
+                if seed_pref is not None and seed_pref.value_json:
+                    try:
+                        pref_obj = json.loads(seed_pref.value_json)
+                        if isinstance(pref_obj, dict) and isinstance(pref_obj.get("done"), list):
+                            filtered_done = [pid for pid in pref_obj["done"] if pid not in upgraded_ids]
+                            if len(filtered_done) != len(pref_obj["done"]):
+                                pref_obj["done"] = filtered_done
+                                seed_pref.value_json = json.dumps(pref_obj)
+                                changed_any = True
+                    except Exception:
+                        pass
+
+        # 2. Sanitize any remaining CY / GL-CY-CY tokens on all contracts (including prog-syn-038 & custom deals)
+        for rec in all_recs:
+            raw_p = rec.perils_json or "[]"
+            if '"CY"' in raw_p:
+                rec.perils_json = json.dumps([p.value for p in _deserialize_peril_codes(raw_p)])
+                changed_any = True
+            raw_rp = rec.region_perils_json or "[]"
+            if "CY" in raw_rp:
+                rec.region_perils_json = json.dumps(_normalize_legacy_region_perils(raw_rp))
+                changed_any = True
+            if rec.graph_json and "CY" in rec.graph_json:
+                g_obj, g_changed = _sanitize_cyber_in_obj(json.loads(rec.graph_json))
+                if isinstance(g_obj, dict):
+                    for n in g_obj.get("nodes") or []:
+                        if isinstance(n, dict) and isinstance(n.get("label"), str) and "GL-CY-CY" in n["label"]:
+                            n["label"] = n["label"].replace("GL-CY-CY", "US-NE-WT")
+                            g_changed = True
+                if g_changed:
+                    rec.graph_json = json.dumps(g_obj)
+                    changed_any = True
+            if rec.uplift_set_json and "CY" in rec.uplift_set_json:
+                u_obj, u_changed = _sanitize_cyber_in_obj(json.loads(rec.uplift_set_json))
+                if u_changed:
+                    rec.uplift_set_json = json.dumps(u_obj)
+                    changed_any = True
+            mv_raw = getattr(rec, "model_views_json", None)
+            if mv_raw and "CY" in mv_raw:
+                mv_obj, mv_changed = _sanitize_cyber_in_obj(json.loads(mv_raw))
+                if mv_changed:
+                    rec.model_views_json = json.dumps(mv_obj)
+                    changed_any = True
+
+        # 3. Clean auxiliary tables that could store retired CY / GL-CY-CY peril keys
+        del_fits = (
+            db.query(LayerPerilElFitRecord)
+            .filter(LayerPerilElFitRecord.peril.in_(["CY", "GL-CY-CY"]))
+            .delete(synchronize_session=False)
+        )
+        del_rolls = (
+            db.query(ExposureGeoRollupRecord)
+            .filter(ExposureGeoRollupRecord.peril == "CY")
+            .delete(synchronize_session=False)
+        )
+        if del_fits or del_rolls:
+            changed_any = True
+
+        for srec in db.query(SimSetRecord).all():
+            for attr in ("region_perils_json", "rp_keys_json", "loss_files_json"):
+                val = getattr(srec, attr, None)
+                if val and "CY" in val:
+                    s_obj, s_changed = _sanitize_cyber_in_obj(json.loads(val))
+                    if s_changed:
+                        setattr(srec, attr, json.dumps(s_obj))
+                        changed_any = True
+
+        for edb in db.query(ExposureDatabaseRecord).all():
+            if edb.portfolios_json and "CY" in edb.portfolios_json:
+                e_obj, e_changed = _sanitize_cyber_in_obj(json.loads(edb.portfolios_json))
+                if e_changed:
+                    edb.portfolios_json = json.dumps(e_obj)
+                    changed_any = True
+
+        for rrec in db.query(ProgrammeModelRecipeRecord).all():
+            for attr in ("peril_runs_json", "bound_snapshot_json"):
+                val = getattr(rrec, attr, None)
+                if val and "CY" in val:
+                    r_obj, r_changed = _sanitize_cyber_in_obj(json.loads(val))
+                    if r_changed:
+                        setattr(rrec, attr, json.dumps(r_obj))
+                        changed_any = True
+            if rrec.peril_exposure_tiv_json and '"CY"' in rrec.peril_exposure_tiv_json:
+                tiv_obj = json.loads(rrec.peril_exposure_tiv_json)
+                if isinstance(tiv_obj, dict) and "CY" in tiv_obj:
+                    cy_tiv = tiv_obj.pop("CY")
+                    tiv_obj["WT"] = tiv_obj.get("WT", 0.0) + float(cy_tiv or 0.0)
+                    rrec.peril_exposure_tiv_json = json.dumps(tiv_obj)
+                    changed_any = True
+
+        for bprec in db.query(BusinessPlanRecord).all():
+            if bprec.spec_json and "CY" in bprec.spec_json:
+                bp_obj, bp_changed = _sanitize_cyber_in_obj(json.loads(bprec.spec_json))
+                if bp_changed:
+                    bprec.spec_json = json.dumps(bp_obj)
+                    changed_any = True
+
+        for drec in db.query(SubmissionDraftRecord).all():
+            if drec.extracted_json and "CY" in drec.extracted_json:
+                d_obj, d_changed = _sanitize_cyber_in_obj(json.loads(drec.extracted_json))
+                if d_changed:
+                    drec.extracted_json = json.dumps(d_obj)
+                    changed_any = True
+
+        if changed_any:
+            db.commit()
+
     def ensure_seeded(self, default_sim_set_id: str) -> None:
         from app.exposure.stored_exposure import backfill_seeded_demo_flags, seed_demo_book_enabled
 
         with get_session() as db:
             existing_ids = {r[0] for r in db.query(ContractRecord.programme_id).all()}
+            if existing_ids:
+                self._migrate_legacy_cyber_records(
+                    db,
+                    default_sim_set_id,
+                    allow_demo_upgrade=seed_demo_book_enabled(),
+                )
             if not seed_demo_book_enabled():
                 # A customer install can start empty. An existing book is left as it is.
                 if existing_ids:

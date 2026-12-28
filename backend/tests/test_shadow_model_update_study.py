@@ -190,3 +190,37 @@ def test_shadow_model_update_study_cleans_up_shadow_rows_if_branch_save_fails(mo
         assert db.query(CatModelRunRecord).count() == jobs_before
         assert db.query(PortfolioBranchRecord).count() == branches_before
 
+
+def test_existing_database_with_legacy_cy_peril_migrates_cleanly_on_startup():
+    import json
+    from app.db.models import ContractRecord
+    from app.main import CONTRACT_STORE, _sync_memory_aliases
+
+    with get_session() as db:
+        rec22 = db.get(ContractRecord, "prog-syn-022")
+        rec38 = db.get(ContractRecord, "prog-syn-038")
+        assert rec22 is not None and rec38 is not None
+        # Simulate pre-0ff58d2 persisted database rows containing retired 'CY' and 'GL-CY-CY'
+        rec22.cedent_name = "CyberShield Syndicate"
+        rec22.programme_name = "Global Cyber Agg Stop-Loss"
+        rec22.perils_json = json.dumps(["CY"])
+        rec22.region_perils_json = json.dumps(["GL-CY-CY"])
+        rec38.perils_json = json.dumps(["WS", "EQ", "CS", "WF", "CY"])
+        db.commit()
+
+    # 1. Even before migration runs, list_contracts() deserializes legacy CY -> WT without ValueError
+    pre_mig = {c.programme_id: c for c in CONTRACT_STORE.list_contracts()}
+    assert [p.value for p in pre_mig["prog-syn-022"].perils] == ["WT"]
+    assert pre_mig["prog-syn-022"].region_perils == ["US-NE-WT"]
+    assert "WT" in [p.value for p in pre_mig["prog-syn-038"].perils]
+
+    # 2. Startup ensure_seeded migrates persisted DB rows in-place to Winterstorm
+    CONTRACT_STORE.ensure_seeded(default_sim_set_id="sim-synth-cat-v1-100k")
+    _sync_memory_aliases()
+    post_mig = {c.programme_id: c for c in CONTRACT_STORE.list_contracts()}
+    assert post_mig["prog-syn-022"].cedent_name == "Beacon Northeast Mutual"
+    assert post_mig["prog-syn-022"].region_perils == ["US-NE-WT"]
+    assert [p.value for p in post_mig["prog-syn-022"].perils] == ["WT"]
+    assert [p.value for p in post_mig["prog-syn-038"].perils] == ["WS", "EQ", "CS", "WF", "WT"]
+
+

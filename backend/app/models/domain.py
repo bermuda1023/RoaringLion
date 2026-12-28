@@ -326,6 +326,23 @@ class ProgrammeDeal(CamelModel):
     perils: list[PerilCode]
     version: int = 1
 
+    @field_validator("perils", mode="before")
+    @classmethod
+    def _normalize_legacy_perils(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        valid = {p.value for p in PerilCode}
+        out: list[PerilCode] = []
+        seen: set[str] = set()
+        for item in value:
+            code = item.value if isinstance(item, PerilCode) else str(item or "").strip().upper()
+            if code == "CY":
+                code = "WT"
+            if code in valid and code not in seen:
+                seen.add(code)
+                out.append(PerilCode(code))
+        return out
+
 
 class EpPoint(CamelModel):
     return_period: float
