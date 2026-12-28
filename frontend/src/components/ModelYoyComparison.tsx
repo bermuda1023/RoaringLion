@@ -1192,26 +1192,25 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
   const visibleRegionPerils = selectedRegionPeril ? [selectedRegionPeril] : filteredRegionPerils;
 
   return (
-    <div className="card model-yoy-card" data-testid="model-yoy-comparison">
-      <div className="card-title model-yoy-header">
-        <button
-          type="button"
-          className="model-yoy-collapse-btn"
-          onClick={() => setExpanded((v) => !v)}
-          aria-expanded={expanded}
-        >
-          <span className="model-yoy-caret" aria-hidden="true">
-            {expanded ? '▾' : '▸'}
-          </span>
-          <span>Model Comparison · Year-over-Year EP</span>
-        </button>
-        <div className="model-yoy-meta">
+    <div className={`card model-yoy-card${expanded ? ' is-open' : ''}`} data-testid="model-yoy-comparison">
+      <div className="uplift-summary" style={{ marginBottom: expanded ? 8 : 0 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="uplift-toggle"
+            onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
+          >
+            Model Comparison · Year-over-Year EP
+          </button>
           {yoyQ.isFetching && (
             <span className="studio-calc-pill" role="status" aria-live="polite" data-testid="model-yoy-loading">
               <span className="studio-calc-spinner" aria-hidden="true" />
               Calculating EPs…
             </span>
           )}
+        </span>
+        <div className="model-yoy-meta">
           {data && (
             <span className="yoy-ep-context-pill">
               {hasPrior
