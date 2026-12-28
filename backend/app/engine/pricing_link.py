@@ -204,8 +204,6 @@ def _kernel_share(node: Any, programme: Any = None, default_signed: float = 1.0)
         share, basis, _label = layer_share(programme, node)
         if basis == "ESTIMATED_SIGNED" and share is not None and (explicit is None or explicit <= 1e-12):
             return float(share)
-        if explicit is None and share is not None:
-            return float(share)
     return default_signed if explicit is None else explicit
 
 

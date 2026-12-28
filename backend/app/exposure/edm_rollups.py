@@ -86,6 +86,11 @@ def _filter_rollup_rows_by_contract(rows: list[dict[str, Any]], contract: Any) -
         default_vendor = str(spec.get("defaultVendor") or "RMS").upper()
         non_demo = [e for e in distinct_edms if not e.startswith("DEMO_")]
         candidates = non_demo or distinct_edms
+        candidate_rows = [r for r in rows if str(r.get("edmName") or "").strip() in set(candidates)]
+        candidate_ccys = {(r.get("currency") or "USD") for r in candidate_rows if float(r.get("tivM") or 0.0) > 0}
+        if len(candidate_ccys) > 1:
+            # Preserve mixed-currency conflict so callers refuse to sum across currencies without FX.
+            return candidate_rows
         preferred = [
             e
             for e in candidates

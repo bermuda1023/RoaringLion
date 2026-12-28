@@ -101,10 +101,17 @@ def test_html_and_formula_driven_excel_tearsheet_include_high_to_low_yoy_ep():
         assert len(yoy_u_formulas) >= 20
         assert len(yoy_a_formulas) >= 20
 
-        # Verify Model EP YoY (Unadj) orders return periods High -> Low (10000 before 5)
+        # Verify Model EP YoY (Unadj) All-Perils table orders return periods High -> Low (10000 before 5)
         ws_u = wb["Model EP YoY (Unadj)"]
         col_a = [ws_u.cell(row=r, column=1).value for r in range(1, 30)]
-        rp_nums = [v for v in col_a if isinstance(v, (int, float)) and v >= 5]
+        rp_nums: list[float] = []
+        started = False
+        for v in col_a:
+            if isinstance(v, (int, float)) and v >= 5:
+                started = True
+                rp_nums.append(float(v))
+            elif started:
+                break
         assert rp_nums[0] == 10000.0
         assert rp_nums[-1] == 5.0
         assert rp_nums == sorted(rp_nums, reverse=True)
