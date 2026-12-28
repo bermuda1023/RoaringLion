@@ -28,8 +28,37 @@ jobs:
         working-directory: engine
         run: cargo test --locked
 
+  build-engine:
+    name: Build Rust engine wheel (release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+          shared-key: engine-py-release
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Build release PyO3 wheel
+        run: |
+          uv venv .build-venv --python "$(which python3)"
+          uv pip install --python .build-venv/bin/python "maturin>=1.7,<2.0"
+          .build-venv/bin/maturin build --release --locked --manifest-path engine/Cargo.toml --interpreter "$(which python3)" --out engine-dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roaring-lion-engine-wheel
+          path: engine-dist/*.whl
+          retention-days: 1
+
   backend-sqlite:
     name: Backend (SQLite, ${{ matrix.shard }})
+    needs: [build-engine]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -41,21 +70,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: backend/pyproject.toml
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
         with:
-          workspaces: engine
-          shared-key: engine-py
-      - name: Install backend and engine
+          enable-cache: true
+          cache-dependency-glob: backend/pyproject.toml
+      - name: Download prebuilt Rust engine wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: roaring-lion-engine-wheel
+          path: engine-dist
+      - name: Install backend and prebuilt engine
         run: |
-          python -m venv .venv
+          uv venv .venv --python "$(which python3)"
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install "maturin>=1.7,<2.0"
-          .venv/bin/python -m pip install -e "./backend[dev]"
-          .venv/bin/maturin develop --locked --manifest-path engine/Cargo.toml
+          uv pip install --python .venv/bin/python -e "./backend[dev]" engine-dist/*.whl
       - name: pytest
         working-directory: backend
         env:
@@ -96,6 +124,7 @@ jobs:
 
   backend-postgres:
     name: Backend (Postgres, ${{ matrix.shard }})
+    needs: [build-engine]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -121,21 +150,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: backend/pyproject.toml
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
         with:
-          workspaces: engine
-          shared-key: engine-py
-      - name: Install backend and engine
+          enable-cache: true
+          cache-dependency-glob: backend/pyproject.toml
+      - name: Download prebuilt Rust engine wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: roaring-lion-engine-wheel
+          path: engine-dist
+      - name: Install backend and prebuilt engine
         run: |
-          python -m venv .venv
+          uv venv .venv --python "$(which python3)"
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          .venv/bin/python -m pip install --upgrade pip
-          .venv/bin/python -m pip install "maturin>=1.7,<2.0"
-          .venv/bin/python -m pip install -e "./backend[dev]"
-          .venv/bin/maturin develop --locked --manifest-path engine/Cargo.toml
+          uv pip install --python .venv/bin/python -e "./backend[dev]" engine-dist/*.whl
       - name: Create migration database
         run: |
           python - <<'PY'
