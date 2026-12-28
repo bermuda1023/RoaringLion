@@ -57,7 +57,7 @@ def _filter_yelt_to_perils(table: Any, perils: list[str] | None, *, region_prefi
     table.losses = np.asarray(table.losses, dtype=np.float64)[mask]
     table.content_hash = hashlib.sha256(
         f"{table.content_hash}:perils={','.join(sorted(wanted))}:reg={reg}:{len(table.losses)}".encode()
-    ).hexdigest()
+    ).hexdigest()[:32]
 
 
 class ModelRunRequest(CamelModel):

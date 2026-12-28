@@ -315,7 +315,7 @@ class SimSetStore:
             book_sim_set_id=book_id,
             loss_files_json=json.dumps(files),
             parquet_path=str(p),
-            content_hash=table.content_hash,
+            content_hash=(table.content_hash or "")[:32],
             is_industry_catalog=is_industry,
         )
         db.merge(rec)
