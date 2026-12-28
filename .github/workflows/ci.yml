@@ -11,7 +11,7 @@ on:
 # is the shard time, not a half-hour suite.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:
@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [retro, return-risk, book-a, book-b, book-c, book-d]
+        shard: [retro, return-risk, book-1, book-2, book-3, book-4, book-5, book-6]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -75,16 +75,9 @@ jobs:
               chosen = [path for path in files if path.name == solo[shard]]
           else:
               rest = [path for path in files if path.name not in solo.values()]
-              # book-c sat against the 20-minute job limit. Keep book-a and book-b
-              # as they were and split the old book-c files across book-c and book-d.
-              if shard == "book-b":
-                  chosen = rest[1::2]
-              elif shard == "book-a":
-                  chosen = rest[0::2][0::2]
-              elif shard == "book-c":
-                  chosen = rest[0::2][1::2][0::2]
-              elif shard == "book-d":
-                  chosen = rest[0::2][1::2][1::2]
+              if shard.startswith("book-"):
+                  idx = int(shard.split("-", 1)[1]) - 1
+                  chosen = rest[idx::6]
               else:
                   raise SystemExit(f"unknown shard {shard}")
           if not chosen:
@@ -101,7 +94,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [retro, return-risk, book-a, book-b, book-c, book-d]
+        shard: [retro, return-risk, book-1, book-2, book-3, book-4, book-5, book-6]
     services:
       postgres:
         image: postgres:16
@@ -171,16 +164,9 @@ jobs:
               chosen = [path for path in files if path.name == solo[shard]]
           else:
               rest = [path for path in files if path.name not in solo.values()]
-              # book-c sat against the 20-minute job limit. Keep book-a and book-b
-              # as they were and split the old book-c files across book-c and book-d.
-              if shard == "book-b":
-                  chosen = rest[1::2]
-              elif shard == "book-a":
-                  chosen = rest[0::2][0::2]
-              elif shard == "book-c":
-                  chosen = rest[0::2][1::2][0::2]
-              elif shard == "book-d":
-                  chosen = rest[0::2][1::2][1::2]
+              if shard.startswith("book-"):
+                  idx = int(shard.split("-", 1)[1]) - 1
+                  chosen = rest[idx::6]
               else:
                   raise SystemExit(f"unknown shard {shard}")
           if not chosen:
