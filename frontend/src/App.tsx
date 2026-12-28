@@ -537,11 +537,23 @@ export function App() {
         style={{ scrollbarWidth: sidebarOverflows ? 'thin' : 'none' }}
       >
         <div className="brand">
-          <div className="brand-mark">K</div>
-          <div className="brand-text">
-            <div className="brand-name">Kraken</div>
-            <div className="brand-sub">Reinsurance platform</div>
-          </div>
+          <a
+            href="/contracts"
+            className="brand-home-link"
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              setTab('cms');
+            }}
+            aria-label="Kraken — Go to Programs home"
+            title="Go to Programs home"
+          >
+            <div className="brand-mark">K</div>
+            <div className="brand-text">
+              <div className="brand-name">Kraken</div>
+              <div className="brand-sub">Reinsurance platform</div>
+            </div>
+          </a>
           <button
             type="button"
             className="nav-collapse-btn"

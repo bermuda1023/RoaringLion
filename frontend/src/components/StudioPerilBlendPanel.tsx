@@ -316,6 +316,7 @@ export function StudioPerilBlendPanel({
   draftGraph,
   adjById,
   dagSettled = true,
+  defaultOpen = true,
   modelViews,
   simSetId,
   vendor,
@@ -330,6 +331,7 @@ export function StudioPerilBlendPanel({
   adjById: Record<string, NodeViewMetrics>;
   /** Hold layer-peril EL until the studio DAG query has finished, so the two walks don't overlap. */
   dagSettled?: boolean;
+  defaultOpen?: boolean;
   modelViews?: BlendModelViewColumn[];
   simSetId?: string;
   vendor?: string;
@@ -341,6 +343,7 @@ export function StudioPerilBlendPanel({
 }) {
   const qc = useQueryClient();
   const programmeId = programme.programmeId;
+  const [open, setOpen] = useState(defaultOpen);
 
   const invalidateAllDealViews = () => {
     qc.invalidateQueries({ queryKey: ['programmes'] });
@@ -830,20 +833,24 @@ export function StudioPerilBlendPanel({
   }
 
   return (
-    <div className="card" data-testid="studio-peril-blend-panel" style={{ marginTop: 12 }}>
+    <div className={`card${open ? ' is-open' : ''}`} data-testid="studio-peril-blend-panel" style={{ marginTop: 12 }}>
       <div
+        className="uplift-summary"
         style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: 10,
-          flexWrap: 'wrap',
-          marginBottom: 8,
+          marginBottom: open ? 8 : 0,
         }}
       >
         <div>
-          <div className="panel-title" style={{ marginBottom: 2, display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span>Adjusted View Curve Skew &amp; Per-Peril Experience Blending (100% Basis)</span>
+          <div style={{ marginBottom: open ? 2 : 0, display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="uplift-toggle"
+              aria-expanded={open}
+              data-testid="studio-peril-blend-toggle"
+              onClick={() => setOpen((v) => !v)}
+            >
+              Adjusted View Curve Skew &amp; Per-Peril Experience Blending (100% Basis)
+            </button>
             {blendRecalculating && (
               <span className="studio-calc-pill" role="status" aria-live="polite" data-testid="blend-panel-calculating">
                 <span className="studio-calc-spinner" aria-hidden="true" />
@@ -851,10 +858,13 @@ export function StudioPerilBlendPanel({
               </span>
             )}
           </div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Either skew the <b>Adjusted View EP curve</b> directly (flows into Structuring Studio, Deal Analytics, Portfolio Rollups &amp; Optimizer) or blend expected losses across cat models, historical burn, and Pareto curves below.
-          </div>
+          {open && (
+            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              Either skew the <b>Adjusted View EP curve</b> directly (flows into Structuring Studio, Deal Analytics, Portfolio Rollups &amp; Optimizer) or blend expected losses across cat models, historical burn, and Pareto curves below.
+            </div>
+          )}
         </div>
+        {open && (
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
           {availablePerils.map((p) => {
             const hasFit = savedModels.some((m) => m.peril === p);
@@ -894,7 +904,11 @@ export function StudioPerilBlendPanel({
             Method
           </button>
         </div>
+        )}
       </div>
+
+      {open ? (
+      <>
 
       {saveMsg && <div className="success-banner" style={{ marginBottom: 8 }}>{saveMsg}</div>}
       {runCalibrateMut.isError && (
@@ -1419,6 +1433,8 @@ export function StudioPerilBlendPanel({
         modelViews={modelViews}
       />
       </div>
+      </>
+      ) : null}
     </div>
   );
 }

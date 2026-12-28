@@ -744,7 +744,22 @@ export function StructuringStudio({
     return { reviewModelCols: revCols, blendModelViews: mixCols };
   }, [studioModelSpecs, isMultiVendorSelection, primaryPureEvalQ.data, extraModelEvalQs, extraModelPerilElQs, draftGraph.nodes]);
 
+  const [pendingHeavyRefresh, setPendingHeavyRefresh] = useState(false);
+  const dagCoreSettled =
+    (!lossSourceReady || (!dagEvalQ.isFetching && (!dagEvalQ.isStale || dagEvalQ.isError))) &&
+    !primaryPureEvalQ.isFetching &&
+    !extraModelEvalQs.some((q) => q.isFetching);
+
+  useEffect(() => {
+    if (!pendingHeavyRefresh || !dagCoreSettled) return;
+    setPendingHeavyRefresh(false);
+    qc.refetchQueries({ queryKey: ['deal-analytics', selectedProg.programmeId], type: 'active' });
+    qc.refetchQueries({ queryKey: ['model-yoy-ep', selectedProg.programmeId], type: 'active' });
+  }, [pendingHeavyRefresh, dagCoreSettled, qc, selectedProg.programmeId]);
+
   const refreshAfterGraphSave = () => {
+    // Stage 1: fast deal-local DAG, layer losses, and review stats run first without
+    // competing for backend heavy_eval() behind whole-book Deal Analytics.
     qc.invalidateQueries({ queryKey: ['programmes'] });
     qc.invalidateQueries({ queryKey: ['contracts'] });
     qc.invalidateQueries({ queryKey: ['contractDossier'] });
@@ -753,8 +768,6 @@ export function StructuringStudio({
     qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
     qc.invalidateQueries({ queryKey: ['layerPerilFits'] });
     qc.invalidateQueries({ queryKey: ['layerElBlends'] });
-    qc.invalidateQueries({ queryKey: ['deal-analytics'] });
-    qc.invalidateQueries({ queryKey: ['model-yoy-ep'] });
     qc.invalidateQueries({ queryKey: ['portfolio'] });
     qc.invalidateQueries({ queryKey: ['staleness'] });
     qc.invalidateQueries({ queryKey: ['contractLayers'] });
@@ -763,6 +776,10 @@ export function StructuringStudio({
     qc.invalidateQueries({ queryKey: ['structuringBreadcrumbs'] });
     qc.invalidateQueries({ queryKey: ['exposureCompareSources'] });
     qc.invalidateQueries({ queryKey: ['exposurePortfolio'] });
+    // Stage 2: mark whole-book Deal Analytics & YoY EP stale now, then refetch as soon as DAG settles.
+    qc.invalidateQueries({ queryKey: ['deal-analytics'], refetchType: 'none' });
+    qc.invalidateQueries({ queryKey: ['model-yoy-ep'], refetchType: 'none' });
+    setPendingHeavyRefresh(true);
   };
 
   const graphSnapshot = (graph: GraphSpec) => JSON.stringify({ nodes: graph.nodes, edges: graph.edges });
@@ -986,14 +1003,15 @@ export function StructuringStudio({
       qc.invalidateQueries({ queryKey: ['contractDossier'] });
       qc.invalidateQueries({ queryKey: ['dagEval'] });
       qc.invalidateQueries({ queryKey: ['dagEvalModel'] });
-      qc.invalidateQueries({ queryKey: ['deal-analytics'] });
-    qc.invalidateQueries({ queryKey: ['model-yoy-ep'] });
       qc.invalidateQueries({ queryKey: ['contractLayers'] });
       qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
       qc.invalidateQueries({ queryKey: ['staleness'] });
       qc.invalidateQueries({ queryKey: ['exposureDetail'] });
       qc.invalidateQueries({ queryKey: ['structuringBreadcrumbs'] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics'], refetchType: 'none' });
+      qc.invalidateQueries({ queryKey: ['model-yoy-ep'], refetchType: 'none' });
+      setPendingHeavyRefresh(true);
     },
   });
 
@@ -2734,6 +2752,7 @@ export function StructuringStudio({
         programme={selectedProg}
         draftGraph={draftGraph}
         adjById={adjById}
+        defaultOpen={false}
         dagSettled={
           !dagEvalQ.isFetching &&
           !primaryPureEvalQ.isFetching &&
@@ -2749,7 +2768,13 @@ export function StructuringStudio({
         graphDirty={dirty}
         locked={boundLocked}
       />
-      <DealAnalytics programmeId={selectedProg.programmeId} selectedNodeId={selectedNodeId} />
+      <DealAnalytics
+        programmeId={selectedProg.programmeId}
+        selectedNodeId={selectedNodeId}
+        defaultOpen={false}
+        dagSettled={dagCoreSettled}
+        queued={pendingHeavyRefresh}
+      />
       <ModelYoyComparison programmeId={selectedProg.programmeId} />
     </div>
   );

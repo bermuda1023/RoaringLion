@@ -268,14 +268,24 @@ function packOf(node: NodeEp | undefined, programme: EpPack, share: ShareBasis):
 export function DealAnalytics({
   programmeId,
   selectedNodeId,
+  defaultOpen = true,
+  dagSettled = true,
+  queued = false,
 }: {
   programmeId: string;
   selectedNodeId: string | null;
+  defaultOpen?: boolean;
+  /** Hold deal-analytics until the fast studio DAG query has finished so it never head-of-line blocks layer stats. */
+  dagSettled?: boolean;
+  /** True while a save/reprice is waiting for DAG eval to settle before triggering analytics refetch. */
+  queued?: boolean;
 }) {
   const qc = useQueryClient();
+  const [open, setOpen] = useState(defaultOpen);
   const analyticsQ = useQuery({
     queryKey: ['deal-analytics', programmeId],
     queryFn: () => api.getDealAnalytics(programmeId),
+    enabled: dagSettled,
     staleTime: Infinity,
     refetchOnWindowFocus: false,
   });
@@ -358,12 +368,22 @@ export function DealAnalytics({
     ? 'Bound positions stay at the signed line. This field is for a written deal that is not signed yet.'
     : 'A written deal that is not signed uses this line on the planned book. Leave it empty to use the written line.';
 
+  const isCalculating = analyticsQ.isFetching || queued || !dagSettled;
+
   return (
-    <div className="card deal-analytics" data-testid="deal-analytics">
-      <div className="card-title">
+    <div className={`card deal-analytics${open ? ' is-open' : ''}`} data-testid="deal-analytics">
+      <div className="uplift-summary" style={{ marginBottom: open ? 8 : 0 }}>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <span>Deal analytics</span>
-          {analyticsQ.isFetching && (
+          <button
+            type="button"
+            className="uplift-toggle"
+            aria-expanded={open}
+            data-testid="deal-analytics-toggle"
+            onClick={() => setOpen((v) => !v)}
+          >
+            Deal analytics
+          </button>
+          {isCalculating && (
             <span className="studio-calc-pill" role="status" aria-live="polite" data-testid="deal-analytics-calculating">
               <span className="studio-calc-spinner" aria-hidden="true" />
               Calculating analytics…
@@ -377,10 +397,13 @@ export function DealAnalytics({
         </span>
       </div>
 
+      {open ? (
+        <>
+
       {data?.retroEligibilityApplies && (
         <div className="deal-toolbar">
           <label
-            className="deal-line-field"
+            className="deal-retro-toggle"
             title="Turn this on to re-price in-place UNL retro with this deal on the With Deal net view. Turn it off to leave those recoveries unchanged."
           >
             <input
@@ -619,6 +642,8 @@ export function DealAnalytics({
           )}
         </div>
       )}
+        </>
+      ) : null}
     </div>
   );
 }
