@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 # A check that has already started runs to the end. A newer push cancels only
 # the runs still waiting, so the latest commit is the one that starts next
@@ -94,8 +95,79 @@ jobs:
           )
           python -m pytest -q "${files[@]}"
 
+  backend-postgres-pr:
+    name: Backend (Postgres, DB & migrations)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: roaringlion
+          POSTGRES_PASSWORD: roaringlion_dev
+          POSTGRES_DB: roaringlion
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U roaringlion -d roaringlion"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+          shared-key: engine-py
+      - name: Install backend and engine
+        run: |
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install "maturin>=1.7,<2.0"
+          .venv/bin/python -m pip install -e "./backend[dev]"
+          .venv/bin/maturin develop --locked --manifest-path engine/Cargo.toml
+      - name: Create migration database
+        run: |
+          python - <<'PY'
+          import psycopg
+          conn = psycopg.connect(
+              "postgresql://roaringlion:roaringlion_dev@localhost:5432/roaringlion",
+              autocommit=True,
+          )
+          exists = conn.execute(
+              "SELECT 1 FROM pg_database WHERE datname = 'roaringlion_migrate'"
+          ).fetchone()
+          if not exists:
+              conn.execute("CREATE DATABASE roaringlion_migrate")
+          PY
+      - name: pytest (Postgres DB & migrations)
+        working-directory: backend
+        env:
+          PYTHONPATH: .
+          DATABASE_URL: postgresql+psycopg://roaringlion:roaringlion_dev@localhost:5432/roaringlion
+          ROARING_LION_TEST_POSTGRES_URL: postgresql+psycopg://roaringlion:roaringlion_dev@localhost:5432/roaringlion_migrate
+        run: |
+          python -m pytest -q \
+            tests/test_postgres_migrations.py \
+            tests/test_audit_trail.py \
+            tests/test_contract_versioning.py \
+            tests/test_portfolio_ep_and_compare.py \
+            tests/test_shadow_model_update_study.py \
+            tests/test_programme_file_buckets.py \
+            tests/test_submission_intake.py \
+            tests/test_program_changes.py
+
   backend-postgres:
     name: Backend (Postgres, ${{ matrix.shard }})
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
