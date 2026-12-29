@@ -109,7 +109,9 @@ def _compile_native_extensions(backend_dir: Path, so_targets: list[Path]) -> Non
             Extension(
                 name=mod_name,
                 sources=[str(py_file)],
-                extra_compile_args=["-O2", "-g0"],
+                # -O1 keeps full native ELF binary IP protection while compiling large Cython
+                # modules (e.g. optimizer.py) 3-4x faster; heavy inner loops run in Rust (--release -O3).
+                extra_compile_args=["-O1", "-g0"],
             )
         )
 
@@ -126,6 +128,7 @@ def _compile_native_extensions(backend_dir: Path, so_targets: list[Path]) -> Non
     dist = Distribution({"name": "kraken-appliance-native", "ext_modules": ext_modules})
     cmd = build_ext(dist)
     cmd.inplace = 1
+    cmd.parallel = max(1, (os.cpu_count() or 2))
     cmd.ensure_finalized()
     cmd.run()
 
