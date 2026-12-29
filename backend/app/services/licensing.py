@@ -28,10 +28,13 @@ REQUIRE_LICENSE_ENV = "KRAKEN_REQUIRE_LICENSE"
 TOKEN_PREFIX = "KRL1"
 
 # Default vendor Ed25519 public key (hex, 32 bytes). Override via KRAKEN_LICENSE_PUBLIC_KEY
-# when rotating vendor keys or running isolated tests. Never store the private seed in the repo.
+# in dev/tests only. In compiled customer appliances (`APPLIANCE_LOCKED = True`), this key
+# and mandatory enforcement are baked directly into the native `.so` binary so environment
+# variables can never disable licensing or substitute an untrusted public key.
 DEFAULT_VENDOR_PUBLIC_KEY_HEX = (
     "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 )
+APPLIANCE_LOCKED = False
 
 LicenseStatusCode = Literal[
     "UNENFORCED_DEV",
@@ -266,12 +269,16 @@ def _parse_iso_utc(raw: str) -> datetime:
 
 
 def is_license_enforced(env: Mapping[str, str] | None = None) -> bool:
+    if APPLIANCE_LOCKED:
+        return True
     source = os.environ if env is None else env
     flag = (source.get(REQUIRE_LICENSE_ENV) or "").strip().lower()
     return flag in {"1", "true", "yes", "on"}
 
 
 def resolve_public_key_bytes(env: Mapping[str, str] | None = None) -> bytes:
+    if APPLIANCE_LOCKED:
+        return bytes.fromhex(DEFAULT_VENDOR_PUBLIC_KEY_HEX.strip())
     source = os.environ if env is None else env
     hex_str = (source.get(LICENSE_PUBLIC_KEY_ENV) or DEFAULT_VENDOR_PUBLIC_KEY_HEX).strip()
     return bytes.fromhex(hex_str)

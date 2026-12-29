@@ -3,8 +3,10 @@
 Replaces Modal in corporate environments where data must stay inside the customer's private
 VPC or on-premise network:
 - Uses strict JSON + base64 byte-buffer envelopes (zero Python ``pickle`` RCE surface).
-- Compresses wire payloads with gzip and authenticates requests using HMAC-SHA256
-  (``X-Kraken-Signature``) over the raw request body when ``KRAKEN_WORKER_SECRET`` is set.
+- Compresses wire payloads with gzip and enforces streaming decompression size caps to defeat
+  gzip decompression bombs.
+- Authenticates requests with timestamped HMAC-SHA256 (``X-Kraken-Timestamp`` +
+  ``X-Kraken-Signature``) over ``"{ts}." + raw_body`` with a bounded replay window.
 - Never logs or echoes ``KRAKEN_WORKER_SECRET``.
 """
 
@@ -15,8 +17,10 @@ from collections.abc import Callable, Mapping
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import os
+import time
 from typing import Any
 
 import httpx
@@ -27,16 +31,26 @@ WORKER_PAGE_CALC_ENV = "KRAKEN_WORKER_PAGE_CALC"
 WORKER_CPU_CORES_ENV = "KRAKEN_WORKER_CPU_CORES"
 WORKER_MEMORY_GB_ENV = "KRAKEN_WORKER_MEMORY_GB"
 WORKER_TIMEOUT_ENV = "KRAKEN_WORKER_TIMEOUT_S"
+WORKER_MAX_SKEW_ENV = "KRAKEN_WORKER_MAX_SKEW_S"
+WORKER_MAX_BODY_MB_ENV = "KRAKEN_WORKER_MAX_BODY_MB"
+WORKER_MAX_DECOMPRESSED_MB_ENV = "KRAKEN_WORKER_MAX_DECOMPRESSED_MB"
 
 DEFAULT_WORKER_CPU_CORES = 16
 DEFAULT_WORKER_MEMORY_GB = 64
 DEFAULT_WORKER_TIMEOUT_S = 300.0
+DEFAULT_WORKER_MAX_SKEW_S = 300
+DEFAULT_MAX_BODY_MB = 256
+DEFAULT_MAX_DECOMPRESSED_MB = 512
 
 _B64_TAG = "__kraken_b64_bytes__"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 # Optional in-process transport hook for deterministic unit/integration testing via ASGI TestClient
 _CUSTOM_TRANSPORT_DISPATCHER: Callable[[str, bytes, dict[str, str], float], tuple[int, bytes]] | None = None
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when a compressed or decompressed worker envelope exceeds configured safety caps."""
 
 
 def is_http_worker_configured(env: Mapping[str, str] | None = None) -> bool:
@@ -66,6 +80,33 @@ def http_worker_compute_capacity(env: Mapping[str, str] | None = None) -> dict[s
     return {"cpuCores": cores, "memoryGb": mem}
 
 
+def _max_bytes_from_mb_env(env_name: str, default_mb: int, env: Mapping[str, str] | None = None) -> int:
+    source = os.environ if env is None else env
+    raw = (source.get(env_name) or "").strip()
+    try:
+        mb = max(1, int(raw)) if raw else default_mb
+    except ValueError:
+        mb = default_mb
+    return mb * 1024 * 1024
+
+
+def max_compressed_wire_bytes(env: Mapping[str, str] | None = None) -> int:
+    return _max_bytes_from_mb_env(WORKER_MAX_BODY_MB_ENV, DEFAULT_MAX_BODY_MB, env)
+
+
+def max_decompressed_wire_bytes(env: Mapping[str, str] | None = None) -> int:
+    return _max_bytes_from_mb_env(WORKER_MAX_DECOMPRESSED_MB_ENV, DEFAULT_MAX_DECOMPRESSED_MB, env)
+
+
+def max_worker_clock_skew_s(env: Mapping[str, str] | None = None) -> int:
+    source = os.environ if env is None else env
+    raw = (source.get(WORKER_MAX_SKEW_ENV) or "").strip()
+    try:
+        return max(5, int(raw)) if raw else DEFAULT_WORKER_MAX_SKEW_S
+    except ValueError:
+        return DEFAULT_WORKER_MAX_SKEW_S
+
+
 def encode_wire_value(value: Any) -> Any:
     """Convert nested dicts/lists containing raw bytes (Parquet/NPZ) into strict JSON-safe structures."""
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -88,15 +129,37 @@ def decode_wire_value(value: Any) -> Any:
     return value
 
 
-def compute_hmac_signature(secret: str, body: bytes) -> str:
-    digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+def compute_hmac_signature(secret: str, body: bytes, *, timestamp: str | int | None = None) -> str:
+    mac_input = body if timestamp is None else f"{str(timestamp).strip()}.".encode("ascii") + body
+    digest = hmac.new(secret.encode("utf-8"), mac_input, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
 
 
-def verify_hmac_signature(secret: str, body: bytes, header_sig: str | None) -> bool:
+def verify_hmac_signature(
+    secret: str,
+    body: bytes,
+    header_sig: str | None,
+    *,
+    timestamp: str | None = None,
+    max_skew_s: int | None = None,
+    now_epoch: float | None = None,
+) -> bool:
+    """Verify constant-time HMAC-SHA256 signature bound to an anti-replay Unix timestamp."""
     if not header_sig:
         return False
-    expected = compute_hmac_signature(secret, body)
+    if timestamp is not None:
+        ts_str = timestamp.strip()
+        try:
+            ts_int = int(ts_str)
+        except ValueError:
+            return False
+        now_val = time.time() if now_epoch is None else float(now_epoch)
+        skew = max_worker_clock_skew_s() if max_skew_s is None else int(max_skew_s)
+        if abs(now_val - ts_int) > skew:
+            return False
+        expected = compute_hmac_signature(secret, body, timestamp=ts_str)
+    else:
+        expected = compute_hmac_signature(secret, body)
     return hmac.compare_digest(expected, header_sig.strip())
 
 
@@ -106,12 +169,46 @@ def pack_wire_body(payload: dict[str, Any]) -> bytes:
     return gzip.compress(raw_json, compresslevel=3)
 
 
-def unpack_wire_body(raw_body: bytes, *, content_encoding: str | None = None) -> dict[str, Any]:
+def _bounded_gunzip(raw_body: bytes, max_decompressed_bytes: int) -> bytes:
+    """Stream-decompress gzip up to `max_decompressed_bytes` to defeat decompression bombs."""
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.GzipFile(fileobj=io.BytesIO(raw_body), mode="rb") as gz:
+        while True:
+            remaining = max_decompressed_bytes - total
+            piece = gz.read(min(65536, remaining + 1))
+            if not piece:
+                break
+            total += len(piece)
+            if total > max_decompressed_bytes:
+                raise PayloadTooLargeError(
+                    f"Decompressed worker payload exceeded safety cap ({max_decompressed_bytes} bytes)."
+                )
+            chunks.append(piece)
+    return b"".join(chunks)
+
+
+def unpack_wire_body(
+    raw_body: bytes,
+    *,
+    content_encoding: str | None = None,
+    max_compressed_bytes: int | None = None,
+    max_decompressed_bytes: int | None = None,
+) -> dict[str, Any]:
     # Decompress strictly on RFC 1952 gzip magic bytes (`0x1f 0x8b`): `httpx` auto-decompresses
     # `resp.content` while leaving `Content-Encoding: gzip` in response headers, whereas raw ASGI
     # `request.body()` delivers compressed bytes starting with `0x1f 0x8b`.
     _ = content_encoding
-    data = gzip.decompress(raw_body) if raw_body[:2] == b"\x1f\x8b" else raw_body
+    comp_cap = max_compressed_wire_bytes() if max_compressed_bytes is None else int(max_compressed_bytes)
+    decomp_cap = max_decompressed_wire_bytes() if max_decompressed_bytes is None else int(max_decompressed_bytes)
+    if len(raw_body) > comp_cap:
+        raise PayloadTooLargeError(f"Compressed worker payload exceeded safety cap ({comp_cap} bytes).")
+    if raw_body[:2] == b"\x1f\x8b":
+        data = _bounded_gunzip(raw_body, decomp_cap)
+    else:
+        if len(raw_body) > decomp_cap:
+            raise PayloadTooLargeError(f"Worker payload exceeded safety cap ({decomp_cap} bytes).")
+        data = raw_body
     parsed = json.loads(data.decode("utf-8"))
     restored = decode_wire_value(parsed)
     if not isinstance(restored, dict):
@@ -125,7 +222,7 @@ def invoke_http_worker(
     *,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Send a compressed, HMAC-authenticated compute job to ``kraken-worker``."""
+    """Send a compressed, timestamped HMAC-authenticated compute job to ``kraken-worker``."""
     source = os.environ if env is None else env
     base_url = (source.get(WORKER_URL_ENV) or "").strip().rstrip("/")
     if not base_url:
@@ -143,7 +240,9 @@ def invoke_http_worker(
         "Accept-Encoding": "gzip",
     }
     if secret:
-        headers["X-Kraken-Signature"] = compute_hmac_signature(secret, wire_bytes)
+        ts = str(int(time.time()))
+        headers["X-Kraken-Timestamp"] = ts
+        headers["X-Kraken-Signature"] = compute_hmac_signature(secret, wire_bytes, timestamp=ts)
 
     url = f"{base_url}/{endpoint_path.lstrip('/')}"
     if _CUSTOM_TRANSPORT_DISPATCHER is not None:

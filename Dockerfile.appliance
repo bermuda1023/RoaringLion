@@ -1,9 +1,9 @@
 # Closed-source, S&P 500 hardened customer appliance image for Kraken (API + Compute Worker).
 # - Compiles Rust kernel (roaring_lion_engine) to stripped native .so wheel.
-# - Compiles proprietary Python modules to stripped native Cython .so C-extensions + -OO bytecode
-#   and purges ALL .py, .c, and .rs source files before building the runtime stage.
-# - Runs strictly as non-root UID 10001 (kraken) with KRAKEN_REQUIRE_LICENSE=1 enforced.
-# - Same image serves both `kraken-api` (default CMD) and `kraken-worker` (override CMD).
+# - Bakes APPLIANCE_LOCKED=True + vendor Ed25519 public key into compiled native Cython .so binaries
+#   so env vars cannot disable licensing or substitute an untrusted public key.
+# - Purges ALL .py, .c, and .rs source files before building the runtime stage.
+# - Runs strictly as non-root UID 10001 (kraken) and proves full app.main + worker_app boot at build time.
 
 FROM python:3.12-slim AS rust-builder
 
@@ -41,16 +41,12 @@ COPY backend/app ./app
 COPY backend/scripts/compile_appliance.py /tmp/compile_appliance.py
 
 ARG KRAKEN_VENDOR_PUBLIC_KEY=""
-RUN KRAKEN_VENDOR_PUBLIC_KEY="$KRAKEN_VENDOR_PUBLIC_KEY" python -c "\
-import os, re; from pathlib import Path; \
-k = os.environ.get('KRAKEN_VENDOR_PUBLIC_KEY', '').strip(); \
-p = Path('app/services/licensing.py'); \
-if k: \
-    assert len(bytes.fromhex(k)) == 32, 'KRAKEN_VENDOR_PUBLIC_KEY must be 64 hex chars (32 bytes)'; \
-    updated, n = re.subn(r'DEFAULT_VENDOR_PUBLIC_KEY_HEX\s*=\s*\(\s*\"[0-9a-fA-F]+\"\s*\)', f'DEFAULT_VENDOR_PUBLIC_KEY_HEX = (\"{k}\")', p.read_text()); \
-    assert n == 1, 'Failed to patch DEFAULT_VENDOR_PUBLIC_KEY_HEX'; \
-    p.write_text(updated)" \
-    && python -OO /tmp/compile_appliance.py /compile/backend \
+ARG ALLOW_DEV_PUBLIC_KEY="0"
+RUN if [ "$ALLOW_DEV_PUBLIC_KEY" = "1" ]; then \
+      python -OO /tmp/compile_appliance.py /compile/backend --vendor-public-key "$KRAKEN_VENDOR_PUBLIC_KEY" --allow-dev-key; \
+    else \
+      python -OO /tmp/compile_appliance.py /compile/backend --vendor-public-key "$KRAKEN_VENDOR_PUBLIC_KEY"; \
+    fi \
     && rm -f /tmp/compile_appliance.py
 
 
@@ -95,10 +91,37 @@ ENV PYTHONPATH=/app/backend \
     KRAKEN_DEPLOYMENT_PROFILE=onprem \
     KRAKEN_DISABLE_OPENAPI_DOCS=1
 
-RUN mkdir -p /data && chown -R kraken:kraken /data /app \
-    && python -OO -c "import os, tempfile; os.environ['ROARING_LION_DATA_DIR']=tempfile.mkdtemp(); import app.worker_app; print('Binary appliance import check OK')"
+RUN mkdir -p /data && chown -R kraken:kraken /data /app
 
 USER 10001:10001
+
+# Build-time end-to-end verification as non-root UID 10001:
+# proves compiled .so/.pyc app.main + worker_app boot cleanly AND APPLIANCE_LOCKED cannot be bypassed via env vars.
+RUN python -OO - <<'PY'
+import os, tempfile
+from fastapi.testclient import TestClient
+
+with tempfile.TemporaryDirectory(prefix="kraken-smoke-") as tmp_dir:
+    os.environ["ROARING_LION_DATA_DIR"] = tmp_dir
+    os.environ["KRAKEN_REQUIRE_LICENSE"] = "0"
+    os.environ["KRAKEN_LICENSE_PUBLIC_KEY"] = "00" * 32
+
+    from app.main import app
+    from app.services.licensing import APPLIANCE_LOCKED, is_license_enforced
+    from app.worker_app import worker_app
+
+    assert APPLIANCE_LOCKED is True, "APPLIANCE_LOCKED must be baked True"
+    assert is_license_enforced() is True, "KRAKEN_REQUIRE_LICENSE=0 must NOT disable appliance enforcement"
+
+    api_c = TestClient(app)
+    assert api_c.get("/api/health").status_code == 200
+    blocked = api_c.get("/api/contracts")
+    assert blocked.status_code == 403, f"Expected 403 without license, got {blocked.status_code}"
+
+    wk_c = TestClient(worker_app)
+    assert wk_c.get("/internal/v1/health").status_code == 200
+    print("Closed-source appliance build-time smoke test PASSED (UID 10001, APPLIANCE_LOCKED verified)")
+PY
 
 EXPOSE 8000 8001
 

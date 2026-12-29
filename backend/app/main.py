@@ -177,19 +177,73 @@ def _apply_security_headers(request: Request, response: Response, request_id: st
     if hsts_forced or is_https:
         response.headers.setdefault("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 
+def _active_auth_mode() -> str:
+    raw = (os.environ.get("KRAKEN_AUTH_MODE") or "none").strip().lower().replace("-", "_")
+    return "trusted_proxy" if raw in {"trusted_proxy", "proxy", "sso"} else "none"
+
+
+def _cors_headers_for_origin(origin: str | None) -> dict[str, str]:
+    """Return strict CORS headers for error responses, never reflecting untrusted origins when allowlisted."""
+    env_raw = [o.strip() for o in (os.environ.get("CORS_ALLOW_ORIGINS") or "").split(",") if o.strip()]
+    allowed = env_raw if env_raw else _CORS_ALLOW_ORIGINS
+    if not origin:
+        return {"Access-Control-Allow-Origin": "*"} if allowed == ["*"] else {}
+    if allowed == ["*"] or origin in allowed:
+        return {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Vary": "Origin",
+        }
+    return {"Vary": "Origin"}
+
+
+def _validate_sso_identity(raw: str) -> str:
+    """Validate corporate SSO user identity (email / UPN / display name) from a trusted reverse proxy."""
+    ident = " ".join((raw or "").split())
+    if not ident or len(ident) > 120:
+        raise ActorNameError("SSO identity header must be 1-120 characters.")
+    if not any(ch.isalnum() for ch in ident):
+        raise ActorNameError("SSO identity header must contain alphanumeric characters.")
+    for ch in ident:
+        if ch.isalnum() or ch in " .'-_@+":
+            continue
+        raise ActorNameError("SSO identity header contains unsupported characters.")
+    return ident
+
+
 @app.middleware("http")
 async def bind_actor_identity(request: Request, call_next):
-    """Record who is calling. The address comes from the connection, not the page."""
+    """Record who is calling. Uses verified corporate SSO headers when KRAKEN_AUTH_MODE=trusted_proxy."""
     method = request.method.upper()
-    raw_name = request.headers.get(NAME_HEADER)
+    auth_mode = _active_auth_mode()
     name = None
-    if method in {"POST", "PUT", "PATCH", "DELETE"} and raw_name and raw_name.strip():
-        try:
-            name = validate_actor_name(raw_name)
-        except ActorNameError as exc:
-            response = JSONResponse(status_code=422, content={"detail": str(exc)})
-            response.headers["Access-Control-Allow-Origin"] = "*"
-            return response
+
+    if auth_mode == "trusted_proxy":
+        if method != "OPTIONS" and request.url.path not in _LICENSE_EXEMPT_PATHS:
+            primary_hdr = (os.environ.get("KRAKEN_AUTH_USER_HEADER") or "x-auth-request-user").strip().lower()
+            raw_sso = (
+                request.headers.get(primary_hdr)
+                or request.headers.get("x-auth-request-email")
+                or request.headers.get("x-forwarded-user")
+                or ""
+            ).strip()
+            if not raw_sso:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Corporate SSO identity header required (KRAKEN_AUTH_MODE=trusted_proxy)."},
+                )
+            try:
+                name = _validate_sso_identity(raw_sso)
+            except ActorNameError as exc:
+                return JSONResponse(status_code=422, content={"detail": str(exc)})
+    else:
+        raw_name = request.headers.get(NAME_HEADER)
+        if method in {"POST", "PUT", "PATCH", "DELETE"} and raw_name and raw_name.strip():
+            try:
+                name = validate_actor_name(raw_name)
+            except ActorNameError as exc:
+                return JSONResponse(status_code=422, content={"detail": str(exc)})
+
     peer = request.client.host if request.client else None
     address = client_address(
         peer=peer,
@@ -210,23 +264,14 @@ async def _fund_assumptions_unread(_request: Request, exc: FundAssumptionsReadEr
 
 @app.exception_handler(Exception)
 async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    """Ensure unexpected 500s still return JSON + CORS headers instead of browser 'Failed to fetch'."""
+    """Ensure unexpected 500s still return JSON + strict CORS headers without reflecting untrusted origins."""
     logger.error(
         "Unhandled error on %s %s: %s",
         request.method,
         request.url.path,
         scrub_text(f"{type(exc).__name__}: {exc}"),
     )
-    origin = request.headers.get("origin")
-    headers = (
-        {
-            "Access-Control-Allow-Origin": origin,
-            "Access-Control-Allow-Credentials": "true",
-            "Vary": "Origin",
-        }
-        if origin
-        else {"Access-Control-Allow-Origin": "*"}
-    )
+    headers = _cors_headers_for_origin(request.headers.get("origin"))
     detail = scrub_text(f"Internal server error: {type(exc).__name__}: {exc}")
     return JSONResponse(
         status_code=500,
@@ -325,7 +370,7 @@ def system_deployment_status() -> dict:
     """Governance-safe diagnostic view of active deployment profile, worker topology, DB dialect, and license."""
     from app.db import database as db_mod
     from app.services.http_worker import is_http_worker_configured, page_calc_uses_http_worker
-    from app.services.licensing import verify_license
+    from app.services.licensing import APPLIANCE_LOCKED, verify_license
     from app.services.calc_dispatch import page_calc_uses_modal
     from app.services.optimizer_dispatch import is_modal_configured, optimizer_compute_status
     from app.services.runtime_profile import get_runtime_profile
@@ -349,6 +394,8 @@ def system_deployment_status() -> dict:
     return {
         "status": "ok" if lic.permitted else "license_blocked",
         "profile": prof.profile,
+        "authMode": _active_auth_mode(),
+        "applianceLocked": APPLIANCE_LOCKED,
         "computeMode": compute_mode,
         "pageCalcOffloaded": page_calc_remote,
         "databaseDialect": dialect,
@@ -622,7 +669,7 @@ def list_contracts(
 
 @app.post("/api/contracts", response_model=ContractFull)
 def create_contract(payload: ContractCreate) -> ContractFull:
-    from app.services.licensing import verify_license
+    from app.services.licensing import APPLIANCE_LOCKED, verify_license
     from app.services.runtime_profile import resolve_profile_name
 
     lic = verify_license(active_profile=resolve_profile_name())

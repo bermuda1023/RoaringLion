@@ -21,6 +21,7 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       backend: ${{ steps.filter.outputs.backend }}
       frontend: ${{ steps.filter.outputs.frontend }}
+      appliance: ${{ steps.filter.outputs.appliance }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
@@ -37,6 +38,15 @@ jobs:
               - '.github/workflows/ci.yml'
             frontend:
               - 'frontend/**'
+              - '.github/workflows/ci.yml'
+            appliance:
+              - 'Dockerfile.appliance'
+              - 'backend/scripts/compile_appliance.py'
+              - 'backend/app/services/licensing.py'
+              - 'backend/app/worker_app.py'
+              - 'backend/app/main.py'
+              - 'backend/pyproject.toml'
+              - 'engine/**'
               - '.github/workflows/ci.yml'
 
   rust:
@@ -347,3 +357,36 @@ jobs:
       - name: production build
         working-directory: frontend
         run: npx vite build
+
+  appliance-verify:
+    name: Closed-Source Appliance Build & Audit
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.appliance == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build closed-source Cython + Rust appliance (CI smoke key)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.appliance
+          load: true
+          tags: kraken-appliance:ci-verify
+          build-args: |
+            APP_VERSION=ci-verify
+            ALLOW_DEV_PUBLIC_KEY=1
+          cache-from: type=gha,scope=kraken-appliance
+          cache-to: type=gha,mode=max,scope=kraken-appliance
+      - name: Audit non-root UID, zero source .py files, and absence of vendor issuer CLI
+        run: |
+          set -euo pipefail
+          IMG_UID="$(docker run --rm --entrypoint id kraken-appliance:ci-verify -u)"
+          test "$IMG_UID" = "10001"
+          LEAKED="$(docker run --rm --entrypoint find kraken-appliance:ci-verify /app/backend/app -name '*.py' -size +0c)"
+          test -z "$LEAKED"
+          ! docker run --rm --entrypoint test kraken-appliance:ci-verify -f /app/backend/scripts/issue_license.py
+          SO_COUNT="$(docker run --rm --entrypoint find kraken-appliance:ci-verify /app/backend/app -name '*.so' | wc -l)"
+          echo "Verified UID=$IMG_UID, 0 source .py files, $SO_COUNT compiled Cython .so binaries."
+          test "$SO_COUNT" -ge 20

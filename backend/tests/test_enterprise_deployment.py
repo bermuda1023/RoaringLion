@@ -377,3 +377,94 @@ def test_http_compute_worker_hmac_auth_and_end_to_end_optimizer_and_calc_dispatc
     assert remote_da.json()["views"]["ADJUSTED"]["programmeLine"]["expectedLoss"] == pytest.approx(
         local_da.json()["views"]["ADJUSTED"]["programmeLine"]["expectedLoss"], abs=1e-4
     )
+
+    # 5. Anti-replay timestamp window & gzip decompression-bomb (HTTP 413) protection
+    import gzip
+    import time
+    from app.services.http_worker import compute_hmac_signature
+
+    stale_ts = str(int(time.time()) - 900)
+    stale_body = gzip.compress(b'{"operation":"solve"}')
+    stale_sig = compute_hmac_signature(shared_secret, stale_body, timestamp=stale_ts)
+    replay_resp = worker_client.post(
+        "/internal/v1/optimizer",
+        content=stale_body,
+        headers={
+            "Content-Encoding": "gzip",
+            "X-Kraken-Timestamp": stale_ts,
+            "X-Kraken-Signature": stale_sig,
+        },
+    )
+    assert replay_resp.status_code == 401
+    assert replay_resp.headers["x-content-type-options"] == "nosniff"
+    assert replay_resp.headers["x-frame-options"] == "DENY"
+
+    # Gzip bomb: 2 MB of spaces compresses to ~2 KB, exceeding 1 MB decompressed cap -> HTTP 413
+    monkeypatch.setenv("KRAKEN_WORKER_MAX_DECOMPRESSED_MB", "1")
+    bomb_body = gzip.compress(b"{" + (b" " * (2 * 1024 * 1024)) + b"}")
+    fresh_ts = str(int(time.time()))
+    bomb_sig = compute_hmac_signature(shared_secret, bomb_body, timestamp=fresh_ts)
+    bomb_resp = worker_client.post(
+        "/internal/v1/optimizer",
+        content=bomb_body,
+        headers={
+            "Content-Encoding": "gzip",
+            "X-Kraken-Timestamp": fresh_ts,
+            "X-Kraken-Signature": bomb_sig,
+        },
+    )
+    assert bomb_resp.status_code == 413
+
+
+def test_appliance_lock_blocks_env_license_bypass_and_sso_and_cors_hardening(monkeypatch: pytest.MonkeyPatch):
+    from app.main import _cors_headers_for_origin
+    from app.services import licensing
+
+    # 1. APPLIANCE_LOCKED prevents env-var bypass of enforcement or public-key substitution
+    monkeypatch.setattr(licensing, "APPLIANCE_LOCKED", True)
+    rogue_seed = secrets.token_bytes(32)
+    rogue_pub = ed25519_public_key_from_seed(rogue_seed).hex()
+    rogue_token = issue_license_token(
+        private_seed_hex=rogue_seed.hex(),
+        customer="Self-Signed Attacker",
+        license_id="lic-rogue",
+        expires_at="2099-12-31T23:59:59Z",
+    )
+    bypass_env = {
+        REQUIRE_LICENSE_ENV: "0",
+        LICENSE_PUBLIC_KEY_ENV: rogue_pub,
+        LICENSE_KEY_ENV: rogue_token,
+    }
+    assert licensing.is_license_enforced(bypass_env) is True
+    assert licensing.resolve_public_key_bytes(bypass_env) == bytes.fromhex(
+        licensing.DEFAULT_VENDOR_PUBLIC_KEY_HEX
+    )
+    ev = verify_license(bypass_env)
+    assert ev.permitted is False
+    assert ev.status == "INVALID_SIGNATURE"
+
+    # Restore unlocked mode for SSO & CORS assertions below
+    monkeypatch.setattr(licensing, "APPLIANCE_LOCKED", False)
+
+    # 2. Strict CORS_ALLOW_ORIGINS never reflects untrusted origins on 500 error responses
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "https://kraken.carrier.com,https://uw.carrier.com")
+    ok_cors = _cors_headers_for_origin("https://kraken.carrier.com")
+    assert ok_cors["Access-Control-Allow-Origin"] == "https://kraken.carrier.com"
+    assert ok_cors["Access-Control-Allow-Credentials"] == "true"
+
+    bad_cors = _cors_headers_for_origin("https://evil-attacker.example")
+    assert "Access-Control-Allow-Origin" not in bad_cors
+
+    # 3. Trusted-proxy SSO auth mode enforces corporate identity header and leaves health probes open
+    monkeypatch.setenv("KRAKEN_AUTH_MODE", "trusted_proxy")
+    monkeypatch.setenv("KRAKEN_AUTH_USER_HEADER", "X-Auth-Request-User")
+
+    unauth = client.get("/api/contracts")
+    assert unauth.status_code == 401
+
+    probe = client.get("/api/system/deployment-status")
+    assert probe.status_code == 200
+    assert probe.json()["authMode"] == "trusted_proxy"
+
+    authed = client.get("/api/contracts", headers={"X-Auth-Request-User": "j.anfossi@carrier.com"})
+    assert authed.status_code == 200

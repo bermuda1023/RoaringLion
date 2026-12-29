@@ -3,21 +3,26 @@
 
 Executed ONLY inside the multi-stage ``Dockerfile.appliance`` builder stage (never shipped to
 customers):
-1. Compiles proprietary actuarial, optimization, simulation, exposure, adapter, and licensing
+1. Locks ``app/services/licensing.py`` (`APPLIANCE_LOCKED = True` + baked-in vendor Ed25519
+   public key) BEFORE compilation so env vars (`KRAKEN_REQUIRE_LICENSE=0` or
+   `KRAKEN_LICENSE_PUBLIC_KEY=...`) can never disable or spoof enterprise licensing.
+2. Compiles proprietary actuarial, optimization, simulation, exposure, adapter, and licensing
    modules (`app/engine/*`, `app/exposure/*`, `app/adapters/*`, `app/services/*`) into native
    stripped C-extension `.so` binaries via Cython 3 (`annotation_typing=False, binding=True`).
-2. Compiles declarative SQLAlchemy 2.0 ORM & FastAPI route definitions (`app/db/*`, `app/models/*`,
-   `app/main.py`, `app/routes_*.py`, `app/worker_app.py`) into docstring-stripped `.pyc` (`-OO -b`)
-   so SQLAlchemy `Mapped[...]` and FastAPI `inspect.signature` introspection remain 100% intact.
+   Modules defining Pydantic v2 models or SQLAlchemy 2.0 `Mapped[...]` tables are safely routed
+   to `-OO -b` stripped bytecode if needed so FastAPI/Pydantic/SQLAlchemy introspection remains
+   100% deterministic.
 3. Deletes ALL `.py`, `.c`, and `__pycache__` source artifacts from `app/` so zero readable source
    code exists anywhere in the final customer container image.
 """
 
 from __future__ import annotations
 
+import argparse
 import compileall
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +38,49 @@ NATIVE_SO_PACKAGES = ("engine", "exposure", "adapters", "services")
 BYTECODE_ONLY_FILES = {
     ("services", "program_watch_store.py"),
 }
+
+
+def _patch_appliance_licensing(backend_dir: Path, vendor_public_key: str, *, allow_dev_key: bool) -> None:
+    lic_path = backend_dir / "app" / "services" / "licensing.py"
+    text = lic_path.read_text(encoding="utf-8")
+
+    key = vendor_public_key.strip()
+    if not key:
+        if not allow_dev_key:
+            raise RuntimeError(
+                "KRAKEN_VENDOR_PUBLIC_KEY build-arg is required for customer appliance builds "
+                "(pass --allow-dev-key ONLY for internal CI smoke tests)."
+            )
+    else:
+        raw_key = bytes.fromhex(key)
+        if len(raw_key) != 32:
+            raise RuntimeError("KRAKEN_VENDOR_PUBLIC_KEY must be exactly 64 hex chars (32-byte Ed25519 public key)")
+        # Validate that the public key lies on the Ed25519 curve before baking it into the binary
+        sys.path.insert(0, str(backend_dir))
+        try:
+            from app.services.licensing import _decode_point
+
+            _decode_point(raw_key)
+        finally:
+            if sys.path and sys.path[0] == str(backend_dir):
+                sys.path.pop(0)
+        text, n_key = re.subn(
+            r'DEFAULT_VENDOR_PUBLIC_KEY_HEX\s*=\s*\(\s*"[0-9a-fA-F]+"\s*\)',
+            f'DEFAULT_VENDOR_PUBLIC_KEY_HEX = (\n    "{key.lower()}"\n)',
+            text,
+        )
+        if n_key != 1:
+            raise RuntimeError(f"Expected 1 DEFAULT_VENDOR_PUBLIC_KEY_HEX match in licensing.py, got {n_key}")
+
+    text, n_lock = re.subn(r"\bAPPLIANCE_LOCKED\s*=\s*False\b", "APPLIANCE_LOCKED = True", text)
+    if n_lock != 1:
+        raise RuntimeError(f"Expected 1 APPLIANCE_LOCKED = False match in licensing.py, got {n_lock}")
+
+    lic_path.write_text(text, encoding="utf-8")
+    print(
+        f"[appliance] Baked APPLIANCE_LOCKED=True "
+        f"({'custom vendor Ed25519 key' if key else 'DEV placeholder key -- CI only'}) into licensing.py"
+    )
 
 
 def _collect_targets(app_dir: Path) -> tuple[list[Path], list[Path]]:
@@ -111,11 +159,23 @@ def _purge_sources(app_dir: Path, so_targets: list[Path], pyc_targets: list[Path
 
 
 def main() -> int:
-    backend_dir = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
+    parser = argparse.ArgumentParser(description="Compile closed-source Kraken binary appliance")
+    parser.add_argument("backend_dir", nargs="?", default=str(Path(__file__).resolve().parents[1]))
+    parser.add_argument("--vendor-public-key", default="", help="64-char hex Ed25519 vendor public key to bake in")
+    parser.add_argument(
+        "--allow-dev-key",
+        action="store_true",
+        help="Allow building with placeholder key for internal CI verification only",
+    )
+    args = parser.parse_args()
+
+    backend_dir = Path(args.backend_dir).resolve()
     os.chdir(backend_dir)
     app_dir = backend_dir / "app"
     if not app_dir.is_dir():
         raise RuntimeError(f"Missing app directory: {app_dir}")
+
+    _patch_appliance_licensing(backend_dir, args.vendor_public_key, allow_dev_key=args.allow_dev_key)
 
     so_targets, pyc_targets = _collect_targets(app_dir)
     print(f"[appliance] Compiling {len(so_targets)} native Cython .so modules and {len(pyc_targets)} stripped .pyc modules...")

@@ -1,12 +1,15 @@
 """Dedicated stateless Kraken Compute Worker service for AWS, Azure, GCP, and Multi-Node On-Prem.
 
 Launch with the exact same container image as the API:
-    uvicorn app.worker_app:worker_app --host 0.0.0.0 --port 8001
+    KRAKEN_ROLE=worker uvicorn app.worker_app:worker_app --host 0.0.0.0 --port 8001
 
-Security invariants:
-- Never exposes customer database credentials (operates strictly on self-contained job envelopes).
-- Requires constant-time HMAC-SHA256 verification (``X-Kraken-Signature``) whenever
-  ``KRAKEN_WORKER_SECRET`` is set (mandatory in production templates).
+Security & operational invariants:
+- Never holds customer database credentials (operates strictly on self-contained job envelopes).
+- Requires timestamped constant-time HMAC-SHA256 verification (``X-Kraken-Timestamp`` +
+  ``X-Kraken-Signature``) with bounded anti-replay clock skew whenever ``KRAKEN_WORKER_SECRET``
+  is configured (and fails closed when ``KRAKEN_REQUIRE_WORKER_SECRET=1``).
+- Enforces streaming compressed & decompressed payload caps (defeats gzip bombs with HTTP 413).
+- Bounds concurrent heavy jobs through ``heavy_eval()`` so burst solves never OOM the worker.
 - Zero Python ``pickle`` deserialization: strictly JSON + base64 byte-buffer envelopes.
 """
 
@@ -19,14 +22,17 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 from app.engine.retro_market import RETRO_ENGINE_REV
 from app.services.calc_dispatch import execute_calc_payload
+from app.services.heavy_eval import heavy_eval
 from app.services.http_worker import (
+    PayloadTooLargeError,
     WORKER_SECRET_ENV,
+    max_compressed_wire_bytes,
     pack_wire_body,
     unpack_wire_body,
     verify_hmac_signature,
 )
 from app.services.optimizer_dispatch import SOLVER_ENGINE_REV, execute_optimizer_payload
-from app.services.runtime_profile import detect_host_cpu_cores, detect_host_memory_gb
+from app.services.runtime_profile import detect_host_cpu_cores, detect_host_memory_gb, get_runtime_profile
 
 worker_app = FastAPI(
     title="Kraken Internal Compute Worker",
@@ -37,8 +43,29 @@ worker_app = FastAPI(
 )
 
 
+@worker_app.middleware("http")
+async def worker_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 async def _read_verified_payload(request: Request) -> dict:
+    content_length = request.headers.get("content-length")
+    comp_cap = max_compressed_wire_bytes()
+    if content_length:
+        try:
+            if int(content_length) > comp_cap:
+                raise HTTPException(status_code=413, detail="Worker request exceeds compressed size limit.")
+        except ValueError:
+            pass
+
     raw_body = await request.body()
+    if len(raw_body) > comp_cap:
+        raise HTTPException(status_code=413, detail="Worker request exceeds compressed size limit.")
+
     secret = (os.environ.get(WORKER_SECRET_ENV) or "").strip()
     require_secret = (os.environ.get("KRAKEN_REQUIRE_WORKER_SECRET") or "").strip().lower() in {
         "1",
@@ -50,31 +77,37 @@ async def _read_verified_payload(request: Request) -> dict:
         raise HTTPException(status_code=503, detail="Worker shared secret is required but not configured.")
     if secret:
         sig = request.headers.get("x-kraken-signature")
-        if not verify_hmac_signature(secret, raw_body, sig):
-            raise HTTPException(status_code=401, detail="Invalid or missing X-Kraken-Signature.")
+        ts = request.headers.get("x-kraken-timestamp")
+        if not ts or not verify_hmac_signature(secret, raw_body, sig, timestamp=ts):
+            raise HTTPException(status_code=401, detail="Invalid, expired, or missing worker HMAC signature.")
     try:
         return unpack_wire_body(raw_body, content_encoding=request.headers.get("content-encoding"))
+    except PayloadTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Malformed worker payload: {type(exc).__name__}") from exc
 
 
-def _gzip_response(envelope: dict) -> Response:
-    packed = pack_wire_body(envelope)
-    return Response(
-        content=packed,
-        media_type="application/json",
-        headers={"Content-Encoding": "gzip"},
-    )
+def _run_optimizer_bounded(payload: dict) -> bytes:
+    with heavy_eval():
+        return pack_wire_body(execute_optimizer_payload(payload))
+
+
+def _run_calc_bounded(payload: dict) -> bytes:
+    with heavy_eval():
+        return pack_wire_body(execute_calc_payload(payload))
 
 
 @worker_app.get("/internal/v1/health")
 def worker_health() -> dict:
+    prof = get_runtime_profile()
     return {
         "status": "ok",
         "role": "kraken-compute-worker",
         "engine": "roaring_lion_engine (rust-rayon)",
         "cpuCores": detect_host_cpu_cores(),
         "memoryGb": detect_host_memory_gb(),
+        "heavyConcurrency": prof.heavy_concurrency,
         "solverEngineRev": SOLVER_ENGINE_REV,
         "retroEngineRev": RETRO_ENGINE_REV,
         "hmacAuthEnabled": bool((os.environ.get(WORKER_SECRET_ENV) or "").strip()),
@@ -84,7 +117,7 @@ def worker_health() -> dict:
 @worker_app.post("/internal/v1/optimizer")
 async def run_optimizer(request: Request) -> Response:
     payload = await _read_verified_payload(request)
-    packed = await asyncio.to_thread(lambda: pack_wire_body(execute_optimizer_payload(payload)))
+    packed = await asyncio.to_thread(_run_optimizer_bounded, payload)
     return Response(
         content=packed,
         media_type="application/json",
@@ -95,7 +128,7 @@ async def run_optimizer(request: Request) -> Response:
 @worker_app.post("/internal/v1/calc")
 async def run_calc(request: Request) -> Response:
     payload = await _read_verified_payload(request)
-    packed = await asyncio.to_thread(lambda: pack_wire_body(execute_calc_payload(payload)))
+    packed = await asyncio.to_thread(_run_calc_bounded, payload)
     return Response(
         content=packed,
         media_type="application/json",
