@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { api, apiUrl } from '../api/client';
 import { type EpDimension, type EpMetricKey, PortfolioEpChart } from '../components/PortfolioEpChart';
 import { PlanVarianceTrackerCard } from '../components/PlanVarianceTrackerCard';
@@ -8,6 +8,7 @@ import { PortfolioTimelineCompare } from '../components/PortfolioTimelineCompare
 import { RocCdfChart } from '../components/RocCdfChart';
 import { SortableTh } from '../components/SortableTh';
 import type {
+  LayerAllocationRow,
   PortfolioEpPoint,
   PortfolioEpSlice,
   PortfolioHedgeComparisonResponse,
@@ -21,6 +22,45 @@ export type HedgeDisplayMode = 'with' | 'without' | 'compare';
 export type PortfolioSubTab = 'live' | 'compare' | 'variance';
 
 const RETURN_PERIOD_ORDER = [10, 25, 50, 100, 200, 250, 500, 1000];
+const COTVAR_RETURN_PERIODS = [10, 20, 50, 100, 200, 250, 500, 1000] as const;
+
+function layerCotvarAtRp(row: LayerAllocationRow, rp: number) {
+  const pt = row.cotvarByRp?.[String(rp)];
+  if (pt) return pt;
+  return {
+    standaloneTvar: row.standaloneTvar250,
+    eulerCotvar: row.eulerCotvar250,
+    diversificationCreditPct: row.diversificationCreditPct,
+    marginalRocPct: row.marginalRocPct,
+    marginalRocNote: row.marginalRocNote ?? null,
+  };
+}
+
+interface ProgrammeAllocationGroup {
+  programmeId: string;
+  programmeName: string;
+  cedentName: string;
+  directionKind: 'Hedge' | 'Long' | 'Mixed';
+  isHedge: boolean;
+  limit: number;
+  premium: number;
+  el: number | null;
+  noLossData: boolean;
+  expectedRip: number;
+  standaloneTvar: number;
+  eulerCotvar: number;
+  diversificationCreditPct: number;
+  marginalRocPct: number | null;
+  marginalRocNote: string | null;
+  layers: Array<{
+    row: LayerAllocationRow;
+    standaloneTvar: number;
+    eulerCotvar: number;
+    diversificationCreditPct: number;
+    marginalRocPct: number | null;
+    marginalRocNote: string | null;
+  }>;
+}
 
 function epPointAt(points: PortfolioEpPoint[], rp: number): PortfolioEpPoint | undefined {
   return points.find((p) => Math.abs(p.returnPeriod - rp) < 1e-6);
@@ -105,11 +145,141 @@ export function PortfolioReturnsView({
   const [sliceSort, setSliceSort] = useState<TableSort | null>(null);
   const [rocSort, setRocSort] = useState<TableSort | null>(null);
   const [allocSort, setAllocSort] = useState<TableSort | null>(null);
+  const [allocRp, setAllocRp] = useState<number>(250);
+  const [expandedAllocProgs, setExpandedAllocProgs] = useState<Record<string, boolean>>({});
   const onComparisonSort = (column: string) => setComparisonSort((current) => toggleSort(current, column));
   const onEpSort = (column: string) => setEpSort((current) => toggleSort(current, column));
   const onSliceSort = (column: string) => setSliceSort((current) => toggleSort(current, column));
   const onRocSort = (column: string) => setRocSort((current) => toggleSort(current, column));
   const onAllocSort = (column: string) => setAllocSort((current) => toggleSort(current, column));
+
+  const activeLayerAllocations = useMemo(() => {
+    if (!data) return [];
+    return (mode === 'without' ? data.withoutHedges : data.withHedges).layerAllocations;
+  }, [data, mode]);
+
+  const availableCotvarRps = useMemo(() => {
+    const keys = new Set<number>();
+    for (const row of activeLayerAllocations) {
+      if (row.cotvarByRp) {
+        for (const k of Object.keys(row.cotvarByRp)) {
+          const n = Number(k);
+          if (Number.isFinite(n) && n > 0) keys.add(n);
+        }
+      }
+    }
+    if (keys.size === 0) return [...COTVAR_RETURN_PERIODS];
+    return Array.from(keys).sort((a, b) => a - b);
+  }, [activeLayerAllocations]);
+
+  const allocProgrammes = useMemo<ProgrammeAllocationGroup[]>(() => {
+    const map = new Map<string, LayerAllocationRow[]>();
+    for (const row of activeLayerAllocations) {
+      const list = map.get(row.programmeId);
+      if (list) list.push(row);
+      else map.set(row.programmeId, [row]);
+    }
+    const groups: ProgrammeAllocationGroup[] = [];
+    for (const [programmeId, rows] of map.entries()) {
+      const first = rows[0];
+      const allHedge = rows.every((r) => Boolean(r.isHedge));
+      const anyHedge = rows.some((r) => Boolean(r.isHedge));
+      const directionKind: 'Hedge' | 'Long' | 'Mixed' = allHedge ? 'Hedge' : anyHedge ? 'Mixed' : 'Long';
+      let limit = 0;
+      let premium = 0;
+      let elSum = 0;
+      let hasKnownEl = false;
+      let allUnknownEl = true;
+      let expectedRip = 0;
+      let standaloneTvar = 0;
+      let eulerCotvar = 0;
+      let expectedProfit = 0;
+
+      const layers = rows.map((row) => {
+        const m = layerCotvarAtRp(row, allocRp);
+        limit += row.limit;
+        premium += row.premium;
+        if (row.el != null) {
+          elSum += row.el;
+          hasKnownEl = true;
+        }
+        if (!row.noLossData) allUnknownEl = false;
+        expectedRip += row.expectedRip;
+        standaloneTvar += m.standaloneTvar;
+        eulerCotvar += m.eulerCotvar;
+        expectedProfit += row.expectedProfit ?? (row.premium + row.expectedRip - (row.el ?? 0));
+        return {
+          row,
+          standaloneTvar: m.standaloneTvar,
+          eulerCotvar: m.eulerCotvar,
+          diversificationCreditPct: m.diversificationCreditPct,
+          marginalRocPct: m.marginalRocPct,
+          marginalRocNote: m.marginalRocNote ?? null,
+        };
+      });
+
+      const saAbs = Math.abs(standaloneTvar);
+      const diversificationCreditPct =
+        layers.length === 1
+          ? layers[0].diversificationCreditPct
+          : saAbs > 1e-9
+            ? (1 - (allHedge ? Math.abs(eulerCotvar) : eulerCotvar) / saAbs) * 100
+            : 0;
+
+      let marginalRocPct: number | null = null;
+      let marginalRocNote: string | null = null;
+      if (layers.length === 1) {
+        marginalRocPct = layers[0].marginalRocPct;
+        marginalRocNote = layers[0].marginalRocNote;
+      } else {
+        const rawMroc = allHedge
+          ? eulerCotvar < -1e-9
+            ? (expectedProfit / eulerCotvar) * 100
+            : 0
+          : eulerCotvar > 1e-9
+            ? (expectedProfit / eulerCotvar) * 100
+            : 0;
+        if (Math.abs(rawMroc) >= 100_000) {
+          marginalRocPct = null;
+          marginalRocNote = 'n/m';
+        } else {
+          marginalRocPct = Math.round(rawMroc * 100) / 100;
+          marginalRocNote = null;
+        }
+      }
+
+      groups.push({
+        programmeId,
+        programmeName: (first.programmeName || '').trim() || programmeId,
+        cedentName: first.cedentName,
+        directionKind,
+        isHedge: allHedge,
+        limit,
+        premium,
+        el: hasKnownEl ? elSum : null,
+        noLossData: allUnknownEl,
+        expectedRip,
+        standaloneTvar,
+        eulerCotvar,
+        diversificationCreditPct,
+        marginalRocPct,
+        marginalRocNote,
+        layers,
+      });
+    }
+    return groups;
+  }, [activeLayerAllocations, allocRp]);
+
+  const anyAllocExpanded = allocProgrammes.some((g) => Boolean(expandedAllocProgs[g.programmeId]));
+  const toggleAllAllocProgs = () => {
+    if (anyAllocExpanded) {
+      setExpandedAllocProgs({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const g of allocProgrammes) next[g.programmeId] = true;
+      setExpandedAllocProgs(next);
+    }
+  };
 
   if (subTab !== 'live' || !data) {
     return (
@@ -903,13 +1073,42 @@ export function PortfolioReturnsView({
             </div>
           </div>
 
-          <div className="card">
-            <div className="card-title">
-              <span>
-                Euler Capital Allocation · Co-TVaR 1-in-250{' '}
-                <span className="badge" style={{ marginLeft: 4 }}>
+          <div className="card" data-testid="euler-capital-allocation">
+            <div className="card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span>Euler Capital Allocation · Co-TVaR 1-in-{allocRp.toLocaleString()}</span>
+                <span className="badge">
                   {mode === 'without' ? 'Long Only' : 'Net of Hedges'}
                 </span>
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontWeight: 400 }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-muted)' }}>
+                  <span>Return period</span>
+                  <select
+                    aria-label="Co-TVaR return period"
+                    data-testid="euler-rp-select"
+                    value={allocRp}
+                    onChange={(e) => setAllocRp(Number(e.target.value))}
+                    style={{ height: 26, fontSize: 12, padding: '0 6px' }}
+                  >
+                    {availableCotvarRps.map((rp) => (
+                      <option key={rp} value={rp}>
+                        1-in-{rp.toLocaleString()}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {allocProgrammes.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: 11.5, padding: '2px 8px', height: 26 }}
+                    onClick={toggleAllAllocProgs}
+                    data-testid="euler-expand-all-btn"
+                  >
+                    {anyAllocExpanded ? 'Collapse layers' : 'Expand layers'}
+                  </button>
+                )}
               </span>
             </div>
             <div className="table-wrap">
@@ -917,7 +1116,9 @@ export function PortfolioReturnsView({
                 <thead>
                   <tr>
                     <SortableTh column="cedent" sort={allocSort} onSort={onAllocSort}>Cedent</SortableTh>
-                    <SortableTh column="layer" sort={allocSort} onSort={onAllocSort}>Layer</SortableTh>
+                    <SortableTh column="layer" sort={allocSort} onSort={onAllocSort}>
+                      {anyAllocExpanded ? 'Programme / Layer' : 'Programme'}
+                    </SortableTh>
                     <SortableTh column="dir" sort={allocSort} onSort={onAllocSort}>Dir</SortableTh>
                     <SortableTh column="limit" sort={allocSort} onSort={onAllocSort} className="num" title="Limit ($M)">
                       Lim
@@ -931,10 +1132,10 @@ export function PortfolioReturnsView({
                     <SortableTh column="rip" sort={allocSort} onSort={onAllocSort} className="num" title="Expected reinstatement premium">
                       RIP
                     </SortableTh>
-                    <SortableTh column="tvar" sort={allocSort} onSort={onAllocSort} className="num" title="Standalone 1-in-250 TVaR">
+                    <SortableTh column="tvar" sort={allocSort} onSort={onAllocSort} className="num" title={`Standalone 1-in-${allocRp.toLocaleString()} TVaR`}>
                       TVaR
                     </SortableTh>
-                    <SortableTh column="euler" sort={allocSort} onSort={onAllocSort} className="num" title="Euler co-TVaR at 1-in-250 (negative = hedge tail relief)">
+                    <SortableTh column="euler" sort={allocSort} onSort={onAllocSort} className="num" title={`Euler co-TVaR at 1-in-${allocRp.toLocaleString()} (negative = hedge tail relief)`}>
                       Euler
                     </SortableTh>
                     <SortableTh column="div" sort={allocSort} onSort={onAllocSort} className="num" title="Diversification credit / residual basis">
@@ -946,72 +1147,165 @@ export function PortfolioReturnsView({
                   </tr>
                 </thead>
                 <tbody>
-                  {active.layerAllocations.length === 0 && (
+                  {allocProgrammes.length === 0 && (
                     <tr>
                       <td colSpan={11} className="empty-cell">
                         No bound layers in this view.
                       </td>
                     </tr>
                   )}
-                  {sortBy(active.layerAllocations, allocSort, (row, column) => {
+                  {sortBy(allocProgrammes, allocSort, (prog, column) => {
                     switch (column) {
                       case 'cedent':
-                        return row.cedentName;
+                        return prog.cedentName;
                       case 'layer':
-                        return row.layerName;
+                        return prog.programmeName;
                       case 'dir':
-                        return row.isHedge ? 'Hedge' : 'Long';
+                        return prog.directionKind;
                       case 'limit':
-                        return row.limit;
+                        return prog.limit;
                       case 'prem':
-                        return row.premium;
+                        return prog.premium;
                       case 'el':
-                        return row.el;
+                        return prog.el;
                       case 'rip':
-                        return row.expectedRip;
+                        return prog.expectedRip;
                       case 'tvar':
-                        return row.standaloneTvar250;
+                        return prog.standaloneTvar;
                       case 'euler':
-                        return row.eulerCotvar250;
+                        return prog.eulerCotvar;
                       case 'div':
-                        return row.diversificationCreditPct;
+                        return prog.diversificationCreditPct;
                       case 'mroc':
-                        return row.marginalRocPct;
+                        return prog.marginalRocPct;
                       default:
                         return null;
                     }
-                  }).map((row) => (
-                    <tr key={`${row.programmeId}-${row.layerId}`}>
-                      <td>{row.cedentName}</td>
-                      <td>{row.layerName}</td>
-                      <td>
-                        <span className={`badge ${row.isHedge ? 'badge-hedge' : 'badge-long'}`}>
-                          {row.isHedge ? 'Hedge' : 'Long'}
-                        </span>
-                      </td>
-                      <td className="num">{fmtMoneyM(row.limit, 1)}</td>
-                      <td className="num">{fmtMoneyM(row.premium, 2)}</td>
-                      <td className="num" title={row.noLossData ? 'No loss file. Expected loss is unknown, not zero.' : undefined}>
-                        {row.el == null ? 'unknown' : fmtMoneyM(row.el, 2)}
-                      </td>
-                      <td className="num">{fmtMoneyM(row.expectedRip, 2)}</td>
-                      <td className="num">{fmtMoneyM(row.standaloneTvar250, 2)}</td>
-                      <td
-                        className={`num ${row.isHedge && row.eulerCotvar250 < 0 ? 'delta-pos' : ''}`}
-                        style={{ fontWeight: 600 }}
-                      >
-                        {fmtMoneyM(row.eulerCotvar250, 2)}
-                      </td>
-                      <td className="num">{fmtPct(row.diversificationCreditPct, 1)}</td>
-                      <td
-                        className="num"
-                        style={{ color: 'var(--accent)', fontWeight: 600 }}
-                        title={row.marginalRocNote === 'n/m' ? 'Marginal return is not meaningful at this Co-TVaR.' : undefined}
-                      >
-                        {row.marginalRocPct == null ? 'n/m' : fmtPct(row.marginalRocPct, 1)}
-                      </td>
-                    </tr>
-                  ))}
+                  }).map((prog) => {
+                    const isOpen = Boolean(expandedAllocProgs[prog.programmeId]);
+                    return (
+                      <Fragment key={prog.programmeId}>
+                        <tr
+                          data-testid={`euler-prog-row-${prog.programmeId}`}
+                          style={{ cursor: 'pointer', background: isOpen ? 'var(--surface-2)' : undefined }}
+                          onClick={() =>
+                            setExpandedAllocProgs((prev) => ({
+                              ...prev,
+                              [prog.programmeId]: !prev[prog.programmeId],
+                            }))
+                          }
+                        >
+                          <td style={{ fontWeight: 500 }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              <button
+                                type="button"
+                                aria-expanded={isOpen}
+                                aria-label={`${isOpen ? 'Collapse' : 'Expand'} layers for ${prog.cedentName} ${prog.programmeId}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedAllocProgs((prev) => ({
+                                    ...prev,
+                                    [prog.programmeId]: !prev[prog.programmeId],
+                                  }));
+                                }}
+                                style={{
+                                  all: 'unset',
+                                  cursor: 'pointer',
+                                  width: 14,
+                                  textAlign: 'center',
+                                  color: 'var(--text-muted)',
+                                  fontSize: 11,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {isOpen ? '▾' : '▸'}
+                              </button>
+                              <span>{prog.cedentName}</span>
+                            </span>
+                          </td>
+                          <td>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span style={{ fontWeight: 500 }}>{prog.programmeName}</span>
+                              {prog.programmeName !== prog.programmeId && (
+                                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                  {prog.programmeId}
+                                </span>
+                              )}
+                              <span className="badge" style={{ fontSize: 10, padding: '0 5px' }}>
+                                {prog.layers.length} {prog.layers.length === 1 ? 'layer' : 'layers'}
+                              </span>
+                            </div>
+                          </td>
+                          <td>
+                            <span className={`badge ${prog.isHedge ? 'badge-hedge' : 'badge-long'}`}>
+                              {prog.directionKind}
+                            </span>
+                          </td>
+                          <td className="num">{fmtMoneyM(prog.limit, 1)}</td>
+                          <td className="num">{fmtMoneyM(prog.premium, 2)}</td>
+                          <td className="num" title={prog.noLossData ? 'No loss file. Expected loss is unknown, not zero.' : undefined}>
+                            {prog.el == null ? 'unknown' : fmtMoneyM(prog.el, 2)}
+                          </td>
+                          <td className="num">{fmtMoneyM(prog.expectedRip, 2)}</td>
+                          <td className="num">{fmtMoneyM(prog.standaloneTvar, 2)}</td>
+                          <td
+                            className={`num ${prog.isHedge && prog.eulerCotvar < 0 ? 'delta-pos' : ''}`}
+                            style={{ fontWeight: 600 }}
+                          >
+                            {fmtMoneyM(prog.eulerCotvar, 2)}
+                          </td>
+                          <td className="num">{fmtPct(prog.diversificationCreditPct, 1)}</td>
+                          <td
+                            className="num"
+                            style={{ color: 'var(--accent)', fontWeight: 600 }}
+                            title={prog.marginalRocNote === 'n/m' ? 'Marginal return is not meaningful at this Co-TVaR.' : undefined}
+                          >
+                            {prog.marginalRocPct == null ? 'n/m' : fmtPct(prog.marginalRocPct, 1)}
+                          </td>
+                        </tr>
+                        {isOpen &&
+                          prog.layers.map((layer) => {
+                            const row = layer.row;
+                            return (
+                              <tr
+                                key={`${row.programmeId}-${row.layerId}`}
+                                data-testid={`euler-layer-row-${row.programmeId}-${row.layerId}`}
+                                style={{ background: 'var(--surface-2)', fontSize: 12 }}
+                              >
+                                <td style={{ paddingLeft: 28, color: 'var(--text-muted)' }}>↳ Layer</td>
+                                <td>{row.layerName}</td>
+                                <td>
+                                  <span className={`badge ${row.isHedge ? 'badge-hedge' : 'badge-long'}`}>
+                                    {row.isHedge ? 'Hedge' : 'Long'}
+                                  </span>
+                                </td>
+                                <td className="num">{fmtMoneyM(row.limit, 1)}</td>
+                                <td className="num">{fmtMoneyM(row.premium, 2)}</td>
+                                <td className="num" title={row.noLossData ? 'No loss file. Expected loss is unknown, not zero.' : undefined}>
+                                  {row.el == null ? 'unknown' : fmtMoneyM(row.el, 2)}
+                                </td>
+                                <td className="num">{fmtMoneyM(row.expectedRip, 2)}</td>
+                                <td className="num">{fmtMoneyM(layer.standaloneTvar, 2)}</td>
+                                <td
+                                  className={`num ${row.isHedge && layer.eulerCotvar < 0 ? 'delta-pos' : ''}`}
+                                  style={{ fontWeight: 600 }}
+                                >
+                                  {fmtMoneyM(layer.eulerCotvar, 2)}
+                                </td>
+                                <td className="num">{fmtPct(layer.diversificationCreditPct, 1)}</td>
+                                <td
+                                  className="num"
+                                  style={{ color: 'var(--accent)', fontWeight: 600 }}
+                                  title={layer.marginalRocNote === 'n/m' ? 'Marginal return is not meaningful at this Co-TVaR.' : undefined}
+                                >
+                                  {layer.marginalRocPct == null ? 'n/m' : fmtPct(layer.marginalRocPct, 1)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

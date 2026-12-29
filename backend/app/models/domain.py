@@ -434,8 +434,17 @@ class DagEvalResponse(CamelModel):
     manifest: RunManifest
 
 
+class LayerCotvarPoint(CamelModel):
+    standalone_tvar: float
+    euler_cotvar: float
+    diversification_credit_pct: float
+    marginal_roc_pct: float | None = None
+    marginal_roc_note: str | None = None
+
+
 class LayerAllocationRow(CamelModel):
     programme_id: str
+    programme_name: str = ""
     layer_id: str
     layer_name: str
     cedent_name: str
@@ -447,11 +456,13 @@ class LayerAllocationRow(CamelModel):
     el: float | None = None
     no_loss_data: bool = False
     expected_rip: float
+    expected_profit: float | None = None
     standalone_tvar_250: float
     euler_cotvar_250: float
     diversification_credit_pct: float
     marginal_roc_pct: float | None = None
     marginal_roc_note: str | None = None
+    cotvar_by_rp: dict[str, LayerCotvarPoint] = Field(default_factory=dict)
 
 
 class CdfPoint(CamelModel):

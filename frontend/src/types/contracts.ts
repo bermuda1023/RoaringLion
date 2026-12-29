@@ -256,8 +256,17 @@ export interface DagEvalResponse {
   manifest: RunManifest;
 }
 
+export interface LayerCotvarPoint {
+  standaloneTvar: number;
+  eulerCotvar: number;
+  diversificationCreditPct: number;
+  marginalRocPct: number | null;
+  marginalRocNote?: string | null;
+}
+
 export interface LayerAllocationRow {
   programmeId: string;
+  programmeName?: string;
   layerId: string;
   layerName: string;
   cedentName: string;
@@ -269,11 +278,13 @@ export interface LayerAllocationRow {
   el: number | null;
   noLossData?: boolean;
   expectedRip: number;
+  expectedProfit?: number | null;
   standaloneTvar250: number;
   eulerCotvar250: number;
   diversificationCreditPct: number;
   marginalRocPct: number | null;
   marginalRocNote?: string | null;
+  cotvarByRp?: Record<string, LayerCotvarPoint>;
 }
 
 export interface PortfolioEpPoint {

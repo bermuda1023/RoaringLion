@@ -1761,10 +1761,13 @@ def evaluate_portfolio_rollup(
         )
 
     prog_vendor_by_id: dict[str, str | None] = {}
+    prog_name_by_id: dict[str, str] = {}
     for p in blank_pool:
         prog_vendor_by_id[p.programme_id] = getattr(p, "active_model_view", None)
+        prog_name_by_id[p.programme_id] = getattr(p, "programme_name", "") or ""
     for p in programmes:
         prog_vendor_by_id[p.programme_id] = getattr(p, "active_model_view", None)
+        prog_name_by_id[p.programme_id] = getattr(p, "programme_name", "") or ""
 
     for idx in range(m_layers):
         entry = entries[idx]
@@ -1780,7 +1783,8 @@ def evaluate_portfolio_rollup(
             if len(entry.rip_vec):
                 port_rip += entry.rip_vec
         ep_l = _ep_stats_from_vector(entry.loss_vec)
-        sa_tvar_250_pos = next(p["tvar"] for p in ep_l["ep_points"] if abs(p["return_period"] - 250.0) < 1e-6)
+        sa_tvar_by_rp = {int(round(p["return_period"])): float(p["tvar"]) for p in ep_l["ep_points"]}
+        sa_tvar_250_pos = sa_tvar_by_rp.get(250, 0.0)
         model_el = float(ep_l["el"])
         blend_delta = 0.0
         rip_blend_delta = 0.0
@@ -1816,6 +1820,7 @@ def evaluate_portfolio_rollup(
         brokerage_cash = 0.0 if entry.is_hedge else float(entry.premium) * float(entry.brokerage_pct)
         layer_rows_meta.append({
             "programme_id": entry.programme_id,
+            "programme_name": prog_name_by_id.get(entry.programme_id, ""),
             "layer_id": entry.layer_id,
             "layer_name": entry.layer_name,
             "cedent_name": entry.cedent_name,
@@ -1831,6 +1836,7 @@ def evaluate_portfolio_rollup(
             "rip_blend_delta": rip_blend_delta,
             "brokerage_cash": brokerage_cash,
             "sa_tvar_250_pos": sa_tvar_250_pos,
+            "sa_tvar_by_rp": sa_tvar_by_rp,
             "signed_exp_rip": sign * eff_exp_rip,
         })
         del entry
@@ -1859,9 +1865,13 @@ def evaluate_portfolio_rollup(
     )
     trial_roc_pct = (trial_profit / total_capital) * 100.0
 
-    port_var_250, port_tvar_250, co_tvars = rle.euler_cotvar(
-        np.ascontiguousarray(layer_matrix, dtype=np.float64), 250.0
+    multi_cotvar = rle.euler_cotvar_multi(
+        np.ascontiguousarray(layer_matrix, dtype=np.float64), DEFAULT_RETURN_PERIODS
     )
+    cotvar_results_by_rp = {
+        int(round(rp)): res for rp, res in zip(DEFAULT_RETURN_PERIODS, multi_cotvar)
+    }
+    port_var_250, port_tvar_250, co_tvars = cotvar_results_by_rp[250]
     del layer_matrix
     ep_curve, ep_by_region, ep_by_peril, ep_by_region_peril = _compute_portfolio_ep_splits(
         port_events,
@@ -1874,35 +1884,53 @@ def evaluate_portfolio_rollup(
     _trim_memory()
     cotvar_sum_diff = abs(float(np.sum(co_tvars)) - float(port_tvar_250))
 
+    from app.models.domain import LayerCotvarPoint
+
+    def _cotvar_metrics(
+        co_val: float, sa_pos: float, exp_profit_val: float, hedge: bool
+    ) -> tuple[float, float, float | None, str | None]:
+        sa_signed = -sa_pos if hedge else sa_pos
+        if hedge:
+            div_c = (1.0 - abs(co_val) / sa_pos) * 100.0 if sa_pos > 0 else 0.0
+            mr = (exp_profit_val / co_val) * 100.0 if co_val < -1e-9 else 0.0
+        else:
+            div_c = (1.0 - co_val / sa_pos) * 100.0 if sa_pos > 0 else 0.0
+            mr = (exp_profit_val / co_val) * 100.0 if co_val > 0 else 0.0
+        if abs(mr) >= 100_000:
+            return sa_signed, div_c, None, "n/m"
+        return sa_signed, div_c, round(mr, 2), None
+
     alloc_rows: list[LayerAllocationRow] = []
     for idx, meta in enumerate(layer_rows_meta):
         is_hedge = meta["is_hedge"]
         sa_tvar_250_pos = meta["sa_tvar_250_pos"]
         co_tvar = float(co_tvars[idx])
         el_signed = (-meta["raw_el"] if is_hedge else meta["raw_el"]) + float(meta["blend_delta"])
-        sa_tvar_signed = -sa_tvar_250_pos if is_hedge else sa_tvar_250_pos
-        if is_hedge:
-            div_credit = (1.0 - abs(co_tvar) / sa_tvar_250_pos) * 100.0 if sa_tvar_250_pos > 0 else 0.0
-        else:
-            div_credit = (1.0 - co_tvar / sa_tvar_250_pos) * 100.0 if sa_tvar_250_pos > 0 else 0.0
         exp_rip_l = meta["signed_exp_rip"]
         exp_profit_l = meta["signed_premium"] + exp_rip_l - el_signed - float(meta["brokerage_cash"])
-        if is_hedge:
-            # Cost per dollar of tail TVaR saved (positive = cost % of capital released)
-            m_roc = (exp_profit_l / co_tvar) * 100.0 if co_tvar < -1e-9 else 0.0
-        else:
-            m_roc = (exp_profit_l / co_tvar) * 100.0 if co_tvar > 0 else 0.0
-        # A return past six digits is a tiny Co-TVaR under a real premium. Show n/m.
-        if abs(m_roc) >= 100_000:
-            shown_roc = None
-            roc_note = "n/m"
-        else:
-            shown_roc = round(m_roc, 2)
-            roc_note = None
+        sa_tvar_signed, div_credit, shown_roc, roc_note = _cotvar_metrics(
+            co_tvar, sa_tvar_250_pos, exp_profit_l, is_hedge
+        )
+        rp_map: dict[str, LayerCotvarPoint] = {}
+        sa_by_rp = meta.get("sa_tvar_by_rp") or {}
+        for rp_int, (_, _, rp_co_vec) in cotvar_results_by_rp.items():
+            rp_co = float(rp_co_vec[idx])
+            rp_sa_pos = float(sa_by_rp.get(rp_int, sa_tvar_250_pos))
+            rp_sa_signed, rp_div, rp_mroc, rp_note = _cotvar_metrics(
+                rp_co, rp_sa_pos, exp_profit_l, is_hedge
+            )
+            rp_map[str(rp_int)] = LayerCotvarPoint(
+                standalone_tvar=round(rp_sa_signed, 4),
+                euler_cotvar=round(rp_co, 4),
+                diversification_credit_pct=round(rp_div, 2),
+                marginal_roc_pct=rp_mroc,
+                marginal_roc_note=rp_note,
+            )
         unknown_loss = bool(meta.get("no_loss_data"))
         alloc_rows.append(
             LayerAllocationRow(
                 programme_id=meta["programme_id"],
+                programme_name=meta.get("programme_name", ""),
                 layer_id=meta["layer_id"],
                 layer_name=meta["layer_name"],
                 cedent_name=meta["cedent_name"],
@@ -1914,11 +1942,13 @@ def evaluate_portfolio_rollup(
                 el=None if unknown_loss else round(el_signed, 4),
                 no_loss_data=unknown_loss,
                 expected_rip=round(exp_rip_l, 4),
+                expected_profit=round(exp_profit_l, 4),
                 standalone_tvar_250=round(sa_tvar_signed, 4),
                 euler_cotvar_250=round(co_tvar, 4),
                 diversification_credit_pct=round(div_credit, 2),
                 marginal_roc_pct=shown_roc,
                 marginal_roc_note=roc_note,
+                cotvar_by_rp=rp_map,
             )
         )
 
