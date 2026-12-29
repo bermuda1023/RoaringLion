@@ -1,0 +1,67 @@
+# Kraken Enterprise Cloud Stack (AWS / Microsoft Azure / Google Cloud — Zero Modal Dependency)
+# Ideal for: Corporate VPC deployments using Managed PostgreSQL (AWS RDS, Azure Database for PostgreSQL,
+# GCP Cloud SQL) + dedicated stateless `kraken-worker` compute containers for 40+ concurrent users & 500+ clients.
+# Usage:
+#   cp .env.example .env   # set DATABASE_URL (RDS/Azure/CloudSQL), KRAKEN_LICENSE_KEY, KRAKEN_WORKER_SECRET
+#   ./install.sh cloud
+
+services:
+  api:
+    image: ${KRAKEN_APPLIANCE_IMAGE:-ghcr.io/anfossi-capital/kraken-appliance:2027.1}
+    restart: unless-stopped
+    depends_on:
+      worker:
+        condition: service_healthy
+    environment:
+      KRAKEN_ROLE: api
+      KRAKEN_DEPLOYMENT_PROFILE: enterprise_cloud
+      KRAKEN_REQUIRE_LICENSE: "1"
+      KRAKEN_LICENSE_KEY: ${KRAKEN_LICENSE_KEY:?Set KRAKEN_LICENSE_KEY in .env}
+      DATABASE_URL: ${DATABASE_URL:?Set managed PostgreSQL DATABASE_URL in .env}
+      ROARING_LION_DATA_DIR: /data
+      # Offload Optimizer frontier sweeps & optional page rollups to internal kraken-worker pool:
+      KRAKEN_WORKER_URL: ${KRAKEN_WORKER_URL:-http://worker:8001}
+      KRAKEN_WORKER_SECRET: ${KRAKEN_WORKER_SECRET:?Set KRAKEN_WORKER_SECRET in .env}
+      KRAKEN_WORKER_PAGE_CALC: ${KRAKEN_WORKER_PAGE_CALC:-0}
+      KRAKEN_WORKER_CPU_CORES: ${KRAKEN_WORKER_CPU_CORES:-32}
+      KRAKEN_WORKER_MEMORY_GB: ${KRAKEN_WORKER_MEMORY_GB:-128}
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-}
+      KRAKEN_ENABLE_HSTS: ${KRAKEN_ENABLE_HSTS:-1}
+      KRAKEN_DISABLE_OPENAPI_DOCS: ${KRAKEN_DISABLE_OPENAPI_DOCS:-1}
+      ROARING_LION_AI_PROVIDER: ${ROARING_LION_AI_PROVIDER:-AUTO}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - kraken_data:/data
+    security_opt:
+      - no-new-privileges:true
+
+  worker:
+    image: ${KRAKEN_APPLIANCE_IMAGE:-ghcr.io/anfossi-capital/kraken-appliance:2027.1}
+    restart: unless-stopped
+    deploy:
+      replicas: ${KRAKEN_WORKER_REPLICAS:-2}
+    environment:
+      KRAKEN_ROLE: worker
+      PORT: "8001"
+      KRAKEN_DEPLOYMENT_PROFILE: enterprise_cloud
+      KRAKEN_REQUIRE_WORKER_SECRET: "1"
+      KRAKEN_WORKER_SECRET: ${KRAKEN_WORKER_SECRET:?Set KRAKEN_WORKER_SECRET in .env}
+      RAYON_NUM_THREADS: ${WORKER_RAYON_THREADS:-16}
+    security_opt:
+      - no-new-privileges:true
+
+  web:
+    image: ${KRAKEN_WEB_IMAGE:-ghcr.io/anfossi-capital/kraken-web:2027.1}
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${KRAKEN_HTTP_PORT:-8080}:8080"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  kraken_data:

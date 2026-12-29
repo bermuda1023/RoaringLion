@@ -1,6 +1,10 @@
-# RoaringLion Containerization & Enterprise Deployment Guide
+# Kraken Containerization, Licensing & Enterprise Deployment Guide
 
-RoaringLion ships as standard **OCI Docker images** (`roaringlion-api` with FastAPI + compiled Rust PyO3/Rayon kernel + HiGHS, and `roaringlion-web` with React/Vite + Nginx), so the exact same containers run locally, on **AWS ECS Fargate**, or on **Kubernetes (EKS / AKS / GKE / OpenShift)**.
+For the full **closed-source licensing, binary appliance build (`Dockerfile.appliance`), Ed25519 offline license issuance, and S&P 500 Governance manual**, see **[docs/ENTERPRISE_LICENSING_AND_DEPLOYMENT.md](../docs/ENTERPRISE_LICENSING_AND_DEPLOYMENT.md)**.
+
+Kraken ships in two container flavors:
+1. **Developer / Internal SaaS (`Dockerfile` + `frontend/Dockerfile`)** — standard source-based multi-stage build (used for local dev, CI, and Render + Modal).
+2. **Closed-Source Customer Appliance (`Dockerfile.appliance` + `frontend/Dockerfile.appliance` + `deploy/customer-bundle/`)** — compiles Rust + Cython `.so` native binaries, strips all `.py`/`.rs`/`.tsx` source code and sourcemaps, runs strictly as non-root (`UID 10001` / `UID 101`), enforces offline Ed25519 license keys (`KRAKEN_LICENSE_KEY`), and supports both **On-Premise (`KRAKEN_DEPLOYMENT_PROFILE=onprem`)** and **Corporate Cloud on AWS / Azure / GCP (`KRAKEN_DEPLOYMENT_PROFILE=enterprise_cloud` + `KRAKEN_WORKER_URL`)** with zero Kubernetes or Modal requirement.
 
 ## 1. Local / On-Prem POC (`docker compose`)
 ```bash

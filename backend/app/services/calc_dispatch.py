@@ -146,15 +146,22 @@ def _dispatch(
     build_payload: Callable[[], dict[str, Any]],
     hydrate: Callable[[dict[str, Any]], Any],
 ) -> Any:
-    if not page_calc_uses_modal(env):
+    from app.services.http_worker import invoke_http_worker, page_calc_uses_http_worker
+
+    use_http = page_calc_uses_http_worker(env)
+    use_modal = not use_http and page_calc_uses_modal(env)
+    if not use_http and not use_modal:
         return run_local()
     try:
         payload = build_payload()
         # Captured on the API, where the sim-set rows and experience-mix fits live.
-        # The Modal worker binds both instead of reading its own empty database.
+        # The remote worker binds both instead of reading its own empty database.
         payload["sim_loss_files"] = load_sim_loss_files()
         payload["experience_fits"] = serialize_all_experience_fits()
-        envelope = _invoke_modal_calc(payload, env=env)
+        if use_http:
+            envelope = invoke_http_worker("/internal/v1/calc", payload, env=env)
+        else:
+            envelope = _invoke_modal_calc(payload, env=env)
     except _ModalPackageMissing:
         _log.warning("modal is not installed; %s is running in this process", operation)
         return run_local()

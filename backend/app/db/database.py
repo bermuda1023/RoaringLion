@@ -61,18 +61,21 @@ def boolean_server_default_sql(dialect_name: str) -> str:
     return "false" if dialect_name == "postgresql" else "0"
 
 
-def engine_kwargs(url: str) -> dict:
-    """create_engine kwargs. SQLite keeps the local-dev connect args; Postgres gets a bounded pool."""
+def engine_kwargs(url: str, env: dict[str, str] | None = None) -> dict:
+    """create_engine kwargs. SQLite keeps local-dev connect args; Postgres scales pool by runtime profile."""
     kwargs: dict = {"future": True, "pool_pre_ping": True}
     if url.startswith("sqlite"):
         # timeout is the sqlite3 busy handler, in seconds. The connect listener also
         # sets PRAGMA busy_timeout so a pooled connection waits the same 30s.
         kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30.0}
         return kwargs
+    from app.services.runtime_profile import get_runtime_profile
+
+    prof = get_runtime_profile(env)
     kwargs.update(
         {
-            "pool_size": _POSTGRES_POOL_SIZE,
-            "max_overflow": _POSTGRES_MAX_OVERFLOW,
+            "pool_size": prof.db_pool_size,
+            "max_overflow": prof.db_max_overflow,
             "pool_timeout": _POSTGRES_POOL_TIMEOUT,
             "pool_recycle": _POSTGRES_POOL_RECYCLE,
         }

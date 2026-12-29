@@ -113,12 +113,23 @@ def is_modal_configured(env: Mapping[str, str] | None = None) -> bool:
 def optimizer_compute_status(env: Mapping[str, str] | None = None) -> dict[str, int]:
     """CPU cores and memory (GB) connected for optimizer runs.
 
-    Modal's 8-core / 16 GB worker is reported only when both token env vars are
-    non-empty. Otherwise the API host (1 CPU, 2 GB) is reported. Does not import
-    or call Modal, and never returns token values.
+    Priority:
+    1. Dedicated HTTP compute worker (`KRAKEN_WORKER_URL`) for AWS/Azure/GCP/On-Prem clusters.
+    2. Modal's 8-core / 16 GB worker when both Modal token env vars are non-empty.
+    3. Detected/configured host CPU & RAM when `KRAKEN_DEPLOYMENT_PROFILE` is `onprem` or `enterprise_cloud`.
+    4. Default starter API host (1 CPU, 2 GB).
+    Never imports or calls Modal, and never returns token or secret values.
     """
+    from app.services.http_worker import http_worker_compute_capacity, is_http_worker_configured
+    from app.services.runtime_profile import get_runtime_profile
+
+    if is_http_worker_configured(env):
+        return http_worker_compute_capacity(env)
     if is_modal_configured(env):
         return {"cpuCores": MODAL_WORKER_CPU_CORES, "memoryGb": MODAL_WORKER_MEMORY_GB}
+    prof = get_runtime_profile(env)
+    if prof.profile in ("onprem", "enterprise_cloud"):
+        return {"cpuCores": prof.cpu_cores, "memoryGb": prof.memory_gb}
     return {"cpuCores": API_HOST_CPU_CORES, "memoryGb": API_HOST_MEMORY_GB}
 
 
@@ -680,8 +691,11 @@ def dispatch_optimizer_run(
             portfolio_unl_resolver=portfolio_unl_resolver,
         )
 
+    from app.services.http_worker import invoke_http_worker, is_http_worker_configured
+
+    use_http_worker = is_http_worker_configured(env)
     retro_explore = operation == "explore" and bool(req.suggest_retro_from_market)
-    if not is_modal_configured(env) or _retro_worker_known_stale():
+    if not use_http_worker and (not is_modal_configured(env) or _retro_worker_known_stale()):
         if is_modal_configured(env):
             _log.warning(
                 "Optimizer is running locally because the Modal worker predates hard portfolio constraints"
@@ -705,17 +719,20 @@ def dispatch_optimizer_run(
         unl_linked_deals=unl_linked,
         yelt_by_sim_id=yelt_by_sim_id,
     )
-    try:
-        envelope = _invoke_modal_singleflight(payload, env=env)
-    except Exception as exc:
-        if not _worker_rejected_empty_tail_cap(exc):
-            raise
-        _mark_retro_worker_stale()
-        _log.warning(
-            "Modal optimizer worker rejected an empty tail cap. "
-            "Re-solving locally so an omitted 1-in-100 or 1-in-250 row stays uncapped."
-        )
-        return _return_local()
+    if use_http_worker:
+        envelope = invoke_http_worker("/internal/v1/optimizer", payload, env=env)
+    else:
+        try:
+            envelope = _invoke_modal_singleflight(payload, env=env)
+        except Exception as exc:
+            if not _worker_rejected_empty_tail_cap(exc):
+                raise
+            _mark_retro_worker_stale()
+            _log.warning(
+                "Modal optimizer worker rejected an empty tail cap. "
+                "Re-solving locally so an omitted 1-in-100 or 1-in-250 row stays uncapped."
+            )
+            return _return_local()
     if not solver_worker_is_current(envelope):
         _mark_retro_worker_stale()
         _log.warning(

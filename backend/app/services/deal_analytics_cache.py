@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -87,9 +88,18 @@ def clear_deal_analytics_cache() -> None:
         _CACHE.clear()
 
 
+def _effective_analytics_cache_max() -> int:
+    from app.services.runtime_profile import get_runtime_profile
+
+    prof = get_runtime_profile()
+    if prof.profile == "starter_cloud" and "KRAKEN_DEAL_ANALYTICS_CACHE_MAX" not in os.environ:
+        return MAX_ENTRIES
+    return max(1, prof.deal_analytics_cache_max)
+
+
 def deal_analytics_cache_stats() -> dict[str, int]:
     with _LOCK:
-        return {"entries": len(_CACHE), "maxEntries": MAX_ENTRIES}
+        return {"entries": len(_CACHE), "maxEntries": _effective_analytics_cache_max()}
 
 
 def _programme_sig(p: ProgrammeDeal) -> dict[str, Any]:
@@ -520,6 +530,7 @@ def get_or_compute_deal_analytics(
     with _LOCK:
         _CACHE[key] = new_entry
         _CACHE.move_to_end(key)
-        while len(_CACHE) > MAX_ENTRIES:
+        cap = _effective_analytics_cache_max()
+        while len(_CACHE) > cap:
             _CACHE.popitem(last=False)
     return result

@@ -2609,6 +2609,11 @@ class ContractStore:
             if changed_any:
                 db.commit()
 
+    def count_customer_contracts(self) -> int:
+        """Fast SQL count of non-demo customer programmes (excludes startup seeded_demo rows)."""
+        with get_session() as db:
+            return int(db.query(ContractRecord).filter(ContractRecord.seeded_demo.is_(False)).count())
+
     def list_contracts(
         self,
         *,

@@ -1,0 +1,108 @@
+# Closed-source, S&P 500 hardened customer appliance image for Kraken (API + Compute Worker).
+# - Compiles Rust kernel (roaring_lion_engine) to stripped native .so wheel.
+# - Compiles proprietary Python modules to stripped native Cython .so C-extensions + -OO bytecode
+#   and purges ALL .py, .c, and .rs source files before building the runtime stage.
+# - Runs strictly as non-root UID 10001 (kraken) with KRAKEN_REQUIRE_LICENSE=1 enforced.
+# - Same image serves both `kraken-api` (default CMD) and `kraken-worker` (override CMD).
+
+FROM python:3.12-slim AS rust-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential curl ca-certificates pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable
+
+RUN pip install --no-cache-dir "maturin>=1.7,<2.0"
+
+WORKDIR /build/engine
+COPY engine/Cargo.toml engine/Cargo.lock engine/pyproject.toml ./
+COPY engine/src ./src
+
+RUN maturin build --release --strip --out /wheels
+
+
+FROM python:3.12-slim AS python-compiler
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential binutils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir "cython>=3.0,<4.0" "setuptools>=68"
+
+WORKDIR /compile/backend
+COPY backend/pyproject.toml ./pyproject.toml
+COPY backend/app ./app
+COPY backend/scripts/compile_appliance.py /tmp/compile_appliance.py
+
+ARG KRAKEN_VENDOR_PUBLIC_KEY=""
+RUN KRAKEN_VENDOR_PUBLIC_KEY="$KRAKEN_VENDOR_PUBLIC_KEY" python -c "\
+import os, re; from pathlib import Path; \
+k = os.environ.get('KRAKEN_VENDOR_PUBLIC_KEY', '').strip(); \
+p = Path('app/services/licensing.py'); \
+if k: \
+    assert len(bytes.fromhex(k)) == 32, 'KRAKEN_VENDOR_PUBLIC_KEY must be 64 hex chars (32 bytes)'; \
+    updated, n = re.subn(r'DEFAULT_VENDOR_PUBLIC_KEY_HEX\s*=\s*\(\s*\"[0-9a-fA-F]+\"\s*\)', f'DEFAULT_VENDOR_PUBLIC_KEY_HEX = (\"{k}\")', p.read_text()); \
+    assert n == 1, 'Failed to patch DEFAULT_VENDOR_PUBLIC_KEY_HEX'; \
+    p.write_text(updated)" \
+    && python -OO /tmp/compile_appliance.py /compile/backend \
+    && rm -f /tmp/compile_appliance.py
+
+
+FROM python:3.12-slim AS runtime
+
+ARG APP_VERSION="2027.1"
+LABEL org.opencontainers.image.title="Kraken Reinsurance Platform Appliance" \
+      org.opencontainers.image.vendor="Anfossi Capital" \
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.description="Closed-source compiled Kraken API & Compute Worker appliance"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 kraken \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin kraken
+
+WORKDIR /app
+
+# Install dependencies from pyproject.toml before copying compiled binaries
+COPY --from=rust-builder /wheels/*.whl /tmp/wheels/
+COPY backend/pyproject.toml /tmp/backend-meta/pyproject.toml
+RUN mkdir -p /tmp/backend-meta/app && touch /tmp/backend-meta/app/__init__.py \
+    && pip install --no-cache-dir /tmp/wheels/*.whl \
+    && pip install --no-cache-dir /tmp/backend-meta \
+    && pip uninstall -y roaring-lion-backend \
+    && rm -rf /tmp/wheels /tmp/backend-meta
+
+# Copy ONLY compiled binary app + Alembic schema migrations (never vendor key/compiler scripts)
+COPY --from=python-compiler --chown=kraken:kraken /compile/backend/app /app/backend/app
+COPY --chown=kraken:kraken backend/alembic.ini /app/backend/alembic.ini
+COPY --chown=kraken:kraken backend/alembic /app/backend/alembic
+COPY --chown=kraken:kraken backend/scripts/migrate_sqlite_to_postgres.py /app/backend/scripts/migrate_sqlite_to_postgres.py
+COPY --chown=kraken:kraken bench/results.json /app/bench/results.json
+
+ENV PYTHONPATH=/app/backend \
+    PYTHONOPTIMIZE=2 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    ROARING_LION_DATA_DIR=/data \
+    KRAKEN_REQUIRE_LICENSE=1 \
+    KRAKEN_REQUIRE_WORKER_SECRET=1 \
+    KRAKEN_DEPLOYMENT_PROFILE=onprem \
+    KRAKEN_DISABLE_OPENAPI_DOCS=1
+
+RUN mkdir -p /data && chown -R kraken:kraken /data /app \
+    && python -OO -c "import os, tempfile; os.environ['ROARING_LION_DATA_DIR']=tempfile.mkdtemp(); import app.worker_app; print('Binary appliance import check OK')"
+
+USER 10001:10001
+
+EXPOSE 8000 8001
+
+HEALTHCHECK --interval=20s --timeout=5s --start-period=25s --retries=3 \
+    CMD ["python", "-c", "import os, urllib.request; role = os.environ.get('KRAKEN_ROLE', 'api'); port = os.environ.get('PORT') or ('8001' if role == 'worker' else '8000'); path = '/internal/v1/health' if role == 'worker' else '/api/health'; urllib.request.urlopen(f'http://127.0.0.1:{port}{path}', timeout=4)"]
+
+CMD ["sh", "-c", "if [ \"$KRAKEN_ROLE\" = \"worker\" ]; then exec uvicorn app.worker_app:worker_app --host 0.0.0.0 --port ${PORT:-8001}; else exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}; fi"]

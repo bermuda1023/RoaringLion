@@ -1,0 +1,81 @@
+# Kraken Enterprise On-Premise Stack (Zero Source Code — Pre-Compiled Binary Appliance)
+# Ideal for: Single-box or HA bare-metal / internal VM deployments (e.g. 32-48C AMD EPYC, 128-384 GB RAM, NVMe).
+# Usage:
+#   cp .env.example .env   # fill in KRAKEN_LICENSE_KEY and POSTGRES_PASSWORD
+#   ./install.sh onprem
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=${PG_SHARED_BUFFERS:-8GB}"
+      - "-c"
+      - "effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-32GB}"
+      - "-c"
+      - "work_mem=64MB"
+      - "-c"
+      - "maintenance_work_mem=1GB"
+      - "-c"
+      - "max_connections=200"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-kraken}
+      POSTGRES_USER: ${POSTGRES_USER:-kraken}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - kraken_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kraken} -d ${POSTGRES_DB:-kraken}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    security_opt:
+      - no-new-privileges:true
+
+  api:
+    image: ${KRAKEN_APPLIANCE_IMAGE:-ghcr.io/anfossi-capital/kraken-appliance:2027.1}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KRAKEN_ROLE: api
+      KRAKEN_DEPLOYMENT_PROFILE: onprem
+      KRAKEN_REQUIRE_LICENSE: "1"
+      KRAKEN_LICENSE_KEY: ${KRAKEN_LICENSE_KEY:?Set KRAKEN_LICENSE_KEY in .env}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-kraken}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-kraken}
+      ROARING_LION_DATA_DIR: /data
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-}
+      KRAKEN_ENABLE_HSTS: ${KRAKEN_ENABLE_HSTS:-0}
+      KRAKEN_DISABLE_OPENAPI_DOCS: ${KRAKEN_DISABLE_OPENAPI_DOCS:-1}
+      # Optional fine-grained hardware overrides (auto-detected from host when blank):
+      KRAKEN_HEAVY_CONCURRENCY: ${KRAKEN_HEAVY_CONCURRENCY:-}
+      KRAKEN_YELT_CACHE_MAX: ${KRAKEN_YELT_CACHE_MAX:-512}
+      RAYON_NUM_THREADS: ${RAYON_NUM_THREADS:-}
+      # Optional internal AI / Verisk Touchstone endpoints (leave blank for air-gapped operation):
+      ROARING_LION_AI_PROVIDER: ${ROARING_LION_AI_PROVIDER:-AUTO}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      VERISK_TOUCHSTONE_HOST: ${VERISK_TOUCHSTONE_HOST:-}
+    volumes:
+      - kraken_data:/data
+    security_opt:
+      - no-new-privileges:true
+
+  web:
+    image: ${KRAKEN_WEB_IMAGE:-ghcr.io/anfossi-capital/kraken-web:2027.1}
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${KRAKEN_HTTP_PORT:-8080}:8080"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  kraken_pgdata:
+  kraken_data:

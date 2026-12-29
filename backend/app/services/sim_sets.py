@@ -6,6 +6,7 @@ import ctypes
 import gc
 import io
 import json
+import os
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -41,10 +42,19 @@ from app.services.loss_catalogue import (
 )
 from app.services.loss_files import files_from_keys, files_from_stored, loss_file
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.runtime_profile import get_runtime_profile
 
 
-# Base, industry, and a few programme or reshaped tables. Older ones reload from Parquet.
+# Base, industry, and a few programme or reshaped tables on 2 GB starter_cloud;
+# scales to 512+ on onprem / enterprise_cloud via get_runtime_profile().
 _YELT_CACHE_MAX = 6
+
+
+def _effective_yelt_cache_max() -> int:
+    prof = get_runtime_profile()
+    if prof.profile == "starter_cloud" and "KRAKEN_YELT_CACHE_MAX" not in os.environ:
+        return _YELT_CACHE_MAX
+    return max(1, prof.yelt_cache_max)
 
 
 def _sim_dir() -> Path:
@@ -248,7 +258,8 @@ class SimSetStore:
         if sid in self._cache:
             self._cache.move_to_end(sid)
         self._cache[sid] = table
-        while len(self._cache) > _YELT_CACHE_MAX:
+        cap = _effective_yelt_cache_max()
+        while len(self._cache) > cap:
             self._cache.popitem(last=False)
 
     def ensure_seeded(self, num_trials: int = 100_000) -> tuple[YeltTable, YeltTable]:
@@ -492,9 +503,10 @@ class SimSetStore:
                 native_rec.book_sim_set_id = book_id
             db.commit()
         self._write_book_sig(book_id, expected_sig)
-        self._cache.pop(native.sim_set_id, None)
-        self._cache.pop(book_id, None)
-        _trim_memory()
+        if get_runtime_profile().trim_memory_after_eval:
+            self._cache.pop(native.sim_set_id, None)
+            self._cache.pop(book_id, None)
+            _trim_memory()
         return book_id
 
     def list_sim_sets(self, *, industry_only: bool | None = None) -> list[SimSetDetail]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import uuid
 from pathlib import Path
@@ -111,18 +112,70 @@ from app.routes_live_weather import create_live_weather_router
 
 logger = logging.getLogger(__name__)
 
+_DISABLE_OPENAPI = (os.environ.get("KRAKEN_DISABLE_OPENAPI_DOCS") or "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+_RAW_CORS_ORIGINS = [
+    o.strip() for o in (os.environ.get("CORS_ALLOW_ORIGINS") or "").split(",") if o.strip()
+]
+_CORS_ALLOW_ORIGINS = _RAW_CORS_ORIGINS if _RAW_CORS_ORIGINS else ["*"]
+
 app = FastAPI(
     title="RoaringLion Catastrophe Reinsurance Platform",
     version="0.2.0",
+    docs_url=None if _DISABLE_OPENAPI else "/docs",
+    redoc_url=None if _DISABLE_OPENAPI else "/redoc",
+    openapi_url=None if _DISABLE_OPENAPI else "/openapi.json",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_LICENSE_EXEMPT_PATHS = frozenset({"/api/health", "/api/system/deployment-status"})
+
+
+@app.middleware("http")
+async def enterprise_governance_middleware(request: Request, call_next):
+    """Enforce enterprise license entitlements (when KRAKEN_REQUIRE_LICENSE=1) and attach S&P 500 security headers."""
+    from app.services.licensing import is_license_enforced, verify_license
+    from app.services.runtime_profile import resolve_profile_name
+
+    raw_req_id = (request.headers.get("x-request-id") or "").strip()
+    req_id = (
+        raw_req_id[:64]
+        if (raw_req_id and all(ch.isalnum() or ch in "-_." for ch in raw_req_id))
+        else uuid.uuid4().hex
+    )
+
+    if request.method.upper() != "OPTIONS" and request.url.path not in _LICENSE_EXEMPT_PATHS:
+        if is_license_enforced():
+            lic = verify_license(active_profile=resolve_profile_name())
+            if not lic.permitted:
+                response = JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": lic.reason,
+                        "licenseStatus": lic.status,
+                    },
+                )
+                _apply_security_headers(request, response, req_id)
+                return response
+
+    response = await call_next(request)
+    _apply_security_headers(request, response, req_id)
+    return response
+
+
+def _apply_security_headers(request: Request, response: Response, request_id: str) -> None:
+    response.headers["X-Request-ID"] = request_id
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    hsts_forced = (os.environ.get("KRAKEN_ENABLE_HSTS") or "").strip().lower() in {"1", "true", "yes", "on"}
+    is_https = request.url.scheme == "https" or (request.headers.get("x-forwarded-proto") or "").lower() == "https"
+    if hsts_forced or is_https:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 
 @app.middleware("http")
 async def bind_actor_identity(request: Request, call_next):
@@ -201,6 +254,17 @@ async def _redact_secrets_middleware(request: Request, call_next):
         background=response.background,
     )
 
+
+# Register CORSMiddleware after @app.middleware("http") hooks so CORS wraps outermost (including 403/422 early returns)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_CORS_ALLOW_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
+)
+
 # Initialize persistent SQLite/Postgres store + Parquet simulation-set catalog
 init_engine()
 SIM_STORE = SimSetStore()
@@ -253,6 +317,58 @@ def health() -> dict:
         "industryCatalogsLoaded": len([s for s in sims if s.is_industry_catalog]),
         "programmesLoaded": len(contracts),
         "optimizerCompute": optimizer_compute_status(),
+    }
+
+
+@app.get("/api/system/deployment-status")
+def system_deployment_status() -> dict:
+    """Governance-safe diagnostic view of active deployment profile, worker topology, DB dialect, and license."""
+    from app.db import database as db_mod
+    from app.services.http_worker import is_http_worker_configured, page_calc_uses_http_worker
+    from app.services.licensing import verify_license
+    from app.services.calc_dispatch import page_calc_uses_modal
+    from app.services.optimizer_dispatch import is_modal_configured, optimizer_compute_status
+    from app.services.runtime_profile import get_runtime_profile
+
+    prof = get_runtime_profile()
+    lic = verify_license(active_profile=prof.profile)
+    if is_http_worker_configured():
+        compute_mode = "http_worker"
+        page_calc_remote = page_calc_uses_http_worker()
+    elif is_modal_configured():
+        compute_mode = "modal"
+        page_calc_remote = page_calc_uses_modal()
+    else:
+        compute_mode = "in_process"
+        page_calc_remote = False
+
+    dialect = getattr(getattr(db_mod._engine, "dialect", None), "name", "unknown")
+    contracts = CONTRACT_STORE.list_contracts()
+    live_programmes = CONTRACT_STORE.count_customer_contracts()
+
+    return {
+        "status": "ok" if lic.permitted else "license_blocked",
+        "profile": prof.profile,
+        "computeMode": compute_mode,
+        "pageCalcOffloaded": page_calc_remote,
+        "databaseDialect": dialect,
+        "hardware": {
+            "hostCpuCores": prof.cpu_cores,
+            "hostMemoryGb": prof.memory_gb,
+            "optimizerCompute": optimizer_compute_status(),
+            "heavyConcurrency": prof.heavy_concurrency,
+            "recommendedRayonThreads": prof.recommended_rayon_threads,
+            "trimMemoryAfterEval": prof.trim_memory_after_eval,
+            "yeltCacheMax": prof.yelt_cache_max,
+            "dealAnalyticsCacheMax": prof.deal_analytics_cache_max,
+            "dbPoolSize": prof.db_pool_size,
+            "dbMaxOverflow": prof.db_max_overflow,
+        },
+        "usage": {
+            "totalProgrammes": len(contracts),
+            "customerProgrammes": live_programmes,
+        },
+        "license": lic.to_public_dict(),
     }
 
 
@@ -506,6 +622,17 @@ def list_contracts(
 
 @app.post("/api/contracts", response_model=ContractFull)
 def create_contract(payload: ContractCreate) -> ContractFull:
+    from app.services.licensing import verify_license
+    from app.services.runtime_profile import resolve_profile_name
+
+    lic = verify_license(active_profile=resolve_profile_name())
+    if lic.enforced and lic.max_programmes is not None:
+        live_count = CONTRACT_STORE.count_customer_contracts()
+        if live_count >= lic.max_programmes:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Licensed programme cap reached ({live_count}/{lic.max_programmes} customer programmes).",
+            )
     if (payload.sim_set_id or "").strip():
         try:
             SIM_STORE.get_yelt(payload.sim_set_id)

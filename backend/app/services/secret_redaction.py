@@ -17,7 +17,7 @@ from app.db.models import DeskPreferenceRecord
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 _SECRET_VALUE_RE = re.compile(
-    r"(?i)bearer\s+\S+|\b(?:sk-|xai-|AIza|wk-|ws-)[A-Za-z0-9_\-]{6,}"
+    r"(?i)bearer\s+\S+|\bKRL1\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b|\b(?:sk-|xai-|AIza|wk-|ws-)[A-Za-z0-9_\-]{6,}"
 )
 _MASK_MARKERS = ("…", "...", "••••", "****", "[redacted]")
 _ENV_SECRET_NAMES = (
@@ -38,7 +38,11 @@ _ENV_SECRET_NAMES = (
     "ROARING_LION_MODAL_PROXY_TOKEN_SECRET",
     "ROARING_LION_EMAIL_PASSWORD",
     "FIRMS_MAP_KEY",
+    "DATABASE_URL",
     "ROARING_LION_DB_URL",
+    "KRAKEN_LICENSE_KEY",
+    "KRAKEN_LICENSE_PRIVATE_KEY",
+    "KRAKEN_WORKER_SECRET",
 )
 _CACHED_PREFERENCE_SECRETS: list[str] = []
 _SAFE_SECRET_FIELDS = frozenset(
@@ -66,6 +70,7 @@ def is_secret_field(name: str) -> bool:
         return True
     if norm in {
         "apikey",
+        "licensekey",
         "token",
         "accesstoken",
         "refreshtoken",
@@ -75,7 +80,7 @@ def is_secret_field(name: str) -> bool:
         "credentials",
     }:
         return True
-    if norm.endswith("apikey") or norm.endswith("password") or norm.endswith("secret"):
+    if norm.endswith("apikey") or norm.endswith("licensekey") or norm.endswith("password") or norm.endswith("secret"):
         return True
     if norm.endswith("token") and norm not in {"nextpagetoken"}:
         return True
@@ -205,7 +210,7 @@ def _environment_secret_values() -> list[str]:
     values: list[str] = []
     for name in _ENV_SECRET_NAMES:
         text = (os.environ.get(name) or "").strip()
-        if text:
+        if len(text) >= 4:
             values.append(text)
     token_id = (
         os.environ.get("ROARING_LION_MODAL_PROXY_TOKEN_ID") or os.environ.get("MODAL_PROXY_TOKEN_ID") or ""
