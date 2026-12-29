@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from app.engine.retro_market import RETRO_ENGINE_REV
 from app.services.calc_dispatch import execute_calc_payload
-from app.services.heavy_eval import heavy_eval
 from app.services.http_worker import (
     PayloadTooLargeError,
     WORKER_SECRET_ENV,
@@ -87,13 +87,29 @@ async def _read_verified_payload(request: Request) -> dict:
         raise HTTPException(status_code=400, detail=f"Malformed worker payload: {type(exc).__name__}") from exc
 
 
+_WORKER_SEM_GUARD = threading.Lock()
+_WORKER_SEMAPHORES: dict[int, threading.BoundedSemaphore] = {}
+
+
+def _worker_semaphore(concurrency: int) -> threading.BoundedSemaphore:
+    cap = max(1, int(concurrency))
+    with _WORKER_SEM_GUARD:
+        sem = _WORKER_SEMAPHORES.get(cap)
+        if sem is None:
+            sem = threading.BoundedSemaphore(cap)
+            _WORKER_SEMAPHORES[cap] = sem
+        return sem
+
+
 def _run_optimizer_bounded(payload: dict) -> bytes:
-    with heavy_eval():
+    sem = _worker_semaphore(get_runtime_profile().heavy_concurrency)
+    with sem:
         return pack_wire_body(execute_optimizer_payload(payload))
 
 
 def _run_calc_bounded(payload: dict) -> bytes:
-    with heavy_eval():
+    sem = _worker_semaphore(get_runtime_profile().heavy_concurrency)
+    with sem:
         return pack_wire_body(execute_calc_payload(payload))
 
 
