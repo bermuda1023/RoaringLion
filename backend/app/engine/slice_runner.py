@@ -1879,7 +1879,7 @@ def evaluate_portfolio_rollup(
         extra_event_chunks=extra_event_chunks or None,
         rp_keys=unified_rp_keys,
     )
-    del port_events
+    port_events = None
     extra_event_chunks.clear()
     _trim_memory()
     cotvar_sum_diff = abs(float(np.sum(co_tvars)) - float(port_tvar_250))

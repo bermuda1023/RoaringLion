@@ -6211,7 +6211,9 @@ def compute_efficient_frontier(
         if breaches or over_budget:
             slots[idx]["status"] = "Infeasible"
     points = [FrontierPoint(**slot) for slot in slots]
-    del w_mat_buf, mat, handle
+    w_mat_buf = None
+    mat = None
+    del handle
     _trim_memory()
     return points
 
@@ -6640,7 +6642,8 @@ def explore_efficient_frontier(
 
     conflicts = detect_constraint_conflicts(layer_req, items)
     if any(c.severity == "ERROR" for c in conflicts):
-        del w_mat_buf, mat
+        w_mat_buf = None
+        mat = None
         _trim_memory()
         solver_name = "HiGHS MILP" if _request_uses_integers(req) else "HiGHS LP"
         infeasible_pts = [
@@ -7014,7 +7017,9 @@ def explore_efficient_frontier(
         entry["expected_recovery_m"] = round(entry["expected_recovery_m"] + sh * float(it.get("el_1x") or 0.0), 4)
     in_force_hedges_out = [RetroInForceHedge(**v) for v in in_force_by_pid.values()]
 
-    del w_mat_buf, mat, tail_mat, handle
+    w_mat_buf = None
+    mat = None
+    del tail_mat, handle
     _trim_memory()
 
     # Feasible slices run from low swept risk to high, so the stepper walks the curve in order.

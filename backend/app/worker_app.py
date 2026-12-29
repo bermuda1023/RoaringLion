@@ -31,6 +31,7 @@ from app.services.http_worker import (
     unpack_wire_body,
     verify_hmac_signature,
 )
+from app.services.licensing import APPLIANCE_LOCKED
 from app.services.optimizer_dispatch import SOLVER_ENGINE_REV, execute_optimizer_payload
 from app.services.runtime_profile import detect_host_cpu_cores, detect_host_memory_gb, get_runtime_profile
 
@@ -67,12 +68,10 @@ async def _read_verified_payload(request: Request) -> dict:
         raise HTTPException(status_code=413, detail="Worker request exceeds compressed size limit.")
 
     secret = (os.environ.get(WORKER_SECRET_ENV) or "").strip()
-    require_secret = (os.environ.get("KRAKEN_REQUIRE_WORKER_SECRET") or "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    require_secret = APPLIANCE_LOCKED or (
+        (os.environ.get("KRAKEN_REQUIRE_WORKER_SECRET") or "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
     if require_secret and not secret:
         raise HTTPException(status_code=503, detail="Worker shared secret is required but not configured.")
     if secret:
