@@ -1,13 +1,20 @@
-//! Whole-DAG and Parallel Multi-Deal Batch Executor (Rayon).
+//! Whole-DAG and Parallel Multi-Deal Batch Executor with L1-Cache Pipeline Fusion (Rayon).
 //!
-//! Eliminates per-node Python/NumPy/FFI round-trips across 500-deal portfolio
-//! rollups, deal analytics, optimizer runs, and UNL snapshot builds:
-//! - Single-deal evaluation (`eval_dag_core(..., parallel_inner=true)`) uses Rayon
-//!   across trial chunks inside heavy term nodes.
-//! - Multi-deal batch evaluation (`eval_dags_batch_core`) uses Rayon across deals
-//!   with `parallel_inner=false` so each CPU core runs an entire deal DAG from
-//!   `LOSS_SOURCE` through filters, uplifts, combinations, treaty terms, and
-//!   outputs strictly in L1/L2 cache with zero Python/GIL overhead.
+//! Eliminates per-node Python/NumPy/FFI round-trips AND intermediate event-vector RAM traffic
+//! across 500-deal portfolio rollups, deal analytics, optimizer builds, and UNL snapshots:
+//! - Single-deal evaluation (`eval_dag_core(..., parallel_inner=true)`) uses Rayon across
+//!   trial chunks inside heavy treaty nodes.
+//! - Multi-deal batch evaluation (`eval_dags_batch_core`) uses Rayon across deals with
+//!   `parallel_inner=false` so each CPU core executes an entire deal DAG in L1/L2 cache with
+//!   zero Python/GIL overhead.
+//! - **L1-Cache Pipeline Fusion:** Linear chains of elementwise filter/uplift nodes
+//!   (`RegionPerilFilter`, `DateWindowFilter`, `LossSizeFilter`, `Uplift`) feeding directly into
+//!   a treaty term (`OccXl`, `AggXl`, `QuotaShare`, `SurplusShare`, `CascadingTower`) are fused
+//!   into a single per-trial register pass using a tiny reusable L1 buffer (~512 B) — avoiding
+//!   multi-megabyte intermediate `Vec<f64>` allocations while preserving bit-for-bit `f64` math.
+//! - **Dead-Output Elision:** When a treaty node's event stream is not retained (`!keep_ev` and
+//!   no downstream consumers, e.g. optimizer matrix builds), per-event output buffers are elided
+//!   entirely via a tiny reusable scratch buffer.
 
 use std::sync::Arc;
 
@@ -188,6 +195,163 @@ impl RpMask {
     }
 }
 
+/// Compiled elementwise stage fused directly into a downstream treaty term's per-trial loop.
+enum FusedStage<'a> {
+    RpMask {
+        mask: Option<RpMask>,
+        ratio: Option<&'a [f64]>,
+    },
+    DateWindow {
+        start_day: u16,
+        end_day: u16,
+    },
+    LossSize {
+        min_loss: f64,
+        max_loss: Option<f64>,
+    },
+    Uplift {
+        factor: f64,
+        additive_load: f64,
+    },
+}
+
+#[inline]
+fn apply_fused_stages(
+    mut v: f64,
+    idx: usize,
+    rp_ids: &[i32],
+    day_of_year: &[u16],
+    stages: &[FusedStage<'_>],
+) -> f64 {
+    for st in stages {
+        match st {
+            FusedStage::RpMask { mask, ratio } => {
+                if let Some(r) = ratio {
+                    v *= r[idx];
+                }
+                if let Some(m) = mask {
+                    if !m.contains(rp_ids[idx]) {
+                        v = 0.0;
+                    }
+                }
+            }
+            FusedStage::DateWindow { start_day, end_day } => {
+                let d = day_of_year[idx];
+                let ok = if *start_day <= *end_day {
+                    (*start_day..=*end_day).contains(&d)
+                } else {
+                    d >= *start_day || d <= *end_day
+                };
+                if !ok {
+                    v = 0.0;
+                }
+            }
+            FusedStage::LossSize { min_loss, max_loss } => {
+                let ok = match *max_loss {
+                    Some(mx) => (*min_loss..=mx).contains(&v),
+                    None => v >= *min_loss,
+                };
+                if !ok {
+                    v = 0.0;
+                }
+            }
+            FusedStage::Uplift {
+                factor,
+                additive_load,
+            } => {
+                v = if v > 0.0 {
+                    (v * *factor + *additive_load).max(0.0)
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+    v
+}
+
+#[inline]
+fn is_single_linear(edges: &[DagEdgePlan]) -> bool {
+    edges.len() == 1
+        && (edges[0].sign - 1.0).abs() < 1e-12
+        && (edges[0].weight - 1.0).abs() < 1e-12
+}
+
+#[inline]
+fn is_fusible_stage_op(op: &DagNodeOp) -> bool {
+    matches!(
+        op,
+        DagNodeOp::RegionPerilFilter { .. }
+            | DagNodeOp::DateWindowFilter { .. }
+            | DagNodeOp::LossSizeFilter { .. }
+            | DagNodeOp::Uplift { .. }
+    )
+}
+
+#[inline]
+fn is_fusible_term_op(op: &DagNodeOp) -> bool {
+    matches!(
+        op,
+        DagNodeOp::OccXl { .. }
+            | DagNodeOp::AggXl { .. }
+            | DagNodeOp::QuotaShare { .. }
+            | DagNodeOp::SurplusShare { .. }
+            | DagNodeOp::CascadingTower { .. }
+    )
+}
+
+fn compile_fused_stages<'a>(
+    stage_indices: &[usize],
+    plan: &DagPlan,
+    external_streams: &[&'a [f64]],
+) -> Result<Vec<FusedStage<'a>>, String> {
+    let mut out = Vec::with_capacity(stage_indices.len());
+    for &si in stage_indices {
+        let node = &plan.nodes[si];
+        match &node.op {
+            DagNodeOp::RegionPerilFilter {
+                allowed_rp_ids,
+                external_idx,
+            } => {
+                let ratio = match external_idx {
+                    Some(ext_i) => Some(*external_streams.get(*ext_i).ok_or_else(|| {
+                        format!(
+                            "External stream index {ext_i} out of range for {}",
+                            node.node_id
+                        )
+                    })?),
+                    None => None,
+                };
+                let mask = allowed_rp_ids.as_ref().map(|ids| RpMask::from_ids(ids));
+                out.push(FusedStage::RpMask { mask, ratio });
+            }
+            DagNodeOp::DateWindowFilter { start_day, end_day } => {
+                out.push(FusedStage::DateWindow {
+                    start_day: *start_day,
+                    end_day: *end_day,
+                });
+            }
+            DagNodeOp::LossSizeFilter { min_loss, max_loss } => {
+                out.push(FusedStage::LossSize {
+                    min_loss: *min_loss,
+                    max_loss: *max_loss,
+                });
+            }
+            DagNodeOp::Uplift {
+                factor,
+                additive_load,
+            } => {
+                out.push(FusedStage::Uplift {
+                    factor: *factor,
+                    additive_load: *additive_load,
+                });
+            }
+            _ => return Err(format!("Unsupported fused stage node {}", node.node_id)),
+        }
+    }
+    Ok(out)
+}
+
 #[inline]
 fn compute_ann_only(trial_ids: &[u32], ev: &[f64], num_trials: usize) -> Vec<f64> {
     let mut ann = vec![0.0_f64; num_trials];
@@ -213,113 +377,209 @@ fn compute_mx_only(trial_ids: &[u32], ev: &[f64], num_trials: usize) -> Vec<f64>
     mx
 }
 
-fn eval_occ_xl_seq(
+/// Evaluate one treaty term (optionally fused with upstream filter/uplift stages) across all trials.
+///
+/// - When `parallel_inner` is true (single-deal call), trial chunks execute across Rayon threads.
+/// - When `parallel_inner` is false (batch call where Rayon already parallelizes across deals),
+///   runs sequentially in L1/L2 cache with zero intermediate chunk copies.
+/// - When `want_ev` is false, per-event output allocation is skipped completely via a tiny scratch buffer.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn eval_term_fused(
+    op: &DagNodeOp,
     offsets: &[usize],
-    losses: &[f64],
+    root_losses: &[f64],
+    rp_ids: &[i32],
+    day_of_year: &[u16],
+    stages: &[FusedStage<'_>],
     num_trials: usize,
-    params: &OccXlParams,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    let mut ev = vec![0.0_f64; losses.len()];
-    let mut ann = vec![0.0_f64; num_trials];
-    let mut mx = vec![0.0_f64; num_trials];
-    let mut rip = vec![0.0_f64; num_trials];
-    for t in 0..num_trials {
-        let s = offsets[t];
-        let e = offsets[t + 1];
-        if s < e {
-            let (a, m, r) = eval_occ_xl_period(&losses[s..e], params, &mut ev[s..e]);
-            ann[t] = a;
-            mx[t] = m;
-            rip[t] = r;
-        }
-    }
-    (ev, ann, mx, rip)
-}
+    want_ev: bool,
+    parallel_inner: bool,
+) -> (Option<Vec<f64>>, Vec<f64>, Vec<f64>, Option<Vec<f64>>) {
+    let has_rip = matches!(op, DagNodeOp::OccXl { .. } | DagNodeOp::CascadingTower { .. });
 
-fn eval_agg_xl_seq(
-    offsets: &[usize],
-    losses: &[f64],
-    num_trials: usize,
-    params: &AggXlParams,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let mut ev = vec![0.0_f64; losses.len()];
-    let mut ann = vec![0.0_f64; num_trials];
-    let mut mx = vec![0.0_f64; num_trials];
-    for t in 0..num_trials {
-        let s = offsets[t];
-        let e = offsets[t + 1];
-        if s < e {
-            let (a, m) = eval_agg_xl_period(&losses[s..e], params, &mut ev[s..e]);
-            ann[t] = a;
-            mx[t] = m;
+    #[inline]
+    fn eval_period_dispatch(
+        op: &DagNodeOp,
+        in_slice: &[f64],
+        out_slice: &mut [f64],
+    ) -> (f64, f64, f64) {
+        match op {
+            DagNodeOp::OccXl { params } => eval_occ_xl_period(in_slice, params, out_slice),
+            DagNodeOp::AggXl { params } => {
+                let (a, m) = eval_agg_xl_period(in_slice, params, out_slice);
+                (a, m, 0.0)
+            }
+            DagNodeOp::QuotaShare { params } => {
+                let (a, m) = eval_quota_share_period(in_slice, params, out_slice);
+                (a, m, 0.0)
+            }
+            DagNodeOp::SurplusShare { params } => {
+                let (a, m) = eval_surplus_share_period(in_slice, params, out_slice);
+                (a, m, 0.0)
+            }
+            DagNodeOp::CascadingTower { layers } => {
+                eval_cascading_period(in_slice, layers, out_slice)
+            }
+            _ => unreachable!("eval_term_fused only accepts treaty term ops"),
         }
     }
-    (ev, ann, mx)
-}
 
-fn eval_quota_share_seq(
-    offsets: &[usize],
-    losses: &[f64],
-    num_trials: usize,
-    params: &QuotaShareParams,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let mut ev = vec![0.0_f64; losses.len()];
-    let mut ann = vec![0.0_f64; num_trials];
-    let mut mx = vec![0.0_f64; num_trials];
-    for t in 0..num_trials {
-        let s = offsets[t];
-        let e = offsets[t + 1];
-        if s < e {
-            let (a, m) = eval_quota_share_period(&losses[s..e], params, &mut ev[s..e]);
-            ann[t] = a;
-            mx[t] = m;
-        }
-    }
-    (ev, ann, mx)
-}
+    if !parallel_inner {
+        let mut ev = if want_ev {
+            vec![0.0_f64; root_losses.len()]
+        } else {
+            Vec::new()
+        };
+        let mut ann = vec![0.0_f64; num_trials];
+        let mut mx = vec![0.0_f64; num_trials];
+        let mut rip = if has_rip {
+            vec![0.0_f64; num_trials]
+        } else {
+            Vec::new()
+        };
+        let mut in_buf: Vec<f64> = Vec::with_capacity(64);
+        let mut scratch_out: Vec<f64> = Vec::with_capacity(64);
 
-fn eval_surplus_share_seq(
-    offsets: &[usize],
-    losses: &[f64],
-    num_trials: usize,
-    params: &SurplusShareParams,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let mut ev = vec![0.0_f64; losses.len()];
-    let mut ann = vec![0.0_f64; num_trials];
-    let mut mx = vec![0.0_f64; num_trials];
-    for t in 0..num_trials {
-        let s = offsets[t];
-        let e = offsets[t + 1];
-        if s < e {
-            let (a, m) = eval_surplus_share_period(&losses[s..e], params, &mut ev[s..e]);
+        for t in 0..num_trials {
+            let s = offsets[t];
+            let e = offsets[t + 1];
+            if s >= e {
+                continue;
+            }
+            let len = e - s;
+            let in_slice: &[f64] = if stages.is_empty() {
+                &root_losses[s..e]
+            } else {
+                in_buf.clear();
+                for i in s..e {
+                    in_buf.push(apply_fused_stages(
+                        root_losses[i],
+                        i,
+                        rp_ids,
+                        day_of_year,
+                        stages,
+                    ));
+                }
+                &in_buf
+            };
+            let (a, m, r) = if want_ev {
+                eval_period_dispatch(op, in_slice, &mut ev[s..e])
+            } else {
+                scratch_out.resize(len, 0.0);
+                eval_period_dispatch(op, in_slice, &mut scratch_out[..len])
+            };
             ann[t] = a;
             mx[t] = m;
+            if has_rip {
+                rip[t] = r;
+            }
         }
+        return (
+            if want_ev { Some(ev) } else { None },
+            ann,
+            mx,
+            if has_rip { Some(rip) } else { None },
+        );
     }
-    (ev, ann, mx)
-}
 
-fn eval_cascading_seq(
-    offsets: &[usize],
-    losses: &[f64],
-    num_trials: usize,
-    layers: &[OccXlParams],
-) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    let mut ev = vec![0.0_f64; losses.len()];
+    // Parallel over trial chunks for single-deal calls.
+    let chunk_size = (num_trials / (rayon::current_num_threads() * 4).max(1)).max(256);
+    let results: Vec<(usize, usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> = (0..num_trials)
+        .step_by(chunk_size)
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|t_start| {
+            let t_end = (t_start + chunk_size).min(num_trials);
+            let ev_start = offsets[t_start];
+            let ev_end = offsets[t_end];
+            let mut local_ev = if want_ev {
+                vec![0.0_f64; ev_end - ev_start]
+            } else {
+                Vec::new()
+            };
+            let mut local_ann = vec![0.0_f64; t_end - t_start];
+            let mut local_max = vec![0.0_f64; t_end - t_start];
+            let mut local_rip = if has_rip {
+                vec![0.0_f64; t_end - t_start]
+            } else {
+                Vec::new()
+            };
+            let mut in_buf: Vec<f64> = Vec::with_capacity(64);
+            let mut scratch_out: Vec<f64> = Vec::with_capacity(64);
+
+            for t in t_start..t_end {
+                let s = offsets[t];
+                let e = offsets[t + 1];
+                if s >= e {
+                    continue;
+                }
+                let len = e - s;
+                let in_slice: &[f64] = if stages.is_empty() {
+                    &root_losses[s..e]
+                } else {
+                    in_buf.clear();
+                    for i in s..e {
+                        in_buf.push(apply_fused_stages(
+                            root_losses[i],
+                            i,
+                            rp_ids,
+                            day_of_year,
+                            stages,
+                        ));
+                    }
+                    &in_buf
+                };
+                let (a, m, r) = if want_ev {
+                    eval_period_dispatch(
+                        op,
+                        in_slice,
+                        &mut local_ev[(s - ev_start)..(e - ev_start)],
+                    )
+                } else {
+                    scratch_out.resize(len, 0.0);
+                    eval_period_dispatch(op, in_slice, &mut scratch_out[..len])
+                };
+                local_ann[t - t_start] = a;
+                local_max[t - t_start] = m;
+                if has_rip {
+                    local_rip[t - t_start] = r;
+                }
+            }
+            (t_start, ev_start, local_ev, local_ann, local_max, local_rip)
+        })
+        .collect();
+
+    let mut ev = if want_ev {
+        vec![0.0_f64; root_losses.len()]
+    } else {
+        Vec::new()
+    };
     let mut ann = vec![0.0_f64; num_trials];
     let mut mx = vec![0.0_f64; num_trials];
-    let mut rip = vec![0.0_f64; num_trials];
-    for t in 0..num_trials {
-        let s = offsets[t];
-        let e = offsets[t + 1];
-        if s < e {
-            let (a, m, r) = eval_cascading_period(&losses[s..e], layers, &mut ev[s..e]);
-            ann[t] = a;
-            mx[t] = m;
-            rip[t] = r;
+    let mut rip = if has_rip {
+        vec![0.0_f64; num_trials]
+    } else {
+        Vec::new()
+    };
+
+    for (t_start, ev_start, local_ev, local_ann, local_max, local_rip) in results {
+        if want_ev && !local_ev.is_empty() {
+            ev[ev_start..(ev_start + local_ev.len())].copy_from_slice(&local_ev);
+        }
+        let t_len = local_ann.len();
+        ann[t_start..(t_start + t_len)].copy_from_slice(&local_ann);
+        mx[t_start..(t_start + t_len)].copy_from_slice(&local_max);
+        if has_rip {
+            rip[t_start..(t_start + t_len)].copy_from_slice(&local_rip);
         }
     }
-    (ev, ann, mx, rip)
+
+    (
+        if want_ev { Some(ev) } else { None },
+        ann,
+        mx,
+        if has_rip { Some(rip) } else { None },
+    )
 }
 
 fn eval_event_order_filter_seq(
@@ -603,7 +863,9 @@ pub fn eval_dag_core(
         )
     });
     let trials_sorted = if needs_offsets {
-        trial_ids.iter().all(|&t| t >= 1 && (t as usize) <= num_trials)
+        trial_ids
+            .iter()
+            .all(|&t| t >= 1 && (t as usize) <= num_trials)
             && trial_ids.windows(2).all(|w| w[0] <= w[1])
     } else {
         true
@@ -613,6 +875,40 @@ pub fn eval_dag_core(
     } else {
         Vec::new()
     };
+
+    // Identify single-consumer filter/uplift chains that fuse directly into downstream treaty terms.
+    // Because every skipped node has `remaining_uses == 1` and `keep_* == false`, chains are
+    // guaranteed node-disjoint and preserve exact IEEE-754 `f64` outputs with zero RAM traffic.
+    let mut fused_skip = vec![false; n_nodes];
+    let mut fused_chains: Vec<Option<(usize, Vec<usize>)>> = vec![None; n_nodes];
+    if trials_sorted {
+        for (nid, node) in plan.nodes.iter().enumerate() {
+            if !is_fusible_term_op(&node.op) || !is_single_linear(&node.edges) {
+                continue;
+            }
+            let mut chain_rev: Vec<usize> = Vec::new();
+            let mut cur = node.edges[0].source;
+            while remaining_uses[cur] == 1 && !fused_skip[cur] {
+                let cn = &plan.nodes[cur];
+                if cn.keep_ev || cn.keep_ann || cn.keep_rip || cn.keep_mx {
+                    break;
+                }
+                if is_fusible_stage_op(&cn.op) && is_single_linear(&cn.edges) {
+                    chain_rev.push(cur);
+                    cur = cn.edges[0].source;
+                } else {
+                    break;
+                }
+            }
+            if !chain_rev.is_empty() {
+                for &si in &chain_rev {
+                    fused_skip[si] = true;
+                }
+                chain_rev.reverse();
+                fused_chains[nid] = Some((cur, chain_rev));
+            }
+        }
+    }
 
     let mut ev_streams: Vec<Option<StreamRef<'_>>> = vec![None; n_nodes];
     let mut ann_vecs: Vec<Option<Arc<Vec<f64>>>> = vec![None; n_nodes];
@@ -636,9 +932,119 @@ pub fn eval_dag_core(
     }
 
     for (nid, node) in plan.nodes.iter().enumerate() {
-        let single_linear = node.edges.len() == 1
-            && (node.edges[0].sign - 1.0).abs() < 1e-12
-            && (node.edges[0].weight - 1.0).abs() < 1e-12;
+        if fused_skip[nid] {
+            continue;
+        }
+
+        // Fast zero-allocation fused path for treaty terms (both with and without fused filter/uplift chains).
+        if trials_sorted && is_fusible_term_op(&node.op) {
+            let want_ev = node.keep_ev || remaining_uses[nid] > 0;
+            let (root_src_opt, stage_indices): (Option<usize>, Vec<usize>) =
+                match fused_chains[nid].take() {
+                    Some((root_idx, st_idx)) => (Some(root_idx), st_idx),
+                    None => (None, Vec::new()),
+                };
+
+            let stages = if stage_indices.is_empty() {
+                Vec::new()
+            } else {
+                compile_fused_stages(&stage_indices, plan, external_streams)?
+            };
+
+            let input_ref: StreamRef<'_> = if let Some(root_idx) = root_src_opt {
+                ev_streams[root_idx]
+                    .as_ref()
+                    .ok_or_else(|| {
+                        format!(
+                            "Missing fused root upstream stream for node {}",
+                            node.node_id
+                        )
+                    })?
+                    .clone()
+            } else if is_single_linear(&node.edges) {
+                let src = node.edges[0].source;
+                ev_streams[src]
+                    .as_ref()
+                    .ok_or_else(|| format!("Missing upstream stream for node {}", node.node_id))?
+                    .clone()
+            } else if !node.edges.is_empty() {
+                let mut comb = vec![0.0_f64; n_rows];
+                for e in &node.edges {
+                    let src_s = ev_streams[e.source]
+                        .as_ref()
+                        .ok_or_else(|| {
+                            format!("Missing upstream stream for node {}", node.node_id)
+                        })?
+                        .as_slice();
+                    let w = e.sign * e.weight;
+                    if (w - 1.0).abs() < 1e-12 {
+                        for (dst, &v) in comb.iter_mut().zip(src_s.iter()) {
+                            *dst += v;
+                        }
+                    } else if (w + 1.0).abs() < 1e-12 {
+                        for (dst, &v) in comb.iter_mut().zip(src_s.iter()) {
+                            *dst -= v;
+                        }
+                    } else {
+                        for (dst, &v) in comb.iter_mut().zip(src_s.iter()) {
+                            *dst += w * v;
+                        }
+                    }
+                }
+                for v in &mut comb {
+                    if *v < 0.0 {
+                        *v = 0.0;
+                    }
+                }
+                StreamRef::Owned(Arc::new(comb))
+            } else {
+                StreamRef::Borrowed(base_losses)
+            };
+
+            let (opt_ev, ann, mx, opt_rip) = eval_term_fused(
+                &node.op,
+                &offsets,
+                input_ref.as_slice(),
+                rp_ids,
+                day_of_year,
+                &stages,
+                num_trials,
+                want_ev,
+                parallel_inner,
+            );
+
+            if want_ev {
+                if let Some(ev) = opt_ev {
+                    ev_streams[nid] = Some(StreamRef::Owned(Arc::new(ev)));
+                }
+            }
+            if node.keep_ann || ann_consumers[nid] > 0 {
+                ann_vecs[nid] = Some(Arc::new(ann));
+            }
+            if node.keep_rip || rip_consumers[nid] > 0 {
+                rip_vecs[nid] = opt_rip.map(Arc::new);
+            }
+            if node.keep_mx || mx_consumers[nid] > 0 {
+                mx_vecs[nid] = Some(Arc::new(mx));
+            }
+
+            if let Some(root_idx) = root_src_opt {
+                remaining_uses[root_idx] = remaining_uses[root_idx].saturating_sub(1);
+                if remaining_uses[root_idx] == 0 && !plan.nodes[root_idx].keep_ev {
+                    ev_streams[root_idx] = None;
+                }
+            } else {
+                for e in &node.edges {
+                    remaining_uses[e.source] = remaining_uses[e.source].saturating_sub(1);
+                    if remaining_uses[e.source] == 0 && !plan.nodes[e.source].keep_ev {
+                        ev_streams[e.source] = None;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let single_linear = is_single_linear(&node.edges);
 
         // Fast zero-copy path for 1:1 linear PassThrough nodes (COMBINATION / PRICING_OUTPUT / YELT_OUTPUT / EP_OUTPUT).
         if single_linear && matches!(node.op, DagNodeOp::PassThrough { .. }) {
@@ -764,7 +1170,10 @@ pub fn eval_dag_core(
                         out_ev = StreamRef::Owned(Arc::new(vec![0.0_f64; n_rows]));
                     } else if let Some(ext_i) = external_idx {
                         let s = *external_streams.get(*ext_i).ok_or_else(|| {
-                            format!("External stream index {ext_i} out of range for {}", node.node_id)
+                            format!(
+                                "External stream index {ext_i} out of range for {}",
+                                node.node_id
+                            )
                         })?;
                         out_ev = StreamRef::Borrowed(s);
                     } else if let Some(ids) = allowed_rp_ids {
@@ -897,11 +1306,8 @@ pub fn eval_dag_core(
                 }
                 DagNodeOp::OccXl { params } => {
                     let src_s = combined_ref.as_ref().unwrap().as_slice();
-                    let (ev, ann, mx, rip) = if parallel_inner || !trials_sorted {
-                        eval_occ_xl_parallel(trial_ids, src_s, num_trials, params)
-                    } else {
-                        eval_occ_xl_seq(&offsets, src_s, num_trials, params)
-                    };
+                    let (ev, ann, mx, rip) =
+                        eval_occ_xl_parallel(trial_ids, src_s, num_trials, params);
                     out_ev = StreamRef::Owned(Arc::new(ev));
                     out_ann = Some(ann);
                     out_mx = Some(mx);
@@ -909,44 +1315,31 @@ pub fn eval_dag_core(
                 }
                 DagNodeOp::AggXl { params } => {
                     let src_s = combined_ref.as_ref().unwrap().as_slice();
-                    let (ev, ann, mx) = if parallel_inner || !trials_sorted {
-                        eval_agg_xl_parallel(trial_ids, src_s, num_trials, params)
-                    } else {
-                        eval_agg_xl_seq(&offsets, src_s, num_trials, params)
-                    };
+                    let (ev, ann, mx) = eval_agg_xl_parallel(trial_ids, src_s, num_trials, params);
                     out_ev = StreamRef::Owned(Arc::new(ev));
                     out_ann = Some(ann);
                     out_mx = Some(mx);
                 }
                 DagNodeOp::QuotaShare { params } => {
                     let src_s = combined_ref.as_ref().unwrap().as_slice();
-                    let (ev, ann, mx) = if parallel_inner || !trials_sorted {
-                        eval_quota_share_parallel(trial_ids, src_s, num_trials, params)
-                    } else {
-                        eval_quota_share_seq(&offsets, src_s, num_trials, params)
-                    };
+                    let (ev, ann, mx) =
+                        eval_quota_share_parallel(trial_ids, src_s, num_trials, params);
                     out_ev = StreamRef::Owned(Arc::new(ev));
                     out_ann = Some(ann);
                     out_mx = Some(mx);
                 }
                 DagNodeOp::SurplusShare { params } => {
                     let src_s = combined_ref.as_ref().unwrap().as_slice();
-                    let (ev, ann, mx) = if parallel_inner || !trials_sorted {
-                        eval_surplus_share_parallel(trial_ids, src_s, num_trials, params)
-                    } else {
-                        eval_surplus_share_seq(&offsets, src_s, num_trials, params)
-                    };
+                    let (ev, ann, mx) =
+                        eval_surplus_share_parallel(trial_ids, src_s, num_trials, params);
                     out_ev = StreamRef::Owned(Arc::new(ev));
                     out_ann = Some(ann);
                     out_mx = Some(mx);
                 }
                 DagNodeOp::CascadingTower { layers } => {
                     let src_s = combined_ref.as_ref().unwrap().as_slice();
-                    let (ev, ann, mx, rip) = if parallel_inner || !trials_sorted {
-                        eval_cascading_parallel(trial_ids, src_s, num_trials, layers)
-                    } else {
-                        eval_cascading_seq(&offsets, src_s, num_trials, layers)
-                    };
+                    let (ev, ann, mx, rip) =
+                        eval_cascading_parallel(trial_ids, src_s, num_trials, layers);
                     out_ev = StreamRef::Owned(Arc::new(ev));
                     out_ann = Some(ann);
                     out_mx = Some(mx);
@@ -992,7 +1385,8 @@ pub fn eval_dag_core(
                         let mut rip_acc: Option<Vec<f64>> = None;
                         for e in &node.edges {
                             if let Some(src_r) = &rip_vecs[e.source] {
-                                let acc = rip_acc.get_or_insert_with(|| vec![0.0_f64; num_trials]);
+                                let acc =
+                                    rip_acc.get_or_insert_with(|| vec![0.0_f64; num_trials]);
                                 let w = e.sign * e.weight;
                                 for (dst, &v) in acc.iter_mut().zip(src_r.iter()) {
                                     *dst += w * v;
@@ -1234,20 +1628,15 @@ mod tests {
         let occ_ann = &out.annual.iter().find(|(id, _)| id == "occ").unwrap().1;
         let out_ann = &out.annual.iter().find(|(id, _)| id == "out").unwrap().1;
         assert_eq!(occ_ann, out_ann);
-        // Trial 1: 60 xs 50 => 10 * 0.5 = 5.0 (event 2 filtered out because rp_id=1)
-        // Trial 2: 40 (0), 90 xs 50 => 40 * 0.5 = 20.0
-        // Trial 3: 120 xs 50 => 50 * 0.5 = 25.0
         assert!((occ_ann[0] - 5.0).abs() < 1e-9);
         assert!((occ_ann[1] - 20.0).abs() < 1e-9);
         assert!((occ_ann[2] - 25.0).abs() < 1e-9);
 
         let ilw_ann = &out.annual.iter().find(|(id, _)| id == "ilw").unwrap().1;
-        // Trial 1: (60-50)/50 * 20 = 4.0; Trial 2: (90-50)/50 * 20 = 16.0; Trial 3: min(1, 70/50) * 20 = 20.0
         assert!((ilw_ann[0] - 4.0).abs() < 1e-9);
         assert!((ilw_ann[1] - 16.0).abs() < 1e-9);
         assert!((ilw_ann[2] - 20.0).abs() < 1e-9);
 
-        // Verify batch parallel execution matches single execution identically
         let batch_out = eval_dags_batch_core(&[
             BatchDagInput {
                 plan: &plan,
@@ -1274,5 +1663,161 @@ mod tests {
         assert_eq!(batch_out.len(), 2);
         assert_eq!(batch_out[0].annual, out.annual);
         assert_eq!(batch_out[1].annual, out.annual);
+    }
+
+    #[test]
+    fn test_fused_filter_uplift_chain_matches_unfused_bit_for_bit() {
+        let trial_ids = vec![1u32, 1, 2, 2, 3, 3];
+        let event_ids = vec![11u64, 12, 21, 22, 31, 32];
+        let days = vec![160u16, 220, 120, 260, 200, 310];
+        let rp_ids = vec![0i32, 1, 0, 0, 0, 0];
+        let base_losses = vec![45.0, 90.0, 70.0, 85.0, 15.0, 140.0];
+        let ratio = vec![0.8_f64; 6];
+
+        // Build identical chains; in `unfused_plan`, `keep_ev: true` on stages disables fusion.
+        let make_plan = |keep_stages: bool, keep_term_ev: bool| DagPlan {
+            nodes: vec![
+                DagNodePlan {
+                    node_id: "src".into(),
+                    edges: vec![],
+                    op: DagNodeOp::LossSource {
+                        zero: false,
+                        allowed_rp_ids: None,
+                        external_idx: None,
+                    },
+                    keep_ann: false,
+                    keep_rip: false,
+                    keep_ev: false,
+                    keep_mx: false,
+                },
+                DagNodePlan {
+                    node_id: "rp".into(),
+                    edges: vec![DagEdgePlan {
+                        source: 0,
+                        sign: 1.0,
+                        weight: 1.0,
+                    }],
+                    op: DagNodeOp::RegionPerilFilter {
+                        allowed_rp_ids: Some(vec![0]),
+                        external_idx: Some(0),
+                    },
+                    keep_ann: false,
+                    keep_rip: false,
+                    keep_ev: keep_stages,
+                    keep_mx: false,
+                },
+                DagNodePlan {
+                    node_id: "dt".into(),
+                    edges: vec![DagEdgePlan {
+                        source: 1,
+                        sign: 1.0,
+                        weight: 1.0,
+                    }],
+                    op: DagNodeOp::DateWindowFilter {
+                        start_day: 150,
+                        end_day: 320,
+                    },
+                    keep_ann: false,
+                    keep_rip: false,
+                    keep_ev: keep_stages,
+                    keep_mx: false,
+                },
+                DagNodePlan {
+                    node_id: "sz".into(),
+                    edges: vec![DagEdgePlan {
+                        source: 2,
+                        sign: 1.0,
+                        weight: 1.0,
+                    }],
+                    op: DagNodeOp::LossSizeFilter {
+                        min_loss: 20.0,
+                        max_loss: Some(200.0),
+                    },
+                    keep_ann: false,
+                    keep_rip: false,
+                    keep_ev: keep_stages,
+                    keep_mx: false,
+                },
+                DagNodePlan {
+                    node_id: "up".into(),
+                    edges: vec![DagEdgePlan {
+                        source: 3,
+                        sign: 1.0,
+                        weight: 1.0,
+                    }],
+                    op: DagNodeOp::Uplift {
+                        factor: 1.25,
+                        additive_load: 2.0,
+                    },
+                    keep_ann: false,
+                    keep_rip: false,
+                    keep_ev: keep_stages,
+                    keep_mx: false,
+                },
+                DagNodePlan {
+                    node_id: "occ".into(),
+                    edges: vec![DagEdgePlan {
+                        source: 4,
+                        sign: 1.0,
+                        weight: 1.0,
+                    }],
+                    op: DagNodeOp::OccXl {
+                        params: OccXlParams {
+                            occ_limit: 50.0,
+                            occ_attachment: 30.0,
+                            occ_franchise: 0.0,
+                            reinstatements: Some(1.0),
+                            rip_rate: 1.0,
+                            deposit_premium: 8.0,
+                            placed_share: 0.5,
+                        },
+                    },
+                    keep_ann: true,
+                    keep_rip: true,
+                    keep_ev: keep_term_ev,
+                    keep_mx: true,
+                },
+            ],
+        };
+
+        let unfused = eval_dag_core(
+            &make_plan(true, true),
+            &trial_ids,
+            &event_ids,
+            &days,
+            &rp_ids,
+            &base_losses,
+            3,
+            &[&ratio],
+            false,
+        )
+        .unwrap();
+
+        for par in [false, true] {
+            for keep_term_ev in [true, false] {
+                let fused = eval_dag_core(
+                    &make_plan(false, keep_term_ev),
+                    &trial_ids,
+                    &event_ids,
+                    &days,
+                    &rp_ids,
+                    &base_losses,
+                    3,
+                    &[&ratio],
+                    par,
+                )
+                .unwrap();
+                assert_eq!(fused.annual, unfused.annual);
+                assert_eq!(fused.rip, unfused.rip);
+                assert_eq!(fused.occurrence, unfused.occurrence);
+                if keep_term_ev {
+                    let f_ev = &fused.events.iter().find(|(id, _)| id == "occ").unwrap().1;
+                    let u_ev = &unfused.events.iter().find(|(id, _)| id == "occ").unwrap().1;
+                    assert_eq!(f_ev, u_ev);
+                } else {
+                    assert!(fused.events.is_empty());
+                }
+            }
+        }
     }
 }

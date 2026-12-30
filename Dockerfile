@@ -18,7 +18,15 @@ WORKDIR /build/engine
 COPY engine/Cargo.toml engine/Cargo.lock engine/pyproject.toml ./
 COPY engine/src ./src
 
-RUN maturin build --release --out /wheels
+# Enable AVX2 + FMA + BMI2 (`x86-64-v3`) on x86_64 hosts (all Xeon/EPYC/cloud CPUs since 2013);
+# pass `--build-arg RUST_TARGET_CPU=""` for pre-2013 legacy CPUs. ARM64 uses native NEON automatically.
+ARG RUST_TARGET_CPU="x86-64-v3"
+RUN ARCH="$(uname -m)" \
+    && if [ "$ARCH" = "x86_64" ] && [ -n "$RUST_TARGET_CPU" ]; then \
+         RUSTFLAGS="-C target-cpu=$RUST_TARGET_CPU" maturin build --release --out /wheels; \
+       else \
+         maturin build --release --out /wheels; \
+       fi
 
 
 FROM python:3.12-slim AS runtime

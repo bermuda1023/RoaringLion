@@ -88,6 +88,9 @@ jobs:
         run: |
           uv venv .build-venv --python "$(which python3)"
           uv pip install --python .build-venv/bin/python "maturin>=1.7,<2.0"
+          if [ "$(uname -m)" = "x86_64" ] && grep -qw avx2 /proc/cpuinfo; then
+            export RUSTFLAGS="-C target-cpu=x86-64-v3"
+          fi
           .build-venv/bin/maturin build --release --locked --manifest-path engine/Cargo.toml --interpreter "$(which python3)" --out engine-dist
       - uses: actions/upload-artifact@v4
         with:

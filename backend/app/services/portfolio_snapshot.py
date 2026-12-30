@@ -938,11 +938,7 @@ def compute_unl_portfolio_events(
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> tuple[np.ndarray, str]:
     """Sum event-level losses of the given programmes. Pass only the layers that stay in scope."""
-    from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programme_dag
-
-    catalog = dict(all_deals or {})
-    for d in deals:
-        catalog[d.programme_id] = d
+    from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programmes_batch_rust
 
     currencies = {getattr(d, "currency", yelt.currency) for d in deals}
     if len(currencies) > 1 or (currencies and yelt.currency not in currencies):
@@ -953,24 +949,30 @@ def compute_unl_portfolio_events(
     total = np.zeros_like(yelt.losses, dtype=np.float64)
     house_index: tuple[np.ndarray, np.ndarray] | None = None
     sig_parts: list[dict[str, Any]] = []
-    for prog in sorted(deals, key=lambda p: p.programme_id):
-        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
-        use_industry = industry_yelt if is_ilw_programme(prog.structure, prog.instrument) else None
-        _, vecs = evaluate_programme_dag(
+    ordered_deals = sorted(deals, key=lambda p: p.programme_id)
+    deals_by_id = {d.programme_id: d for d in deals}
+
+    unl_jobs = [
+        (
             prog,
-            prog_yelt,
-            LineageRegistry(persist=False),
-            views=[view],
-            industry_yelt=use_industry,
-            compute_metrics=False,
-            need_events=True,
+            _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt),
+            view,
+            industry_yelt if is_ilw_programme(prog.structure, prog.instrument) else None,
         )
-        ev_map = vecs["events"][view.value]
-        contrib = _rolled_up_programme_events(prog, ev_map, {d.programme_id: d for d in deals})
+        for prog in ordered_deals
+    ]
+    for job_idx, _ann_m, _rip_m, ev_map, _occ_m in evaluate_programmes_batch_rust(
+        unl_jobs,
+        need_events=False,
+        need_rollup_events=True,
+    ):
+        prog, prog_yelt, _v, _ind = unl_jobs[job_idx]
+        contrib = _rolled_up_programme_events(prog, ev_map, deals_by_id)
         if contrib is not None:
             if contrib.shape != total.shape and house_index is None and total.size > 0:
                 house_index = _build_house_event_index(yelt)
             _accumulate_unl_events(total, yelt, contrib, prog_yelt, house_index=house_index)
+        ev_map.clear()
         layer_ids = [n.node_id for n in _layer_nodes(prog)]
         sig_parts.append({
             "id": prog.programme_id,

@@ -669,3 +669,210 @@ def test_scoped_service_api_keys_and_v1_headless_api_and_openapi(
         ).status_code
         == 200
     )
+
+
+def test_fused_rust_pipeline_and_batch_parity_across_analytics_optimizer_and_unl(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.engine.deal_analytics import build_deal_analytics
+    from app.engine.optimizer import OptimizerRequest, solve_portfolio_optimization
+    from app.services.portfolio_snapshot import compute_unl_portfolio_events
+
+    yelt = _sample_yelt(num_trials=200, seed=123)
+    deals = [
+        _complex_deal("p-all-1", yelt.sim_set_id, ilw_trigger_type="PRO_RATA"),
+        _complex_deal("p-all-2", yelt.sim_set_id, ilw_trigger_type="BINARY"),
+        _complex_deal("p-all-3", yelt.sim_set_id, ilw_trigger_type="AGGREGATE"),
+    ]
+    # Add a single-consumer Filter -> Date -> Size -> Uplift -> CascadingTower deal to exercise
+    # L1-cache pipeline fusion + dead-output elision end-to-end.
+    casc_deal = ProgrammeDeal(
+        programme_id="p-all-casc",
+        cedent_name="Cascade Cedent",
+        programme_name="Fused Cascade Tower",
+        treaty_year=2027,
+        renewal_period="1/1",
+        office="BDA",
+        underwriter="UW",
+        broker="Broker",
+        status=ProgrammeStatus.BOUND,
+        direction=ContractDirection.ASSUMED,
+        currency="USD",
+        written_line=0.5,
+        signed_line=0.5,
+        deposit_premium=15.0,
+        limit=60.0,
+        rol=0.25,
+        collateral_required=30.0,
+        sim_set_id=yelt.sim_set_id,
+        region_perils=["US-FL-WS"],
+        perils=[],
+        uplift_set=UpliftSet(uplift_set_id="up-casc", name="None", rules=[]),
+        graph=GraphSpec(
+            graph_id="g-casc",
+            name="Cascade Graph",
+            nodes=[
+                GraphNodeSpec(node_id="src", node_type=NodeType.LOSS_SOURCE, label="Src", params={}),
+                GraphNodeSpec(
+                    node_id="flt-rp",
+                    node_type=NodeType.REGION_PERIL_FILTER,
+                    label="FL Wind",
+                    params={"regionPerils": ["US-FL-WS"]},
+                ),
+                GraphNodeSpec(
+                    node_id="flt-dt",
+                    node_type=NodeType.DATE_WINDOW_FILTER,
+                    label="Season",
+                    params={"startDay": 150, "endDay": 330},
+                ),
+                GraphNodeSpec(
+                    node_id="up",
+                    node_type=NodeType.UPLIFT,
+                    label="Load",
+                    params={"factor": 1.1, "additiveLoad": 0.5},
+                ),
+                GraphNodeSpec(
+                    node_id="casc",
+                    node_type=NodeType.CASCADING_TOWER,
+                    label="Casc Tower",
+                    params={
+                        "layers": [
+                            {
+                                "occLimit": 30.0,
+                                "occAttachment": 20.0,
+                                "reinstatements": 1.0,
+                                "ripRate": 1.0,
+                                "depositPremium": 9.0,
+                                "placedShare": 0.5,
+                            },
+                            {
+                                "occLimit": 30.0,
+                                "occAttachment": 50.0,
+                                "reinstatements": 1.0,
+                                "ripRate": 1.0,
+                                "depositPremium": 6.0,
+                                "placedShare": 0.5,
+                            },
+                        ]
+                    },
+                ),
+            ],
+            edges=[
+                GraphEdgeSpec(edge_id="c1", source="src", target="flt-rp"),
+                GraphEdgeSpec(edge_id="c2", source="flt-rp", target="flt-dt"),
+                GraphEdgeSpec(edge_id="c3", source="flt-dt", target="up"),
+                GraphEdgeSpec(edge_id="c4", source="up", target="casc"),
+            ],
+        ),
+    )
+    deals.append(casc_deal)
+    all_map = {d.programme_id: d for d in deals}
+
+    # 1. Verify fused CascadingTower dead-output elision matches compute_metrics=True reference
+    _, ref_casc = evaluate_programme_dag(
+        casc_deal,
+        yelt,
+        LineageRegistry(persist=False),
+        views=[ViewOfRisk.UNADJUSTED],
+        compute_metrics=True,
+        need_occurrence=True,
+    )
+    _, fast_casc = evaluate_programme_dag(
+        casc_deal,
+        yelt,
+        LineageRegistry(persist=False),
+        views=[ViewOfRisk.UNADJUSTED],
+        compute_metrics=False,
+        need_events=False,
+        need_rollup_events=False,
+        need_occurrence=True,
+    )
+    np.testing.assert_allclose(
+        fast_casc["annual"]["UNADJUSTED"]["casc"],
+        ref_casc["annual"]["UNADJUSTED"]["casc"],
+        rtol=1e-11,
+        atol=1e-11,
+    )
+    np.testing.assert_allclose(
+        fast_casc["rip"]["UNADJUSTED"]["casc"],
+        ref_casc["rip"]["UNADJUSTED"]["casc"],
+        rtol=1e-11,
+        atol=1e-11,
+    )
+    np.testing.assert_allclose(
+        fast_casc["occurrence"]["UNADJUSTED"]["casc"],
+        ref_casc["occurrence"]["UNADJUSTED"]["casc"],
+        rtol=1e-11,
+        atol=1e-11,
+    )
+
+    # 2. Deal Analytics: Rayon batched vs serial fallback
+    da_batched = build_deal_analytics(
+        subject=deals[0],
+        book=deals,
+        yelt=yelt,
+        industry_yelt=None,
+        all_programmes=all_map,
+        portfolio_unl_resolver=None,
+    )
+
+    # 3. Optimizer: Rayon batched + dead-output elision vs serial fallback
+    opt_req = OptimizerRequest(
+        mode="CURRENT",
+        objective="MAX_EXPECTED_PROFIT",
+        view=ViewOfRisk.ADJUSTED,
+        total_capital=500.0,
+        max_tvar_250_m=450.0,
+        granularity="LAYER",
+    )
+    opt_batched = solve_portfolio_optimization(
+        req=opt_req,
+        programmes=deals,
+        yelt=yelt,
+        ind_yelt=yelt,
+        lineage=LineageRegistry(persist=False),
+        all_programmes=all_map,
+    )
+
+    # 4. UNL Portfolio Events: Rayon batched vs serial fallback
+    unl_batched, sig_batched = compute_unl_portfolio_events(
+        deals, yelt, ViewOfRisk.ADJUSTED, all_deals=all_map
+    )
+
+    # Force serial fallback by hiding eval_dags_batch_rust
+    monkeypatch.delattr(rle, "eval_dags_batch_rust", raising=False)
+
+    da_serial = build_deal_analytics(
+        subject=deals[0],
+        book=deals,
+        yelt=yelt,
+        industry_yelt=None,
+        all_programmes=all_map,
+        portfolio_unl_resolver=None,
+    )
+    opt_serial = solve_portfolio_optimization(
+        req=opt_req,
+        programmes=deals,
+        yelt=yelt,
+        ind_yelt=yelt,
+        lineage=LineageRegistry(persist=False),
+        all_programmes=all_map,
+    )
+    unl_serial, sig_serial = compute_unl_portfolio_events(
+        deals, yelt, ViewOfRisk.ADJUSTED, all_deals=all_map
+    )
+
+    for vk in ("UNADJUSTED", "ADJUSTED"):
+        assert da_batched.views[vk].current.gross_line.with_book.expected_loss == pytest.approx(
+            da_serial.views[vk].current.gross_line.with_book.expected_loss, abs=1e-6
+        )
+        assert da_batched.views[vk].current.gross_line.delta_profit == pytest.approx(
+            da_serial.views[vk].current.gross_line.delta_profit, abs=1e-6
+        )
+
+    assert opt_batched.after_expected_profit_m == pytest.approx(opt_serial.after_expected_profit_m, abs=1e-6)
+    assert opt_batched.after_tvar_250_m == pytest.approx(opt_serial.after_tvar_250_m, abs=1e-6)
+    assert opt_batched.before_expected_profit_m == pytest.approx(opt_serial.before_expected_profit_m, abs=1e-6)
+
+    np.testing.assert_allclose(unl_batched, unl_serial, rtol=1e-11, atol=1e-11)
+    assert sig_batched == sig_serial

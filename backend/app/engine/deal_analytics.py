@@ -43,6 +43,7 @@ from app.engine.slice_runner import (
     _compute_portfolio_ep_splits,
     _resolve_prog_yelt,
     evaluate_programme_dag,
+    evaluate_programmes_batch_rust,
 )
 from app.models.deal_analytics import (
     DealAnalyticsResponse,
@@ -1425,6 +1426,7 @@ def build_deal_analytics(
         "planned": {view.value: [] for view in _VIEWS},
     }
 
+    prepared_book: list[tuple[ProgrammeDeal, YeltTable, bool, bool, bool, bool]] = []
     for prog in book:
         if prog.programme_id == subject.programme_id:
             continue
@@ -1441,7 +1443,6 @@ def build_deal_analytics(
         if not bound:
             prog = _retarget(prog, lambda node, p=prog: _layer_line_share(node, p))
         prog_yelt = _resolve_prog_yelt(prog, yelt, book_map, industry_yelt)
-        _, vecs = _eval_both(prog, prog_yelt, industry_yelt, book_resolver, need_events=False)
         open_retro = (
             hedge
             and not bound
@@ -1449,67 +1450,85 @@ def build_deal_analytics(
             and not is_ilw_programme(prog.structure, prog.instrument)
         )
         reprice = with_resolver is not None and prog.programme_id in eligible_ids
-        sides: dict[str, _Bucket] | None = (
-            {view.value: _empty_bucket(n_events) for view in _VIEWS} if reprice else None
+        prepared_book.append((prog, prog_yelt, bound, hedge, open_retro, reprice))
+
+    # Batch both views (UNADJUSTED + ADJUSTED) across the book through Rayon-parallel fused Rust DAGs
+    # while streaming per-deal accumulation immediately so peak RAM stays flat.
+    book_batch_jobs: list[tuple[ProgrammeDeal, YeltTable, ViewOfRisk, YeltTable | None]] = [
+        (prog, prog_yelt, view, industry_yelt)
+        for prog, prog_yelt, _bound, _hedge, _open_retro, _reprice in prepared_book
+        for view in _VIEWS
+    ]
+    n_views = len(_VIEWS)
+    pending_sides: dict[int, dict[str, _Bucket]] = {}
+
+    for job_idx, ann_m, rip_m, ev_m, _occ_m in evaluate_programmes_batch_rust(
+        book_batch_jobs,
+        need_events=False,
+        need_rollup_events=True,
+        portfolio_unl_resolver=book_resolver,
+    ):
+        p_idx = job_idx // n_views
+        v_idx = job_idx % n_views
+        view = _VIEWS[v_idx]
+        key = view.value
+        prog, prog_yelt, bound, hedge, open_retro, reprice = prepared_book[p_idx]
+
+        sides = pending_sides.get(p_idx)
+        if reprice and sides is None:
+            sides = {v.value: _empty_bucket(n_events) for v in _VIEWS}
+            pending_sides[p_idx] = sides
+
+        entries = _rollup_for(
+            prog,
+            ann_m,
+            rip_m,
+            all_programmes,
+            claims,
+            exclude_source=subject.programme_id,
         )
-        for view in _VIEWS:
-            key = view.value
-            entries = _rollup_for(
-                prog,
-                vecs["annual"][key],
-                vecs["rip"][key],
-                all_programmes,
-                claims,
-                exclude_source=subject.programme_id,
-            )
-            ev_map = vecs["events"][key]
-            bucket = books[key][
-                ("current_hedge" if bound else "planned_hedge")
-                if hedge
-                else ("current_gross" if bound else "planned_gross")
-            ]
-            for entry in entries:
-                _accumulate_entry(bucket, entry, ev_map, prog_yelt, yelt)
-                if sides is not None:
-                    _accumulate_entry(sides[key], entry, ev_map, prog_yelt, yelt)
-                if open_retro:
-                    cover = _retro_cover(entry, prog, all_programmes)
-                    if cover is not None:
-                        retro[key].append(cover)
-            ev_map.clear()
-            del entries
-        if sides is not None and _contributions is not None and _hedge_loss_moves(prog, prepared_subject, _contributions):
-            del vecs
-            _, vecs_with = _eval_both(prog, prog_yelt, industry_yelt, with_resolver, need_events=False)
-            slot = "current" if bound else "planned"
-            for view in _VIEWS:
-                key = view.value
-                fresh = _empty_bucket(n_events)
-                entries_with = _rollup_for(
-                    prog,
-                    vecs_with["annual"][key],
-                    vecs_with["rip"][key],
-                    all_programmes,
-                    claims,
-                    exclude_source=subject.programme_id,
-                )
-                ev_with = vecs_with["events"][key]
-                for entry in entries_with:
-                    _accumulate_entry(fresh, entry, ev_with, prog_yelt, yelt)
-                ev_with.clear()
-                del entries_with
-                uplifts[slot][key].append(_recovery_delta(fresh, sides[key]))
-                del fresh.events
-                fresh.extra_chunks.clear()
-                del sides[key].events
-                sides[key].extra_chunks.clear()
-            del vecs_with
-            repriced_any = True
-        else:
-            del vecs
+        bucket = books[key][
+            ("current_hedge" if bound else "planned_hedge")
+            if hedge
+            else ("current_gross" if bound else "planned_gross")
+        ]
+        for entry in entries:
+            _accumulate_entry(bucket, entry, ev_m, prog_yelt, yelt)
             if sides is not None:
+                _accumulate_entry(sides[key], entry, ev_m, prog_yelt, yelt)
+            if open_retro:
+                cover = _retro_cover(entry, prog, all_programmes)
+                if cover is not None:
+                    retro[key].append(cover)
+        ev_m.clear()
+
+        # After the final view for this deal finishes, handle any eligible UNL retro re-pricing.
+        if v_idx == n_views - 1 and sides is not None:
+            pending_sides.pop(p_idx, None)
+            if _contributions is not None and _hedge_loss_moves(prog, prepared_subject, _contributions):
+                _, vecs_with = _eval_both(prog, prog_yelt, industry_yelt, with_resolver, need_events=False)
+                slot = "current" if bound else "planned"
+                for v_w in _VIEWS:
+                    k_w = v_w.value
+                    fresh = _empty_bucket(n_events)
+                    entries_with = _rollup_for(
+                        prog,
+                        vecs_with["annual"][k_w],
+                        vecs_with["rip"][k_w],
+                        all_programmes,
+                        claims,
+                        exclude_source=subject.programme_id,
+                    )
+                    ev_with = vecs_with["events"][k_w]
+                    for entry in entries_with:
+                        _accumulate_entry(fresh, entry, ev_with, prog_yelt, yelt)
+                    ev_with.clear()
+                    uplifts[slot][k_w].append(_recovery_delta(fresh, sides[k_w]))
+                    fresh.extra_chunks.clear()
+                    sides[k_w].extra_chunks.clear()
+                repriced_any = True
+            else:
                 for side in sides.values():
-                    del side.events
                     side.extra_chunks.clear()
 
     views_out: dict[str, ViewAnalytics] = {}

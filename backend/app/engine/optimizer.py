@@ -37,7 +37,12 @@ from app.engine.retro_market import (
 )
 from app.engine.pricing_link import LAYER_NODE_TYPES, _layer_share_and_premium, deployed_capital_m, extract_rollup_layers
 from app.engine.sim_generator import YeltTable
-from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programme_dag, validate_dag_acyclic
+from app.engine.slice_runner import (
+    _resolve_prog_yelt,
+    evaluate_programme_dag,
+    evaluate_programmes_batch_rust,
+    validate_dag_acyclic,
+)
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, GraphNodeSpec, ProgrammeDeal, RunManifest
 from app.models.enums import ContractDirection, IlwTriggerType, NodeType, ProgrammeStatus, ViewOfRisk, is_hedge_direction
@@ -1014,6 +1019,7 @@ def _evaluate_for_rollup(
     portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     snapshot_hashes_out: dict[str, str] | None = None,
     occurrence_out: dict[str, np.ndarray] | None = None,
+    pre_eval: tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]] | None = None,
 ) -> tuple[ProgrammeDeal, dict[str, np.ndarray], dict[str, np.ndarray], set[str]]:
     """Evaluate a programme's graph and make its unplaced layers scalable.
 
@@ -1027,24 +1033,29 @@ def _evaluate_for_rollup(
     Returns the programme with its unplaced layers at 100%, the annual and RIP vectors by node, and
     the ids of the unplaced layers, whose current share stays 0.
     """
-    dag_resp, out = evaluate_programme_dag(
-        programme,
-        yelt,
-        LineageRegistry(persist=False),
-        views=[view],
-        industry_yelt=industry_yelt,
-        portfolio_unl_resolver=portfolio_unl_resolver,
-        compute_metrics=False,
-        need_events=False,
-        need_occurrence=occurrence_out is not None,
-    )
-    if snapshot_hashes_out is not None:
-        for k, h in dag_resp.manifest.input_hashes.items():
-            if k.startswith("portfolio_snapshot:"):
-                snapshot_hashes_out[k] = h
-    ann, rip = out["annual"][view.value], out["rip"][view.value]
-    if occurrence_out is not None:
-        occurrence_out.update(out.get("occurrence", {}).get(view.value, {}))
+    if pre_eval is not None:
+        ann, rip, pre_occ = pre_eval
+        if occurrence_out is not None:
+            occurrence_out.update(pre_occ)
+    else:
+        dag_resp, out = evaluate_programme_dag(
+            programme,
+            yelt,
+            LineageRegistry(persist=False),
+            views=[view],
+            industry_yelt=industry_yelt,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+            compute_metrics=False,
+            need_events=False,
+            need_occurrence=occurrence_out is not None,
+        )
+        if snapshot_hashes_out is not None:
+            for k, h in dag_resp.manifest.input_hashes.items():
+                if k.startswith("portfolio_snapshot:"):
+                    snapshot_hashes_out[k] = h
+        ann, rip = out["annual"][view.value], out["rip"][view.value]
+        if occurrence_out is not None:
+            occurrence_out.update(out.get("occurrence", {}).get(view.value, {}))
     unplaced = {n.node_id for n in programme.graph.nodes if _is_unplaced(n, programme.signed_line, programme=programme)}
     if not unplaced:
         return programme, ann, rip, unplaced
@@ -1228,10 +1239,27 @@ def _build_vectors(
 
         fits_by_programme = load_fit_map(p.programme_id for p in active_progs)
 
-    for p in active_progs:
+    # Stream initial DAG evaluations across Rayon-parallel fused batches (dead-output elision skips
+    # unused per-event arrays completely). Deals with PORTFOLIO_ROLLUP nodes use `_evaluate_for_rollup`
+    # directly so snapshot lineage hashes are captured verbatim.
+    opt_jobs: list[tuple[ProgrammeDeal, YeltTable, ViewOfRisk, YeltTable | None]] = [
+        (p, _resolve_prog_yelt(p, yelt, yelt_by_sim_id, ind_yelt), req.view, ind_yelt)
+        for p in active_progs
+    ]
+    batch_candidates_idx: list[int] = [
+        i
+        for i, (p, _py, _v, _ind) in enumerate(opt_jobs)
+        if not any(n.node_type == NodeType.PORTFOLIO_ROLLUP for n in p.graph.nodes)
+    ]
+    batch_jobs_subset = [opt_jobs[i] for i in batch_candidates_idx]
+
+    def _finish_opt_prog(
+        p: ProgrammeDeal,
+        prog_yelt: YeltTable,
+        pre_eval: tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]] | None,
+    ) -> None:
         needs_unl = any(n.node_type == NodeType.PORTFOLIO_ROLLUP for n in p.graph.nodes)
         occ_bucket: dict[str, np.ndarray] | None = {} if need_occ else None
-        prog_yelt = _resolve_prog_yelt(p, yelt, yelt_by_sim_id, ind_yelt)
         restated, ann, rip, unplaced = _evaluate_for_rollup(
             p,
             prog_yelt,
@@ -1240,6 +1268,7 @@ def _build_vectors(
             portfolio_unl_resolver=_effective_unl_resolver if needs_unl else None,
             snapshot_hashes_out=snapshot_hashes_out,
             occurrence_out=occ_bucket,
+            pre_eval=pre_eval,
         )
         unplaced_layers.update((p.programme_id, layer_id) for layer_id in unplaced)
         if p.programme_id in deferred_ids:
@@ -1260,12 +1289,24 @@ def _build_vectors(
                 consume_maps=True,
                 occ_by_prog={p.programme_id: occ_bucket} if occ_bucket is not None else None,
             )
-            del ann, rip
-            if not build_matrix and is_layer_mode:
-                # Catalog-only callers only need scalar EL; drop 100k vectors immediately.
-                for e in local_entries:
-                    e.expected_rip_1x = e.expected_rip_1x  # preserve
             rollup_entries.extend(local_entries)
+
+    # Stream batched deals immediately as chunks finish, then evaluate any PORTFOLIO_ROLLUP hedges.
+    # Preserves deterministic `active_progs` order by processing non-UNL batches first only if all
+    # are non-UNL; otherwise interleave in exact `active_progs` order using a chunked iterator.
+    batch_iter = evaluate_programmes_batch_rust(
+        batch_jobs_subset,
+        need_events=False,
+        need_rollup_events=False,
+        need_occurrence=need_occ,
+    )
+    batch_idx_set = set(batch_candidates_idx)
+    for i, (p, prog_yelt, _v, _ind) in enumerate(opt_jobs):
+        if i in batch_idx_set:
+            _sub_idx, ann_m, rip_m, _ev_m, occ_m = next(batch_iter)
+            _finish_opt_prog(p, prog_yelt, (ann_m, rip_m, occ_m))
+        else:
+            _finish_opt_prog(p, prog_yelt, None)
 
     if deferred_progs:
         rollup_entries.extend(

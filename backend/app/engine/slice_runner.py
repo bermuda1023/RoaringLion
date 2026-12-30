@@ -18,7 +18,7 @@ import threading
 import time
 from collections import OrderedDict
 from datetime import datetime
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import numpy as np
@@ -901,6 +901,196 @@ def _compile_rust_dag_plan(
         )
 
     return json.dumps({"nodes": plan_nodes}), external_streams, used_industry
+
+
+def evaluate_programmes_batch_rust(
+    jobs: list[tuple[ProgrammeDeal, YeltTable, ViewOfRisk, YeltTable | None]],
+    *,
+    need_events: bool = False,
+    need_rollup_events: bool = False,
+    need_occurrence: bool = False,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
+) -> Iterator[
+    tuple[
+        int,
+        dict[str, np.ndarray],
+        dict[str, np.ndarray],
+        dict[str, np.ndarray],
+        dict[str, np.ndarray],
+    ]
+]:
+    """Stream DAG evaluations across memory-bounded Rayon batches (`eval_dags_batch_rust`).
+
+    Every non-`PORTFOLIO_ROLLUP` deal compiles once and runs in parallel across all physical CPU
+    cores inside Rust (with L1-cache filter/uplift fusion and dead-output elision). Deals that
+    contain `PORTFOLIO_ROLLUP` nodes or non-aligned external streams fall back transparently to
+    `evaluate_programme_dag`. Yields `(job_idx, annual_map, rip_map, event_map, occ_map)` in
+    strict `0..len(jobs)-1` order so callers can stream results with bounded peak RAM.
+    """
+    if not jobs:
+        return
+
+    from app.services.runtime_profile import get_runtime_profile
+
+    rt_prof = get_runtime_profile()
+    batch_size = 4 if rt_prof.profile == "starter_cloud" else min(max(rt_prof.cpu_cores, 8), 24)
+    use_rust_batch = len(jobs) >= 2 and hasattr(rle, "eval_dags_batch_rust")
+    internal_lineage = LineageRegistry(persist=False)
+
+    if not use_rust_batch:
+        for idx, (prog, prog_yelt, view, ind_yelt) in enumerate(jobs):
+            _, vecs = evaluate_programme_dag(
+                prog,
+                prog_yelt,
+                internal_lineage,
+                views=[view],
+                industry_yelt=ind_yelt,
+                portfolio_unl_resolver=portfolio_unl_resolver,
+                compute_metrics=False,
+                need_events=need_events,
+                need_rollup_events=need_rollup_events,
+                need_occurrence=need_occurrence,
+            )
+            vk = view.value
+            yield (
+                idx,
+                vecs["annual"][vk],
+                vecs["rip"][vk],
+                vecs["events"][vk],
+                vecs.get("occurrence", {}).get(vk, {}) if need_occurrence else {},
+            )
+        return
+
+    for b_start in range(0, len(jobs), batch_size):
+        chunk = jobs[b_start : b_start + batch_size]
+        batch_items: list[tuple[Any, ...]] = []
+        batch_local_indices: list[int] = []
+        fallback_local_indices: set[int] = set()
+
+        for ci, (prog, prog_yelt, view, ind_yelt) in enumerate(chunk):
+            if any(n.node_type == NodeType.PORTFOLIO_ROLLUP for n in prog.graph.nodes):
+                fallback_local_indices.add(ci)
+                continue
+            topo = validate_dag_acyclic(prog.graph)
+            nodes_by_id = {n.node_id: n for n in prog.graph.nodes}
+            incoming_edges: dict[str, list[Any]] = {n.node_id: [] for n in prog.graph.nodes}
+            for edge in prog.graph.edges:
+                incoming_edges[edge.target].append(edge)
+
+            if need_events:
+                keep_ann_ids = set(topo)
+                keep_rip_ids = set(topo)
+                keep_ev_ids = set(topo)
+                keep_mx_ids = set(topo) if need_occurrence else set()
+            else:
+                keep_out_ids = {
+                    n.node_id
+                    for n in prog.graph.nodes
+                    if n.node_type in LAYER_NODE_TYPES
+                    or n.node_type in (NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT)
+                }
+                keep_ann_ids = keep_out_ids
+                keep_rip_ids = keep_out_ids
+                if need_rollup_events:
+                    if graph_uses_explicit_pricing_links(prog.graph):
+                        keep_ev_ids = {
+                            n.node_id
+                            for n in prog.graph.nodes
+                            if n.node_type == NodeType.PRICING_OUTPUT
+                            and str(n.params.get("contractId") or "").strip()
+                        }
+                    else:
+                        keep_ev_ids = {
+                            n.node_id for n in prog.graph.nodes if n.node_type in LAYER_NODE_TYPES
+                        }
+                else:
+                    keep_ev_ids = set()
+                keep_mx_ids = keep_out_ids if need_occurrence else set()
+
+            eval_vendor = _resolve_eval_vendor(prog, prog_yelt)
+            base_losses = apply_deal_view(prog_yelt, prog.uplift_set, view, model_vendor=eval_vendor)
+            f_univ = filter_pair_universes(prog.graph, prog.sim_set_id, None)
+            compiled = _compile_rust_dag_plan(
+                programme=prog,
+                yelt=prog_yelt,
+                view=view,
+                topo=topo,
+                nodes_by_id=nodes_by_id,
+                incoming=incoming_edges,
+                filter_universe=f_univ,
+                base_losses=base_losses,
+                eval_vendor=eval_vendor,
+                industry_yelt=ind_yelt,
+                resolved_snapshots={},
+                keep_ann_ids=keep_ann_ids,
+                keep_rip_ids=keep_rip_ids,
+                keep_ev_ids=keep_ev_ids,
+                keep_mx_ids=keep_mx_ids,
+            )
+            if compiled is None:
+                fallback_local_indices.add(ci)
+                continue
+            plan_json, ext_streams, _used_ind = compiled
+            batch_items.append(
+                (
+                    plan_json,
+                    np.ascontiguousarray(prog_yelt.trial_ids, dtype=np.uint32),
+                    np.ascontiguousarray(prog_yelt.event_ids, dtype=np.uint64),
+                    np.ascontiguousarray(prog_yelt.day_of_year, dtype=np.uint16),
+                    np.ascontiguousarray(prog_yelt.rp_ids, dtype=np.int32),
+                    np.ascontiguousarray(base_losses, dtype=np.float64),
+                    int(prog_yelt.num_trials),
+                    ext_streams,
+                )
+            )
+            batch_local_indices.append(ci)
+
+        batch_outputs: dict[
+            int,
+            tuple[
+                dict[str, np.ndarray],
+                dict[str, np.ndarray],
+                dict[str, np.ndarray],
+                dict[str, np.ndarray],
+            ],
+        ] = {}
+        if batch_items:
+            rust_outs = rle.eval_dags_batch_rust(batch_items)
+            for ci, (ann_pairs, rip_pairs, ev_pairs, mx_pairs) in zip(batch_local_indices, rust_outs):
+                batch_outputs[ci] = (
+                    {k: v for k, v in ann_pairs},
+                    {k: v for k, v in rip_pairs},
+                    {k: v for k, v in ev_pairs},
+                    {k: v for k, v in mx_pairs} if need_occurrence else {},
+                )
+        batch_items.clear()
+
+        for ci, (prog, prog_yelt, view, ind_yelt) in enumerate(chunk):
+            job_idx = b_start + ci
+            if ci in batch_outputs:
+                ann_m, rip_m, ev_m, occ_m = batch_outputs.pop(ci)
+                yield (job_idx, ann_m, rip_m, ev_m, occ_m)
+            else:
+                _, vecs = evaluate_programme_dag(
+                    prog,
+                    prog_yelt,
+                    internal_lineage,
+                    views=[view],
+                    industry_yelt=ind_yelt,
+                    portfolio_unl_resolver=portfolio_unl_resolver,
+                    compute_metrics=False,
+                    need_events=need_events,
+                    need_rollup_events=need_rollup_events,
+                    need_occurrence=need_occurrence,
+                )
+                vk = view.value
+                yield (
+                    job_idx,
+                    vecs["annual"][vk],
+                    vecs["rip"][vk],
+                    vecs["events"][vk],
+                    vecs.get("occurrence", {}).get(vk, {}) if need_occurrence else {},
+                )
 
 
 def evaluate_programme_dag(
@@ -2059,15 +2249,19 @@ def evaluate_portfolio_rollup(
             streamed_entries.extend(local)
 
     # Evaluate long programmes first so any UNL retro hedge can snapshot our own UNL book.
-    # Batch deals through Rayon (`eval_dags_batch_rust`) so 500-deal portfolio rollups saturate all
-    # CPU cores inside Rust while streaming batches immediately to keep peak RAM bounded.
-    from app.services.runtime_profile import get_runtime_profile
-
-    _rt_prof = get_runtime_profile()
-    _batch_size = 4 if _rt_prof.profile == "starter_cloud" else min(max(_rt_prof.cpu_cores, 8), 24)
-    _use_rust_batch = len(long_progs) >= 2 and hasattr(rle, "eval_dags_batch_rust")
-
-    def _record_long_breadcrumb(prog: ProgrammeDeal) -> None:
+    # Batch deals through Rayon (`evaluate_programmes_batch_rust`) so 500-deal portfolio rollups
+    # saturate all CPU cores inside Rust while streaming chunks immediately to bound peak RAM.
+    long_jobs = [
+        (prog, _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt), view, industry_yelt)
+        for prog in long_progs
+    ]
+    for job_idx, ann_m, rip_m, ev_m, _occ_m in evaluate_programmes_batch_rust(
+        long_jobs,
+        need_events=False,
+        need_rollup_events=True,
+    ):
+        prog, prog_yelt, _v, _ind = long_jobs[job_idx]
+        _collect_prog(prog, ann_m, rip_m, ev_m, prog_yelt)
         breadcrumbs.append(
             BreadcrumbStep(
                 entity_type="PROGRAMME",
@@ -2078,130 +2272,6 @@ def evaluate_portfolio_rollup(
             )
         )
         input_hashes[prog.programme_id] = prog.graph.content_hash
-
-    if _use_rust_batch:
-        for b_start in range(0, len(long_progs), _batch_size):
-            chunk_progs = long_progs[b_start : b_start + _batch_size]
-            batch_items: list[tuple[Any, ...]] = []
-            batch_meta: list[tuple[int, ProgrammeDeal, YeltTable]] = []
-            fallback_by_idx: dict[int, YeltTable] = {}
-
-            for ci, prog in enumerate(chunk_progs):
-                prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
-                has_port_rollup = any(n.node_type == NodeType.PORTFOLIO_ROLLUP for n in prog.graph.nodes)
-                if has_port_rollup:
-                    fallback_by_idx[ci] = prog_yelt
-                    continue
-                topo = validate_dag_acyclic(prog.graph)
-                nodes_by_id = {n.node_id: n for n in prog.graph.nodes}
-                incoming_edges: dict[str, list[Any]] = {n.node_id: [] for n in prog.graph.nodes}
-                for edge in prog.graph.edges:
-                    incoming_edges[edge.target].append(edge)
-                if graph_uses_explicit_pricing_links(prog.graph):
-                    keep_ev_ids = {
-                        n.node_id
-                        for n in prog.graph.nodes
-                        if n.node_type == NodeType.PRICING_OUTPUT and str(n.params.get("contractId") or "").strip()
-                    }
-                else:
-                    keep_ev_ids = {n.node_id for n in prog.graph.nodes if n.node_type in LAYER_NODE_TYPES}
-                keep_out_ids = {
-                    n.node_id
-                    for n in prog.graph.nodes
-                    if n.node_type in LAYER_NODE_TYPES
-                    or n.node_type in (NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT)
-                }
-                eval_vendor = _resolve_eval_vendor(prog, prog_yelt)
-                base_losses = apply_deal_view(prog_yelt, prog.uplift_set, view, model_vendor=eval_vendor)
-                f_univ = filter_pair_universes(prog.graph, prog.sim_set_id, None)
-                compiled = _compile_rust_dag_plan(
-                    programme=prog,
-                    yelt=prog_yelt,
-                    view=view,
-                    topo=topo,
-                    nodes_by_id=nodes_by_id,
-                    incoming=incoming_edges,
-                    filter_universe=f_univ,
-                    base_losses=base_losses,
-                    eval_vendor=eval_vendor,
-                    industry_yelt=industry_yelt,
-                    resolved_snapshots={},
-                    keep_ann_ids=keep_out_ids,
-                    keep_rip_ids=keep_out_ids,
-                    keep_ev_ids=keep_ev_ids,
-                    keep_mx_ids=set(),
-                )
-                if compiled is None:
-                    fallback_by_idx[ci] = prog_yelt
-                    continue
-                plan_json, ext_streams, _used_ind = compiled
-                batch_items.append(
-                    (
-                        plan_json,
-                        np.ascontiguousarray(prog_yelt.trial_ids, dtype=np.uint32),
-                        np.ascontiguousarray(prog_yelt.event_ids, dtype=np.uint64),
-                        np.ascontiguousarray(prog_yelt.day_of_year, dtype=np.uint16),
-                        np.ascontiguousarray(prog_yelt.rp_ids, dtype=np.int32),
-                        np.ascontiguousarray(base_losses, dtype=np.float64),
-                        int(prog_yelt.num_trials),
-                        ext_streams,
-                    )
-                )
-                batch_meta.append((ci, prog, prog_yelt))
-
-            batch_outputs_by_idx: dict[
-                int, tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], YeltTable]
-            ] = {}
-            if batch_items:
-                rust_outs = rle.eval_dags_batch_rust(batch_items)
-                for (ci, _prog, prog_yelt), (ann_pairs, rip_pairs, ev_pairs, _mx_pairs) in zip(batch_meta, rust_outs):
-                    batch_outputs_by_idx[ci] = (
-                        {k: v for k, v in ann_pairs},
-                        {k: v for k, v in rip_pairs},
-                        {k: v for k, v in ev_pairs},
-                        prog_yelt,
-                    )
-            batch_items.clear()
-
-            for ci, prog in enumerate(chunk_progs):
-                if ci in batch_outputs_by_idx:
-                    ann_m, rip_m, ev_m, prog_yelt = batch_outputs_by_idx.pop(ci)
-                    _collect_prog(prog, ann_m, rip_m, ev_m, prog_yelt)
-                else:
-                    prog_yelt = fallback_by_idx[ci]
-                    _, vecs = evaluate_programme_dag(
-                        prog,
-                        prog_yelt,
-                        internal_lineage,
-                        views=[view],
-                        industry_yelt=industry_yelt,
-                        compute_metrics=False,
-                        need_events=False,
-                        need_rollup_events=True,
-                    )
-                    _collect_prog(
-                        prog,
-                        vecs["annual"][view.value],
-                        vecs["rip"][view.value],
-                        vecs["events"][view.value],
-                        prog_yelt,
-                    )
-                _record_long_breadcrumb(prog)
-    else:
-        for prog in long_progs:
-            prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
-            _, vecs = evaluate_programme_dag(
-                prog,
-                prog_yelt,
-                internal_lineage,
-                views=[view],
-                industry_yelt=industry_yelt,
-                compute_metrics=False,
-                need_events=False,
-                need_rollup_events=True,
-            )
-            _collect_prog(prog, vecs["annual"][view.value], vecs["rip"][view.value], vecs["events"][view.value], prog_yelt)
-            _record_long_breadcrumb(prog)
 
     fallback_unl_cache: dict[str, tuple[np.ndarray, str]] = {}
 
