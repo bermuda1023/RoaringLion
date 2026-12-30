@@ -589,50 +589,69 @@ def ensure_merged_yelt_id(
             peril_vendor_map=dict(peril_vendor_map) if has_pvm and peril_vendor_map else None,
         )
     else:
-        t_all = np.concatenate(t_parts)
-        d_all = np.concatenate(d_parts)
-        e_all = np.concatenate(e_parts)
-        r_all = np.concatenate(r_parts)
-        l_all = np.concatenate(l_parts)
+        t_all = np.ascontiguousarray(np.concatenate(t_parts), dtype=np.uint32)
+        d_all = np.ascontiguousarray(np.concatenate(d_parts), dtype=np.uint16)
+        e_all = np.ascontiguousarray(np.concatenate(e_parts), dtype=np.uint64)
+        r_all = np.ascontiguousarray(np.concatenate(r_parts), dtype=np.int32)
+        l_all = np.ascontiguousarray(np.concatenate(l_parts), dtype=np.float64)
 
-        order = np.lexsort((r_all, e_all, d_all, t_all))
-        t_s = t_all[order]
-        d_s = d_all[order]
-        e_s = e_all[order]
-        r_s = r_all[order]
-        l_s = l_all[order]
+        try:
+            import roaring_lion_engine as rle
+        except Exception:
+            rle = None
 
-        if len(l_s) <= 1:
-            starts = np.array([0], dtype=np.int64) if len(l_s) == 1 else np.zeros(0, dtype=np.int64)
-        else:
-            same = (
-                (t_s[1:] == t_s[:-1])
-                & (d_s[1:] == d_s[:-1])
-                & (e_s[1:] == e_s[:-1])
-                & (r_s[1:] == r_s[:-1])
-            )
-            starts = np.concatenate((np.array([0], dtype=np.int64), np.flatnonzero(~same) + 1))
-
-        merged_losses = np.add.reduceat(l_s, starts) if len(starts) > 0 else np.zeros(0, dtype=np.float64)
         group_losses_map: dict[str, np.ndarray] | None = None
-        if has_groupings and len(starts) > 0:
-            all_group_names = sorted(
-                {g for _, gs, _ in part_groups for g in gs}
-                | {g for _, _, ig in part_groups if ig for g in ig.keys()}
+        if not has_groupings and rle is not None and hasattr(rle, "aggregate_yelt_rows_parallel"):
+            m_tr, m_ev, m_dy, m_rp, m_ls = rle.aggregate_yelt_rows_parallel(
+                t_all, e_all, d_all, r_all, l_all, None
             )
-            group_losses_map = {}
-            total_raw = len(l_all)
-            for g_name in all_group_names:
-                g_raw = np.zeros(total_raw, dtype=np.float64)
-                cursor = 0
-                for count, gs, ig in part_groups:
-                    if ig and g_name in ig:
-                        g_raw[cursor : cursor + count] = ig[g_name]
-                    elif g_name in gs:
-                        g_raw[cursor : cursor + count] = l_all[cursor : cursor + count]
-                    cursor += count
-                g_sorted = g_raw[order]
-                group_losses_map[g_name] = np.ascontiguousarray(np.add.reduceat(g_sorted, starts), dtype=np.float64)
+            merged_trials = np.ascontiguousarray(m_tr, dtype=np.uint32)
+            merged_events = np.ascontiguousarray(m_ev, dtype=np.uint64)
+            merged_days = np.ascontiguousarray(m_dy, dtype=np.uint16)
+            merged_rps = np.ascontiguousarray(m_rp, dtype=np.int32)
+            merged_losses = np.ascontiguousarray(m_ls, dtype=np.float64)
+        else:
+            order = np.lexsort((r_all, e_all, d_all, t_all))
+            t_s = t_all[order]
+            d_s = d_all[order]
+            e_s = e_all[order]
+            r_s = r_all[order]
+            l_s = l_all[order]
+
+            if len(l_s) <= 1:
+                starts = np.array([0], dtype=np.int64) if len(l_s) == 1 else np.zeros(0, dtype=np.int64)
+            else:
+                same = (
+                    (t_s[1:] == t_s[:-1])
+                    & (d_s[1:] == d_s[:-1])
+                    & (e_s[1:] == e_s[:-1])
+                    & (r_s[1:] == r_s[:-1])
+                )
+                starts = np.concatenate((np.array([0], dtype=np.int64), np.flatnonzero(~same) + 1))
+
+            merged_trials = np.ascontiguousarray(t_s[starts], dtype=np.uint32)
+            merged_events = np.ascontiguousarray(e_s[starts], dtype=np.uint64)
+            merged_days = np.ascontiguousarray(d_s[starts], dtype=np.uint16)
+            merged_rps = np.ascontiguousarray(r_s[starts], dtype=np.int32)
+            merged_losses = np.add.reduceat(l_s, starts) if len(starts) > 0 else np.zeros(0, dtype=np.float64)
+            if has_groupings and len(starts) > 0:
+                all_group_names = sorted(
+                    {g for _, gs, _ in part_groups for g in gs}
+                    | {g for _, _, ig in part_groups if ig for g in ig.keys()}
+                )
+                group_losses_map = {}
+                total_raw = len(l_all)
+                for g_name in all_group_names:
+                    g_raw = np.zeros(total_raw, dtype=np.float64)
+                    cursor = 0
+                    for count, gs, ig in part_groups:
+                        if ig and g_name in ig:
+                            g_raw[cursor : cursor + count] = ig[g_name]
+                        elif g_name in gs:
+                            g_raw[cursor : cursor + count] = l_all[cursor : cursor + count]
+                        cursor += count
+                    g_sorted = g_raw[order]
+                    group_losses_map[g_name] = np.ascontiguousarray(np.add.reduceat(g_sorted, starts), dtype=np.float64)
 
         merged = YeltTable(
             sim_set_id=derived_id,
@@ -640,10 +659,10 @@ def ensure_merged_yelt_id(
             event_catalog_id=cat_id,
             num_trials=max(1, target_trials),
             currency=currency,
-            trial_ids=np.ascontiguousarray(t_s[starts], dtype=np.uint32),
-            event_ids=np.ascontiguousarray(e_s[starts], dtype=np.uint64),
-            day_of_year=np.ascontiguousarray(d_s[starts], dtype=np.uint16),
-            rp_ids=np.ascontiguousarray(r_s[starts], dtype=np.int32),
+            trial_ids=merged_trials,
+            event_ids=merged_events,
+            day_of_year=merged_days,
+            rp_ids=merged_rps,
             losses=np.ascontiguousarray(merged_losses, dtype=np.float64),
             content_hash=sig,
             region_peril_keys=unified_keys,

@@ -162,6 +162,7 @@ fn peril_of(key: &str) -> &str {
     key.rsplit_once('-').map(|(_, tail)| tail).unwrap_or(key)
 }
 
+#[allow(dead_code)]
 fn fold_event_nets(
     nets: &std::collections::HashMap<(u32, u64), f64>,
     num_trials: usize,
@@ -239,10 +240,34 @@ pub fn compute_portfolio_ep_splits_with_regions(
         });
     }
 
-    let mut any = false;
-    let mut by_event: std::collections::HashMap<(u32, u64), f64> = std::collections::HashMap::new();
-    let mut by_event_rp: std::collections::HashMap<(u32, u64, usize), f64> = std::collections::HashMap::new();
+    #[derive(Clone, Copy)]
+    struct CompactEventRow {
+        trial: u32,
+        rp_idx: i32,
+        event_id: u64,
+        loss: f64,
+    }
+
+    struct BucketResult {
+        b_start: usize,
+        local_len: usize,
+        total_aep: Vec<f64>,
+        total_oep: Vec<f64>,
+        reg_aep: Vec<f64>,
+        reg_oep: Vec<f64>,
+        peril_aep: Vec<f64>,
+        peril_oep: Vec<f64>,
+        rp_aep: Vec<f64>,
+        rp_oep: Vec<f64>,
+    }
+
+    let num_buckets = (rayon::current_num_threads() * 4).clamp(1, 64).min(num_trials);
+    let chunk_size = (num_trials + num_buckets - 1) / num_buckets;
+    let actual_buckets = (num_trials + chunk_size - 1) / chunk_size;
+
+    let mut buckets: Vec<Vec<CompactEventRow>> = (0..actual_buckets).map(|_| Vec::new()).collect();
     let mut rp_seen = vec![false; region_peril_keys.len()];
+    let mut any = false;
 
     for i in 0..events.len() {
         let loss = events[i];
@@ -258,18 +283,19 @@ pub fn compute_portfolio_ep_splits_with_regions(
             continue;
         }
         any = true;
-        let event_id = event_ids[i];
-        *by_event.entry((trial_id, event_id)).or_insert(0.0) += loss;
-        let rp = rp_ids[i];
-        if rp < 0 {
-            continue;
-        }
-        let rp_u = rp as usize;
-        if rp_u >= region_peril_keys.len() {
-            continue;
-        }
-        rp_seen[rp_u] = true;
-        *by_event_rp.entry((trial_id, event_id, rp_u)).or_insert(0.0) += loss;
+        let raw_rp = rp_ids[i];
+        let rp_idx = if raw_rp >= 0 && (raw_rp as usize) < region_peril_keys.len() {
+            rp_seen[raw_rp as usize] = true;
+            raw_rp
+        } else {
+            -1
+        };
+        buckets[trial / chunk_size].push(CompactEventRow {
+            trial: trial as u32,
+            rp_idx,
+            event_id: event_ids[i],
+            loss,
+        });
     }
 
     if !any {
@@ -281,13 +307,6 @@ pub fn compute_portfolio_ep_splits_with_regions(
         });
     }
 
-    let (total_aep, total_oep) = fold_event_nets(&by_event, num_trials);
-    let curve = {
-        let aep_stats = compute_ep_stats(&total_aep, return_periods);
-        let oep_stats = compute_ep_stats(&total_oep, return_periods);
-        pair_points(&oep_stats, &aep_stats, return_periods)
-    };
-
     let mut present: Vec<usize> = rp_seen
         .iter()
         .enumerate()
@@ -295,13 +314,17 @@ pub fn compute_portfolio_ep_splits_with_regions(
         .collect();
     present.sort_unstable();
 
+    let num_present = present.len();
+    let mut rp_to_present = vec![usize::MAX; region_peril_keys.len()];
     let mut region_order: Vec<String> = Vec::new();
     let mut region_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut peril_order: Vec<String> = Vec::new();
     let mut peril_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut rp_region = vec![0usize; region_peril_keys.len()];
-    let mut rp_peril = vec![0usize; region_peril_keys.len()];
-    for &rp in &present {
+    let mut present_to_region = vec![0usize; num_present];
+    let mut present_to_peril = vec![0usize; num_present];
+
+    for (p_slot, &rp) in present.iter().enumerate() {
+        rp_to_present[rp] = p_slot;
         let key = &region_peril_keys[rp];
         let region = region_overrides
             .and_then(|ov| ov.get(rp))
@@ -317,7 +340,7 @@ pub fn compute_portfolio_ep_splits_with_regions(
             region_order.push(region);
             idx
         };
-        rp_region[rp] = ridx;
+        present_to_region[p_slot] = ridx;
         let peril = peril_of(key).to_string();
         let pidx = if let Some(&idx) = peril_index.get(&peril) {
             idx
@@ -327,57 +350,219 @@ pub fn compute_portfolio_ep_splits_with_regions(
             peril_order.push(peril);
             idx
         };
-        rp_peril[rp] = pidx;
+        present_to_peril[p_slot] = pidx;
     }
 
-    let mut by_event_region: std::collections::HashMap<(u32, u64, usize), f64> = std::collections::HashMap::new();
-    let mut by_event_peril: std::collections::HashMap<(u32, u64, usize), f64> = std::collections::HashMap::new();
-    let mut by_rp_event: Vec<std::collections::HashMap<(u32, u64), f64>> =
-        (0..region_peril_keys.len()).map(|_| std::collections::HashMap::new()).collect();
-    for (&(trial_id, event_id, rp), &net) in &by_event_rp {
-        *by_rp_event[rp].entry((trial_id, event_id)).or_insert(0.0) += net;
-        *by_event_region
-            .entry((trial_id, event_id, rp_region[rp]))
-            .or_insert(0.0) += net;
-        *by_event_peril
-            .entry((trial_id, event_id, rp_peril[rp]))
-            .or_insert(0.0) += net;
-    }
+    let num_regions = region_order.len();
+    let num_perils = peril_order.len();
 
-    fn group_dim(
-        grouped: &std::collections::HashMap<(u32, u64, usize), f64>,
-        dim: usize,
-        num_trials: usize,
-    ) -> (Vec<f64>, Vec<f64>) {
-        let mut nets: std::collections::HashMap<(u32, u64), f64> = std::collections::HashMap::new();
-        for (&(trial_id, event_id, which), &net) in grouped {
-            if which == dim {
-                *nets.entry((trial_id, event_id)).or_insert(0.0) += net;
-            }
-        }
-        fold_event_nets(&nets, num_trials)
-    }
-
-    let by_region = region_order
-        .into_iter()
+    // Pass 2: Zero-HashMap parallel sort-merge per trial bucket (L2/L3 cache-resident).
+    let bucket_results: Vec<BucketResult> = buckets
+        .into_par_iter()
         .enumerate()
-        .map(|(idx, key)| {
-            let (aep, oep) = group_dim(&by_event_region, idx, num_trials);
+        .map(|(b, mut rows)| {
+            let b_start = b * chunk_size;
+            let b_end = ((b + 1) * chunk_size).min(num_trials);
+            let local_len = b_end.saturating_sub(b_start);
+
+            let mut total_aep = vec![0.0_f64; local_len];
+            let mut total_oep = vec![f64::NEG_INFINITY; local_len];
+            let mut reg_aep = vec![0.0_f64; num_regions * local_len];
+            let mut reg_oep = vec![f64::NEG_INFINITY; num_regions * local_len];
+            let mut peril_aep = vec![0.0_f64; num_perils * local_len];
+            let mut peril_oep = vec![f64::NEG_INFINITY; num_perils * local_len];
+            let mut rp_aep = vec![0.0_f64; num_present * local_len];
+            let mut rp_oep = vec![f64::NEG_INFINITY; num_present * local_len];
+
+            if !rows.is_empty() && local_len > 0 {
+                rows.sort_unstable_by_key(|r| (r.trial, r.event_id, r.rp_idx));
+
+                let mut reg_evt_sum = vec![0.0_f64; num_regions];
+                let mut reg_evt_seen = vec![false; num_regions];
+                let mut reg_touched: Vec<usize> = Vec::with_capacity(num_regions.min(16));
+                let mut peril_evt_sum = vec![0.0_f64; num_perils];
+                let mut peril_evt_seen = vec![false; num_perils];
+                let mut peril_touched: Vec<usize> = Vec::with_capacity(num_perils.min(8));
+
+                let mut i = 0usize;
+                let n = rows.len();
+                while i < n {
+                    let cur_trial = rows[i].trial;
+                    let cur_event = rows[i].event_id;
+                    let local_t = (cur_trial as usize) - b_start;
+                    let mut evt_total = 0.0_f64;
+
+                    while i < n && rows[i].trial == cur_trial && rows[i].event_id == cur_event {
+                        let cur_rp = rows[i].rp_idx;
+                        let mut rp_net = 0.0_f64;
+                        while i < n
+                            && rows[i].trial == cur_trial
+                            && rows[i].event_id == cur_event
+                            && rows[i].rp_idx == cur_rp
+                        {
+                            rp_net += rows[i].loss;
+                            i += 1;
+                        }
+                        evt_total += rp_net;
+
+                        if cur_rp >= 0 {
+                            let p_slot = rp_to_present[cur_rp as usize];
+                            if p_slot != usize::MAX {
+                                let rp_off = p_slot * local_len + local_t;
+                                rp_aep[rp_off] += rp_net;
+                                if rp_net > rp_oep[rp_off] {
+                                    rp_oep[rp_off] = rp_net;
+                                }
+
+                                let r_slot = present_to_region[p_slot];
+                                if !reg_evt_seen[r_slot] {
+                                    reg_evt_seen[r_slot] = true;
+                                    reg_touched.push(r_slot);
+                                }
+                                reg_evt_sum[r_slot] += rp_net;
+
+                                let pe_slot = present_to_peril[p_slot];
+                                if !peril_evt_seen[pe_slot] {
+                                    peril_evt_seen[pe_slot] = true;
+                                    peril_touched.push(pe_slot);
+                                }
+                                peril_evt_sum[pe_slot] += rp_net;
+                            }
+                        }
+                    }
+
+                    total_aep[local_t] += evt_total;
+                    if evt_total > total_oep[local_t] {
+                        total_oep[local_t] = evt_total;
+                    }
+                    for r_slot in reg_touched.drain(..) {
+                        let net = reg_evt_sum[r_slot];
+                        reg_evt_sum[r_slot] = 0.0;
+                        reg_evt_seen[r_slot] = false;
+                        let off = r_slot * local_len + local_t;
+                        reg_aep[off] += net;
+                        if net > reg_oep[off] {
+                            reg_oep[off] = net;
+                        }
+                    }
+                    for pe_slot in peril_touched.drain(..) {
+                        let net = peril_evt_sum[pe_slot];
+                        peril_evt_sum[pe_slot] = 0.0;
+                        peril_evt_seen[pe_slot] = false;
+                        let off = pe_slot * local_len + local_t;
+                        peril_aep[off] += net;
+                        if net > peril_oep[off] {
+                            peril_oep[off] = net;
+                        }
+                    }
+                }
+            }
+
+            for v in &mut total_oep {
+                if *v == f64::NEG_INFINITY {
+                    *v = 0.0;
+                }
+            }
+            for v in &mut reg_oep {
+                if *v == f64::NEG_INFINITY {
+                    *v = 0.0;
+                }
+            }
+            for v in &mut peril_oep {
+                if *v == f64::NEG_INFINITY {
+                    *v = 0.0;
+                }
+            }
+            for v in &mut rp_oep {
+                if *v == f64::NEG_INFINITY {
+                    *v = 0.0;
+                }
+            }
+
+            BucketResult {
+                b_start,
+                local_len,
+                total_aep,
+                total_oep,
+                reg_aep,
+                reg_oep,
+                peril_aep,
+                peril_oep,
+                rp_aep,
+                rp_oep,
+            }
+        })
+        .collect();
+
+    // Pass 3: Stitch contiguous bucket segments and compute EP curves in parallel.
+    let mut total_aep = vec![0.0_f64; num_trials];
+    let mut total_oep = vec![0.0_f64; num_trials];
+    for br in &bucket_results {
+        if br.local_len > 0 {
+            let end = br.b_start + br.local_len;
+            total_aep[br.b_start..end].copy_from_slice(&br.total_aep);
+            total_oep[br.b_start..end].copy_from_slice(&br.total_oep);
+        }
+    }
+    let curve = {
+        let aep_stats = compute_ep_stats(&total_aep, return_periods);
+        let oep_stats = compute_ep_stats(&total_oep, return_periods);
+        pair_points(&oep_stats, &aep_stats, return_periods)
+    };
+
+    let by_region: Vec<EpSplitSlice> = region_order
+        .into_par_iter()
+        .enumerate()
+        .map(|(r_slot, key)| {
+            let mut aep = vec![0.0_f64; num_trials];
+            let mut oep = vec![0.0_f64; num_trials];
+            for br in &bucket_results {
+                if br.local_len > 0 {
+                    let src_s = r_slot * br.local_len;
+                    let src_e = src_s + br.local_len;
+                    let dst_e = br.b_start + br.local_len;
+                    aep[br.b_start..dst_e].copy_from_slice(&br.reg_aep[src_s..src_e]);
+                    oep[br.b_start..dst_e].copy_from_slice(&br.reg_oep[src_s..src_e]);
+                }
+            }
             slice_from_vectors(key, "REGION", &aep, &oep, return_periods)
         })
         .collect();
-    let by_peril = peril_order
-        .into_iter()
+
+    let by_peril: Vec<EpSplitSlice> = peril_order
+        .into_par_iter()
         .enumerate()
-        .map(|(idx, key)| {
-            let (aep, oep) = group_dim(&by_event_peril, idx, num_trials);
+        .map(|(pe_slot, key)| {
+            let mut aep = vec![0.0_f64; num_trials];
+            let mut oep = vec![0.0_f64; num_trials];
+            for br in &bucket_results {
+                if br.local_len > 0 {
+                    let src_s = pe_slot * br.local_len;
+                    let src_e = src_s + br.local_len;
+                    let dst_e = br.b_start + br.local_len;
+                    aep[br.b_start..dst_e].copy_from_slice(&br.peril_aep[src_s..src_e]);
+                    oep[br.b_start..dst_e].copy_from_slice(&br.peril_oep[src_s..src_e]);
+                }
+            }
             slice_from_vectors(key, "PERIL", &aep, &oep, return_periods)
         })
         .collect();
-    let by_region_peril = present
-        .into_iter()
-        .map(|rp| {
-            let (aep, oep) = fold_event_nets(&by_rp_event[rp], num_trials);
+
+    let by_region_peril: Vec<EpSplitSlice> = present
+        .into_par_iter()
+        .enumerate()
+        .map(|(p_slot, rp)| {
+            let mut aep = vec![0.0_f64; num_trials];
+            let mut oep = vec![0.0_f64; num_trials];
+            for br in &bucket_results {
+                if br.local_len > 0 {
+                    let src_s = p_slot * br.local_len;
+                    let src_e = src_s + br.local_len;
+                    let dst_e = br.b_start + br.local_len;
+                    aep[br.b_start..dst_e].copy_from_slice(&br.rp_aep[src_s..src_e]);
+                    oep[br.b_start..dst_e].copy_from_slice(&br.rp_oep[src_s..src_e]);
+                }
+            }
             slice_from_vectors(region_peril_keys[rp].clone(), "REGION_PERIL", &aep, &oep, return_periods)
         })
         .collect();

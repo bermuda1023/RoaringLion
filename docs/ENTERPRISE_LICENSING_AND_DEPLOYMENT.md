@@ -63,7 +63,7 @@ Instead, your release pipeline (`deploy/enterprise/package_release.sh`) builds *
 The customer's sysadmin receives `dist/customer-release-2027.1/` (plus either pull access to your private container registry or `kraken-images-2027.1.tar.gz` for air-gapped networks):
 
 ### Option A — On-Premise Bare-Metal / Internal VM (`KRAKEN_DEPLOYMENT_PROFILE=onprem`)
-Best for a dedicated 32–48 core AMD EPYC server with 128–384 GB DDR5 RAM and NVMe SSDs serving ~40 users and ~500 property clients:
+Best for a dedicated **32–48 core AMD EPYC (12-channel DDR5)** server with **384–512 GB DDR5 ECC RAM** (128 GB minimum for regional books; 384–512 GB recommended for 500 state-level + SCS programmes), dual PCIe Gen4/Gen5 NVMe SSDs, and a 10 GbE link to internal RMS RDM / Touchstone SQL Servers serving ~40 concurrent underwriters:
 ```bash
 cp .env.example .env
 # Edit .env: set KRAKEN_LICENSE_KEY, POSTGRES_PASSWORD, CORS_ALLOW_ORIGINS
@@ -83,8 +83,9 @@ cp .env.example .env
 ./install.sh cloud
 ```
 How the multi-tier cloud topology works:
-- **`api`** (`KRAKEN_ROLE=api`) handles all 40 interactive users, CMS, Burn & Claims, Exposure Map, and fast single-deal DAG evaluations. **Scaling rule:** Keep `api` at **1 vertically scaled instance** (GIL-free Rust `py.allow_threads` + `heavy_eval` semaphore scales across 32–48 cores while keeping in-process YELT and Deal Analytics caches 100% coherent across users) and scale **`worker` horizontally** (`KRAKEN_WORKER_REPLICAS=2..N`).
+- **`api`** (`KRAKEN_ROLE=api`) handles all 40 interactive users, CMS, Burn & Claims, Exposure Map, and fast single-deal DAG evaluations. **Sizing & Scaling rule:** Keep `api` at **1 vertically scaled memory-optimized instance** — e.g. AWS `r7a.12xlarge` (48 vCPU / 384 GB RAM), Azure `Standard_E48ads_v5`, or GCP `n2d-highmem-48` — so GIL-free Rust `py.allow_threads` + `heavy_eval` scales across cores while keeping all 500 state-level YELTs and Deal Analytics caches 100% coherent across users. Scale **`worker` horizontally** (`KRAKEN_WORKER_REPLICAS=2..4`) on compute-optimized instances (e.g. AWS `c7a.8xlarge` / `c7a.16xlarge`).
 - **`worker`** (`KRAKEN_ROLE=worker`, horizontally scalable stateless replicas from the **exact same `kraken-appliance` image**) runs `app.worker_app:worker_app` on internal port `8001`.
+- **Shared Read-Only Parquet Mount (`KRAKEN_WORKER_USE_SHARED_STORAGE=1`):** Mount the shared Parquet directory read-only (`/data:ro` via AWS EFS / FSx for Lustre, Azure Files, GCP Filestore, or NFS) onto workers so `api` sends ~300-byte content-hashed path references instead of shipping hundreds of MB of raw state-level SCS Parquet bytes over HTTP (strictly validated against path traversal and cached in each worker's bounded in-RAM LRU). Falls back transparently to inline zstd Parquet bytes for unsaved/transient YELTs.
 - `api` dispatches heavy Optimizer / Frontier sweeps (and optional page rollups when `KRAKEN_WORKER_PAGE_CALC=1`) to `KRAKEN_WORKER_URL` over gzip-compressed JSON authenticated via **timestamped + nonce-bound constant-time HMAC-SHA256 (`X-Kraken-Timestamp` + `X-Kraken-Nonce` + `X-Kraken-Signature`)** backed by a bounded TTL `NonceReplayGuard` (defeating both cross-window and intra-window replays) and streaming gzip-bomb size caps (`HTTP 413`, `backend/app/services/http_worker.py`).
 
 ### Option C — Developer / Demo Cloud (`KRAKEN_DEPLOYMENT_PROFILE=starter_cloud`, Default)
@@ -150,6 +151,7 @@ Exempt from license/auth blocking so load balancers and SIEM monitors can always
 | `KRAKEN_ALLOW_UNAUTHENTICATED_LAN` | `0` | Explicit opt-in to run a locked appliance without SSO proxy on an isolated single-desk evaluation LAN. |
 | `KRAKEN_WORKER_URL` / `KRAKEN_WORKER_SECRET` | *(unset)* | Internal HTTP worker endpoint (`http://worker:8001`) and shared HMAC-SHA256 secret (required when `APPLIANCE_LOCKED=True`). |
 | `KRAKEN_WORKER_PAGE_CALC` | `0` | Set to `1` to also offload interactive portfolio/deal page rollups to `KRAKEN_WORKER_URL`. |
+| `KRAKEN_WORKER_USE_SHARED_STORAGE` / `KRAKEN_SHARED_DATA_DIR` | `0` (`1` in cloud bundle) / `ROARING_LION_DATA_DIR` | Sends compact content-hashed Parquet references to HTTP workers sharing a read-only `/data:ro` mount (EFS / FSx / Azure Files / Filestore / NFS) with worker-side LRU caching and strict path-traversal validation. |
 | `KRAKEN_WORKER_MAX_SKEW_S` | `300` | Maximum allowed clock skew (seconds) on signed worker requests; nonce cache TTL is `2 × skew`. |
 | `KRAKEN_WORKER_MAX_BODY_MB` / `KRAKEN_WORKER_MAX_DECOMPRESSED_MB` | `256` / `512` | Streaming compressed and decompressed payload safety caps on worker endpoints (`HTTP 413`). |
 | `CORS_ALLOW_ORIGINS` | `*` (strict allowlist in bundle) | Comma-separated allowed browser origins; never reflected on untrusted origins or 500 error responses. |

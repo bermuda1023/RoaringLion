@@ -37,8 +37,8 @@ Local `uvicorn` still defaults to SQLite at `{ROARING_LION_DATA_DIR}/roaring_lio
 
 Database connection pools and in-process caches scale automatically from `KRAKEN_DEPLOYMENT_PROFILE` (`backend/app/services/runtime_profile.py`):
 - **`starter_cloud` (default — 2 GB RAM / 1 CPU host):** `pool_pre_ping=True`, `pool_size=5`, `max_overflow=5`, `YELT_CACHE_MAX=6`, `heavy_concurrency=1`, with post-eval `malloc_trim`.
-- **`onprem` (dedicated 32–48 core / 128–384 GB server):** `pool_size=24`, `max_overflow=36`, `YELT_CACHE_MAX=512`, `DEAL_ANALYTICS_CACHE_MAX=1024`, `heavy_concurrency` up to `16`, `malloc_trim` disabled.
-- **`enterprise_cloud` (AWS / Azure / GCP managed Postgres + HTTP workers):** `pool_size=20`, `max_overflow=30`, `YELT_CACHE_MAX` up to `512`, `DEAL_ANALYTICS_CACHE_MAX=512`, `heavy_concurrency` up to `12`, `malloc_trim` disabled.
+- **`onprem` (dedicated 32–48 core / 384–512 GB DDR5 server recommended for 500 state-level + SCS clients; 128 GB minimum):** `pool_size=24`, `max_overflow=36`, `YELT_CACHE_MAX=512`, `DEAL_ANALYTICS_CACHE_MAX=1024`, `heavy_concurrency` up to `16`, `malloc_trim` disabled.
+- **`enterprise_cloud` (AWS `r7a.12xlarge` / Azure `E48ads_v5` / GCP `n2d-highmem-48` API + `c7a` HTTP workers with `KRAKEN_WORKER_USE_SHARED_STORAGE=1` read-only Parquet mount):** `pool_size=20`, `max_overflow=30`, `YELT_CACHE_MAX` up to `512`, `DEAL_ANALYTICS_CACHE_MAX=512`, `heavy_concurrency` up to `12`, `malloc_trim` disabled.
 - Override any pool bound explicitly via `KRAKEN_DB_POOL_SIZE` and `KRAKEN_DB_MAX_OVERFLOW`.
 
 ## 2. Turnkey Customer Appliance (`deploy/customer-bundle/`, Zero Kubernetes / Zero Modal)

@@ -7,7 +7,10 @@ mod py_bindings {
     use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
     use pyo3::prelude::*;
 
-    use crate::elt::simulate_elt_beta_parallel_core;
+    use crate::elt::{
+        aggregate_yelt_rows_parallel_core, reconcile_area_yelt_to_all_core,
+        simulate_elt_beta_parallel_core,
+    };
     use crate::metrics::{
         compute_ep_stats, compute_euler_cotvar, compute_euler_cotvar_multi,
         compute_loss_covariance_f32, compute_portfolio_ep_splits_with_regions,
@@ -419,6 +422,67 @@ mod py_bindings {
         ))
     }
 
+    #[pyfunction]
+    fn reconcile_area_yelt_to_all<'py>(
+        py: Python<'py>,
+        area_trials: PyReadonlyArray1<'py, u32>,
+        area_events: PyReadonlyArray1<'py, u64>,
+        area_losses: PyReadonlyArray1<'py, f64>,
+        all_trials: PyReadonlyArray1<'py, u32>,
+        all_events: PyReadonlyArray1<'py, u64>,
+        all_losses: PyReadonlyArray1<'py, f64>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let a_tr = area_trials.as_slice()?;
+        let a_ev = area_events.as_slice()?;
+        let a_ls = area_losses.as_slice()?;
+        let p_tr = all_trials.as_slice()?;
+        let p_ev = all_events.as_slice()?;
+        let p_ls = all_losses.as_slice()?;
+        let out = py
+            .allow_threads(|| reconcile_area_yelt_to_all_core(a_tr, a_ev, a_ls, p_tr, p_ev, p_ls))
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
+        Ok(out.into_pyarray_bound(py))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (trial_ids, event_ids, day_of_year, rp_ids, losses, rp_lut=None))]
+    #[allow(clippy::type_complexity)]
+    fn aggregate_yelt_rows_parallel<'py>(
+        py: Python<'py>,
+        trial_ids: PyReadonlyArray1<'py, u32>,
+        event_ids: PyReadonlyArray1<'py, u64>,
+        day_of_year: PyReadonlyArray1<'py, u16>,
+        rp_ids: PyReadonlyArray1<'py, i32>,
+        losses: PyReadonlyArray1<'py, f64>,
+        rp_lut: Option<PyReadonlyArray1<'py, i32>>,
+    ) -> PyResult<(
+        Bound<'py, PyArray1<u32>>,
+        Bound<'py, PyArray1<u64>>,
+        Bound<'py, PyArray1<u16>>,
+        Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<f64>>,
+    )> {
+        let tr_s = trial_ids.as_slice()?;
+        let ev_s = event_ids.as_slice()?;
+        let dy_s = day_of_year.as_slice()?;
+        let rp_s = rp_ids.as_slice()?;
+        let ls_s = losses.as_slice()?;
+        let lut_s = match &rp_lut {
+            Some(arr) => Some(arr.as_slice()?),
+            None => None,
+        };
+        let (tr, ev, dy, rp, ls) = py
+            .allow_threads(|| aggregate_yelt_rows_parallel_core(tr_s, ev_s, dy_s, rp_s, ls_s, lut_s))
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
+        Ok((
+            tr.into_pyarray_bound(py),
+            ev.into_pyarray_bound(py),
+            dy.into_pyarray_bound(py),
+            rp.into_pyarray_bound(py),
+            ls.into_pyarray_bound(py),
+        ))
+    }
+
     #[pymodule]
     fn roaring_lion_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(apply_uplifts_yelt, m)?)?;
@@ -438,6 +502,8 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(eval_retro_cat_xl_batch, m)?)?;
         m.add_function(wrap_pyfunction!(loss_covariance_f32, m)?)?;
         m.add_function(wrap_pyfunction!(simulate_elt_beta_parallel, m)?)?;
+        m.add_function(wrap_pyfunction!(reconcile_area_yelt_to_all, m)?)?;
+        m.add_function(wrap_pyfunction!(aggregate_yelt_rows_parallel, m)?)?;
         Ok(())
     }
 }

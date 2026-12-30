@@ -619,28 +619,40 @@ def reconcile_area_yelt_to_portfolio_all(
     if len(area_yelt.losses) == 0 or len(all_yelt.losses) == 0:
         return area_yelt
 
-    # Map (trial_id, event_id) -> portfolio ALL total loss
-    all_totals: dict[tuple[int, int], float] = {}
-    for t_id, e_id, loss in zip(
-        all_yelt.trial_ids.tolist(), all_yelt.event_ids.tolist(), all_yelt.losses.tolist()
-    ):
-        pair = (int(t_id), int(e_id))
-        all_totals[pair] = all_totals.get(pair, 0.0) + float(loss)
+    if rle is not None and hasattr(rle, "reconcile_area_yelt_to_all"):
+        scaled = np.ascontiguousarray(
+            rle.reconcile_area_yelt_to_all(
+                np.ascontiguousarray(area_yelt.trial_ids, dtype=np.uint32),
+                np.ascontiguousarray(area_yelt.event_ids, dtype=np.uint64),
+                np.ascontiguousarray(area_yelt.losses, dtype=np.float64),
+                np.ascontiguousarray(all_yelt.trial_ids, dtype=np.uint32),
+                np.ascontiguousarray(all_yelt.event_ids, dtype=np.uint64),
+                np.ascontiguousarray(all_yelt.losses, dtype=np.float64),
+            ),
+            dtype=np.float64,
+        )
+    else:
+        all_totals: dict[tuple[int, int], float] = {}
+        for t_id, e_id, loss in zip(
+            all_yelt.trial_ids.tolist(), all_yelt.event_ids.tolist(), all_yelt.losses.tolist()
+        ):
+            pair = (int(t_id), int(e_id))
+            all_totals[pair] = all_totals.get(pair, 0.0) + float(loss)
 
-    area_totals: dict[tuple[int, int], float] = {}
-    for t_id, e_id, loss in zip(
-        area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist(), area_yelt.losses.tolist()
-    ):
-        pair = (int(t_id), int(e_id))
-        area_totals[pair] = area_totals.get(pair, 0.0) + float(loss)
+        area_totals: dict[tuple[int, int], float] = {}
+        for t_id, e_id, loss in zip(
+            area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist(), area_yelt.losses.tolist()
+        ):
+            pair = (int(t_id), int(e_id))
+            area_totals[pair] = area_totals.get(pair, 0.0) + float(loss)
 
-    scaled = np.array(area_yelt.losses, dtype=np.float64, copy=True)
-    for idx, (t_id, e_id) in enumerate(zip(area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist())):
-        pair = (int(t_id), int(e_id))
-        target = all_totals.get(pair)
-        denom = area_totals.get(pair, 0.0)
-        if target is not None and denom > 1e-15:
-            scaled[idx] *= target / denom
+        scaled = np.array(area_yelt.losses, dtype=np.float64, copy=True)
+        for idx, (t_id, e_id) in enumerate(zip(area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist())):
+            pair = (int(t_id), int(e_id))
+            target = all_totals.get(pair)
+            denom = area_totals.get(pair, 0.0)
+            if target is not None and denom > 1e-15:
+                scaled[idx] *= target / denom
 
     chash = canonical_hash({
         "sim_set_id": area_yelt.sim_set_id,

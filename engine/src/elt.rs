@@ -656,6 +656,152 @@ pub fn simulate_elt_beta_parallel_core(
     })
 }
 
+/// Group `(trial_id, event_id)` pairs into a sorted vector of `((trial_id, event_id), summed_loss)`.
+fn sum_by_trial_event_sorted(
+    trials: &[u32],
+    events: &[u64],
+    losses: &[f64],
+) -> Vec<((u32, u64), f64)> {
+    let n = losses.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.par_sort_unstable_by_key(|&i| (trials[i], events[i]));
+
+    let mut out: Vec<((u32, u64), f64)> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let key = (trials[order[i]], events[order[i]]);
+        let mut sum = 0.0_f64;
+        while i < n && (trials[order[i]], events[order[i]]) == key {
+            sum += losses[order[i]];
+            i += 1;
+        }
+        out.push((key, sum));
+    }
+    out
+}
+
+/// Parallel Rust reconciliation: scales area-level losses so `sum(areas) == portfolio ALL`
+/// on every matching `(trial_id, event_id)` pair. Zero Python dict overhead at 20M+ rows.
+pub fn reconcile_area_yelt_to_all_core(
+    area_trials: &[u32],
+    area_events: &[u64],
+    area_losses: &[f64],
+    all_trials: &[u32],
+    all_events: &[u64],
+    all_losses: &[f64],
+) -> Result<Vec<f64>, String> {
+    if area_trials.len() != area_events.len() || area_trials.len() != area_losses.len() {
+        return Err("Area arrays must have identical length.".to_string());
+    }
+    if all_trials.len() != all_events.len() || all_trials.len() != all_losses.len() {
+        return Err("Portfolio ALL arrays must have identical length.".to_string());
+    }
+    if area_losses.is_empty() || all_losses.is_empty() {
+        return Ok(area_losses.to_vec());
+    }
+
+    let (all_totals, area_totals) = rayon::join(
+        || sum_by_trial_event_sorted(all_trials, all_events, all_losses),
+        || sum_by_trial_event_sorted(area_trials, area_events, area_losses),
+    );
+
+    let out: Vec<f64> = (0..area_losses.len())
+        .into_par_iter()
+        .map(|i| {
+            let key = (area_trials[i], area_events[i]);
+            let base = area_losses[i];
+            if let Ok(all_pos) = all_totals.binary_search_by_key(&key, |&(k, _)| k) {
+                let target = all_totals[all_pos].1;
+                if let Ok(area_pos) = area_totals.binary_search_by_key(&key, |&(k, _)| k) {
+                    let denom = area_totals[area_pos].1;
+                    if denom > 1e-15 {
+                        return base * (target / denom);
+                    }
+                }
+            }
+            base
+        })
+        .collect();
+    Ok(out)
+}
+
+/// Parallel Rust YELT row remapping + canonical `(trial_id, day_of_year, event_id, rp_id)` aggregation.
+///
+/// Used for both Area/State -> Firm Region aggregation and multi-run same-vendor additive merging.
+pub fn aggregate_yelt_rows_parallel_core(
+    trial_ids: &[u32],
+    event_ids: &[u64],
+    day_of_year: &[u16],
+    rp_ids: &[i32],
+    losses: &[f64],
+    rp_lut: Option<&[i32]>,
+) -> Result<(Vec<u32>, Vec<u64>, Vec<u16>, Vec<i32>, Vec<f64>), String> {
+    let n = losses.len();
+    if trial_ids.len() != n || event_ids.len() != n || day_of_year.len() != n || rp_ids.len() != n {
+        return Err("All YELT arrays must have identical length.".to_string());
+    }
+    if n == 0 {
+        return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+    }
+
+    let mapped_rps: Vec<i32> = if let Some(lut) = rp_lut {
+        let lut_len = lut.len();
+        rp_ids
+            .par_iter()
+            .map(|&rp| {
+                if rp >= 0 && (rp as usize) < lut_len {
+                    lut[rp as usize]
+                } else {
+                    rp
+                }
+            })
+            .collect()
+    } else {
+        rp_ids.to_vec()
+    };
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.par_sort_unstable_by_key(|&i| (trial_ids[i], day_of_year[i], event_ids[i], mapped_rps[i]));
+
+    let mut out_tr = Vec::with_capacity(n);
+    let mut out_ev = Vec::with_capacity(n);
+    let mut out_dy = Vec::with_capacity(n);
+    let mut out_rp = Vec::with_capacity(n);
+    let mut out_ls = Vec::with_capacity(n);
+
+    let mut i = 0usize;
+    while i < n {
+        let first = order[i];
+        let tr = trial_ids[first];
+        let dy = day_of_year[first];
+        let ev = event_ids[first];
+        let rp = mapped_rps[first];
+        let mut sum = 0.0_f64;
+        while i < n {
+            let idx = order[i];
+            if trial_ids[idx] != tr
+                || day_of_year[idx] != dy
+                || event_ids[idx] != ev
+                || mapped_rps[idx] != rp
+            {
+                break;
+            }
+            sum += losses[idx];
+            i += 1;
+        }
+        out_tr.push(tr);
+        out_ev.push(ev);
+        out_dy.push(dy);
+        out_rp.push(rp);
+        out_ls.push(sum);
+    }
+
+    Ok((out_tr, out_ev, out_dy, out_rp, out_ls))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,5 +913,38 @@ mod tests {
             .collect();
         assert_eq!(tr0, tr1, "shared event_id must occur in identical trials across areas");
         assert_eq!(sim.new_occ_trials.len(), tr0.len());
+    }
+
+    #[test]
+    fn test_reconcile_area_yelt_to_all_and_aggregate_yelt_rows_parallel() {
+        // Trial 1, Event 777: TX=$6M + LA=$4M -> sum=$10M, reconcile against ALL=$12.5M -> $7.5M + $5.0M
+        // Trial 2, Event 888: CA=$3M (unmatched in ALL) -> stays $3.0M
+        let area_tr = [1u32, 1, 2];
+        let area_ev = [777u64, 777, 888];
+        let area_ls = [6.0_f64, 4.0, 3.0];
+        let all_tr = [1u32];
+        let all_ev = [777u64];
+        let all_ls = [12.5_f64];
+
+        let scaled =
+            reconcile_area_yelt_to_all_core(&area_tr, &area_ev, &area_ls, &all_tr, &all_ev, &all_ls)
+                .unwrap();
+        assert!((scaled[0] - 7.5).abs() < 1e-12);
+        assert!((scaled[1] - 5.0).abs() < 1e-12);
+        assert!((scaled[2] - 3.0).abs() < 1e-12);
+
+        // Now aggregate TX (rp 0) and LA (rp 1) -> US-GULF (rp 0) via lut [0, 0, 1]
+        let days = [240u16, 240, 120];
+        let rps = [0i32, 1, 2];
+        let lut = [0i32, 0, 1];
+        let (o_tr, o_ev, o_dy, o_rp, o_ls) =
+            aggregate_yelt_rows_parallel_core(&area_tr, &area_ev, &days, &rps, &scaled, Some(&lut))
+                .unwrap();
+        assert_eq!(o_tr, vec![1u32, 2u32]);
+        assert_eq!(o_ev, vec![777u64, 888u64]);
+        assert_eq!(o_dy, vec![240u16, 120u16]);
+        assert_eq!(o_rp, vec![0i32, 1i32]);
+        assert!((o_ls[0] - 12.5).abs() < 1e-12);
+        assert!((o_ls[1] - 3.0).abs() < 1e-12);
     }
 }

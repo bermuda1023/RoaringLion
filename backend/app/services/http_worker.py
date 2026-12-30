@@ -16,12 +16,14 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar, Token
 import gzip
 import hashlib
 import hmac
 import io
 import json
 import os
+from pathlib import Path
 import secrets
 import threading
 import time
@@ -38,6 +40,8 @@ WORKER_TIMEOUT_ENV = "KRAKEN_WORKER_TIMEOUT_S"
 WORKER_MAX_SKEW_ENV = "KRAKEN_WORKER_MAX_SKEW_S"
 WORKER_MAX_BODY_MB_ENV = "KRAKEN_WORKER_MAX_BODY_MB"
 WORKER_MAX_DECOMPRESSED_MB_ENV = "KRAKEN_WORKER_MAX_DECOMPRESSED_MB"
+WORKER_SHARED_STORAGE_ENV = "KRAKEN_WORKER_USE_SHARED_STORAGE"
+WORKER_SHARED_DATA_DIR_ENV = "KRAKEN_SHARED_DATA_DIR"
 
 DEFAULT_WORKER_CPU_CORES = 16
 DEFAULT_WORKER_MEMORY_GB = 64
@@ -51,6 +55,22 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 # Optional in-process transport hook for deterministic unit/integration testing via ASGI TestClient
 _CUSTOM_TRANSPORT_DISPATCHER: Callable[[str, bytes, dict[str, str], float], tuple[int, bytes]] | None = None
+_ACTIVE_DISPATCH_ENV: ContextVar[Mapping[str, str] | None] = ContextVar("kraken_active_dispatch_env", default=None)
+
+
+def bind_dispatch_env(env: Mapping[str, str] | None) -> Token:
+    return _ACTIVE_DISPATCH_ENV.set(env)
+
+
+def reset_dispatch_env(token: Token) -> None:
+    _ACTIVE_DISPATCH_ENV.reset(token)
+
+
+def _resolve_env(env: Mapping[str, str] | None) -> Mapping[str, str]:
+    if env is not None:
+        return env
+    bound = _ACTIVE_DISPATCH_ENV.get()
+    return bound if bound is not None else os.environ
 
 
 class PayloadTooLargeError(ValueError):
@@ -115,6 +135,32 @@ def page_calc_uses_http_worker(env: Mapping[str, str] | None = None) -> bool:
         return False
     flag = (source.get(WORKER_PAGE_CALC_ENV) or "").strip().lower()
     return flag in _TRUTHY
+
+
+def worker_uses_shared_storage(env: Mapping[str, str] | None = None) -> bool:
+    """True when API and HTTP compute workers share a read-only Parquet mount (EFS / Azure Files / Filestore / NFS).
+
+    Strictly gated on HTTP worker configuration so Modal jobs always receive inline Parquet bytes.
+    """
+    source = _resolve_env(env)
+    if not is_http_worker_configured(source):
+        return False
+    flag = (source.get(WORKER_SHARED_STORAGE_ENV) or "").strip().lower()
+    return flag in _TRUTHY
+
+
+def worker_shared_data_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Resolve the shared data root directory used by API and worker replicas."""
+    source = _resolve_env(env)
+    explicit = (source.get(WORKER_SHARED_DATA_DIR_ENV) or "").strip()
+    if explicit:
+        return Path(explicit)
+    data_env = (source.get("ROARING_LION_DATA_DIR") or "").strip()
+    if data_env:
+        return Path(data_env)
+    from app.db.database import get_data_dir
+
+    return get_data_dir()
 
 
 def http_worker_compute_capacity(env: Mapping[str, str] | None = None) -> dict[str, int]:

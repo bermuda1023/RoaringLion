@@ -151,12 +151,25 @@ def _dispatch(
     build_payload: Callable[[], dict[str, Any]],
     hydrate: Callable[[dict[str, Any]], Any],
 ) -> Any:
-    from app.services.http_worker import invoke_http_worker, page_calc_uses_http_worker
+    from app.services.http_worker import (
+        WORKER_SHARED_STORAGE_ENV,
+        bind_dispatch_env,
+        invoke_http_worker,
+        page_calc_uses_http_worker,
+        reset_dispatch_env,
+    )
 
     use_http = page_calc_uses_http_worker(env)
     use_modal = not use_http and page_calc_uses_modal(env)
     if not use_http and not use_modal:
         return run_local()
+    # Modal containers never mount the API host's local Parquet directory: force inline Parquet on Modal.
+    eff_env = (
+        {**dict(os.environ if env is None else env), WORKER_SHARED_STORAGE_ENV: "0"}
+        if use_modal
+        else env
+    )
+    env_token = bind_dispatch_env(eff_env)
     try:
         payload = build_payload()
         # Captured on the API, where the sim-set rows, experience-mix fits, and region taxonomy live.
@@ -171,6 +184,8 @@ def _dispatch(
     except _ModalPackageMissing:
         _log.warning("modal is not installed; %s is running in this process", operation)
         return run_local()
+    finally:
+        reset_dispatch_env(env_token)
     return hydrate(envelope)
 
 

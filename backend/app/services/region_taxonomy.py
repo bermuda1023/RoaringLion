@@ -550,33 +550,53 @@ def aggregate_yelt_by_taxonomy(
             region_peril_keys=new_keys,
         )
 
-    safe_rp = np.clip(yelt.rp_ids, 0, max(len(lut) - 1, 0))
-    mapped_rps = np.where((yelt.rp_ids >= 0) & (yelt.rp_ids < len(lut)), lut[safe_rp], yelt.rp_ids).astype(np.int32)
+    try:
+        import roaring_lion_engine as rle
+    except Exception:
+        rle = None
 
-    # Sort canonically by (trial_id, day_of_year, event_id, mapped_rp) and reduce identical event-region rows
-    order = np.lexsort((mapped_rps, yelt.event_ids, yelt.day_of_year, yelt.trial_ids))
-    tr_s = yelt.trial_ids[order]
-    dy_s = yelt.day_of_year[order]
-    ev_s = yelt.event_ids[order]
-    rp_s = mapped_rps[order]
-    ls_s = yelt.losses[order]
-
-    change = np.empty(n, dtype=bool)
-    change[0] = True
-    if n > 1:
-        change[1:] = (
-            (tr_s[1:] != tr_s[:-1])
-            | (dy_s[1:] != dy_s[:-1])
-            | (ev_s[1:] != ev_s[:-1])
-            | (rp_s[1:] != rp_s[:-1])
+    if rle is not None and hasattr(rle, "aggregate_yelt_rows_parallel"):
+        agg_tr, agg_ev, agg_dy, agg_rp, agg_ls = rle.aggregate_yelt_rows_parallel(
+            np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32),
+            np.ascontiguousarray(yelt.event_ids, dtype=np.uint64),
+            np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16),
+            np.ascontiguousarray(yelt.rp_ids, dtype=np.int32),
+            np.ascontiguousarray(yelt.losses, dtype=np.float64),
+            np.ascontiguousarray(lut, dtype=np.int32),
         )
-    group_starts = np.flatnonzero(change)
+        agg_tr = np.ascontiguousarray(agg_tr, dtype=np.uint32)
+        agg_ev = np.ascontiguousarray(agg_ev, dtype=np.uint64)
+        agg_dy = np.ascontiguousarray(agg_dy, dtype=np.uint16)
+        agg_rp = np.ascontiguousarray(agg_rp, dtype=np.int32)
+        agg_ls = np.ascontiguousarray(agg_ls, dtype=np.float64)
+    else:
+        safe_rp = np.clip(yelt.rp_ids, 0, max(len(lut) - 1, 0))
+        mapped_rps = np.where((yelt.rp_ids >= 0) & (yelt.rp_ids < len(lut)), lut[safe_rp], yelt.rp_ids).astype(np.int32)
 
-    agg_tr = np.ascontiguousarray(tr_s[group_starts], dtype=np.uint32)
-    agg_dy = np.ascontiguousarray(dy_s[group_starts], dtype=np.uint16)
-    agg_ev = np.ascontiguousarray(ev_s[group_starts], dtype=np.uint64)
-    agg_rp = np.ascontiguousarray(rp_s[group_starts], dtype=np.int32)
-    agg_ls = np.ascontiguousarray(np.add.reduceat(ls_s, group_starts), dtype=np.float64)
+        # Sort canonically by (trial_id, day_of_year, event_id, mapped_rp) and reduce identical event-region rows
+        order = np.lexsort((mapped_rps, yelt.event_ids, yelt.day_of_year, yelt.trial_ids))
+        tr_s = yelt.trial_ids[order]
+        dy_s = yelt.day_of_year[order]
+        ev_s = yelt.event_ids[order]
+        rp_s = mapped_rps[order]
+        ls_s = yelt.losses[order]
+
+        change = np.empty(n, dtype=bool)
+        change[0] = True
+        if n > 1:
+            change[1:] = (
+                (tr_s[1:] != tr_s[:-1])
+                | (dy_s[1:] != dy_s[:-1])
+                | (ev_s[1:] != ev_s[:-1])
+                | (rp_s[1:] != rp_s[:-1])
+            )
+        group_starts = np.flatnonzero(change)
+
+        agg_tr = np.ascontiguousarray(tr_s[group_starts], dtype=np.uint32)
+        agg_dy = np.ascontiguousarray(dy_s[group_starts], dtype=np.uint16)
+        agg_ev = np.ascontiguousarray(ev_s[group_starts], dtype=np.uint64)
+        agg_rp = np.ascontiguousarray(rp_s[group_starts], dtype=np.int32)
+        agg_ls = np.ascontiguousarray(np.add.reduceat(ls_s, group_starts), dtype=np.float64)
 
     out_sid = sim_set_id or f"{yelt.sim_set_id}-reg"
     chash = canonical_hash({

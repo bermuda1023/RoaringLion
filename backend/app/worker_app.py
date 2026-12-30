@@ -29,6 +29,7 @@ from app.services.http_worker import (
     NonceReplayGuard,
     PayloadTooLargeError,
     WORKER_SECRET_ENV,
+    WORKER_SHARED_STORAGE_ENV,
     is_valid_nonce,
     max_compressed_wire_bytes,
     max_worker_clock_skew_s,
@@ -139,6 +140,7 @@ def worker_health() -> dict:
         "retroEngineRev": RETRO_ENGINE_REV,
         "hmacAuthEnabled": bool((os.environ.get(WORKER_SECRET_ENV) or "").strip()),
         "antiReplayNonceEnabled": True,
+        "sharedStorageEnabled": (os.environ.get(WORKER_SHARED_STORAGE_ENV) or "").strip().lower() in {"1", "true", "yes", "on"},
     }
 
 

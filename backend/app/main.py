@@ -486,7 +486,11 @@ def health() -> dict:
 def system_deployment_status() -> dict:
     """Governance-safe diagnostic view of active deployment profile, worker topology, DB dialect, and license."""
     from app.db import database as db_mod
-    from app.services.http_worker import is_http_worker_configured, page_calc_uses_http_worker
+    from app.services.http_worker import (
+        is_http_worker_configured,
+        page_calc_uses_http_worker,
+        worker_uses_shared_storage,
+    )
     from app.services.licensing import APPLIANCE_LOCKED, count_active_seats, verify_license
     from app.services.calc_dispatch import page_calc_uses_modal
     from app.services.optimizer_dispatch import is_modal_configured, optimizer_compute_status
@@ -518,6 +522,7 @@ def system_deployment_status() -> dict:
         "applianceLocked": APPLIANCE_LOCKED,
         "computeMode": compute_mode,
         "pageCalcOffloaded": page_calc_remote,
+        "workerSharedStorage": worker_uses_shared_storage(),
         "databaseDialect": dialect,
         "hardware": {
             "hostCpuCores": prof.cpu_cores,

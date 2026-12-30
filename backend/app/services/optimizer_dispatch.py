@@ -12,10 +12,13 @@ Design invariants:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import Future
 import io
 import logging
 import os
+from pathlib import Path
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -99,7 +102,29 @@ OptimizerOperation = Literal["solve", "frontier", "explore"]
 
 _BUILTIN_BASE_SIM_ID = "sim-synth-cat-v1-100k"
 _BUILTIN_IND_SIM_ID = "ind-synth-cat-v1-100k"
-_REMOTE_YELT_CACHE: dict[tuple[str, int, str], YeltTable] = {}
+_SAFE_SIM_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_REMOTE_YELT_CACHE_LOCK = threading.Lock()
+_REMOTE_YELT_CACHE: OrderedDict[tuple[str, int, str], YeltTable] = OrderedDict()
+
+
+def _remote_cache_get(key: tuple[str, int, str]) -> YeltTable | None:
+    with _REMOTE_YELT_CACHE_LOCK:
+        hit = _REMOTE_YELT_CACHE.get(key)
+        if hit is not None:
+            _REMOTE_YELT_CACHE.move_to_end(key)
+        return hit
+
+
+def _remote_cache_put(key: tuple[str, int, str], table: YeltTable) -> None:
+    from app.services.runtime_profile import get_runtime_profile
+
+    cap = max(8, int(get_runtime_profile().yelt_cache_max))
+    with _REMOTE_YELT_CACHE_LOCK:
+        if key in _REMOTE_YELT_CACHE:
+            _REMOTE_YELT_CACHE.move_to_end(key)
+        _REMOTE_YELT_CACHE[key] = table
+        while len(_REMOTE_YELT_CACHE) > cap:
+            _REMOTE_YELT_CACHE.popitem(last=False)
 
 
 def is_modal_configured(env: Mapping[str, str] | None = None) -> bool:
@@ -141,11 +166,19 @@ def modal_target_config(env: Mapping[str, str] | None = None) -> tuple[str, str 
     return app_name, environment_name
 
 
-def encode_yelt(yelt: YeltTable, *, is_industry: bool = False) -> dict[str, Any]:
+def encode_yelt(
+    yelt: YeltTable,
+    *,
+    is_industry: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """Serialize a YeltTable for cross-process transport.
 
-    Built-in synthetic catalogues are sent as a compact reference verified by `content_hash`
-    on the worker; any custom or uploaded YELT is sent as zstd-compressed Parquet bytes.
+    1. Built-in synthetic catalogues are sent as a compact reference verified by `content_hash`.
+    2. When `KRAKEN_WORKER_USE_SHARED_STORAGE=1` (shared read-only EFS / Azure Files / Filestore / NFS
+       mount between API and HTTP compute workers), persisted Parquet tables are sent as a ~300-byte
+       content-hashed path reference instead of shipping hundreds of MB over HTTP.
+    3. All other / transient YELTs fall back seamlessly to zstd-compressed inline Parquet bytes.
     """
     if not is_industry and yelt.sim_set_id == _BUILTIN_BASE_SIM_ID:
         return {
@@ -163,6 +196,47 @@ def encode_yelt(yelt: YeltTable, *, is_industry: bool = False) -> dict[str, Any]
             "num_trials": int(yelt.num_trials),
             "content_hash": yelt.content_hash,
         }
+
+    from app.services.http_worker import worker_shared_data_dir, worker_uses_shared_storage
+
+    if (
+        worker_uses_shared_storage(env)
+        and _SAFE_SIM_ID_RE.match(str(yelt.sim_set_id or ""))
+        and bool((yelt.content_hash or "").strip())
+        and not getattr(yelt, "group_losses", None)
+    ):
+        shared_root = worker_shared_data_dir(env).resolve()
+        rel_path = f"sim_sets/{yelt.sim_set_id}.parquet"
+        candidate = (shared_root / rel_path).resolve()
+        if candidate.is_relative_to(shared_root) and candidate.is_file():
+            hash_verified = False
+            try:
+                from app.db.database import get_session
+                from app.db.models import SimSetRecord
+
+                with get_session() as db:
+                    rec = db.get(SimSetRecord, yelt.sim_set_id)
+                    if (
+                        rec is not None
+                        and (rec.content_hash or "") == (yelt.content_hash or "")[:32]
+                        and Path(rec.parquet_path).resolve() == candidate
+                    ):
+                        hash_verified = True
+            except Exception:
+                hash_verified = False
+            if hash_verified:
+                return {
+                    "kind": "shared_parquet",
+                    "sim_set_id": yelt.sim_set_id,
+                    "parquet_rel_path": rel_path,
+                    "name": yelt.name,
+                    "event_catalog_id": yelt.event_catalog_id,
+                    "num_trials": int(yelt.num_trials),
+                    "currency": yelt.currency,
+                    "content_hash": yelt.content_hash,
+                    "region_peril_keys": getattr(yelt, "region_peril_keys", None),
+                    "peril_vendor_map": getattr(yelt, "peril_vendor_map", None),
+                }
 
     cols: dict[str, Any] = {
         "trial_id": pa.array(yelt.trial_ids, type=pa.uint32()),
@@ -193,7 +267,7 @@ def encode_yelt(yelt: YeltTable, *, is_industry: bool = False) -> dict[str, Any]
     }
 
 
-def decode_yelt(spec: dict[str, Any]) -> YeltTable:
+def decode_yelt(spec: dict[str, Any], *, env: Mapping[str, str] | None = None) -> YeltTable:
     """Reconstruct a YeltTable inside the worker process."""
     kind = spec["kind"]
     if kind == "builtin_synthetic":
@@ -202,7 +276,7 @@ def decode_yelt(spec: dict[str, Any]) -> YeltTable:
         content_hash = str(spec["content_hash"])
         is_industry = bool(spec.get("is_industry", False))
         cache_key = (sim_set_id, num_trials, content_hash)
-        cached = _REMOTE_YELT_CACHE.get(cache_key)
+        cached = _remote_cache_get(cache_key)
         if cached is not None:
             return cached
 
@@ -214,24 +288,92 @@ def decode_yelt(spec: dict[str, Any]) -> YeltTable:
                     f"Built-in synthetic YELT hash mismatch for {sim_set_id}: "
                     f"expected {content_hash}, got {table.content_hash}"
                 )
-            _REMOTE_YELT_CACHE[base_key] = table
+            _remote_cache_put(base_key, table)
             return table
 
-        base_table = next(
-            (v for (sid, nt, _), v in _REMOTE_YELT_CACHE.items() if sid == _BUILTIN_BASE_SIM_ID and nt == num_trials),
-            None,
-        )
+        with _REMOTE_YELT_CACHE_LOCK:
+            base_table = next(
+                (v for (sid, nt, _), v in _REMOTE_YELT_CACHE.items() if sid == _BUILTIN_BASE_SIM_ID and nt == num_trials),
+                None,
+            )
         if base_table is None:
             base_table = generate_synthetic_sim_set(num_trials=num_trials)
-            _REMOTE_YELT_CACHE[(_BUILTIN_BASE_SIM_ID, num_trials, base_table.content_hash)] = base_table
+            _remote_cache_put((_BUILTIN_BASE_SIM_ID, num_trials, base_table.content_hash), base_table)
         ind_table = build_aligned_industry_catalog(base_table)
         if ind_table.content_hash != content_hash:
             raise ValueError(
                 f"Built-in industry YELT hash mismatch for {sim_set_id}: "
                 f"expected {content_hash}, got {ind_table.content_hash}"
             )
-        _REMOTE_YELT_CACHE[cache_key] = ind_table
+        _remote_cache_put(cache_key, ind_table)
         return ind_table
+
+    if kind == "shared_parquet":
+        from app.services.http_worker import worker_shared_data_dir
+
+        raw_rel = str(spec.get("parquet_rel_path") or "").strip()
+        rel_p = Path(raw_rel)
+        if (
+            not raw_rel
+            or rel_p.is_absolute()
+            or ".." in rel_p.parts
+            or len(rel_p.parts) != 2
+            or rel_p.parts[0] != "sim_sets"
+            or rel_p.suffix.lower() != ".parquet"
+        ):
+            raise ValueError(f"Invalid shared Parquet reference path: '{raw_rel}'.")
+        shared_root = worker_shared_data_dir(env).resolve()
+        target = (shared_root / rel_p).resolve()
+        if not target.is_relative_to(shared_root) or not target.is_file():
+            raise ValueError(
+                f"Shared Parquet file '{raw_rel}' is missing or outside worker shared storage root."
+            )
+
+        sim_set_id = str(spec["sim_set_id"])
+        num_trials = int(spec["num_trials"])
+        content_hash = str(spec["content_hash"])
+        cache_key = (sim_set_id, num_trials, content_hash)
+        cached = _remote_cache_get(cache_key)
+        if cached is not None:
+            return cached
+
+        pa_table = pq.read_table(target)
+        decoded_groups: dict[str, np.ndarray] = {}
+        for col_name in pa_table.schema.names:
+            if col_name.startswith("grp::"):
+                g_key = col_name[5:]
+                if g_key:
+                    decoded_groups[g_key] = np.ascontiguousarray(pa_table[col_name].to_numpy(), dtype=np.float64)
+            elif col_name.startswith("grp__"):
+                g_key = col_name[5:]
+                if g_key:
+                    decoded_groups[g_key] = np.ascontiguousarray(pa_table[col_name].to_numpy(), dtype=np.float64)
+        rp_keys_raw = spec.get("region_peril_keys")
+        rp_keys = [str(k) for k in rp_keys_raw] if isinstance(rp_keys_raw, list) and rp_keys_raw else None
+        pvm_raw = spec.get("peril_vendor_map")
+        pvm = (
+            {str(k).upper(): str(v).upper() for k, v in pvm_raw.items() if k and v}
+            if isinstance(pvm_raw, dict) and pvm_raw
+            else None
+        )
+        loaded_tbl = YeltTable(
+            sim_set_id=sim_set_id,
+            name=str(spec["name"]),
+            event_catalog_id=str(spec["event_catalog_id"]),
+            num_trials=num_trials,
+            currency=str(spec["currency"]),
+            trial_ids=np.ascontiguousarray(pa_table["trial_id"].to_numpy(), dtype=np.uint32),
+            event_ids=np.ascontiguousarray(pa_table["event_id"].to_numpy(), dtype=np.uint64),
+            day_of_year=np.ascontiguousarray(pa_table["day_of_year"].to_numpy(), dtype=np.uint16),
+            rp_ids=np.ascontiguousarray(pa_table["rp_id"].to_numpy(), dtype=np.int32),
+            losses=np.ascontiguousarray(pa_table["loss_amount"].to_numpy(), dtype=np.float64),
+            content_hash=content_hash,
+            region_peril_keys=rp_keys,
+            group_losses=decoded_groups or None,
+            peril_vendor_map=pvm,
+        )
+        _remote_cache_put(cache_key, loaded_tbl)
+        return loaded_tbl
 
     if kind == "parquet":
         pa_table = pq.read_table(io.BytesIO(spec["parquet_bytes"]))
@@ -289,8 +431,11 @@ def build_optimizer_payload(
     unl_snapshot_deals: list[ProgrammeDeal] | None = None,
     unl_linked_deals: dict[str, ProgrammeDeal] | None = None,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Serialize all inputs needed to execute an optimizer job remotely on Modal."""
+    """Serialize all inputs needed to execute an optimizer job remotely on an HTTP worker or Modal."""
+    from app.services.region_taxonomy import load_region_taxonomy
+
     payload: dict[str, Any] = {
         "operation": operation,
         "req": req.model_dump(mode="json"),
@@ -300,12 +445,13 @@ def build_optimizer_payload(
             if all_programmes is not None
             else None
         ),
-        "yelt": encode_yelt(yelt, is_industry=False),
-        "ind_yelt": encode_yelt(ind_yelt, is_industry=True),
-        "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
+        "yelt": encode_yelt(yelt, is_industry=False, env=env),
+        "ind_yelt": encode_yelt(ind_yelt, is_industry=True, env=env),
+        "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False, env=env) for k, v in (yelt_by_sim_id or {}).items()},
         "num_points": num_points,
         "sim_loss_files": load_sim_loss_files(),
         "experience_fits": serialize_all_experience_fits(),
+        "region_taxonomy": load_region_taxonomy().model_dump(mode="json"),
     }
     if unl_snapshot_deals is not None:
         payload["unl_snapshot_deals"] = [p.model_dump(mode="json") for p in unl_snapshot_deals]
@@ -349,15 +495,21 @@ def _make_remote_unl_resolver(
 def execute_optimizer_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute a serialized optimizer payload using the existing engine.
 
-    Runs inside the Modal CPU container (and can be called directly in unit tests).
+    Runs inside the HTTP compute worker or Modal CPU container (and can be called directly in unit tests).
     """
+    from app.services.region_taxonomy import bind_region_taxonomy, reset_region_taxonomy_binding
+
     catalog = payload.get("sim_loss_files")
     token = bind_sim_loss_files(catalog) if isinstance(catalog, dict) else None
     raw_fits = payload.get("experience_fits")
     fit_token = bind_experience_fits(deserialize_experience_fits(raw_fits)) if isinstance(raw_fits, dict) else None
+    raw_tax = payload.get("region_taxonomy")
+    tax_token = bind_region_taxonomy(raw_tax) if isinstance(raw_tax, dict) else None
     try:
         return _execute_optimizer_payload_inner(payload)
     finally:
+        if tax_token is not None:
+            reset_region_taxonomy_binding(tax_token)
         if fit_token is not None:
             reset_experience_fits(fit_token)
         if token is not None:
@@ -718,6 +870,7 @@ def dispatch_optimizer_run(
         unl_snapshot_deals=unl_deals,
         unl_linked_deals=unl_linked,
         yelt_by_sim_id=yelt_by_sim_id,
+        env=env,
     )
     if use_http_worker:
         envelope = invoke_http_worker("/internal/v1/optimizer", payload, env=env)
