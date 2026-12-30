@@ -85,7 +85,7 @@ cp .env.example .env
 How the multi-tier cloud topology works:
 - **`api`** (`KRAKEN_ROLE=api`) handles all 40 interactive users, CMS, Burn & Claims, Exposure Map, and fast single-deal DAG evaluations. **Scaling rule:** Keep `api` at **1 vertically scaled instance** (GIL-free Rust `py.allow_threads` + `heavy_eval` semaphore scales across 32–48 cores while keeping in-process YELT and Deal Analytics caches 100% coherent across users) and scale **`worker` horizontally** (`KRAKEN_WORKER_REPLICAS=2..N`).
 - **`worker`** (`KRAKEN_ROLE=worker`, horizontally scalable stateless replicas from the **exact same `kraken-appliance` image**) runs `app.worker_app:worker_app` on internal port `8001`.
-- `api` dispatches heavy Optimizer / Frontier sweeps (and optional page rollups when `KRAKEN_WORKER_PAGE_CALC=1`) to `KRAKEN_WORKER_URL` over gzip-compressed JSON authenticated via **timestamped constant-time HMAC-SHA256 (`X-Kraken-Timestamp` + `X-Kraken-Signature`)** with anti-replay skew checks and streaming gzip-bomb size caps (`backend/app/services/http_worker.py`).
+- `api` dispatches heavy Optimizer / Frontier sweeps (and optional page rollups when `KRAKEN_WORKER_PAGE_CALC=1`) to `KRAKEN_WORKER_URL` over gzip-compressed JSON authenticated via **timestamped + nonce-bound constant-time HMAC-SHA256 (`X-Kraken-Timestamp` + `X-Kraken-Nonce` + `X-Kraken-Signature`)** backed by a bounded TTL `NonceReplayGuard` (defeating both cross-window and intra-window replays) and streaming gzip-bomb size caps (`HTTP 413`, `backend/app/services/http_worker.py`).
 
 ### Option C — Developer / Demo Cloud (`KRAKEN_DEPLOYMENT_PROFILE=starter_cloud`, Default)
 When `KRAKEN_DEPLOYMENT_PROFILE` is unset, Kraken preserves the lightweight 1 vCPU / 2 GB baseline (`pool_size=5`, `YELT_CACHE_MAX=6`, single-flight `heavy_eval` with `malloc_trim`, and optional Modal offload when `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` are present).
@@ -106,3 +106,51 @@ When `KRAKEN_DEPLOYMENT_PROFILE` is unset, Kraken preserves the lightweight 1 vC
 | **Automatic Secret & License Redaction** | Response middleware and log scrubber mask API keys, DB URLs, worker secrets, and `KRL1.*` license tokens across all JSON payloads and error traces. | `backend/app/services/secret_redaction.py` |
 | **Actuarial & SOX Audit Trail** | Every bind, pricing run, rollup, optimizer solve, and assumption edit writes an immutable SHA-256 content-hashed `LineageManifestRecord` with actor identity, IP, and before/after diffs; contract writes enforce optimistic concurrency (`HTTP 409`). | `backend/app/services/lineage.py`, `backend/app/db/models.py` |
 | **Operational Readiness Probe** | `GET /api/health` (liveness) and `GET /api/system/deployment-status` (active profile, compute mode, DB dialect, hardware limits, and redacted license entitlement status). | `backend/app/main.py` |
+
+---
+
+## 4. License Entitlements, Feature Gating & Readiness Diagnostics
+
+Every `KRL1.<payload>.<sig>` certificate enforces four runtime controls offline with zero external network calls:
+
+1. **Feature Route Gating (`features` claim):** Passing `--features all` (default) unlocks every module. Restricting `features` gates specific API route families (`HTTP 403` with `licenseStatus: "FEATURE_NOT_LICENSED"`):
+   - `optimizer` → `/api/optimizer/*`
+   - `live_weather` → `/api/exposure/live-weather/*` and `/api/live-weather/*`
+   - `shadow_revaluation` → `/api/cat-models/book-revaluation`
+   - `cat_model_api` → `/api/cat-models/*` and `/api/model-runs/*`
+   - Core underwriting routes (Programs, Burn & Claims, Structuring Studio, Portfolio Returns, Exposure Map, Exports) remain accessible under any valid license.
+2. **Central Programme Cap (`maxProgrammes` claim):** Enforced centrally inside `ContractStore.create_contract` and `enforce_programme_cap`, covering every creation path (`/api/contracts`, `/api/ilw/promote`, `/api/contracts/{id}/renew`, and `/api/submissions/{id}/confirm`). Exceeding the cap returns `HTTP 403` (`PROGRAMME_CAP_REACHED`).
+3. **Rolling 30-Day Active Seat Cap (`maxSeats` claim):** Under `KRAKEN_AUTH_MODE=trusted_proxy`, verified SSO user identities are tracked in a rolling 30-day window (`SEAT_WINDOW_DAYS = 30`, persisted in `DeskPreferenceRecord`). New users beyond `maxSeats` receive `HTTP 403` (`SEAT_LIMIT_REACHED`).
+4. **Monotonic Clock-Rollback Defense (`CLOCK_ROLLBACK`):** A UTC high-water mark is persisted in `DeskPreferenceRecord` with a 15-minute benign NTP drift tolerance (`CLOCK_ROLLBACK_TOLERANCE_S = 900`). Rolling a server's clock back beyond 15 minutes fails closed with `HTTP 403` (`CLOCK_ROLLBACK`).
+
+### Readiness Endpoint (`GET /api/system/deployment-status`)
+Exempt from license/auth blocking so load balancers and SIEM monitors can always inspect appliance state without leaking secrets. Its top-level `status` reports:
+- `"ok"` — license is `VALID` / `GRACE_PERIOD` (or dev unenforced) **and** authentication posture is properly configured.
+- `"license_blocked"` — license is `MISSING`, `INVALID_FORMAT`, `INVALID_SIGNATURE`, `EXPIRED`, `CLOCK_ROLLBACK`, or `MODE_NOT_PERMITTED`.
+- `"auth_unconfigured"` — `APPLIANCE_LOCKED=True` with no valid proxy trust (`KRAKEN_AUTH_PROXY_SECRET` / `KRAKEN_TRUSTED_PROXY_CIDRS`) and `KRAKEN_ALLOW_UNAUTHENTICATED_LAN` off, or `KRAKEN_AUTH_MODE=trusted_proxy` with neither secret nor CIDR allowlist set.
+
+---
+
+## 5. Enterprise Environment Variable Reference
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `KRAKEN_DEPLOYMENT_PROFILE` | `starter_cloud` | `starter_cloud` (2 GB baseline), `onprem` (high-RAM bare-metal/VM), or `enterprise_cloud` (managed DB + HTTP workers). |
+| `KRAKEN_HOST_CPU_CORES` / `KRAKEN_HOST_MEMORY_GB` | Auto-detected | Optional container/host CPU and GiB RAM overrides for runtime sizing. |
+| `KRAKEN_HEAVY_CONCURRENCY` / `RAYON_NUM_THREADS` | Profile-scaled | Bounds concurrent heavy evaluations (`heavy_eval` / worker semaphore) and Rust Rayon threads per evaluation. |
+| `KRAKEN_YELT_CACHE_MAX` / `KRAKEN_DEAL_ANALYTICS_CACHE_MAX` | Profile-scaled | Max in-RAM YELT tables (`6` → `512`) and Deal Analytics LRU entries (`64` → `1024`). |
+| `KRAKEN_DB_POOL_SIZE` / `KRAKEN_DB_MAX_OVERFLOW` | Profile-scaled | PostgreSQL SQLAlchemy pool bounds (`5+5` starter, `24+36` onprem, `20+30` enterprise_cloud). |
+| `KRAKEN_TRIM_MEMORY` | Profile-scaled | Forces glibc `malloc_trim` after heavy evals (`true` on `<8 GB`, `false` on high-RAM `onprem`/`enterprise_cloud`). |
+| `KRAKEN_LICENSE_KEY` | *(required in appliance)* | Signed offline Ed25519 certificate `KRL1.<payload>.<signature>`. |
+| `KRAKEN_REQUIRE_LICENSE` | `0` (forced `1` in appliance) | Enables license verification in non-appliance builds (`APPLIANCE_LOCKED=True` ignores overrides). |
+| `KRAKEN_AUTH_MODE` | `none` (`trusted_proxy` in customer bundle) | Set `trusted_proxy` for Entra ID / Okta / ALB OIDC reverse-proxy SSO identity verification. |
+| `KRAKEN_AUTH_USER_HEADER` | `X-Auth-Request-User` | Header injected by the trusted SSO reverse proxy carrying the authenticated user identity. |
+| `KRAKEN_AUTH_PROXY_SECRET` | *(unset)* | Shared secret injected by the reverse proxy as `X-Kraken-Proxy-Secret` (verified constant-time). |
+| `KRAKEN_TRUSTED_PROXY_CIDRS` | *(unset)* | Comma-separated IP/CIDR allowlist of trusted reverse-proxy socket peers (e.g. `10.0.1.0/24`). |
+| `KRAKEN_ALLOW_UNAUTHENTICATED_LAN` | `0` | Explicit opt-in to run a locked appliance without SSO proxy on an isolated single-desk evaluation LAN. |
+| `KRAKEN_WORKER_URL` / `KRAKEN_WORKER_SECRET` | *(unset)* | Internal HTTP worker endpoint (`http://worker:8001`) and shared HMAC-SHA256 secret (required when `APPLIANCE_LOCKED=True`). |
+| `KRAKEN_WORKER_PAGE_CALC` | `0` | Set to `1` to also offload interactive portfolio/deal page rollups to `KRAKEN_WORKER_URL`. |
+| `KRAKEN_WORKER_MAX_SKEW_S` | `300` | Maximum allowed clock skew (seconds) on signed worker requests; nonce cache TTL is `2 × skew`. |
+| `KRAKEN_WORKER_MAX_BODY_MB` / `KRAKEN_WORKER_MAX_DECOMPRESSED_MB` | `256` / `512` | Streaming compressed and decompressed payload safety caps on worker endpoints (`HTTP 413`). |
+| `CORS_ALLOW_ORIGINS` | `*` (strict allowlist in bundle) | Comma-separated allowed browser origins; never reflected on untrusted origins or 500 error responses. |
+| `KRAKEN_DISABLE_OPENAPI_DOCS` / `KRAKEN_ENABLE_HSTS` | `0` (`1` in bundle) | Disables `/docs`, `/redoc`, `/openapi.json` and emits `Strict-Transport-Security`. |

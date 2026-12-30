@@ -22,7 +22,7 @@ Local `uvicorn` still defaults to SQLite at `{ROARING_LION_DATA_DIR}/roaring_lio
    ```bash
    cd backend && PYTHONPATH=. alembic upgrade head
    ```
-   `upgrade head` is safe in both cases: an empty database gets revision `0001`, and a database that already has the 48 ORM tables is stamped at head instead of failing with DuplicateTable.
+   `upgrade head` is safe in both cases: an empty database gets revision `0001` through `0008`, and a database that already has the 50 ORM tables is stamped at head instead of failing with DuplicateTable.
 3. Copy an existing SQLite file:
    ```bash
    python backend/scripts/migrate_sqlite_to_postgres.py --dry-run \
@@ -35,15 +35,31 @@ Local `uvicorn` still defaults to SQLite at `{ROARING_LION_DATA_DIR}/roaring_lio
 4. Copy Parquet and upload files (`sim_sets/`, `edm_locations/`, `intake_files/`, watch/spool folders) onto the same `ROARING_LION_DATA_DIR` the API process reads. Those bytes stay on disk; Postgres holds catalogue rows and paths.
 5. Start the API. `init_engine()` still creates missing tables and applies additive SQLite/Postgres column patches so existing local DBs keep working. After the API has started once, `alembic upgrade head` remains safe.
 
-The API process pool is sized for a 2 GB RAM / 1 CPU host: `pool_pre_ping=True`, `pool_size=5`, `max_overflow=5`.
+Database connection pools and in-process caches scale automatically from `KRAKEN_DEPLOYMENT_PROFILE` (`backend/app/services/runtime_profile.py`):
+- **`starter_cloud` (default — 2 GB RAM / 1 CPU host):** `pool_pre_ping=True`, `pool_size=5`, `max_overflow=5`, `YELT_CACHE_MAX=6`, `heavy_concurrency=1`, with post-eval `malloc_trim`.
+- **`onprem` (dedicated 32–48 core / 128–384 GB server):** `pool_size=24`, `max_overflow=36`, `YELT_CACHE_MAX=512`, `DEAL_ANALYTICS_CACHE_MAX=1024`, `heavy_concurrency` up to `16`, `malloc_trim` disabled.
+- **`enterprise_cloud` (AWS / Azure / GCP managed Postgres + HTTP workers):** `pool_size=20`, `max_overflow=30`, `YELT_CACHE_MAX` up to `512`, `DEAL_ANALYTICS_CACHE_MAX=512`, `heavy_concurrency` up to `12`, `malloc_trim` disabled.
+- Override any pool bound explicitly via `KRAKEN_DB_POOL_SIZE` and `KRAKEN_DB_MAX_OVERFLOW`.
 
-## 2. Hosted Commercial SaaS — AWS ECS Fargate (Recommended First)
-Best for running RoaringLion as a multi-tenant or dedicated single-tenant SaaS with minimal DevOps overhead:
-1. Push images to ECR (`roaringlion-api`, `roaringlion-web`).
-2. Store `DATABASE_URL` (RDS Postgres) and optional `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` / LLM keys in AWS Secrets Manager.
-3. Register `deploy/ecs/task-definition.json` and point an Application Load Balancer to port `80` (`roaringlion-web`) and `/api/*` (`roaringlion-api:8000`).
+## 2. Turnkey Customer Appliance (`deploy/customer-bundle/`, Zero Kubernetes / Zero Modal)
+For licensed on-premise or corporate cloud VPC installations without source code:
+```bash
+cd deploy/customer-bundle
+cp .env.example .env
+# Set KRAKEN_LICENSE_KEY, POSTGRES_PASSWORD or DATABASE_URL, KRAKEN_AUTH_PROXY_SECRET, CORS_ALLOW_ORIGINS
+./install.sh onprem      # Bundled PostgreSQL 16 + API + unprivileged Nginx Web
+# OR for AWS RDS / Azure Postgres / GCP Cloud SQL + stateless HTTP compute workers:
+./install.sh cloud       # API + horizontally scalable worker replicas (KRAKEN_WORKER_URL) + Web
+```
+Verify health, runtime sizing, auth status, and redacted license entitlements via `GET /api/system/deployment-status`.
 
-## 3. Enterprise Client VPC / Self-Hosted — Kubernetes Helm Chart
+## 3. Hosted Commercial SaaS — AWS ECS Fargate
+Best for running Kraken as a multi-tenant or dedicated single-tenant cloud service with minimal DevOps overhead:
+1. Push images to ECR (`kraken-appliance` / `roaringlion-api`, `kraken-web` / `roaringlion-web`).
+2. Store `DATABASE_URL` (RDS Postgres), `KRAKEN_WORKER_SECRET` (for dedicated corporate VPC compute workers via `KRAKEN_WORKER_URL`, replacing Modal), `KRAKEN_AUTH_PROXY_SECRET`, and optional LLM keys in AWS Secrets Manager.
+3. Register `deploy/ecs/task-definition.json` and point an Application Load Balancer to port `8080` (`kraken-web`) and `/api/*` (`kraken-appliance:8000`).
+
+## 4. Enterprise Client VPC / Self-Hosted — Kubernetes Helm Chart (Optional)
 Best when selling to Tier-1 reinsurers or carriers requiring deployment inside their own EKS / AKS / OpenShift cluster:
 ```bash
 kubectl create secret generic roaringlion-secrets \

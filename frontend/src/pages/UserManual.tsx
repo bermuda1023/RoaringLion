@@ -147,8 +147,10 @@ const MANUAL_SECTIONS: ManualSection[] = [
 
         <h4>Shareable Deep-Link URL Reference</h4>
         <p>
-          Every view synchronizes directly with the browser URL bar. Copy any URL to bookmark or share the exact
-          programme, tab, or comparison mode with a colleague:
+          Every view synchronizes directly with the browser URL bar. Click the <strong>Kraken</strong> logo/title in the
+          top-left sidebar at any time to return directly to the <strong>Programs</strong> home ledger (
+          <code>/contracts</code>), or copy any URL to bookmark or share the exact programme, tab, or comparison mode
+          with a colleague:
         </p>
         <table className="dense-table">
           <thead>
@@ -983,6 +985,15 @@ const MANUAL_SECTIONS: ManualSection[] = [
             <code>IF</code>, and cross-sheet links) for every ROL, ELR, Profit, Experience Mix blend, Marginal Tail Δ, and
             Portfolio RoC metric.
           </li>
+          <li>
+            <strong>Collapsible Analysis Panels &amp; Fast Staged DAG Refresh:</strong> All five lower Studio panels (
+            <em>House Uplift</em>, <em>Review Statistics</em>, <em>Adjusted View Curve Skew &amp; Experience Blending</em>,{' '}
+            <em>Deal Analytics</em>, and <em>Model Comparison · Year-over-Year EP</em>) expand and collapse independently.
+            By default, <em>Experience Blending</em> and <em>Deal Analytics</em> start collapsed to keep the canvas clean
+            and responsive: whenever you edit layer terms or uplifts, fast DAG node statistics and layer losses paint
+            immediately first while <em>Deal Analytics</em> (with/without book marginals) and <em>Model Comparison</em>{' '}
+            finish recalculating in the background.
+          </li>
         </ul>
 
         <h4>Deal-Level &amp; Industry Non-Destructive YELT Reshaper</h4>
@@ -1065,11 +1076,16 @@ const MANUAL_SECTIONS: ManualSection[] = [
             </ul>
           </li>
           <li>
-            <strong>Exact Additive Euler Co-TVaR (Acerbi–Tasche):</strong> At return period <code>RP</code> (tail
-            probability <code>α = 1 / RP</code>, e.g. <code>k = 400</code> worst trials out of <code>100,000</code> at
-            1-in-250), ties at the VaR boundary threshold are split proportionally via the exact Acerbi–Tasche fractional
-            weight so individual layer Co-TVaR contributions sum identically to Portfolio TVaR (verified live on screen
-            via <strong>Co-TVaR Sum Err ≈ 0</strong>).
+            <strong>Exact Additive Euler Co-TVaR (Acerbi–Tasche), Programme Collapse &amp; Adjustable Return Period:</strong>{' '}
+            At return period <code>RP</code> (tail probability <code>α = 1 / RP</code>, e.g. <code>k = 400</code> worst
+            trials out of <code>100,000</code> at 1-in-250), ties at the VaR boundary threshold are split proportionally
+            via the exact Acerbi–Tasche fractional weight so individual layer Co-TVaR contributions sum identically to
+            Portfolio TVaR (verified live on screen via <strong>Co-TVaR Sum Err ≈ 0</strong>). The{' '}
+            <strong>Euler Capital Allocation</strong> table defaults to a clean <strong>Programme-level</strong> summary
+            — click any programme row (or use <strong>Expand layers / Collapse layers</strong>) to inspect its underlying
+            layers, and use the header <strong>Return period</strong> selector to switch Euler Co-TVaR, Diversification
+            %, and Marginal RoC live across <code>1-in-10</code> through <code>1-in-1,000</code> (default{' '}
+            <code>1-in-250</code>).
           </li>
           <li>
             <strong>Profit Build-Up Waterfall:</strong> Displayed directly beneath the responsive KPI strip (formatted
@@ -1371,12 +1387,23 @@ const MANUAL_SECTIONS: ManualSection[] = [
           </li>
         </ul>
 
-        <h4>Audit Trail &amp; SHA-256 Run Lineage (<code>/audit</code>)</h4>
+        <h4>Audit Trail, SHA-256 Run Lineage &amp; Enterprise Appliance Governance (<code>/audit</code>)</h4>
         <ul>
           <li>
             Every stochastic run, deterministic stress test, layer bind, programme edit, and fund-assumption update logs
             an immutable database record containing a canonical <strong>SHA-256 input/output manifest hash</strong>,
-            timestamp, client IP, and optional workstation actor label (<code>X-Kraken-Actor-Name</code>).
+            timestamp, client IP, and actor identity (verified SSO identity when running behind{' '}
+            <code>KRAKEN_AUTH_MODE=trusted_proxy</code>, or optional workstation label <code>X-Kraken-Actor-Name</code>{' '}
+            in local dev).
+          </li>
+          <li>
+            <strong>On-Premise &amp; Corporate Cloud Appliances:</strong> Kraken runs identically on dedicated bare-metal
+            / internal VMs (<code>KRAKEN_DEPLOYMENT_PROFILE=onprem</code>) and inside AWS / Azure / GCP VPCs (
+            <code>KRAKEN_DEPLOYMENT_PROFILE=enterprise_cloud</code> with stateless HMAC-authenticated HTTP compute
+            workers — no Modal or Kubernetes required). Compiled customer appliances verify Ed25519 license certificates
+            100% offline (enforcing expiry/grace, clock-rollback protection, licensed features, programme caps, and
+            rolling 30-day active SSO seats). Operators can inspect live sizing, compute topology, auth posture, and
+            redacted license status at <code>GET /api/system/deployment-status</code>.
           </li>
         </ul>
 
@@ -1503,6 +1530,30 @@ const MANUAL_SECTIONS: ManualSection[] = [
               <td>
                 Select the explicit unit and total simulation years (e.g. <code>100000</code>) in the upload dialog and
                 verify the CSV export completed cleanly.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>HTTP 403 — License / Entitlement Blocked</strong> (<code>EXPIRED</code>, <code>FEATURE_NOT_LICENSED</code>, <code>PROGRAMME_CAP_REACHED</code>, <code>SEAT_LIMIT_REACHED</code>, <code>CLOCK_ROLLBACK</code>)</td>
+              <td>
+                In a licensed enterprise appliance, the offline Ed25519 certificate is missing/expired past grace, the
+                requested route feature or programme/30-day-seat cap was reached, or the server clock moved backward
+                beyond the 15-minute NTP tolerance.
+              </td>
+              <td>
+                Check <code>GET /api/system/deployment-status</code> for the exact status code, install an updated{' '}
+                <code>KRAKEN_LICENSE_KEY</code> from your vendor, or synchronize host NTP time.
+              </td>
+            </tr>
+            <tr>
+              <td><strong>HTTP 503 — Enterprise Auth Unconfigured</strong></td>
+              <td>
+                Compiled customer appliances fail closed until corporate SSO reverse-proxy trust (
+                <code>KRAKEN_AUTH_MODE=trusted_proxy</code> with <code>KRAKEN_AUTH_PROXY_SECRET</code> and/or{' '}
+                <code>KRAKEN_TRUSTED_PROXY_CIDRS</code>) is configured.
+              </td>
+              <td>
+                Configure your Entra ID / Okta / ALB OIDC proxy settings in <code>.env</code> (or set{' '}
+                <code>KRAKEN_ALLOW_UNAUTHENTICATED_LAN=1</code> only for isolated single-desk evaluations) and restart.
               </td>
             </tr>
           </tbody>
