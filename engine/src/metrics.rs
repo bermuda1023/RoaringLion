@@ -205,6 +205,28 @@ pub fn compute_portfolio_ep_splits(
     return_periods: &[f64],
     region_peril_keys: &[String],
 ) -> Result<PortfolioEpSplits, String> {
+    compute_portfolio_ep_splits_with_regions(
+        events,
+        trial_ids,
+        event_ids,
+        rp_ids,
+        num_trials,
+        return_periods,
+        region_peril_keys,
+        None,
+    )
+}
+
+pub fn compute_portfolio_ep_splits_with_regions(
+    events: &[f64],
+    trial_ids: &[u32],
+    event_ids: &[u64],
+    rp_ids: &[i32],
+    num_trials: usize,
+    return_periods: &[f64],
+    region_peril_keys: &[String],
+    region_overrides: Option<&[String]>,
+) -> Result<PortfolioEpSplits, String> {
     if events.len() != trial_ids.len() || events.len() != event_ids.len() || events.len() != rp_ids.len() {
         return Err("event, trial, event-id, and region-peril arrays must be the same length".to_string());
     }
@@ -281,7 +303,12 @@ pub fn compute_portfolio_ep_splits(
     let mut rp_peril = vec![0usize; region_peril_keys.len()];
     for &rp in &present {
         let key = &region_peril_keys[rp];
-        let region = region_of(key).to_string();
+        let region = region_overrides
+            .and_then(|ov| ov.get(rp))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| region_of(key).to_string());
         let ridx = if let Some(&idx) = region_index.get(&region) {
             idx
         } else {
@@ -754,5 +781,43 @@ mod tests {
         assert!((aep[1] - (-7.0)).abs() < 1e-12);
         assert!(oep[2].abs() < 1e-12);
         assert!(aep[2].abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_portfolio_ep_splits_with_custom_region_overrides_merges_multistate_event() {
+        // One hurricane (event_id=77) hits both Texas ($6M, rp=0) and Louisiana ($4M, rp=1) in trial 1.
+        // Under custom firm taxonomy mapping BOTH distinct rp_ids to "US-GULF", Gulf OEP and AEP must see one $10M event.
+        let events = [6.0_f64, 4.0, 3.0];
+        let trials = [1_u32, 1, 2];
+        let event_ids = [77_u64, 77, 88];
+        let rps = [0_i32, 1, 2];
+        let keys = vec![
+            "US-TX-WS".to_string(),
+            "US-LA-WS".to_string(),
+            "US-CA-EQ".to_string(),
+        ];
+        let region_overrides = vec![
+            "US-GULF".to_string(),
+            "US-GULF".to_string(),
+            "US-CA".to_string(),
+        ];
+
+        let splits = compute_portfolio_ep_splits_with_regions(
+            &events,
+            &trials,
+            &event_ids,
+            &rps,
+            2,
+            &[2.0],
+            &keys,
+            Some(&region_overrides),
+        )
+        .unwrap();
+
+        let gulf = splits.by_region.iter().find(|s| s.key == "US-GULF").unwrap();
+        assert!((gulf.max_occ - 10.0).abs() < 1e-9);
+        assert!((gulf.aal - 5.0).abs() < 1e-9);
+        let ca = splits.by_region.iter().find(|s| s.key == "US-CA").unwrap();
+        assert!((ca.max_occ - 3.0).abs() < 1e-9);
     }
 }

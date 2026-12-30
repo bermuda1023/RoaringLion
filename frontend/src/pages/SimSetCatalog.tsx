@@ -21,6 +21,7 @@ export function SimSetCatalog() {
   const [vendor, setVendor] = useState('RMS');
   const [file, setFile] = useState<File | null>(null);
   const [rateFile, setRateFile] = useState<File | null>(null);
+  const [assignNonSeasonalDays, setAssignNonSeasonalDays] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [sort, setSort] = useState<TableSort | null>(null);
   const onSort = (column: string) => setSort((current) => toggleSort(current, column));
@@ -66,6 +67,7 @@ export function SimSetCatalog() {
       if (region.trim()) fd.append('region', region.trim());
       if (peril.trim()) fd.append('peril', peril.trim());
       if (vendor.trim()) fd.append('vendor', vendor.trim());
+      if (assignNonSeasonalDays) fd.append('assign_non_seasonal_days', 'true');
       if (rateFile) fd.append('event_rate_file', rateFile);
       return api.ingestLossFile(fd);
     },
@@ -159,15 +161,16 @@ export function SimSetCatalog() {
           <span>Upload ELT, PLT, or YELT/YLT</span>
         </div>
         <p style={{ margin: '0 0 8px', fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
-          CSV or Parquet. RMS ELT headers such as EventID, Loss, Standard Deviation Independent,
+          CSV, gzipped CSV (<code>.csv.gz</code>), or Parquet (up to 5M ELT rows, simulated in parallel via the Rust Rayon kernel).
+          RMS ELT headers such as EventId, Loss, Standard Deviation Independent,
           Standard Deviation Correlated, and Exposure are recognised. Declare dollars, thousands,
           millions, or billions. Amounts are never rescaled from their size. An ELT without Rate
           needs the matching event-rate table for the same catalogue. Vendor ELTs simulate to
           100,000 years on the platform.
         </p>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <input type="file" aria-label="Event loss table file" accept=".csv,.parquet" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
-          <input type="file" aria-label="Event rate table file" accept=".csv,.parquet" onChange={(e) => setRateFile(e.target.files?.[0] ?? null)} />
+          <input type="file" aria-label="Event loss table file" accept=".csv,.csv.gz,.gz,.parquet" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+          <input type="file" aria-label="Event rate table file" accept=".csv,.csv.gz,.gz,.parquet" onChange={(e) => setRateFile(e.target.files?.[0] ?? null)} />
           <input aria-label="Simulation set name" value={name} autoComplete="off" onChange={(e) => setName(e.target.value)} placeholder="Simulation Set Name" style={{ width: 180 }} />
           <input aria-label="Vendor catalogue id" value={catalogId} autoComplete="off" onChange={(e) => setCatalogId(e.target.value)} placeholder="Catalogue id" style={{ width: 140 }} />
           <input aria-label="Vendor" value={vendor} autoComplete="off" onChange={(e) => setVendor(e.target.value)} placeholder="RMS or AIR" style={{ width: 90 }} />
@@ -192,6 +195,17 @@ export function SimSetCatalog() {
             <option value="USD">Dollars</option>
             <option value="USD_B">Billions ($B)</option>
           </select>
+          <label
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 'var(--fs-xs)', color: 'var(--text-muted)', cursor: 'pointer' }}
+            title="For non-seasonal perils like Earthquake where RMS event-rate tables omit Day, assign a deterministic catalog-seeded 1-365 day shared across all deals."
+          >
+            <input
+              type="checkbox"
+              checked={assignNonSeasonalDays}
+              onChange={(e) => setAssignNonSeasonalDays(e.target.checked)}
+            />
+            Uniform EQ days if Rate omits Day
+          </label>
           <button
             className="btn"
             disabled={!file || uploadMut.isPending || !name.trim() || !lossUnit || !catalogId.trim()}

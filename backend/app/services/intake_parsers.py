@@ -29,9 +29,11 @@ from app.services.loss_catalogue import (
     CatalogueError,
     declared_trial_count_from_rows,
     declared_unit_from_rows,
+    maybe_decompress_gzip,
     parse_csv_rows,
     require_known_region_peril,
     unit_from_header,
+    validate_csv_not_truncated,
 )
 from app.models.intake import (
     ExtractedClaimRow,
@@ -51,9 +53,9 @@ MAX_EXCEL_SHEETS = 12
 MAX_EXCEL_ROWS_PER_SHEET = 2_000
 MAX_EXCEL_COLS = 30
 MAX_TEXT_CHARS = 120_000
-MAX_ELT_ROWS = 50_000
+MAX_ELT_ROWS = 5_000_000
 MAX_ELT_ANNUAL_RATE = 1_000.0
-MAX_ELT_EXPECTED_EVENTS = 2_000_000
+MAX_ELT_EXPECTED_EVENTS = 100_000_000
 MIN_YELT_TRIALS = 1
 MAX_YELT_TRIALS = 1_000_000
 
@@ -177,6 +179,109 @@ def _find_col(col_map: dict[str, str], candidates: set[str]) -> str | None:
         if c in col_map:
             return col_map[c]
     return None
+
+
+def classify_modelling_header(
+    raw_bytes: bytes,
+    filename: str,
+) -> tuple[IntakeFileKind | None, dict[str, Any]]:
+    """Header-only O(1) classifier for CSV, .csv.gz, and Parquet ELTs / PLTs / YELTs.
+
+    Avoids materializing millions of Python dicts/Pydantic rows on large vendor uploads
+    (e.g. 26 MB / 450k-row RMS EQ ELTs or 200 MB SCS catalogues).
+    """
+    data, clean_name = maybe_decompress_gzip(raw_bytes, filename or "")
+    ext = Path(clean_name).suffix.lower()
+    if ext == ".parquet":
+        import pyarrow.parquet as pq
+
+        pf = pq.ParquetFile(io.BytesIO(data))
+        header = [str(n).strip() for n in pf.schema_arrow.names]
+    elif ext == ".csv":
+        nl = data.find(b"\n")
+        first_line = (data[:nl] if nl != -1 else data[:16_384]).decode("utf-8-sig", errors="replace")
+        try:
+            header = [h.strip() for h in next(csv.reader([first_line]))]
+        except StopIteration:
+            return None, {}
+    else:
+        return None, {}
+
+    if not header or len(header) < 2:
+        return None, {}
+
+    col_map = {_norm_col(h): h for h in header if h and h.strip()}
+    trial_col = _find_col(col_map, _TRIAL_COLS)
+    event_col = _find_col(col_map, _EVENT_COLS)
+    loss_col = _find_col(col_map, _LOSS_COLS)
+    rate_col = _find_col(col_map, _RATE_COLS)
+    mean_col = _find_col(col_map, _MEAN_COLS)
+    sd_i_col = _find_col(col_map, _SD_INDEP_COLS)
+    sd_c_col = _find_col(col_map, _SD_CORR_COLS)
+    max_col = _find_col(col_map, _MAX_LOSS_COLS)
+    day_col = _find_col(col_map, _DAY_COLS)
+    rp_col = _find_col(col_map, _RP_COLS)
+    vendor_elt = _header_is_vendor_elt(col_map) or (
+        bool(event_col) and not trial_col and not rate_col and bool(loss_col or mean_col)
+    )
+
+    if trial_col and loss_col:
+        return IntakeFileKind.YELT, {
+            "trial_col": trial_col,
+            "event_col": event_col or "",
+            "loss_col": loss_col,
+            "day_col": day_col,
+            "region_peril_col": rp_col,
+            "loss_unit": unit_from_header(loss_col),
+        }
+
+    if event_col and not trial_col and (mean_col or loss_col) and (
+        rate_col or vendor_elt or sd_i_col or sd_c_col or max_col
+    ):
+        val_col = mean_col or loss_col
+        return IntakeFileKind.ELT, {
+            "event_col": event_col,
+            "rate_col": rate_col,
+            "loss_col": val_col,
+            "sd_indep_col": sd_i_col,
+            "sd_corr_col": sd_c_col,
+            "max_loss_col": max_col,
+            "day_col": day_col,
+            "region_peril_col": rp_col,
+            "vendor_elt": bool(vendor_elt or not rate_col),
+            "loss_unit": unit_from_header(val_col),
+        }
+
+    return None, {}
+
+
+def _detect_csv_modelling_header_only_yelt(
+    raw_bytes: bytes,
+    trial_col: str,
+    event_col: str,
+    loss_col: str,
+    day_col: str | None,
+    rp_col: str | None,
+) -> DetectedYeltSpec:
+    import polars as pl
+
+    validate_csv_not_truncated(raw_bytes)
+    df = pl.read_csv(io.BytesIO(raw_bytes), n_rows=100, truncate_ragged_lines=False)
+    default_rp = ""
+    if rp_col and rp_col in df.columns and df.height > 0:
+        val = df[rp_col][0]
+        if val is not None:
+            default_rp = str(val).strip()
+    return DetectedYeltSpec(
+        trial_col=trial_col,
+        event_col=event_col,
+        loss_col=loss_col,
+        day_col=day_col,
+        region_peril_col=rp_col,
+        default_region_peril=default_rp,
+        num_trials=None,
+        loss_unit=unit_from_header(loss_col),
+    )
 
 
 def _header_is_vendor_elt(col_map: dict[str, str]) -> bool:
@@ -460,12 +565,13 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
 
     # YELT: has trial_id + event_id + loss column
     if trial_col and event_col and loss_col:
-        header_rows, rows = parse_csv_rows(raw_bytes)
-        if len(rows) > 200_000:
-            raise ValueError(
-                "This CSV has more than 200,000 rows. The trial count is not taken from a partial read. "
-                "Upload a parquet catalogue or a shorter file."
+        if len(raw_bytes) > 5 * 1024 * 1024:
+            return (
+                IntakeFileKind.YELT,
+                _detect_csv_modelling_header_only_yelt(raw_bytes, trial_col, event_col, loss_col, day_col, rp_col),
+                None,
             )
+        header_rows, rows = parse_csv_rows(raw_bytes)
         default_rp = ""
         if rp_col and rows[0].get(rp_col):
             default_rp = str(rows[0][rp_col]).strip()
@@ -2212,6 +2318,7 @@ def parse_submission_bytes(
     YELT and ELT modelling files are detected deterministically and never sent to any LLM.
     A submission file is not rejected for its size.
     """
+    raw_bytes, filename = maybe_decompress_gzip(raw_bytes, filename)
     ext = Path(filename).suffix.lower()
 
     if ext == ".parquet":
@@ -4139,6 +4246,10 @@ def upload_needs_picture_read(raw_bytes: bytes, filename: str) -> bool:
 
     A corrupt PDF is false so the request can fail immediately. A text PDF is false.
     """
+    try:
+        raw_bytes, filename = maybe_decompress_gzip(raw_bytes, filename)
+    except CatalogueError:
+        return False
     ext = Path(filename).suffix.lower()
     if ext in IMAGE_INTAKE_EXTS:
         return True
@@ -4280,6 +4391,7 @@ def extract_claims_and_exposure_from_bytes(
     if not raw_bytes:
         return [], [], f"Document '{filename}' is empty.", []
 
+    raw_bytes, filename = maybe_decompress_gzip(raw_bytes, filename)
     ext = Path(filename).suffix.lower()
     warnings: list[str] = []
     use_ai = allow_ai or allow_exposure_ai

@@ -65,6 +65,11 @@ from app.engine.experience_blend import (
     serialize_all_experience_fits,
 )
 from app.services.loss_files import bind_sim_loss_files, load_sim_loss_files, reset_sim_loss_files
+from app.services.region_taxonomy import (
+    bind_region_taxonomy,
+    load_region_taxonomy,
+    reset_region_taxonomy_binding,
+)
 from app.services.optimizer_dispatch import (
     decode_yelt,
     encode_yelt,
@@ -154,10 +159,11 @@ def _dispatch(
         return run_local()
     try:
         payload = build_payload()
-        # Captured on the API, where the sim-set rows and experience-mix fits live.
-        # The remote worker binds both instead of reading its own empty database.
+        # Captured on the API, where the sim-set rows, experience-mix fits, and region taxonomy live.
+        # The remote worker binds all three instead of reading its own empty database.
         payload["sim_loss_files"] = load_sim_loss_files()
         payload["experience_fits"] = serialize_all_experience_fits()
+        payload["region_taxonomy"] = load_region_taxonomy().model_dump(mode="json")
         if use_http:
             envelope = invoke_http_worker("/internal/v1/calc", payload, env=env)
         else:
@@ -412,14 +418,18 @@ def bound_gross_loss_vector(
 
 
 def execute_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Run one serialized calculation. This is the Modal worker body."""
+    """Run one serialized calculation. This is the Modal / HTTP worker body."""
     catalog = payload.get("sim_loss_files")
     token = bind_sim_loss_files(catalog) if isinstance(catalog, dict) else None
     raw_fits = payload.get("experience_fits")
     fit_token = bind_experience_fits(deserialize_experience_fits(raw_fits)) if isinstance(raw_fits, dict) else None
+    raw_tax = payload.get("region_taxonomy")
+    tax_token = bind_region_taxonomy(raw_tax) if isinstance(raw_tax, dict) else None
     try:
         return _run_calc_payload(payload)
     finally:
+        if tax_token is not None:
+            reset_region_taxonomy_binding(tax_token)
         if fit_token is not None:
             reset_experience_fits(fit_token)
         if token is not None:

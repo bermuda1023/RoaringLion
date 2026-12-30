@@ -325,10 +325,16 @@ def _allowed_rp_keys_for_filter(
     if zones or perils:
         zp_set = set(all_keys)
         if zones and "ALL" not in zones:
-            z_set = set(zones)
+            from app.services.region_taxonomy import expand_zone_filters_split
+
+            full_z, bare_area_z = expand_zone_filters_split(zones)
             zp_set = {
                 k for k in zp_set
-                if k.rsplit("-", 1)[0] in z_set or k.split("-")[0] in z_set
+                if k.rsplit("-", 1)[0] in full_z
+                or k.rsplit("-", 1)[0].upper() in full_z
+                or k.rsplit("-", 1)[0].upper() in bare_area_z
+                or k.split("-")[0] in full_z
+                or k.split("-")[0].upper() in full_z
             }
         if perils and "ALL" not in perils:
             p_set = set(perils)
@@ -1342,17 +1348,44 @@ def _compute_portfolio_ep_splits(
         all_event_ids = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
         all_rps = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
 
-    raw = json.loads(
-        rle.portfolio_ep_splits(
-            all_events,
-            all_trials,
-            all_event_ids,
-            all_rps,
-            int(yelt.num_trials),
-            PORTFOLIO_EP_RETURN_PERIODS,
-            rp_keys if rp_keys is not None else rp_keys_for(yelt),
+    from app.services.region_taxonomy import remap_keys_for_ep_splits
+
+    raw_keys = list(rp_keys) if rp_keys is not None else rp_keys_for(yelt)
+    mapped_keys, region_names, rp_lut, extra_region_labels = remap_keys_for_ep_splits(raw_keys)
+    if rp_lut is not None and len(all_rps) > 0:
+        safe_idx = np.clip(all_rps, 0, max(len(rp_lut) - 1, 0))
+        eff_rps = np.ascontiguousarray(
+            np.where((all_rps >= 0) & (all_rps < len(rp_lut)), rp_lut[safe_idx], all_rps),
+            dtype=np.int32,
         )
-    )
+    else:
+        eff_rps = all_rps
+
+    if region_names is not None:
+        raw = json.loads(
+            rle.portfolio_ep_splits(
+                all_events,
+                all_trials,
+                all_event_ids,
+                eff_rps,
+                int(yelt.num_trials),
+                PORTFOLIO_EP_RETURN_PERIODS,
+                mapped_keys,
+                region_names,
+            )
+        )
+    else:
+        raw = json.loads(
+            rle.portfolio_ep_splits(
+                all_events,
+                all_trials,
+                all_event_ids,
+                eff_rps,
+                int(yelt.num_trials),
+                PORTFOLIO_EP_RETURN_PERIODS,
+                mapped_keys,
+            )
+        )
 
     def _slices(rows: list[dict[str, Any]]) -> list[PortfolioEpSlice]:
         out: list[PortfolioEpSlice] = []
@@ -1360,7 +1393,7 @@ def _compute_portfolio_ep_splits(
             key = str(row["key"])
             dimension = str(row["dimension"])
             if dimension == "REGION":
-                label = _REGION_LABELS.get(key, key)
+                label = extra_region_labels.get(key) or _REGION_LABELS.get(key, key)
             elif dimension == "PERIL":
                 label = _PERIL_LABELS.get(key, key)
             else:

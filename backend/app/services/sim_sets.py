@@ -18,11 +18,10 @@ import pyarrow.parquet as pq
 
 from app.db.database import get_data_dir, get_session
 from app.db.models import SimSetRecord
-from app.engine.elt_simulator import simulate_elt_to_yelt
-from app.engine.elt_simulator import VENDOR_ELT_TRIALS
+from app.engine.elt_simulator import simulate_elt_arrays_to_yelt, simulate_elt_to_yelt, VENDOR_ELT_TRIALS
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, generate_synthetic_sim_set, rp_keys_for
 from app.engine.trial_map import BOOK_TRIALS, book_sim_set_id, is_book_sim_set_id, map_cross_vendor_to_master, map_to_book_view
-from app.services.event_rates import apply_event_rates
+from app.services.event_rates import apply_event_rates, join_event_rates_arrays
 from app.models.domain import BreadcrumbStep
 from app.models.enums import SimSetFormat
 from app.models.phase1 import EltIngestRequest, LossFileRecord, SimSetDetail
@@ -31,12 +30,21 @@ from app.services.loss_catalogue import (
     check_elt_rows,
     check_yelt_arrays,
     convert_elt_row_units,
+    convert_to_stored,
     declared_trial_count_from_rows,
     declared_unit_from_rows,
     find_named_col,
+    maybe_decompress_gzip,
+    normalize_unit,
     parse_csv_rows,
+    require_known_region_peril,
+    resolve_loss_unit,
+    resolve_num_trials,
+    size_warning,
     unit_from_header,
+    validate_csv_not_truncated,
     LOSS_COL_ALIASES,
+    MEAN_COL_ALIASES,
     TRIAL_COUNT_COLS,
     UNIT_COLS,
 )
@@ -575,15 +583,33 @@ class SimSetStore:
     ) -> SimSetDetail:
         import polars as pl
 
+        raw_bytes, filename = maybe_decompress_gzip(raw_bytes, filename)
         header_unit = None
         column_unit = None
         file_trials = None
-        csv_rows: list[dict[str, str]] | None = None
         header: list[str] = []
 
         if filename.lower().endswith(".parquet"):
             df = pl.read_parquet(io.BytesIO(raw_bytes))
-            header = list(df.columns)
+            header = [str(c).strip() for c in df.columns]
+            if header != list(df.columns):
+                df = df.rename(dict(zip(df.columns, header)))
+        elif len(raw_bytes) > 2 * 1024 * 1024:
+            # Fast columnar Polars CSV reader for large 2MB-500MB vendor YELTs/PLTs
+            validate_csv_not_truncated(raw_bytes)
+            try:
+                df = pl.read_csv(
+                    io.BytesIO(raw_bytes),
+                    infer_schema_length=10_000,
+                    truncate_ragged_lines=False,
+                )
+            except Exception as exc:
+                raise CatalogueError(f"CSV could not be parsed cleanly (check for truncated or ragged rows): {exc}") from exc
+            header = [str(c).strip() for c in df.columns]
+            if header != list(df.columns):
+                df = df.rename(dict(zip(df.columns, header)))
+            if df.height == 0:
+                raise CatalogueError("The CSV has a header but no data rows. Upload the full catalogue.")
         else:
             header, csv_rows = parse_csv_rows(raw_bytes)
             df = pl.DataFrame(csv_rows)
@@ -613,18 +639,20 @@ class SimSetStore:
             event_col = "_synth_event_id"
         header_unit = unit_from_header(loss_col)
 
-        if filename.lower().endswith(".parquet"):
+        if filename.lower().endswith(".parquet") or len(raw_bytes) > 2 * 1024 * 1024:
             count_col = find_named_col(header, TRIAL_COUNT_COLS)
             if count_col:
-                vals = {int(v) for v in df[count_col].to_list() if v is not None}
+                uniq_vals = df[count_col].drop_nulls().unique().to_list()
+                vals = {int(float(v)) for v in uniq_vals}
                 if len(vals) != 1:
-                    raise CatalogueError("Parquet num_trials column must contain one catalogue length.")
+                    raise CatalogueError("num_trials column must contain one catalogue length.")
                 file_trials = vals.pop()
             unit_col = find_named_col(header, UNIT_COLS)
             if unit_col:
-                units = {str(v) for v in df[unit_col].to_list() if v is not None}
-                if len(units) != 1:
-                    raise CatalogueError("Parquet loss_unit column must contain one unit.")
+                uniq_u = df[unit_col].drop_nulls().unique().to_list()
+                units = {normalize_unit(str(v)) for v in uniq_u}
+                if None in units or len(units) != 1:
+                    raise CatalogueError("loss_unit column must contain one valid unit.")
                 column_unit = units.pop()
 
         declared_trials = num_trials if num_trials not in (None, 0) else file_trials
@@ -796,7 +824,355 @@ class SimSetStore:
             manifest=manifest,
         )
 
-    def ingest_elt(self, req: EltIngestRequest, lineage: LineageRegistry) -> SimSetDetail:
+    def ingest_elt_bytes(
+        self,
+        *,
+        raw_bytes: bytes,
+        filename: str,
+        name: str,
+        event_catalog_id: str,
+        currency: str,
+        lineage: LineageRegistry,
+        loss_unit: str | None = None,
+        region: str | None = None,
+        peril: str | None = None,
+        vendor: str | None = None,
+        is_industry_catalog: bool = False,
+        seed: int = 42,
+        event_col: str = "",
+        loss_col: str = "",
+        day_col: str | None = None,
+        region_peril_col: str | None = None,
+        allow_non_seasonal_days: bool = False,
+    ) -> SimSetDetail:
+        """Columnar Polars/PyArrow + Rust Rayon ELT ingest (handles 450k-row EQ & 3M+ SCS ELTs)."""
+        import polars as pl
+
+        data, clean_name = maybe_decompress_gzip(raw_bytes, filename or "")
+        if clean_name.lower().endswith(".parquet"):
+            df = pl.read_parquet(io.BytesIO(data))
+        else:
+            validate_csv_not_truncated(data)
+            try:
+                df = pl.read_csv(
+                    io.BytesIO(data),
+                    infer_schema_length=10_000,
+                    truncate_ragged_lines=False,
+                )
+            except Exception as exc:
+                raise CatalogueError(f"ELT CSV could not be parsed cleanly: {exc}") from exc
+
+        header = [str(c).strip() for c in df.columns]
+        if header != list(df.columns):
+            df = df.rename(dict(zip(df.columns, header)))
+        if df.height == 0:
+            raise CatalogueError("The ELT has no data rows.")
+        if df.height > 5_000_000:
+            raise CatalogueError("This ELT exceeds 5,000,000 rows. Split by peril or pull via RDM.")
+
+        ev_name = event_col if event_col and event_col in df.columns else find_named_col(
+            header, {"event_id", "eventid", "event", "evt_id"}
+        )
+        val_name = loss_col if loss_col and loss_col in df.columns else (
+            find_named_col(header, MEAN_COL_ALIASES) or find_named_col(header, LOSS_COL_ALIASES)
+        )
+        rate_name = find_named_col(header, {"annual_rate", "rate", "frequency", "freq", "annual_frequency"})
+        sdi_name = find_named_col(
+            header,
+            {
+                "sd_indep", "sdi", "std_indep", "sd_independent", "stddevi",
+                "standard_deviation_independent", "independent_standard_deviation",
+            },
+        )
+        sdc_name = find_named_col(
+            header,
+            {
+                "sd_corr", "sdc", "std_corr", "sd_correlated", "stddevc",
+                "standard_deviation_correlated", "correlated_standard_deviation",
+            },
+        )
+        cap_name = find_named_col(header, {"max_loss", "exp_value", "exposure", "max_payout"})
+        dy_name = day_col if day_col and day_col in df.columns else find_named_col(
+            header, {"day_of_year", "day", "doy", "event_day", "eventday"}
+        )
+        rp_name = region_peril_col if region_peril_col and region_peril_col in df.columns else find_named_col(
+            header, {"region_peril_key", "region_peril", "regionperil", "peril_region", "zone_peril"}
+        )
+        area_name = find_named_col(header, {"area", "area_code", "state", "state_code", "sub_region", "cresta"})
+
+        if not ev_name or not val_name:
+            raise CatalogueError("ELT requires EventID and Loss (or mean_loss) columns.")
+
+        header_unit = unit_from_header(val_name)
+        column_unit = None
+        unit_col = find_named_col(header, UNIT_COLS)
+        if unit_col:
+            uniq_u = df[unit_col].drop_nulls().unique().to_list()
+            units = {normalize_unit(str(v)) for v in uniq_u}
+            if None in units or len(units) != 1:
+                raise CatalogueError("ELT loss_unit column must contain one valid unit.")
+            column_unit = units.pop()
+
+        unit = resolve_loss_unit(declared=loss_unit, header_unit=header_unit, column_unit=column_unit)
+
+        try:
+            ev_f = df[ev_name].cast(pl.Float64).to_numpy()
+            mean_raw = df[val_name].cast(pl.Float64).to_numpy()
+        except Exception as exc:
+            raise CatalogueError(
+                "ELT EventID or Loss values could not be read as numbers. Fix blank or text cells and upload again."
+            ) from exc
+
+        if np.any(~np.isfinite(ev_f)) or np.any(ev_f < 0):
+            raise CatalogueError("ELT contains invalid, blank, or negative EventID values.")
+        if np.any(~np.isfinite(mean_raw)) or np.any(mean_raw < 0):
+            raise CatalogueError("ELT contains negative, NaN, or non-finite Loss values.")
+
+        scale = convert_to_stored(1.0, unit, industry=is_industry_catalog)
+        ev_arr = np.ascontiguousarray(ev_f.astype(np.uint64), dtype=np.uint64)
+        mean_arr = np.ascontiguousarray(mean_raw * scale, dtype=np.float64)
+
+        if rate_name:
+            try:
+                rate_arr = np.ascontiguousarray(df[rate_name].cast(pl.Float64).to_numpy(), dtype=np.float64)
+            except Exception as exc:
+                raise CatalogueError("ELT Rate column has non-numeric values.") from exc
+            if np.any(~np.isfinite(rate_arr)) or np.any(rate_arr < 0):
+                raise CatalogueError("ELT Rate column contains negative or non-finite values.")
+        else:
+            rate_arr = np.zeros(len(ev_arr), dtype=np.float64)
+
+        if sdi_name:
+            try:
+                sdi_arr = np.ascontiguousarray(
+                    df[sdi_name].cast(pl.Float64, strict=True).fill_null(0.0).to_numpy() * scale,
+                    dtype=np.float64,
+                )
+            except Exception as exc:
+                raise CatalogueError("ELT Standard Deviation Independent has non-numeric values.") from exc
+            if np.any(~np.isfinite(sdi_arr)) or np.any(sdi_arr < 0):
+                raise CatalogueError("ELT Standard Deviation Independent contains negative or non-finite values.")
+        else:
+            sdi_arr = np.zeros(len(ev_arr), dtype=np.float64)
+
+        if sdc_name:
+            try:
+                sdc_arr = np.ascontiguousarray(
+                    df[sdc_name].cast(pl.Float64, strict=True).fill_null(0.0).to_numpy() * scale,
+                    dtype=np.float64,
+                )
+            except Exception as exc:
+                raise CatalogueError("ELT Standard Deviation Correlated has non-numeric values.") from exc
+            if np.any(~np.isfinite(sdc_arr)) or np.any(sdc_arr < 0):
+                raise CatalogueError("ELT Standard Deviation Correlated contains negative or non-finite values.")
+        else:
+            sdc_arr = np.zeros(len(ev_arr), dtype=np.float64)
+
+        if cap_name:
+            try:
+                cap_arr = np.ascontiguousarray(
+                    df[cap_name].cast(pl.Float64, strict=True).fill_null(0.0).to_numpy() * scale,
+                    dtype=np.float64,
+                )
+            except Exception as exc:
+                raise CatalogueError("ELT Exposure / max_loss has non-numeric values.") from exc
+            if np.any(~np.isfinite(cap_arr)) or np.any(cap_arr < 0):
+                raise CatalogueError("ELT Exposure / max_loss contains negative or non-finite values.")
+        else:
+            cap_arr = np.zeros(len(ev_arr), dtype=np.float64)
+
+        if dy_name:
+            try:
+                dy_f = df[dy_name].cast(pl.Float64, strict=True).fill_null(0.0).to_numpy()
+            except Exception as exc:
+                raise CatalogueError("ELT day_of_year has non-numeric values.") from exc
+            if np.any(~np.isfinite(dy_f)):
+                raise CatalogueError("ELT day_of_year contains NaN or non-finite values.")
+            nz_dy = dy_f[dy_f != 0.0]
+            if len(nz_dy) > 0 and (np.any(nz_dy < 1) or np.any(nz_dy > 365)):
+                raise CatalogueError("ELT day_of_year values must be between 1 and 365.")
+            dy_arr = np.ascontiguousarray(dy_f.astype(np.uint16), dtype=np.uint16)
+        else:
+            dy_arr = np.zeros(len(ev_arr), dtype=np.uint16)
+
+        declared_region = (region or "").strip()
+        declared_peril = (peril or "").strip().upper()
+        declared_key = f"{declared_region}-{declared_peril}" if declared_region and declared_peril else None
+
+        if rp_name:
+            raw_rp_col = df[rp_name].cast(pl.Utf8).fill_null("")
+            uniq_rps = [str(v).strip() for v in raw_rp_col.unique().to_list()]
+            key_list: list[str] = []
+            key_map: dict[str, int] = {}
+            for raw_k in uniq_rps:
+                resolved_k = raw_k if raw_k else (declared_key or "")
+                require_known_region_peril(resolved_k, row_label="ELT region-peril")
+                if resolved_k not in key_map:
+                    key_map[resolved_k] = len(key_list)
+                    key_list.append(resolved_k)
+            rp_ids = np.array(
+                [key_map[str(v).strip() or (declared_key or "")] for v in raw_rp_col.to_list()],
+                dtype=np.int32,
+            )
+        elif area_name and declared_peril:
+            raw_area_col = df[area_name].cast(pl.Utf8).fill_null("")
+            key_list = []
+            key_map = {}
+            rp_list_idx: list[int] = []
+            for a_raw in raw_area_col.to_list():
+                a_clean = str(a_raw).strip().upper()
+                if not a_clean:
+                    a_clean = declared_region or "ALL"
+                if "-" not in a_clean and len(a_clean) == 2 and a_clean.isalpha():
+                    k_str = f"US-{a_clean}-{declared_peril}"
+                else:
+                    k_str = f"{a_clean}-{declared_peril}"
+                require_known_region_peril(k_str, row_label="ELT area-peril")
+                if k_str not in key_map:
+                    key_map[k_str] = len(key_list)
+                    key_list.append(k_str)
+                rp_list_idx.append(key_map[k_str])
+            rp_ids = np.array(rp_list_idx, dtype=np.int32)
+        elif declared_key:
+            require_known_region_peril(declared_key, row_label="Declared region-peril")
+            key_list = [declared_key]
+            rp_ids = np.zeros(len(ev_arr), dtype=np.int32)
+        else:
+            raise CatalogueError(
+                "The ELT has no region-peril column. Add region_peril_key (or area + peril), "
+                "or declare region and peril on the upload. Blank codes are not mapped to US-FL-WS."
+            )
+
+        # When Rate column is present on the file, skip inactive zero-rate rows instead of treating them as missing
+        if rate_name is not None:
+            active_mask = rate_arr > 0.0
+            if not np.any(active_mask):
+                raise CatalogueError("The ELT has no event rows with positive Rate.")
+            if not np.all(active_mask):
+                ev_arr = np.ascontiguousarray(ev_arr[active_mask], dtype=np.uint64)
+                mean_raw = mean_raw[active_mask]
+                mean_arr = np.ascontiguousarray(mean_arr[active_mask], dtype=np.float64)
+                rate_arr = np.ascontiguousarray(rate_arr[active_mask], dtype=np.float64)
+                sdi_arr = np.ascontiguousarray(sdi_arr[active_mask], dtype=np.float64)
+                sdc_arr = np.ascontiguousarray(sdc_arr[active_mask], dtype=np.float64)
+                cap_arr = np.ascontiguousarray(cap_arr[active_mask], dtype=np.float64)
+                dy_arr = np.ascontiguousarray(dy_arr[active_mask], dtype=np.uint16)
+                rp_ids = np.ascontiguousarray(rp_ids[active_mask], dtype=np.int32)
+
+        warnings: list[str] = []
+        w = size_warning(mean_raw, unit, industry=is_industry_catalog)
+        if w:
+            warnings.append(w)
+
+        norm_headers = {"".join(ch if ch.isalnum() else "_" for ch in h.strip().lower()).strip("_") for h in header}
+        rms_vendor_cols = {
+            "standard_deviation_independent",
+            "standard_deviation_correlated",
+            "stddevi",
+            "stddevc",
+            "exposure",
+        }
+        is_vendor_elt = bool(rate_name is None or (norm_headers & rms_vendor_cols))
+        rate_arr, dy_arr = join_event_rates_arrays(
+            ev_arr,
+            rate_arr,
+            dy_arr,
+            catalog_id=event_catalog_id,
+            require_vendor_day=is_vendor_elt,
+            allow_non_seasonal_days=allow_non_seasonal_days,
+        )
+
+        sim_id = f"{'ind' if is_industry_catalog else 'sim'}-elt-{uuid.uuid4().hex[:8]}"
+        deal_seed = int(uuid.uuid4().hex[:8], 16)
+        table, theoretical_aal = simulate_elt_arrays_to_yelt(
+            sim_set_id=sim_id,
+            name=name,
+            event_catalog_id=event_catalog_id,
+            event_ids=ev_arr,
+            annual_rates=rate_arr,
+            mean_losses=mean_arr,
+            sd_indep=sdi_arr,
+            sd_corr=sdc_arr,
+            max_losses=cap_arr,
+            days=dy_arr,
+            rp_ids=rp_ids,
+            region_peril_keys=key_list,
+            num_trials=VENDOR_ELT_TRIALS,
+            currency=currency,
+            seed=seed,
+            deal_seed=deal_seed,
+            allow_non_seasonal_days=allow_non_seasonal_days,
+        )
+        if declared_region and declared_peril and len(key_list) == 1:
+            uploaded = [loss_file(
+                sim_set_id=sim_id, name=name, region=declared_region, peril=declared_peril, vendor=vendor,
+            )]
+        else:
+            uploaded = files_from_keys(key_list, sim_set_id=sim_id, name=name, vendor=vendor)
+
+        try:
+            sim_aal = round(float(table.losses.sum()) / max(table.num_trials, 1), 4)
+            with get_session() as db:
+                rec = self._persist(
+                    db,
+                    table,
+                    SimSetFormat.ELT,
+                    is_industry=is_industry_catalog,
+                    loss_files=uploaded,
+                    vendor=vendor,
+                )
+                manifest = lineage.record_manifest(
+                    session=db,
+                    run_type="SIM_SET_INGEST_ELT",
+                    summary=f"Loss data uploaded: {name}",
+                    input_hashes={"elt_file": canonical_hash({"filename": filename, "rows": int(len(ev_arr)), "sum_mean": round(float(mean_arr.sum()), 6)})},
+                    parameters={
+                        "num_trials": VENDOR_ELT_TRIALS,
+                        "seed": seed,
+                        "event_catalog_id": event_catalog_id,
+                        "loss_unit": unit,
+                        "elt_rows": int(len(ev_arr)),
+                        "allow_non_seasonal_days": allow_non_seasonal_days,
+                    },
+                    output_payload={
+                        "sim_set_id": sim_id,
+                        "simulated_aal": sim_aal,
+                        "theoretical_aal": round(theoretical_aal, 4),
+                        "warnings": warnings,
+                    },
+                    breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=table.content_hash)],
+                )
+                db.commit()
+        except Exception:
+            self.discard_sim_set(sim_id)
+            raise
+        if int(rec.num_trials) != BOOK_TRIALS:
+            self.ensure_book_view(sim_id)
+        return SimSetDetail(
+            sim_set_id=rec.sim_set_id,
+            name=rec.name,
+            source_format=SimSetFormat.ELT,
+            event_catalog_id=rec.event_catalog_id,
+            num_trials=rec.num_trials,
+            total_events=rec.total_events,
+            currency=rec.currency,
+            region_perils=json.loads(rec.region_perils_json),
+            loss_files=_loss_file_models(rec),
+            content_hash=rec.content_hash,
+            parquet_path=rec.parquet_path,
+            is_industry_catalog=rec.is_industry_catalog,
+            expected_annual_loss=sim_aal,
+            warnings=warnings,
+            manifest=manifest,
+        )
+
+    def ingest_elt(
+        self,
+        req: EltIngestRequest,
+        lineage: LineageRegistry,
+        *,
+        allow_non_seasonal_days: bool = False,
+    ) -> SimSetDetail:
         declared_region = (req.region or "").strip()
         declared_peril = (req.peril or "").strip()
         declared_key = f"{declared_region}-{declared_peril}" if declared_region and declared_peril else None
@@ -818,6 +1194,7 @@ class SimSetStore:
             converted,
             catalog_id=req.event_catalog_id,
             require_vendor_day=vendor_days or missing_rate,
+            allow_non_seasonal_days=allow_non_seasonal_days,
         )
         sim_id = f"{'ind' if req.is_industry_catalog else 'sim'}-elt-{uuid.uuid4().hex[:8]}"
         deal_seed = int(uuid.uuid4().hex[:8], 16)
@@ -830,6 +1207,7 @@ class SimSetStore:
             currency=req.currency,
             seed=req.seed,
             deal_seed=deal_seed,
+            allow_non_seasonal_days=allow_non_seasonal_days,
         )
         if declared_region and declared_peril:
             uploaded = [loss_file(

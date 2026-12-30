@@ -1,3 +1,4 @@
+pub mod elt;
 pub mod metrics;
 pub mod terms;
 
@@ -6,9 +7,10 @@ mod py_bindings {
     use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
     use pyo3::prelude::*;
 
+    use crate::elt::simulate_elt_beta_parallel_core;
     use crate::metrics::{
         compute_ep_stats, compute_euler_cotvar, compute_euler_cotvar_multi,
-        compute_loss_covariance_f32, compute_portfolio_ep_splits,
+        compute_loss_covariance_f32, compute_portfolio_ep_splits_with_regions,
         compute_portfolio_tvar_weighted_f32, eval_retro_cat_xl_batch_parallel,
     };
     use crate::terms::{
@@ -117,6 +119,7 @@ mod py_bindings {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (events, trial_ids, event_ids, rp_ids, num_trials, return_periods, region_peril_keys, region_names=None))]
     fn portfolio_ep_splits<'py>(
         py: Python<'py>,
         events: PyReadonlyArray1<'py, f64>,
@@ -126,6 +129,7 @@ mod py_bindings {
         num_trials: usize,
         return_periods: Vec<f64>,
         region_peril_keys: Vec<String>,
+        region_names: Option<Vec<String>>,
     ) -> PyResult<String> {
         let events_slice = events.as_slice()?;
         let trial_slice = trial_ids.as_slice()?;
@@ -133,7 +137,7 @@ mod py_bindings {
         let rp_slice = rp_ids.as_slice()?;
         let splits = py
             .allow_threads(|| {
-                compute_portfolio_ep_splits(
+                compute_portfolio_ep_splits_with_regions(
                     events_slice,
                     trial_slice,
                     event_slice,
@@ -141,6 +145,7 @@ mod py_bindings {
                     num_trials,
                     &return_periods,
                     &region_peril_keys,
+                    region_names.as_deref(),
                 )
             })
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
@@ -322,6 +327,98 @@ mod py_bindings {
         Ok(cov.into_pyarray_bound(py))
     }
 
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn simulate_elt_beta_parallel<'py>(
+        py: Python<'py>,
+        event_ids: PyReadonlyArray1<'py, u64>,
+        annual_rates: PyReadonlyArray1<'py, f64>,
+        mean_losses: PyReadonlyArray1<'py, f64>,
+        sd_indep: PyReadonlyArray1<'py, f64>,
+        sd_corr: PyReadonlyArray1<'py, f64>,
+        max_losses: PyReadonlyArray1<'py, f64>,
+        days: PyReadonlyArray1<'py, u16>,
+        rp_ids: PyReadonlyArray1<'py, i32>,
+        existing_occ_events: PyReadonlyArray1<'py, u64>,
+        existing_occ_trials: PyReadonlyArray1<'py, u32>,
+        existing_occ_days: PyReadonlyArray1<'py, u16>,
+        existing_occ_z_corr: PyReadonlyArray1<'py, f64>,
+        num_trials: usize,
+        catalog_seed: u64,
+        deal_seed: u64,
+        max_rate: f64,
+        max_expected_events: f64,
+    ) -> PyResult<(
+        (
+            Bound<'py, PyArray1<u32>>,
+            Bound<'py, PyArray1<u64>>,
+            Bound<'py, PyArray1<u16>>,
+            Bound<'py, PyArray1<i32>>,
+            Bound<'py, PyArray1<f64>>,
+        ),
+        (
+            Bound<'py, PyArray1<u32>>,
+            Bound<'py, PyArray1<u64>>,
+            Bound<'py, PyArray1<u16>>,
+            Bound<'py, PyArray1<f64>>,
+        ),
+        f64,
+    )> {
+        let ev_s = event_ids.as_slice()?;
+        let rt_s = annual_rates.as_slice()?;
+        let mn_s = mean_losses.as_slice()?;
+        let si_s = sd_indep.as_slice()?;
+        let sc_s = sd_corr.as_slice()?;
+        let mx_s = max_losses.as_slice()?;
+        let dy_s = days.as_slice()?;
+        let rp_s = rp_ids.as_slice()?;
+        let ex_ev = existing_occ_events.as_slice()?;
+        let ex_tr = existing_occ_trials.as_slice()?;
+        let ex_dy = existing_occ_days.as_slice()?;
+        let ex_zc = existing_occ_z_corr.as_slice()?;
+
+        let sim = py
+            .allow_threads(|| {
+                simulate_elt_beta_parallel_core(
+                    ev_s,
+                    rt_s,
+                    mn_s,
+                    si_s,
+                    sc_s,
+                    mx_s,
+                    dy_s,
+                    rp_s,
+                    ex_ev,
+                    ex_tr,
+                    ex_dy,
+                    ex_zc,
+                    num_trials,
+                    catalog_seed,
+                    deal_seed,
+                    max_rate,
+                    max_expected_events,
+                )
+            })
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
+
+        Ok((
+            (
+                sim.trial_ids.into_pyarray_bound(py),
+                sim.event_ids.into_pyarray_bound(py),
+                sim.day_of_year.into_pyarray_bound(py),
+                sim.rp_ids.into_pyarray_bound(py),
+                sim.losses.into_pyarray_bound(py),
+            ),
+            (
+                sim.new_occ_trials.into_pyarray_bound(py),
+                sim.new_occ_events.into_pyarray_bound(py),
+                sim.new_occ_days.into_pyarray_bound(py),
+                sim.new_occ_z_corr.into_pyarray_bound(py),
+            ),
+            sim.theoretical_aal,
+        ))
+    }
+
     #[pymodule]
     fn roaring_lion_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(apply_uplifts_yelt, m)?)?;
@@ -340,6 +437,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(portfolio_tvar_weighted_f32, m)?)?;
         m.add_function(wrap_pyfunction!(eval_retro_cat_xl_batch, m)?)?;
         m.add_function(wrap_pyfunction!(loss_covariance_f32, m)?)?;
+        m.add_function(wrap_pyfunction!(simulate_elt_beta_parallel, m)?)?;
         Ok(())
     }
 }

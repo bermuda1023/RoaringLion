@@ -1333,11 +1333,28 @@ const MANUAL_SECTIONS: ManualSection[] = [
             catalogue ID.
           </li>
           <li>
-            <strong>100,000-Year Shared Occurrence Clock &amp; Beta Secondary Uncertainty:</strong> Vendor ELTs simulate
-            to 100,000 years on a persisted shared catalogue occurrence set using bounded Beta severity on{' '}
-            <code>[0, Exposure]</code> (<code>StdDevC</code> shared across deals on the storm; <code>StdDevI</code>{' '}
-            independent per deal). Shorter uploaded AIR YLTs and RMS PLTs keep native length for exact standalone EL, OEP,
-            and AEP, while building a rank-reordered 100,000-year book view (no raw tiling) for portfolio UNL.
+            <strong>100,000-Year Shared Occurrence Clock, Rust Rayon ELT Simulator &amp; Direct RMS RDM Pull:</strong>{' '}
+            Vendor ELTs (including 450k-row nationwide US EQ and multi-million-row SCS catalogues, uploaded via CSV /{' '}
+            <code>.csv.gz</code> / Parquet or pulled straight from SQL Server via{' '}
+            <strong>Settings → Cat Model Connections → Moody&apos;s RMS RDM</strong> with schema-overrideable table &amp;
+            column names) simulate to 100,000 years in the compiled Rust Rayon kernel on a persisted shared catalogue
+            occurrence set using bounded Beta severity on <code>[0, Exposure]</code> (<code>StdDevC</code> shared
+            across deals and across area/state rows on the same <code>EventId</code>; <code>StdDevI</code> independent
+            per deal/area; optional area-to-<code>ALL</code> reconciliation). For non-seasonal perils like Earthquake
+            whose RMS event-rate table omits <code>Day</code>, opt into <em>Uniform EQ days if Rate omits Day</em> to
+            assign deterministic catalog-seeded <code>1..365</code> days shared across all deals. Shorter uploaded AIR
+            YLTs and RMS PLTs keep native length for exact standalone EL, OEP, and AEP, while building a rank-reordered
+            100,000-year book view (no raw tiling) for portfolio UNL.
+          </li>
+          <li>
+            <strong>Licensee-Configurable Region Mapping Taxonomy (<code>/settings</code> → <em>Region Mapping</em>):</strong>{' '}
+            Store RDM / Touchstone loss tables at native <code>State</code> / <code>Area</code> / <code>CRESTA</code>{' '}
+            granularity (e.g. <code>US-TX-WS</code>, <code>US-LA-WS</code>, <code>US-AL-WS</code>) and map them into
+            your firm&apos;s Risk Committee regions (e.g. <code>US-GULF</code>) via the visual editor or CSV import/export
+            (each area maps to at most one firm region). Raw area files remain untouched on disk so underwriters can
+            still exclude individual states in Structuring Studio, multi-state storms sharing an <code>EventId</code>{' '}
+            sum into one exact regional occurrence in Portfolio Returns OEP/AEP/TVaR, and redefining regions requires
+            zero cat-model reruns.
           </li>
           <li>
             <strong>Dual Vendor Evaluation &amp; Experience Mix beside Adjusted/Unadjusted Uplift:</strong> Ticking{' '}

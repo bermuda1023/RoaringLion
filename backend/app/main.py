@@ -661,6 +661,7 @@ async def ingest_loss_file(
     peril: str | None = Form(None),
     vendor: str | None = Form(None),
     loss_unit: str | None = Form(None),
+    assign_non_seasonal_days: bool = Form(False),
     event_rate_file: UploadFile | None = File(None),
 ) -> SimSetDetail:
     raw = await file.read()
@@ -680,30 +681,36 @@ async def ingest_loss_file(
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
     from app.models.intake import IntakeFileKind
-    from app.models.phase1 import EltIngestRequest
-    from app.services.intake_parsers import parse_submission_bytes
+    from app.services.intake_parsers import classify_modelling_header
 
     try:
-        parsed = parse_submission_bytes(raw, filename=file.filename or "upload.csv")
+        fast_kind, fast_cols = classify_modelling_header(raw, file.filename or "upload.csv")
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    if parsed.file_kind == IntakeFileKind.ELT and parsed.elt_spec is not None:
-        spec = parsed.elt_spec
-        req = EltIngestRequest(
-            name=name,
-            event_catalog_id=event_catalog_id,
-            num_trials=100_000,
-            currency=currency,
-            rows=spec.rows,
-            loss_unit=loss_unit or spec.loss_unit,
-            region=region,
-            peril=peril,
-            vendor=vendor,
-            is_industry_catalog=is_industry_catalog,
-        )
+    if fast_kind == IntakeFileKind.ELT:
+        def _ingest_elt_fast() -> SimSetDetail:
+            return SIM_STORE.ingest_elt_bytes(
+                raw_bytes=raw,
+                filename=file.filename or "upload.csv",
+                name=name,
+                event_catalog_id=event_catalog_id,
+                currency=currency,
+                lineage=LINEAGE,
+                loss_unit=loss_unit or fast_cols.get("loss_unit"),
+                region=region,
+                peril=peril,
+                vendor=vendor,
+                is_industry_catalog=is_industry_catalog,
+                event_col=event_col or fast_cols.get("event_col") or "",
+                loss_col=loss_col or fast_cols.get("loss_col") or "",
+                day_col=day_col or fast_cols.get("day_col"),
+                region_peril_col=region_peril_col or fast_cols.get("region_peril_col"),
+                allow_non_seasonal_days=bool(assign_non_seasonal_days),
+            )
+
         try:
-            detail = await asyncio.to_thread(run_exclusive, lambda: SIM_STORE.ingest_elt(req, LINEAGE))
+            detail = await asyncio.to_thread(run_exclusive, _ingest_elt_fast)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         SIM_SETS[detail.sim_set_id] = SIM_STORE.get_yelt(detail.sim_set_id)
@@ -711,13 +718,11 @@ async def ingest_loss_file(
         mark_results_stale()
         return detail
 
-    if parsed.file_kind != IntakeFileKind.YELT or parsed.yelt_spec is None:
+    if fast_kind != IntakeFileKind.YELT:
         raise HTTPException(
             status_code=422,
-            detail="Upload a CSV or Parquet ELT, PLT, or YELT/YLT. A failed modelling file is not treated as claims.",
+            detail="Upload a CSV, gzip CSV (.csv.gz), or Parquet ELT, PLT, or YELT/YLT. A failed modelling file is not treated as claims.",
         )
-    spec = parsed.yelt_spec
-    declared_trials = num_trials if num_trials not in (None, 0) else spec.num_trials
 
     def _ingest_yelt() -> SimSetDetail:
         return SIM_STORE.ingest_yelt_bytes(
@@ -725,20 +730,20 @@ async def ingest_loss_file(
             filename=file.filename or "upload.csv",
             name=name,
             event_catalog_id=event_catalog_id,
-            num_trials=declared_trials,
+            num_trials=num_trials if num_trials not in (None, 0) else None,
             currency=currency,
-            trial_col=trial_col or spec.trial_col or "trial_id",
-            event_col=event_col or spec.event_col or "event_id",
-            loss_col=loss_col or spec.loss_col or "loss_amount",
-            day_col=day_col or spec.day_col,
-            region_peril_col=region_peril_col or spec.region_peril_col,
-            default_region_peril=default_region_peril or spec.default_region_peril,
+            trial_col=trial_col or fast_cols.get("trial_col") or "trial_id",
+            event_col=event_col or fast_cols.get("event_col") or "event_id",
+            loss_col=loss_col or fast_cols.get("loss_col") or "loss_amount",
+            day_col=day_col or fast_cols.get("day_col"),
+            region_peril_col=region_peril_col or fast_cols.get("region_peril_col"),
+            default_region_peril=default_region_peril,
             is_industry_catalog=is_industry_catalog,
             lineage=LINEAGE,
             region=region,
             peril=peril,
             vendor=vendor,
-            loss_unit=loss_unit or spec.loss_unit,
+            loss_unit=loss_unit or fast_cols.get("loss_unit"),
         )
 
     try:

@@ -49,6 +49,19 @@ class CatModelConnectionsOut(CamelModel):
     rms_client_id: str = ""
     rms_has_api_key: bool = False
     rms_live_configured: bool = False
+    # Moody's RMS RDM (Results Database — SQL Server direct bulk pull)
+    rms_rdm_host: str = ""
+    rms_rdm_database: str = ""
+    rms_rdm_auth_mode: Literal["SQL_LOGIN", "KERBEROS_AD"] = "KERBEROS_AD"
+    rms_rdm_username: str = ""
+    rms_rdm_has_password: bool = False
+    rms_rdm_driver: str = "ODBC Driver 18 for SQL Server"
+    rms_rdm_encrypt: bool = True
+    rms_rdm_trust_server_cert: bool = False
+    rms_rdm_default_perspective: Literal["GU", "GR", "RL", "RP", "PF", "SS"] = "RL"
+    rms_rdm_default_granularity: Literal["AREA", "STATE", "CRESTA", "PORTFOLIO"] = "STATE"
+    rms_rdm_schema_overrides: dict[str, str] = {}
+    rms_rdm_live_configured: bool = False
     # Global primary cat model for portfolio roll-ups, unadjusted view & tail optimization
     primary_rollup_vendor: Literal["RMS", "AIR"] = "RMS"
     # Global default when both AIR CEDE and RMS EDM runs are ticked for the same peril
@@ -80,12 +93,24 @@ class CatModelConnectionsSaveRequest(CamelModel):
     rms_client_id: str = ""
     rms_api_key: str | None = None
     clear_rms_api_key: bool = False
+    rms_rdm_host: str = ""
+    rms_rdm_database: str = ""
+    rms_rdm_auth_mode: Literal["SQL_LOGIN", "KERBEROS_AD"] = "KERBEROS_AD"
+    rms_rdm_username: str = ""
+    rms_rdm_password: str | None = None
+    clear_rms_rdm_password: bool = False
+    rms_rdm_driver: str = "ODBC Driver 18 for SQL Server"
+    rms_rdm_encrypt: bool = True
+    rms_rdm_trust_server_cert: bool = False
+    rms_rdm_default_perspective: Literal["GU", "GR", "RL", "RP", "PF", "SS"] = "RL"
+    rms_rdm_default_granularity: Literal["AREA", "STATE", "CRESTA", "PORTFOLIO"] = "STATE"
+    rms_rdm_schema_overrides: dict[str, str] | None = None
     primary_rollup_vendor: Literal["RMS", "AIR"] | None = None
     default_exposure_source: Literal["RMS", "AIR"] = "RMS"
 
 
 class CatModelConnectionTestRequest(CamelModel):
-    target: Literal["AIR_TOUCHSTONE", "AIR_SYNERGY", "RMS_IRP"]
+    target: Literal["AIR_TOUCHSTONE", "AIR_SYNERGY", "RMS_IRP", "RMS_RDM"]
 
 
 class CatModelConnectionTestResponse(CamelModel):
@@ -116,6 +141,22 @@ def _to_out(doc: dict[str, Any]) -> CatModelConnectionsOut:
     rms_url = str(doc.get("rms_base_url") or os.environ.get("RMS_IRP_BASE_URL") or "").strip()
     rms_key = str(doc.get("rms_api_key") or os.environ.get("RMS_IRP_API_KEY") or "").strip()
     air_pw = str(doc.get("air_password") or os.environ.get("VERISK_TOUCHSTONE_PASSWORD") or "").strip()
+    rdm_host = str(doc.get("rms_rdm_host") or os.environ.get("RMS_RDM_HOST") or "").strip()
+    rdm_db = str(doc.get("rms_rdm_database") or os.environ.get("RMS_RDM_DATABASE") or "").strip()
+    rdm_pw = str(doc.get("rms_rdm_password") or os.environ.get("RMS_RDM_PASSWORD") or "").strip()
+    raw_overrides = doc.get("rms_rdm_schema_overrides")
+    rdm_overrides = (
+        {str(k): str(v) for k, v in raw_overrides.items() if str(k).strip() and str(v).strip()}
+        if isinstance(raw_overrides, dict)
+        else {}
+    )
+    persp = str(doc.get("rms_rdm_default_perspective") or "RL").strip().upper()
+    if persp not in ("GU", "GR", "RL", "RP", "PF", "SS"):
+        persp = "RL"
+    gran = str(doc.get("rms_rdm_default_granularity") or "STATE").strip().upper()
+    if gran not in ("AREA", "STATE", "CRESTA", "PORTFOLIO"):
+        gran = "STATE"
+    rdm_auth = "SQL_LOGIN" if str(doc.get("rms_rdm_auth_mode") or "").strip().upper() == "SQL_LOGIN" else "KERBEROS_AD"
 
     return CatModelConnectionsOut(
         air_host=air_host,
@@ -141,6 +182,18 @@ def _to_out(doc: dict[str, Any]) -> CatModelConnectionsOut:
         rms_client_id=str(doc.get("rms_client_id") or ""),
         rms_has_api_key=bool(rms_key),
         rms_live_configured=bool(rms_url and rms_key),
+        rms_rdm_host=rdm_host,
+        rms_rdm_database=rdm_db,
+        rms_rdm_auth_mode=rdm_auth,  # type: ignore[arg-type]
+        rms_rdm_username=str(doc.get("rms_rdm_username") or os.environ.get("RMS_RDM_USERNAME") or ""),
+        rms_rdm_has_password=bool(rdm_pw),
+        rms_rdm_driver=str(doc.get("rms_rdm_driver") or "ODBC Driver 18 for SQL Server"),
+        rms_rdm_encrypt=bool(doc.get("rms_rdm_encrypt", True)),
+        rms_rdm_trust_server_cert=bool(doc.get("rms_rdm_trust_server_cert", False)),
+        rms_rdm_default_perspective=persp,  # type: ignore[arg-type]
+        rms_rdm_default_granularity=gran,  # type: ignore[arg-type]
+        rms_rdm_schema_overrides=rdm_overrides,
+        rms_rdm_live_configured=bool(rdm_host and rdm_db),
         primary_rollup_vendor=get_primary_rollup_vendor(doc),
         default_exposure_source=(
             "AIR" if str(doc.get("default_exposure_source") or "RMS").strip().upper() == "AIR" else "RMS"
@@ -203,6 +256,18 @@ def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelC
         else ((req.synergy_client_secret or "").strip() or str(prev.get("synergy_client_secret") or ""))
     )
     rms_key = "" if req.clear_rms_api_key else ((req.rms_api_key or "").strip() or str(prev.get("rms_api_key") or ""))
+    rdm_pw = "" if req.clear_rms_rdm_password else ((req.rms_rdm_password or "").strip() or str(prev.get("rms_rdm_password") or ""))
+    prev_overrides = prev.get("rms_rdm_schema_overrides") if isinstance(prev.get("rms_rdm_schema_overrides"), dict) else {}
+    rdm_overrides = (
+        {str(k).strip(): str(v).strip() for k, v in req.rms_rdm_schema_overrides.items() if str(k).strip() and str(v).strip()}
+        if req.rms_rdm_schema_overrides is not None
+        else dict(prev_overrides)
+    )
+    if rdm_overrides:
+        from app.services.rdm_connector import RdmSchemaMapping
+
+        # Validate SQL table/column override identifiers immediately on save
+        RdmSchemaMapping.from_overrides(rdm_overrides)
 
     doc = {
         "air_host": req.air_host.strip(),
@@ -225,6 +290,17 @@ def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelC
         "rms_auth_mode": req.rms_auth_mode,
         "rms_client_id": req.rms_client_id.strip(),
         "rms_api_key": rms_key,
+        "rms_rdm_host": req.rms_rdm_host.strip(),
+        "rms_rdm_database": req.rms_rdm_database.strip(),
+        "rms_rdm_auth_mode": req.rms_rdm_auth_mode,
+        "rms_rdm_username": req.rms_rdm_username.strip(),
+        "rms_rdm_password": rdm_pw,
+        "rms_rdm_driver": req.rms_rdm_driver.strip() or "ODBC Driver 18 for SQL Server",
+        "rms_rdm_encrypt": bool(req.rms_rdm_encrypt),
+        "rms_rdm_trust_server_cert": bool(req.rms_rdm_trust_server_cert),
+        "rms_rdm_default_perspective": req.rms_rdm_default_perspective,
+        "rms_rdm_default_granularity": req.rms_rdm_default_granularity,
+        "rms_rdm_schema_overrides": rdm_overrides,
         "primary_rollup_vendor": (
             ("AIR" if req.primary_rollup_vendor == "AIR" else "RMS")
             if req.primary_rollup_vendor is not None
@@ -338,6 +414,11 @@ def test_cat_model_connection(target: str) -> CatModelConnectionTestResponse:
                 message="Synergy Studio OAuth 2.0 token request failed.",
                 detail=str(exc),
             )
+
+    if target == "RMS_RDM":
+        from app.services.rdm_connector import test_rms_rdm_connection
+
+        return test_rms_rdm_connection(doc)
 
     # RMS_IRP
     rms_url = str(doc.get("rms_base_url") or os.environ.get("RMS_IRP_BASE_URL") or "").strip()

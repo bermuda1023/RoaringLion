@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { fetchJson, postJson, putJson } from '../api/client';
 import { SortableTh } from '../components/SortableTh';
+import { RegionTaxonomyPanel } from '../components/RegionTaxonomyPanel';
 import { AiSettingsPage } from './AiSettingsPage';
 import {
   directoryBody,
@@ -22,10 +23,10 @@ import {
 } from '../settings/fundAssumptions';
 import '../styles/ask-kraken.css';
 
-export type SettingsSection = 'directory' | 'ai' | 'fund' | 'cat-models';
+export type SettingsSection = 'directory' | 'ai' | 'fund' | 'cat-models' | 'regions';
 
 function normalizeSection(raw: string | null | undefined): SettingsSection {
-  if (raw === 'fund' || raw === 'ai' || raw === 'directory' || raw === 'cat-models') return raw;
+  if (raw === 'fund' || raw === 'ai' || raw === 'directory' || raw === 'cat-models' || raw === 'regions') return raw;
   return 'directory';
 }
 
@@ -78,11 +79,21 @@ export function SettingsPage({
         >
           Cat Model Connections
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={section === 'regions'}
+          onClick={() => setSection('regions')}
+          data-testid="settings-tab-regions"
+        >
+          Region Mapping
+        </button>
       </div>
       {section === 'directory' ? <DirectorySettingsPanel /> : null}
       {section === 'ai' ? <AiSettingsPage embedded onBack={onBack} /> : null}
       {section === 'fund' ? <FundAssumptionsPanel /> : null}
       {section === 'cat-models' ? <CatModelConnectionsPanel /> : null}
+      {section === 'regions' ? <RegionTaxonomyPanel /> : null}
     </div>
   );
 }
@@ -111,6 +122,18 @@ interface CatModelConnectionsData {
   rmsClientId: string;
   rmsHasApiKey: boolean;
   rmsLiveConfigured: boolean;
+  rmsRdmHost?: string;
+  rmsRdmDatabase?: string;
+  rmsRdmAuthMode?: 'SQL_LOGIN' | 'KERBEROS_AD';
+  rmsRdmUsername?: string;
+  rmsRdmHasPassword?: boolean;
+  rmsRdmDriver?: string;
+  rmsRdmEncrypt?: boolean;
+  rmsRdmTrustServerCert?: boolean;
+  rmsRdmDefaultPerspective?: 'GU' | 'GR' | 'RL' | 'RP' | 'PF' | 'SS';
+  rmsRdmDefaultGranularity?: 'AREA' | 'STATE' | 'CRESTA' | 'PORTFOLIO';
+  rmsRdmSchemaOverrides?: Record<string, string>;
+  rmsRdmLiveConfigured?: boolean;
   primaryRollupVendor?: 'RMS' | 'AIR';
   defaultExposureSource?: 'RMS' | 'AIR';
   updatedAt: string;
@@ -145,6 +168,18 @@ function CatModelConnectionsPanel() {
   const [rmsAuthMode, setRmsAuthMode] = useState<'API_KEY' | 'OAUTH2'>('API_KEY');
   const [rmsClientId, setRmsClientId] = useState('');
   const [rmsApiKey, setRmsApiKey] = useState('');
+  const [rmsRdmHost, setRmsRdmHost] = useState('');
+  const [rmsRdmDatabase, setRmsRdmDatabase] = useState('');
+  const [rmsRdmAuthMode, setRmsRdmAuthMode] = useState<'SQL_LOGIN' | 'KERBEROS_AD'>('KERBEROS_AD');
+  const [rmsRdmUsername, setRmsRdmUsername] = useState('');
+  const [rmsRdmPassword, setRmsRdmPassword] = useState('');
+  const [rmsRdmDriver, setRmsRdmDriver] = useState('ODBC Driver 18 for SQL Server');
+  const [rmsRdmDefaultPerspective, setRmsRdmDefaultPerspective] = useState<'GU' | 'GR' | 'RL' | 'RP' | 'PF' | 'SS'>('RL');
+  const [rmsRdmDefaultGranularity, setRmsRdmDefaultGranularity] = useState<'AREA' | 'STATE' | 'CRESTA' | 'PORTFOLIO'>('STATE');
+  const [rmsRdmEltTable, setRmsRdmEltTable] = useState('');
+  const [rmsRdmPltTable, setRmsRdmPltTable] = useState('');
+  const [rmsRdmRateTable, setRmsRdmRateTable] = useState('');
+  const [rmsRdmAreaCol, setRmsRdmAreaCol] = useState('');
   const [primaryRollupVendor, setPrimaryRollupVendor] = useState<'RMS' | 'AIR'>('RMS');
   const [defaultExposureSource, setDefaultExposureSource] = useState<'RMS' | 'AIR'>('RMS');
 
@@ -177,6 +212,18 @@ function CatModelConnectionsPanel() {
     setRmsTenant(d.rmsTenant || '');
     setRmsAuthMode(d.rmsAuthMode || 'API_KEY');
     setRmsClientId(d.rmsClientId || '');
+    setRmsRdmHost(d.rmsRdmHost || '');
+    setRmsRdmDatabase(d.rmsRdmDatabase || '');
+    setRmsRdmAuthMode(d.rmsRdmAuthMode === 'SQL_LOGIN' ? 'SQL_LOGIN' : 'KERBEROS_AD');
+    setRmsRdmUsername(d.rmsRdmUsername || '');
+    setRmsRdmDriver(d.rmsRdmDriver || 'ODBC Driver 18 for SQL Server');
+    setRmsRdmDefaultPerspective(d.rmsRdmDefaultPerspective || 'RL');
+    setRmsRdmDefaultGranularity(d.rmsRdmDefaultGranularity || 'STATE');
+    const ov = d.rmsRdmSchemaOverrides || {};
+    setRmsRdmEltTable(ov.eltTable || ov.elt_table || '');
+    setRmsRdmPltTable(ov.pltTable || ov.plt_table || '');
+    setRmsRdmRateTable(ov.eventRateTable || ov.event_rate_table || '');
+    setRmsRdmAreaCol(ov.areaCol || ov.area_col || '');
     setPrimaryRollupVendor(d.primaryRollupVendor === 'AIR' ? 'AIR' : 'RMS');
     setDefaultExposureSource(d.defaultExposureSource === 'AIR' ? 'AIR' : 'RMS');
   }, [connQ.data]);
@@ -204,6 +251,22 @@ function CatModelConnectionsPanel() {
         rmsAuthMode,
         rmsClientId,
         rmsApiKey: rmsApiKey || null,
+        rmsRdmHost,
+        rmsRdmDatabase,
+        rmsRdmAuthMode,
+        rmsRdmUsername,
+        rmsRdmPassword: rmsRdmPassword || null,
+        rmsRdmDriver,
+        rmsRdmDefaultPerspective,
+        rmsRdmDefaultGranularity,
+        rmsRdmSchemaOverrides: Object.fromEntries(
+          [
+            ['eltTable', rmsRdmEltTable.trim()],
+            ['pltTable', rmsRdmPltTable.trim()],
+            ['eventRateTable', rmsRdmRateTable.trim()],
+            ['areaCol', rmsRdmAreaCol.trim()],
+          ].filter(([, v]) => Boolean(v)),
+        ),
         primaryRollupVendor,
         defaultExposureSource,
       }),
@@ -228,12 +291,13 @@ function CatModelConnectionsPanel() {
       setAirPassword('');
       setSynergyClientSecret('');
       setRmsApiKey('');
+      setRmsRdmPassword('');
       setNotice('Cat model connection settings saved to database. Secrets are stored write-only and masked.');
     },
   });
 
   const testMut = useMutation({
-    mutationFn: (target: 'AIR_TOUCHSTONE' | 'AIR_SYNERGY' | 'RMS_IRP') =>
+    mutationFn: (target: 'AIR_TOUCHSTONE' | 'AIR_SYNERGY' | 'RMS_IRP' | 'RMS_RDM') =>
       postJson<{ target: string; ok: boolean; mode: string; message: string; detail?: string }>(
         '/api/settings/cat-model-connections/test',
         { target },
@@ -571,6 +635,148 @@ function CatModelConnectionsPanel() {
             />
           </label>
         </div>
+      </div>
+
+      {/* 4. Moody's RMS RDM (Results Database — Direct SQL Server Pull) */}
+      <div className="card" data-testid="rms-rdm-card">
+        <div className="card-title" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span>Moody&apos;s RMS RDM (Results Database · Direct SQL Pull)</span>
+            <span className="badge" style={{ fontSize: 11 }}>
+              {d?.rmsRdmLiveConfigured ? 'LIVE CONFIGURED' : 'SCHEMA READY'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={testMut.isPending}
+            onClick={() => testMut.mutate('RMS_RDM')}
+          >
+            Test RDM Connection
+          </button>
+        </div>
+        <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 10 }}>
+          Streams RiskLink DLM ELTs and HD-model PLTs straight from SQL Server at native Area/State granularity (skipping CSV exports). Pair with <strong>Settings → Region Mapping</strong> to aggregate states into firm-defined regions.
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10, fontSize: 12 }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>RDM SQL Server Host</span>
+            <input
+              type="text"
+              aria-label="RMS RDM SQL Server Host"
+              value={rmsRdmHost}
+              onChange={(e) => setRmsRdmHost(e.target.value)}
+              placeholder="e.g. sql-rms.company.internal,1433"
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>RDM Database Name</span>
+            <input
+              type="text"
+              aria-label="RMS RDM Database Name"
+              value={rmsRdmDatabase}
+              onChange={(e) => setRmsRdmDatabase(e.target.value)}
+              placeholder="e.g. RMS_RDM_2027"
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>SQL Auth Mode</span>
+            <select
+              aria-label="RMS RDM Auth Mode"
+              value={rmsRdmAuthMode}
+              onChange={(e) => setRmsRdmAuthMode(e.target.value as 'SQL_LOGIN' | 'KERBEROS_AD')}
+            >
+              <option value="KERBEROS_AD">Windows AD / Kerberos Integrated</option>
+              <option value="SQL_LOGIN">Read-Only SQL Service Login</option>
+            </select>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Default Perspective</span>
+            <select
+              aria-label="RMS RDM Default Perspective"
+              value={rmsRdmDefaultPerspective}
+              onChange={(e) => setRmsRdmDefaultPerspective(e.target.value as 'GU' | 'GR' | 'RL' | 'RP' | 'PF' | 'SS')}
+            >
+              <option value="RL">RL — Reinsurance Layer / Net</option>
+              <option value="GU">GU — Ground Up</option>
+              <option value="GR">GR — Gross</option>
+              <option value="RP">RP — Retained / Post-Cat</option>
+              <option value="PF">PF — Post-Facultative</option>
+              <option value="SS">SS — Subject</option>
+            </select>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Default Pull Granularity</span>
+            <select
+              aria-label="RMS RDM Default Granularity"
+              value={rmsRdmDefaultGranularity}
+              onChange={(e) => setRmsRdmDefaultGranularity(e.target.value as 'AREA' | 'STATE' | 'CRESTA' | 'PORTFOLIO')}
+            >
+              <option value="STATE">State / Area Level (Recommended)</option>
+              <option value="AREA">RMS Area Code</option>
+              <option value="CRESTA">CRESTA Zone</option>
+              <option value="PORTFOLIO">Portfolio ALL Only</option>
+            </select>
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>ODBC Driver</span>
+            <input
+              type="text"
+              aria-label="RMS RDM ODBC Driver"
+              value={rmsRdmDriver}
+              onChange={(e) => setRmsRdmDriver(e.target.value)}
+            />
+          </label>
+          {rmsRdmAuthMode === 'SQL_LOGIN' && (
+            <>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Read-Only SQL Username</span>
+                <input
+                  type="text"
+                  aria-label="RMS RDM SQL Username"
+                  value={rmsRdmUsername}
+                  onChange={(e) => setRmsRdmUsername(e.target.value)}
+                  placeholder="svc_kraken_rdm_ro"
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                  SQL Password {d?.rmsRdmHasPassword ? '(Saved — leave blank to keep)' : ''}
+                </span>
+                <input
+                  type="password"
+                  aria-label="RMS RDM SQL Password"
+                  value={rmsRdmPassword}
+                  onChange={(e) => setRmsRdmPassword(e.target.value)}
+                  placeholder={d?.rmsRdmHasPassword ? '••••••••••••' : 'Enter read-only SQL password'}
+                />
+              </label>
+            </>
+          )}
+        </div>
+        <details style={{ marginTop: 10 }}>
+          <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--text-muted)' }}>
+            Advanced RDM Schema Table &amp; Column Overrides (Optional)
+          </summary>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8, marginTop: 8, fontSize: 12 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>ELT Table (default: rdm_elt)</span>
+              <input type="text" value={rmsRdmEltTable} onChange={(e) => setRmsRdmEltTable(e.target.value)} placeholder="rdm_elt" />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>PLT Table (default: rdm_plt)</span>
+              <input type="text" value={rmsRdmPltTable} onChange={(e) => setRmsRdmPltTable(e.target.value)} placeholder="rdm_plt" />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Event Rate Table (default: rdm_event)</span>
+              <input type="text" value={rmsRdmRateTable} onChange={(e) => setRmsRdmRateTable(e.target.value)} placeholder="rdm_event" />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Area Column (default: AREACODE)</span>
+              <input type="text" value={rmsRdmAreaCol} onChange={(e) => setRmsRdmAreaCol(e.target.value)} placeholder="AREACODE" />
+            </label>
+          </div>
+        </details>
       </div>
     </section>
   );

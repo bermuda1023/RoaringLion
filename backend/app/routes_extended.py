@@ -3130,6 +3130,145 @@ def create_extended_router(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    # ── Licensee-Configurable Area/State -> Firm Region Mapping Taxonomy ──
+    @router.get("/api/settings/region-taxonomy")
+    def get_region_taxonomy() -> dict:
+        from app.services.region_taxonomy import load_region_taxonomy
+
+        return load_region_taxonomy().model_dump(by_alias=True)
+
+    @router.put("/api/settings/region-taxonomy")
+    def put_region_taxonomy(payload: dict) -> dict:
+        from app.services.region_taxonomy import (
+            RegionTaxonomySaveRequest,
+            save_region_taxonomy,
+        )
+
+        try:
+            req = RegionTaxonomySaveRequest.model_validate(payload)
+            saved = save_region_taxonomy(req).model_dump(by_alias=True)
+            if on_contracts_changed is not None:
+                on_contracts_changed()
+            return saved
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post("/api/settings/region-taxonomy/reset")
+    def post_reset_region_taxonomy() -> dict:
+        from app.services.region_taxonomy import reset_region_taxonomy
+
+        out = reset_region_taxonomy().model_dump(by_alias=True)
+        if on_contracts_changed is not None:
+            on_contracts_changed()
+        return out
+
+    @router.post("/api/settings/region-taxonomy/preview")
+    def post_preview_region_taxonomy(payload: dict) -> dict:
+        from app.services.region_taxonomy import (
+            RegionMappingPreviewRequest,
+            preview_region_mapping,
+        )
+
+        try:
+            req = RegionMappingPreviewRequest.model_validate(payload)
+            return preview_region_mapping(req).model_dump(by_alias=True)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.get("/api/settings/region-taxonomy/export")
+    def get_export_region_taxonomy_csv() -> Response:
+        from app.services.region_taxonomy import export_region_taxonomy_csv
+
+        csv_body = export_region_taxonomy_csv()
+        return Response(
+            content=csv_body,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="kraken-region-taxonomy.csv"'},
+        )
+
+    @router.post("/api/settings/region-taxonomy/import")
+    def post_import_region_taxonomy_csv(payload: dict) -> dict:
+        from app.services.region_taxonomy import (
+            RegionTaxonomySaveRequest,
+            load_region_taxonomy,
+            parse_region_taxonomy_csv,
+            save_region_taxonomy,
+        )
+
+        csv_text = str(payload.get("csvText") or payload.get("csv_text") or "")
+        save_flag = bool(payload.get("save", False))
+        active_flag = payload.get("active")
+        try:
+            regions = parse_region_taxonomy_csv(csv_text)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if save_flag:
+            cur = load_region_taxonomy()
+            eff_active = cur.active if active_flag is None else bool(active_flag)
+            saved = save_region_taxonomy(RegionTaxonomySaveRequest(active=eff_active, regions=regions))
+            if on_contracts_changed is not None:
+                on_contracts_changed()
+            return saved.model_dump(by_alias=True)
+        return {
+            "regions": [r.model_dump(by_alias=True) for r in regions],
+            "count": len(regions),
+        }
+
+    @router.post("/api/sim-sets/{sim_set_id}/aggregate-regions")
+    def post_aggregate_sim_set_regions(sim_set_id: str, payload: dict | None = None) -> dict:
+        from app.models.domain import BreadcrumbStep
+        from app.services.region_taxonomy import aggregate_yelt_by_taxonomy, load_region_taxonomy
+
+        body = payload or {}
+        try:
+            src_yelt = sim_store.get_yelt(sim_set_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Simulation Set {sim_set_id} not found") from exc
+        tax = load_region_taxonomy()
+        custom_name = str(body.get("name") or "").strip() or f"{src_yelt.name} (Firm Regions)"
+        new_sid = f"sim-reg-{sim_set_id[-8:]}-{tax.version}"
+        agg_yelt = aggregate_yelt_by_taxonomy(src_yelt, taxonomy=tax, sim_set_id=new_sid, name=custom_name)
+        detail = sim_store.register_derived(
+            agg_yelt,
+            lineage,
+            breadcrumb=[
+                BreadcrumbStep(
+                    entity_type="SIM_SET",
+                    entity_id=sim_set_id,
+                    label=src_yelt.name,
+                    content_hash=src_yelt.content_hash,
+                )
+            ],
+            parameters={"source_sim_set_id": sim_set_id, "region_taxonomy_version": tax.version},
+        )
+        return detail.model_dump(by_alias=True)
+
+    # ── RMS RDM / Results Database Direct-Pull Schema & Execution ──
+    @router.get("/api/cat-models/rdm/schema")
+    def get_rms_rdm_schema() -> dict:
+        from app.services.rdm_connector import get_rdm_schema_status
+
+        return get_rdm_schema_status().model_dump(by_alias=True)
+
+    @router.post("/api/cat-models/rdm/pull")
+    def post_rms_rdm_pull(payload: dict) -> dict:
+        from app.services.calc_cache import mark_results_stale
+        from app.services.rdm_connector import RdmPullRequest, pull_from_rms_rdm
+        from app.services.secret_redaction import scrub_text
+
+        try:
+            req = RdmPullRequest.model_validate(payload)
+            out = pull_from_rms_rdm(req, sim_store=sim_store, lineage=lineage)
+            if out.get("mode") == "live":
+                mark_results_stale()
+                if on_contracts_changed is not None:
+                    on_contracts_changed()
+            return out
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=scrub_text(str(exc))) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"RMS RDM pull failed: {scrub_text(str(exc))}") from exc
+
     @router.put("/api/settings/fund-assumptions", response_model=FundAssumptionsOut)
     def put_fund_assumptions(req: FundAssumptionsSave) -> FundAssumptionsOut:
         try:

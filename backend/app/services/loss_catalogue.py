@@ -9,11 +9,71 @@ and never rescales.
 from __future__ import annotations
 
 import csv
+import gzip
 import io
 import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
+
+MAX_UPLOAD_DECOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GiB cap against gzip bombs
+
+
+def maybe_decompress_gzip(raw_bytes: bytes, filename: str = "") -> tuple[bytes, str]:
+    """Safely decompress `.gz` / `.csv.gz` uploads with a streaming decompression cap."""
+    is_gz_magic = len(raw_bytes) >= 2 and raw_bytes[0] == 0x1F and raw_bytes[1] == 0x8B
+    lower = (filename or "").lower()
+    if not is_gz_magic and not lower.endswith(".gz"):
+        return raw_bytes, filename
+    out = io.BytesIO()
+    total = 0
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes), mode="rb") as gz:
+            while True:
+                chunk = gz.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_DECOMPRESSED_BYTES:
+                    raise CatalogueError(
+                        "Decompressed gzip upload exceeds the 1 GiB safety cap. Upload Parquet or split the catalogue."
+                    )
+                out.write(chunk)
+    except CatalogueError:
+        raise
+    except Exception as exc:
+        raise CatalogueError("Gzip upload could not be decompressed. Verify the .gz file is complete.") from exc
+    clean_name = filename[:-3] if lower.endswith(".gz") else filename
+    return out.getvalue(), clean_name
+
+
+def validate_csv_not_truncated(raw_bytes: bytes) -> None:
+    """Fast O(tail) check rejecting CSVs cut off mid-field on the final line without loading all rows into Python dicts."""
+    if not raw_bytes or not raw_bytes.strip():
+        raise CatalogueError("The CSV is empty. Upload a YELT or ELT with a header and at least one data row.")
+    if raw_bytes.endswith((b"\n", b"\r")):
+        return
+    # Inspect just the first line (header) and the last non-empty line
+    nl_first = raw_bytes.find(b"\n")
+    if nl_first == -1:
+        raise CatalogueError("The CSV has a header but no data rows. Upload the full catalogue.")
+    header_line = raw_bytes[:nl_first].decode("utf-8-sig", errors="replace").strip()
+    last_nl = raw_bytes.rfind(b"\n")
+    last_line = raw_bytes[last_nl + 1 :].decode("utf-8-sig", errors="replace")
+    if not last_line.strip():
+        return
+    header_cols = next(csv.reader([header_line]))
+    last_cols = next(csv.reader([last_line]))
+    if len(last_cols) != len(header_cols):
+        raise CatalogueError(
+            f"Final CSV row has {len(last_cols)} field(s) but the header has {len(header_cols)}. "
+            "The file looks truncated or split. Re-export the full catalogue and upload it again."
+        )
+    if any(c == "" for c in last_cols):
+        raise CatalogueError(
+            "Final CSV row looks cut off at the end of the file. "
+            "Re-export the full catalogue; a truncated last row is not loaded."
+        )
 
 from app.engine.sim_generator import RP_TO_ID
 
@@ -195,10 +255,18 @@ def convert_to_stored(amount: float, unit: str, *, industry: bool) -> float:
 
 
 def size_warning(losses: Iterable[float], unit: str, *, industry: bool) -> str | None:
-    vals = [float(v) for v in losses]
-    if not vals:
-        return None
-    peak = max(abs(v) for v in vals)
+    if hasattr(losses, "size") and hasattr(losses, "__array__"):
+        import numpy as np
+
+        arr = np.asarray(losses, dtype=np.float64)
+        if arr.size == 0:
+            return None
+        peak = float(np.max(np.abs(arr)))
+    else:
+        vals = [float(v) for v in losses]
+        if not vals:
+            return None
+        peak = max(abs(v) for v in vals)
     stored_unit = UNIT_USD_B if industry else UNIT_USD_M
     threshold = INDUSTRY_DOLLAR_SCALE_WARN if industry else CEDENT_DOLLAR_SCALE_WARN
     if unit == stored_unit and peak >= threshold:

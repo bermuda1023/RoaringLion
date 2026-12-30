@@ -228,6 +228,22 @@ def validate_filters_match_loss_files(
         if not files:
             continue
         regions, perils, pairs = choices_from_files(files)
+        # When firm Region Mapping Taxonomy is active, allow firm region codes (e.g. US-GULF)
+        # whose member areas (e.g. US-TX, US-LA, US-AL) exist on the upstream loss source.
+        try:
+            from app.services.region_taxonomy import build_area_lookup, load_region_taxonomy, resolve_region_peril
+
+            tax = load_region_taxonomy()
+            if tax.active:
+                lookup = build_area_lookup(tax.regions)
+                for p_key in list(pairs):
+                    resolved = resolve_region_peril(p_key, tax.regions, lookup=lookup)
+                    if resolved.matched_rule and resolved.mapped_region:
+                        regions.add(resolved.mapped_region)
+                        if resolved.mapped_region_peril:
+                            pairs.add(resolved.mapped_region_peril)
+        except Exception:
+            pass
         zones = [str(z) for z in (node.params.get("zones") or []) if z and z != "ALL"]
         peril_sel = [str(p) for p in (node.params.get("perils") or []) if p and p != "ALL"]
         explicit = [str(k) for k in (node.params.get("regionPerils") or []) if k and k != "ALL"]
