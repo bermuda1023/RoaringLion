@@ -168,6 +168,7 @@ def _serialize_uplift_rules(
             "additive_load": r.additive_load,
             "min_loss": r.min_loss,
             "max_loss": r.max_loss,
+            "frequency_factor": getattr(r, "frequency_factor", None),
         })
     return json.dumps(payload)
 
@@ -183,12 +184,17 @@ def apply_deal_view(
         return yelt.losses
     from app.engine.uplift_frequency import thin_losses_for_rules
 
+    use_fused = hasattr(rle, "apply_uplifts_and_thin_yelt")
     pvm = getattr(yelt, "peril_vendor_map", None)
     if isinstance(pvm, dict) and len(set(pvm.values())) > 1 and len(yelt.losses) > 0:
         # Bridged composite YELT: apply each peril's own source vendor uplift rules (e.g. AIR uplifts on bridged AIR CS, RMS uplifts on RMS WS).
         keys = rp_keys_for(yelt)
         key_index = {k: i for i, k in enumerate(keys)}
         out = np.array(yelt.losses, dtype=np.float64, copy=True)
+        losses_c = np.ascontiguousarray(yelt.losses, dtype=np.float64)
+        events_c = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
+        rps_c = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
+
         def _norm_p_code(raw_k: str) -> str:
             pc = raw_k.rsplit("-", 1)[-1].upper() if "-" in raw_k else raw_k.upper()
             if pc == "SCS":
@@ -209,9 +215,12 @@ def apply_deal_view(
             if not allowed_rp_ids:
                 continue
             rules_json = _serialize_uplift_rules(uplift_set, key_index, model_vendor=src_vendor)
-            v_adj = rle.apply_uplifts_yelt(yelt.losses, yelt.rp_ids, rules_json)
-            v_thinned = thin_losses_for_rules(v_adj, yelt.event_ids, yelt.rp_ids, v_rules, rp_keys=keys)
-            mask = np.isin(yelt.rp_ids, allowed_rp_ids)
+            if use_fused:
+                v_thinned = rle.apply_uplifts_and_thin_yelt(losses_c, events_c, rps_c, rules_json)
+            else:
+                v_adj = rle.apply_uplifts_yelt(losses_c, rps_c, rules_json)
+                v_thinned = thin_losses_for_rules(v_adj, events_c, rps_c, v_rules, rp_keys=keys)
+            mask = np.isin(rps_c, allowed_rp_ids)
             out[mask] = v_thinned[mask]
         return out
 
@@ -224,8 +233,13 @@ def apply_deal_view(
         {k: i for i, k in enumerate(y_keys)},
         model_vendor=model_vendor,
     )
-    adjusted = rle.apply_uplifts_yelt(yelt.losses, yelt.rp_ids, rules_json)
-    return thin_losses_for_rules(adjusted, yelt.event_ids, yelt.rp_ids, effective_rules, rp_keys=y_keys)
+    losses_c = np.ascontiguousarray(yelt.losses, dtype=np.float64)
+    rps_c = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
+    if use_fused:
+        events_c = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
+        return rle.apply_uplifts_and_thin_yelt(losses_c, events_c, rps_c, rules_json)
+    adjusted = rle.apply_uplifts_yelt(losses_c, rps_c, rules_json)
+    return thin_losses_for_rules(adjusted, yelt.event_ids, rps_c, effective_rules, rp_keys=y_keys)
 
 
 def _ep_stats_from_vector(vec: np.ndarray, return_periods: list[float] | None = None) -> dict[str, Any]:
@@ -577,6 +591,318 @@ def validate_dag_acyclic(graph: GraphSpec) -> list[str]:
     return topo
 
 
+def _resolve_eval_vendor(programme: ProgrammeDeal, yelt: YeltTable) -> str:
+    eval_vendor = (programme.active_model_view or "").strip().upper() or None
+    if eval_vendor:
+        return eval_vendor
+    hint = f"{yelt.sim_set_id} {yelt.name}".upper()
+    if "AIR" in hint or "TOUCHSTONE" in hint or "CEDE" in hint:
+        return "AIR"
+    if "KCC" in hint:
+        return "KCC"
+    return "RMS"
+
+
+def _compile_rust_dag_plan(
+    *,
+    programme: ProgrammeDeal,
+    yelt: YeltTable,
+    view: ViewOfRisk,
+    topo: list[str],
+    nodes_by_id: dict[str, Any],
+    incoming: dict[str, list[Any]],
+    filter_universe: dict[str, set[str]],
+    base_losses: np.ndarray,
+    eval_vendor: str,
+    industry_yelt: YeltTable | None,
+    resolved_snapshots: dict[str, tuple[np.ndarray, str]],
+    keep_ann_ids: set[str],
+    keep_rip_ids: set[str],
+    keep_ev_ids: set[str],
+    keep_mx_ids: set[str],
+) -> tuple[str, list[np.ndarray], bool] | None:
+    """Compile a validated programme DAG into a single-call Rust `DagPlan` JSON + external streams.
+
+    Returns `None` if an external stream length differs from `len(base_losses)` so the caller
+    can fall back safely to the Python path and preserve exact catalog-alignment error messages.
+    """
+    import re as _re
+
+    idx_by_id = {nid: idx for idx, nid in enumerate(topo)}
+    yelt_rp_keys = rp_keys_for(yelt)
+    key_index = {k: i for i, k in enumerate(yelt_rp_keys)}
+    group_map = getattr(yelt, "group_losses", None)
+    n_rows = int(len(base_losses))
+    external_streams: list[np.ndarray] = []
+    plan_nodes: list[dict[str, Any]] = []
+    used_industry = False
+
+    def _push_ext(arr: np.ndarray) -> int:
+        external_streams.append(np.ascontiguousarray(arr, dtype=np.float64))
+        return len(external_streams) - 1
+
+    for nid in topo:
+        node = nodes_by_id[nid]
+        edges_json = [
+            {
+                "source": idx_by_id[e.source],
+                "sign": float(e.sign),
+                "weight": float(e.weight),
+            }
+            for e in incoming[nid]
+        ]
+        nt = node.node_type
+        op: dict[str, Any]
+
+        if nt == NodeType.LOSS_SOURCE:
+            raw_sel = node.params.get("selectedJobIds")
+            if isinstance(raw_sel, list):
+                if len(raw_sel) == 0:
+                    op = {"kind": "LossSource", "zero": True}
+                elif str(yelt.sim_set_id or "").startswith("sim-vmerge-"):
+                    if isinstance(group_map, dict) and any(k.startswith("__node__") for k in group_map):
+                        node_arr = group_map.get(f"__node__{node.node_id}")
+                        if node_arr is None or len(node_arr) != n_rows:
+                            op = {"kind": "LossSource", "zero": True}
+                        else:
+                            denom_raw = np.where(yelt.losses > 1e-12, yelt.losses, 1.0)
+                            ratio = np.where(
+                                yelt.losses > 1e-12, np.clip(node_arr / denom_raw, 0.0, 1.0), 0.0
+                            )
+                            op = {"kind": "LossSource", "external_idx": _push_ext(base_losses * ratio)}
+                    else:
+                        op = {"kind": "LossSource"}
+                else:
+                    explicit_files = node.params.get("lossFiles")
+                    raw_perils = node.params.get("selectedPerils")
+                    allowed_ids: list[int] | None = None
+                    if isinstance(explicit_files, list) and len(explicit_files) > 0:
+                        allowed_rps = {
+                            str(f.get("regionPeril") or f"{f.get('region')}-{f.get('peril')}").strip().upper()
+                            for f in explicit_files
+                            if isinstance(f, dict)
+                            and (f.get("regionPeril") or (f.get("region") and f.get("peril")))
+                        }
+                        if allowed_rps:
+                            allowed_ids = [
+                                idx for idx, key in enumerate(yelt_rp_keys) if key.upper() in allowed_rps
+                            ]
+                    if allowed_ids is None and isinstance(raw_perils, list) and len(raw_perils) > 0:
+                        allowed_p = {
+                            ("CS" if p == "SCS" else ("WF" if p == "FR" else p))
+                            for p in (str(x).strip().upper() for x in raw_perils)
+                            if p and p != "ALL"
+                        }
+                        if allowed_p:
+                            allowed_ids = [
+                                idx
+                                for idx, key in enumerate(yelt_rp_keys)
+                                if (
+                                    "CS"
+                                    if key.rsplit("-", 1)[-1].upper() == "SCS"
+                                    else ("WF" if key.rsplit("-", 1)[-1].upper() == "FR" else key.rsplit("-", 1)[-1].upper())
+                                )
+                                in allowed_p
+                            ]
+                    op = (
+                        {"kind": "LossSource", "allowed_rp_ids": allowed_ids}
+                        if allowed_ids is not None
+                        else {"kind": "LossSource"}
+                    )
+            else:
+                op = {"kind": "LossSource"}
+        elif nt == NodeType.INDUSTRY_INDEX_SOURCE:
+            if industry_yelt is None:
+                op = {"kind": "LossSource"}
+            elif (
+                len(industry_yelt.losses) != len(yelt.losses)
+                or not np.array_equal(industry_yelt.trial_ids, yelt.trial_ids)
+            ):
+                raise ValueError(
+                    "Industry index catalogue does not line up with the programme loss table "
+                    f"({len(industry_yelt.losses):,} rows vs {len(yelt.losses):,}). "
+                    "The programme losses are not used as the index, and the index is not used as the programme."
+                )
+            else:
+                used_industry = True
+                ind_ev = apply_deal_view(industry_yelt, programme.uplift_set, view, model_vendor=eval_vendor)
+                op = {"kind": "ExternalStream", "external_idx": _push_ext(ind_ev)}
+        elif nt == NodeType.PORTFOLIO_ROLLUP:
+            scope = scope_from_params(
+                node.params,
+                as_of_fallback=programme.portfolio_snapshot_date,
+                exclude_programme_id=programme.programme_id,
+            )
+            snap_key = scope.cache_token()
+            if snap_key in resolved_snapshots:
+                snap_ev = resolved_snapshots[snap_key][0]
+                if len(snap_ev) != n_rows:
+                    return None
+                op = {"kind": "ExternalStream", "external_idx": _push_ext(snap_ev)}
+            else:
+                return None
+        elif nt == NodeType.REGION_PERIL_FILTER:
+            if len(yelt.rp_ids) != n_rows:
+                return None
+            ext_idx: int | None = None
+            raw_cgroups = node.params.get("customGroupings")
+            user_group_keys = (
+                [k for k in group_map if not k.startswith("__node__")]
+                if isinstance(group_map, dict)
+                else []
+            )
+            if isinstance(raw_cgroups, list) and len(raw_cgroups) > 0 and user_group_keys:
+                wanted_g = {
+                    part.strip().upper()
+                    for g in raw_cgroups
+                    for part in _re.split(r"[,;|]", str(g))
+                    if part.strip()
+                }
+                if wanted_g:
+                    sub_raw = np.zeros(n_rows, dtype=np.float64)
+                    for g_key in user_group_keys:
+                        g_arr = group_map[g_key]
+                        if g_key.upper() in wanted_g and len(g_arr) == n_rows:
+                            sub_raw += g_arr
+                    denom_raw = np.where(yelt.losses > 1e-12, yelt.losses, 1.0)
+                    ratio = np.where(
+                        yelt.losses > 1e-12, np.clip(sub_raw / denom_raw, 0.0, 1.0), 0.0
+                    )
+                    ext_idx = _push_ext(ratio)
+            allowed = _allowed_rp_keys_for_filter(node.params, filter_universe.get(nid))
+            allowed_ids = [key_index[k] for k in allowed if k in key_index] if allowed is not None else None
+            op = {
+                "kind": "RegionPerilFilter",
+                "allowed_rp_ids": allowed_ids,
+                "external_idx": ext_idx,
+            }
+        elif nt == NodeType.DATE_WINDOW_FILTER:
+            if len(yelt.day_of_year) != n_rows:
+                return None
+            op = {
+                "kind": "DateWindowFilter",
+                "start_day": max(0, min(65535, int(_opt_float(node.params.get("startDay"), 1.0)))),
+                "end_day": max(0, min(65535, int(_opt_float(node.params.get("endDay"), 365.0)))),
+            }
+        elif nt == NodeType.LOSS_SIZE_FILTER:
+            op = {
+                "kind": "LossSizeFilter",
+                "min_loss": _opt_float(node.params.get("minLoss"), 0.0),
+                "max_loss": _opt_nullable_float(node, "maxLoss"),
+            }
+        elif nt == NodeType.EVENT_ORDER_FILTER:
+            max_ord = _opt_nullable_float(node, "maxOrder")
+            op = {
+                "kind": "EventOrderFilter",
+                "params": {
+                    "min_order": max(0, int(_opt_float(node.params.get("minOrder"), 2.0))),
+                    "max_order": int(max_ord) if max_ord is not None else None,
+                    "min_loss_threshold": _opt_float(node.params.get("minLossThreshold"), 0.0),
+                },
+            }
+        elif nt == NodeType.UPLIFT:
+            op = {
+                "kind": "Uplift",
+                "factor": _opt_float(node.params.get("factor"), 1.0),
+                "additive_load": _opt_float(node.params.get("additiveLoad"), 0.0),
+            }
+        elif nt == NodeType.OCC_XL:
+            op = {
+                "kind": "OccXl",
+                "params": {
+                    "occ_limit": float(node.params["occLimit"]),
+                    "occ_attachment": float(node.params["occAttachment"]),
+                    "occ_franchise": _opt_float(node.params.get("occFranchise"), 0.0),
+                    "reinstatements": _priced_reinstatements(node),
+                    "rip_rate": _opt_float(node.params.get("ripRate"), 0.0),
+                    "deposit_premium": _opt_float(node.params.get("depositPremium"), 0.0),
+                    "placed_share": _priced_placed_share(node, programme=programme),
+                },
+            }
+        elif nt == NodeType.AGG_XL:
+            op = {
+                "kind": "AggXl",
+                "params": {
+                    "agg_limit": float(node.params["aggLimit"]),
+                    "agg_attachment": float(node.params["aggAttachment"]),
+                    "per_event_franchise": _opt_float(node.params.get("perEventFranchise"), 0.0),
+                    "per_event_cap": _opt_nullable_float(node, "perEventCap"),
+                    "placed_share": _priced_placed_share(node, programme=programme),
+                },
+            }
+        elif nt in (NodeType.QUOTA_SHARE, NodeType.AGG_QUOTA_SHARE):
+            op = {
+                "kind": "QuotaShare",
+                "params": {
+                    "cession_share": _priced_cession(node),
+                    "event_cap": _opt_nullable_float(node, "eventCap"),
+                    "agg_cap": _opt_nullable_float(node, "aggCap"),
+                    "placed_share": _priced_placed_share(node, programme=programme),
+                },
+            }
+        elif nt == NodeType.SURPLUS_SHARE:
+            op = {
+                "kind": "SurplusShare",
+                "params": {
+                    "retention_line": _opt_float(node.params.get("retentionLine"), 25.0),
+                    "num_lines": _opt_float(node.params.get("numLines"), 4.0),
+                    "placed_share": _priced_placed_share(node, programme=programme),
+                    "subject_sum_insured": _surplus_sum_insured(node.params),
+                },
+            }
+        elif nt == NodeType.ILW_OPTION:
+            trig = _opt_float(node.params.get("trigger"), 40.0)
+            lim = _opt_float(node.params.get("limit"), 25.0)
+            placed = _priced_placed_share(node, programme=programme)
+            raw_exh = _opt_nullable_float(node, "exhaustion")
+            exh = raw_exh if (raw_exh is not None and raw_exh > trig) else trig
+            trig_type = str(node.params.get("triggerType") or "BINARY").upper()
+            op = {
+                "kind": "IlwOption",
+                "trigger": trig,
+                "exhaustion": exh,
+                "cap": lim * placed,
+                "trigger_type": trig_type,
+            }
+        elif nt == NodeType.CASCADING_TOWER:
+            raw_layers = node.params.get("layers", [])
+            op = {
+                "kind": "CascadingTower",
+                "layers": [
+                    {
+                        "occ_limit": float(l["occLimit"]),
+                        "occ_attachment": float(l["occAttachment"]),
+                        "occ_franchise": _opt_float(l.get("occFranchise"), 0.0),
+                        "reinstatements": _priced_reinstatements(node, l),
+                        "rip_rate": _opt_float(l.get("ripRate"), 0.0),
+                        "deposit_premium": _opt_float(l.get("depositPremium"), 0.0),
+                        "placed_share": _priced_placed_share(node, params=l, programme=programme),
+                    }
+                    for l in raw_layers
+                ],
+            }
+        else:
+            op = {
+                "kind": "PassThrough",
+                "is_combination": nt == NodeType.COMBINATION,
+                "empty_is_zero": nt in (NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT),
+            }
+
+        plan_nodes.append(
+            {
+                "node_id": nid,
+                "edges": edges_json,
+                "op": op,
+                "keep_ann": nid in keep_ann_ids,
+                "keep_rip": nid in keep_rip_ids,
+                "keep_ev": nid in keep_ev_ids,
+                "keep_mx": nid in keep_mx_ids,
+            }
+        )
+
+    return json.dumps({"nodes": plan_nodes}), external_streams, used_industry
+
+
 def evaluate_programme_dag(
     programme: ProgrammeDeal,
     yelt: YeltTable,
@@ -635,16 +961,83 @@ def evaluate_programme_dag(
 
     for view in target_views:
         view_key = view.value
-        eval_vendor = (programme.active_model_view or "").strip().upper() or None
-        if not eval_vendor:
-            hint = f"{yelt.sim_set_id} {yelt.name}".upper()
-            if "AIR" in hint or "TOUCHSTONE" in hint or "CEDE" in hint:
-                eval_vendor = "AIR"
-            elif "KCC" in hint:
-                eval_vendor = "KCC"
-            else:
-                eval_vendor = "RMS"
+        eval_vendor = _resolve_eval_vendor(programme, yelt)
         base_losses = apply_deal_view(yelt, programme.uplift_set, view, model_vendor=eval_vendor)
+
+        # Fast path: execute the entire DAG in one GIL-released Rust call when Studio metrics/caching aren't needed.
+        if not compute_metrics and hasattr(rle, "eval_dag_rust"):
+            resolved_snapshots_fast: dict[str, tuple[np.ndarray, str]] = {}
+            for nid in topo:
+                node = nodes_by_id[nid]
+                if node.node_type == NodeType.PORTFOLIO_ROLLUP and portfolio_unl_resolver is not None:
+                    scope = scope_from_params(
+                        node.params,
+                        as_of_fallback=programme.portfolio_snapshot_date,
+                        exclude_programme_id=programme.programme_id,
+                    )
+                    sk = scope.cache_token()
+                    if sk not in resolved_snapshots_fast:
+                        resolved_snapshots_fast[sk] = portfolio_unl_resolver(scope, view)
+                    used_snapshots[scope.manifest_key()] = resolved_snapshots_fast[sk][1]
+
+            if need_events:
+                keep_ann_ids = set(topo)
+                keep_rip_ids = set(topo)
+                keep_ev_ids = set(topo)
+                keep_mx_ids = set(topo) if need_occurrence else set()
+            else:
+                keep_output_ids = {
+                    n.node_id
+                    for n in programme.graph.nodes
+                    if n.node_type in LAYER_NODE_TYPES
+                    or n.node_type in (NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT)
+                }
+                keep_ann_ids = keep_output_ids
+                keep_rip_ids = keep_output_ids
+                keep_ev_ids = set(keep_event_ids)
+                keep_mx_ids = keep_output_ids if need_occurrence else set()
+
+            compiled = _compile_rust_dag_plan(
+                programme=programme,
+                yelt=yelt,
+                view=view,
+                topo=topo,
+                nodes_by_id=nodes_by_id,
+                incoming=incoming,
+                filter_universe=filter_universe,
+                base_losses=base_losses,
+                eval_vendor=eval_vendor,
+                industry_yelt=industry_yelt,
+                resolved_snapshots=resolved_snapshots_fast,
+                keep_ann_ids=keep_ann_ids,
+                keep_rip_ids=keep_rip_ids,
+                keep_ev_ids=keep_ev_ids,
+                keep_mx_ids=keep_mx_ids,
+            )
+            if compiled is not None:
+                plan_json, ext_streams, used_ind_here = compiled
+                if used_ind_here:
+                    used_industry_yelt = True
+                ann_pairs, rip_pairs, ev_pairs, mx_pairs = rle.eval_dag_rust(
+                    plan_json,
+                    np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32),
+                    np.ascontiguousarray(yelt.event_ids, dtype=np.uint64),
+                    np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16),
+                    np.ascontiguousarray(yelt.rp_ids, dtype=np.int32),
+                    np.ascontiguousarray(base_losses, dtype=np.float64),
+                    int(yelt.num_trials),
+                    ext_streams if ext_streams else None,
+                    True,
+                )
+                views_output[view_key] = []
+                annual_vectors[view_key] = {k: v for k, v in ann_pairs}
+                rip_vectors[view_key] = {k: v for k, v in rip_pairs}
+                event_vectors[view_key] = {k: v for k, v in ev_pairs}
+                if need_occurrence:
+                    occurrence_vectors[view_key] = {k: v for k, v in mx_pairs}
+                cache_misses += len(topo)
+                continue
+
         pvm_sig = sorted((getattr(yelt, "peril_vendor_map", None) or {}).items())
         view_source_hash = canonical_hash({
             "sim_set": yelt.content_hash,
@@ -1665,21 +2058,16 @@ def evaluate_portfolio_rollup(
             ev_map.clear()
             streamed_entries.extend(local)
 
-    # Evaluate long programmes first so any UNL retro hedge can snapshot our own UNL book
-    for prog in long_progs:
-        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
-        _, vecs = evaluate_programme_dag(
-            prog,
-            prog_yelt,
-            internal_lineage,
-            views=[view],
-            industry_yelt=industry_yelt,
-            compute_metrics=False,
-            need_events=False,
-            need_rollup_events=True,
-        )
-        _collect_prog(prog, vecs["annual"][view.value], vecs["rip"][view.value], vecs["events"][view.value], prog_yelt)
-        del vecs
+    # Evaluate long programmes first so any UNL retro hedge can snapshot our own UNL book.
+    # Batch deals through Rayon (`eval_dags_batch_rust`) so 500-deal portfolio rollups saturate all
+    # CPU cores inside Rust while streaming batches immediately to keep peak RAM bounded.
+    from app.services.runtime_profile import get_runtime_profile
+
+    _rt_prof = get_runtime_profile()
+    _batch_size = 4 if _rt_prof.profile == "starter_cloud" else min(max(_rt_prof.cpu_cores, 8), 24)
+    _use_rust_batch = len(long_progs) >= 2 and hasattr(rle, "eval_dags_batch_rust")
+
+    def _record_long_breadcrumb(prog: ProgrammeDeal) -> None:
         breadcrumbs.append(
             BreadcrumbStep(
                 entity_type="PROGRAMME",
@@ -1690,6 +2078,130 @@ def evaluate_portfolio_rollup(
             )
         )
         input_hashes[prog.programme_id] = prog.graph.content_hash
+
+    if _use_rust_batch:
+        for b_start in range(0, len(long_progs), _batch_size):
+            chunk_progs = long_progs[b_start : b_start + _batch_size]
+            batch_items: list[tuple[Any, ...]] = []
+            batch_meta: list[tuple[int, ProgrammeDeal, YeltTable]] = []
+            fallback_by_idx: dict[int, YeltTable] = {}
+
+            for ci, prog in enumerate(chunk_progs):
+                prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
+                has_port_rollup = any(n.node_type == NodeType.PORTFOLIO_ROLLUP for n in prog.graph.nodes)
+                if has_port_rollup:
+                    fallback_by_idx[ci] = prog_yelt
+                    continue
+                topo = validate_dag_acyclic(prog.graph)
+                nodes_by_id = {n.node_id: n for n in prog.graph.nodes}
+                incoming_edges: dict[str, list[Any]] = {n.node_id: [] for n in prog.graph.nodes}
+                for edge in prog.graph.edges:
+                    incoming_edges[edge.target].append(edge)
+                if graph_uses_explicit_pricing_links(prog.graph):
+                    keep_ev_ids = {
+                        n.node_id
+                        for n in prog.graph.nodes
+                        if n.node_type == NodeType.PRICING_OUTPUT and str(n.params.get("contractId") or "").strip()
+                    }
+                else:
+                    keep_ev_ids = {n.node_id for n in prog.graph.nodes if n.node_type in LAYER_NODE_TYPES}
+                keep_out_ids = {
+                    n.node_id
+                    for n in prog.graph.nodes
+                    if n.node_type in LAYER_NODE_TYPES
+                    or n.node_type in (NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT)
+                }
+                eval_vendor = _resolve_eval_vendor(prog, prog_yelt)
+                base_losses = apply_deal_view(prog_yelt, prog.uplift_set, view, model_vendor=eval_vendor)
+                f_univ = filter_pair_universes(prog.graph, prog.sim_set_id, None)
+                compiled = _compile_rust_dag_plan(
+                    programme=prog,
+                    yelt=prog_yelt,
+                    view=view,
+                    topo=topo,
+                    nodes_by_id=nodes_by_id,
+                    incoming=incoming_edges,
+                    filter_universe=f_univ,
+                    base_losses=base_losses,
+                    eval_vendor=eval_vendor,
+                    industry_yelt=industry_yelt,
+                    resolved_snapshots={},
+                    keep_ann_ids=keep_out_ids,
+                    keep_rip_ids=keep_out_ids,
+                    keep_ev_ids=keep_ev_ids,
+                    keep_mx_ids=set(),
+                )
+                if compiled is None:
+                    fallback_by_idx[ci] = prog_yelt
+                    continue
+                plan_json, ext_streams, _used_ind = compiled
+                batch_items.append(
+                    (
+                        plan_json,
+                        np.ascontiguousarray(prog_yelt.trial_ids, dtype=np.uint32),
+                        np.ascontiguousarray(prog_yelt.event_ids, dtype=np.uint64),
+                        np.ascontiguousarray(prog_yelt.day_of_year, dtype=np.uint16),
+                        np.ascontiguousarray(prog_yelt.rp_ids, dtype=np.int32),
+                        np.ascontiguousarray(base_losses, dtype=np.float64),
+                        int(prog_yelt.num_trials),
+                        ext_streams,
+                    )
+                )
+                batch_meta.append((ci, prog, prog_yelt))
+
+            batch_outputs_by_idx: dict[
+                int, tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], YeltTable]
+            ] = {}
+            if batch_items:
+                rust_outs = rle.eval_dags_batch_rust(batch_items)
+                for (ci, _prog, prog_yelt), (ann_pairs, rip_pairs, ev_pairs, _mx_pairs) in zip(batch_meta, rust_outs):
+                    batch_outputs_by_idx[ci] = (
+                        {k: v for k, v in ann_pairs},
+                        {k: v for k, v in rip_pairs},
+                        {k: v for k, v in ev_pairs},
+                        prog_yelt,
+                    )
+            batch_items.clear()
+
+            for ci, prog in enumerate(chunk_progs):
+                if ci in batch_outputs_by_idx:
+                    ann_m, rip_m, ev_m, prog_yelt = batch_outputs_by_idx.pop(ci)
+                    _collect_prog(prog, ann_m, rip_m, ev_m, prog_yelt)
+                else:
+                    prog_yelt = fallback_by_idx[ci]
+                    _, vecs = evaluate_programme_dag(
+                        prog,
+                        prog_yelt,
+                        internal_lineage,
+                        views=[view],
+                        industry_yelt=industry_yelt,
+                        compute_metrics=False,
+                        need_events=False,
+                        need_rollup_events=True,
+                    )
+                    _collect_prog(
+                        prog,
+                        vecs["annual"][view.value],
+                        vecs["rip"][view.value],
+                        vecs["events"][view.value],
+                        prog_yelt,
+                    )
+                _record_long_breadcrumb(prog)
+    else:
+        for prog in long_progs:
+            prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
+            _, vecs = evaluate_programme_dag(
+                prog,
+                prog_yelt,
+                internal_lineage,
+                views=[view],
+                industry_yelt=industry_yelt,
+                compute_metrics=False,
+                need_events=False,
+                need_rollup_events=True,
+            )
+            _collect_prog(prog, vecs["annual"][view.value], vecs["rip"][view.value], vecs["events"][view.value], prog_yelt)
+            _record_long_breadcrumb(prog)
 
     fallback_unl_cache: dict[str, tuple[np.ndarray, str]] = {}
 

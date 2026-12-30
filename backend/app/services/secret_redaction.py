@@ -17,7 +17,7 @@ from app.db.models import DeskPreferenceRecord
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 _SECRET_VALUE_RE = re.compile(
-    r"(?i)bearer\s+\S+|\bKRL1\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b|\b(?:sk-|xai-|AIza|wk-|ws-)[A-Za-z0-9_\-]{6,}"
+    r"(?i)bearer\s+\S+|\bKRL1\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b|\b(?:sk-|xai-|AIza|wk-|ws-|krk_)[A-Za-z0-9_\-]{6,}"
 )
 _MASK_MARKERS = ("…", "...", "••••", "****", "[redacted]")
 _ENV_SECRET_NAMES = (
@@ -228,7 +228,40 @@ def _environment_secret_values() -> list[str]:
     if token_id and token_secret:
         joined = f"{token_id}.{token_secret}"
         values.append(joined)
+    for raw_api_source in (
+        os.environ.get("KRAKEN_API_KEYS_JSON") or "",
+        _read_optional_file(os.environ.get("KRAKEN_API_KEYS_FILE") or ""),
+    ):
+        if not raw_api_source.strip():
+            continue
+        try:
+            parsed_keys = json.loads(raw_api_source)
+        except Exception:
+            continue
+        if isinstance(parsed_keys, list):
+            for entry in parsed_keys:
+                if not isinstance(entry, dict):
+                    continue
+                for k_field in ("key", "secret"):
+                    raw_k = str(entry.get(k_field) or "").strip()
+                    if len(raw_k) >= 6:
+                        values.append(raw_k)
     return values
+
+
+def _read_optional_file(path_str: str) -> str:
+    clean = path_str.strip()
+    if not clean:
+        return ""
+    try:
+        from pathlib import Path
+
+        p = Path(clean)
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    return ""
 
 
 def stored_secret_values() -> list[str]:

@@ -81,6 +81,9 @@ pub struct UpliftRule {
     pub additive_load: f64,
     pub min_loss: Option<f64>,
     pub max_loss: Option<f64>,
+    /// Optional deterministic frequency thinning factor in (0, 1]; None or >= 1 keeps all events.
+    #[serde(default)]
+    pub frequency_factor: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -521,12 +524,66 @@ pub fn eval_agg_xl_parallel(
     (event_ceded, annual_ceded, max_occ)
 }
 
+/// Deterministic Knuth multiplicative hash keep-check matching `uplift_frequency.py`.
+#[inline]
+pub fn frequency_keep_event(event_id: u64, factor: f64) -> bool {
+    if factor >= 1.0 - 1e-9 {
+        return true;
+    }
+    let scaled = factor.clamp(0.05, 1.0);
+    let threshold = (scaled * 10_000.0).round_ties_even() as u64;
+    let mixed = event_id.wrapping_mul(2_654_435_761u64) & 0xFFFF_FFFFu64;
+    (mixed % 10_000u64) < threshold
+}
+
 /// Parallel uplift evaluation across all YELT rows.
 pub fn apply_uplifts_parallel(losses: &[f64], rp_ids: &[i32], rules: &[UpliftRule]) -> Vec<f64> {
     losses
         .par_iter()
         .zip(rp_ids.par_iter())
         .map(|(&l, &rp)| apply_uplift_scalar(l, rp, rules))
+        .collect()
+}
+
+/// Fused parallel uplift + deterministic frequency thinning in a single memory pass.
+/// Bit-for-bit identical to running `apply_uplifts_parallel` followed by `thin_losses_for_rules`.
+pub fn apply_uplifts_and_thin_parallel(
+    losses: &[f64],
+    event_ids: &[u64],
+    rp_ids: &[i32],
+    rules: &[UpliftRule],
+) -> Vec<f64> {
+    let thinning_rules: Vec<(i32, f64)> = rules
+        .iter()
+        .filter_map(|r| {
+            let f = r.frequency_factor?;
+            if f < 1.0 - 1e-9 {
+                Some((r.region_peril_id, f))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if thinning_rules.is_empty() || event_ids.len() != losses.len() || rp_ids.len() != losses.len() {
+        return apply_uplifts_parallel(losses, rp_ids, rules);
+    }
+    let n = losses.len();
+    (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let rp = rp_ids[i];
+            let mut v = apply_uplift_scalar(losses[i], rp, rules);
+            if v != 0.0 {
+                let eid = event_ids[i];
+                for &(rule_rp, factor) in &thinning_rules {
+                    if (rule_rp == -1 || rule_rp == rp) && !frequency_keep_event(eid, factor) {
+                        v = 0.0;
+                        break;
+                    }
+                }
+            }
+            v
+        })
         .collect()
 }
 
@@ -646,7 +703,7 @@ fn surplus_event_payout(loss: f64, params: &SurplusShareParams, theta: f64) -> f
     cap.min(theta * loss) * params.placed_share
 }
 
-fn eval_surplus_share_period(
+pub fn eval_surplus_share_period(
     losses: &[f64],
     params: &SurplusShareParams,
     out_ceded: &mut [f64],

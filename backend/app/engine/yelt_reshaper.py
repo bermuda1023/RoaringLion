@@ -16,6 +16,7 @@ from typing import Any, Literal
 import uuid
 
 import numpy as np
+import roaring_lion_engine as rle
 from pydantic import Field
 
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable
@@ -191,6 +192,29 @@ def _multi_event_yr_pct(trial_ids: np.ndarray, num_trials: int) -> float:
     return float(np.sum(counts >= 2)) / float(num_trials) * 100.0
 
 
+def _summary_stats_for_reshape(
+    trial_ids: np.ndarray,
+    losses: np.ndarray,
+    num_trials: int,
+) -> tuple[float, float, dict[int, tuple[float, float]]]:
+    """Compute `(aal, multi_event_yr_pct, {rp: (oep, aep)})` via Rust Rayon when available."""
+    rps_f = [float(rp) for rp in RESHA_RPS]
+    if hasattr(rle, "oep_aep_and_rps_rust"):
+        aal, multi_pct, rp_rows = rle.oep_aep_and_rps_rust(
+            np.ascontiguousarray(trial_ids, dtype=np.uint32),
+            np.ascontiguousarray(losses, dtype=np.float64),
+            int(num_trials),
+            rps_f,
+        )
+        rp_map = {int(round(rp)): (float(oep_v), float(aep_v)) for rp, oep_v, aep_v in rp_rows}
+        return float(aal), float(multi_pct), rp_map
+    oep_v, aep_v = _oep_aep_by_trial(trial_ids, losses, num_trials)
+    aal_v = float(np.sum(losses)) / float(max(1, num_trials))
+    multi_v = _multi_event_yr_pct(trial_ids, num_trials)
+    rp_map = {rp: (_rp_value(oep_v, rp), _rp_value(aep_v, rp)) for rp in RESHA_RPS}
+    return aal_v, multi_v, rp_map
+
+
 def reshape_yelt_curve(
     yelt: YeltTable,
     req: YeltReshapeRequest,
@@ -214,12 +238,11 @@ def reshape_yelt_curve(
         return np.isin(r_arr, list(rp_filter))
 
     before_mask = _mask(rp_ids)
-    before_oep_vec, before_aep_vec = _oep_aep_by_trial(t_ids[before_mask], losses[before_mask], n_trials)
-    before_aal = float(np.sum(losses[before_mask])) / float(n_trials)
+    before_aal, before_multi_pct, before_rp_map = _summary_stats_for_reshape(
+        t_ids[before_mask], losses[before_mask], n_trials
+    )
     before_events = int(np.sum(before_mask))
-    before_multi_pct = _multi_event_yr_pct(t_ids[before_mask], n_trials)
-    before_oep_10 = _rp_value(before_oep_vec, 10)
-    before_aep_10 = _rp_value(before_aep_vec, 10)
+    before_oep_10, before_aep_10 = before_rp_map.get(10, (0.0, 0.0))
     before_aep_oep_10 = (before_aep_10 / before_oep_10) if before_oep_10 > 1e-9 else 1.0
 
     notes: list[str] = []
@@ -479,29 +502,39 @@ def reshape_yelt_curve(
             aep_high = aep_low
 
     # Sort by (trial_id, day_of_year, event_id) for canonical Rust kernel ordering
-    order = np.lexsort((e_ids, days, t_ids))
-    t_ids = np.ascontiguousarray(t_ids[order], dtype=np.uint32)
-    e_ids = np.ascontiguousarray(e_ids[order], dtype=np.uint64)
-    days = np.ascontiguousarray(days[order], dtype=np.uint16)
-    rp_ids = np.ascontiguousarray(rp_ids[order], dtype=np.int32)
-    losses = np.ascontiguousarray(losses[order], dtype=np.float64)
+    if hasattr(rle, "sort_yelt_parallel_rust"):
+        t_ids, e_ids, days, rp_ids, losses, _ = rle.sort_yelt_parallel_rust(
+            np.ascontiguousarray(t_ids, dtype=np.uint32),
+            np.ascontiguousarray(e_ids, dtype=np.uint64),
+            np.ascontiguousarray(days, dtype=np.uint16),
+            np.ascontiguousarray(rp_ids, dtype=np.int32),
+            np.ascontiguousarray(losses, dtype=np.float64),
+            int(n_trials),
+            None,
+        )
+    else:
+        order = np.lexsort((e_ids, days, t_ids))
+        t_ids = np.ascontiguousarray(t_ids[order], dtype=np.uint32)
+        e_ids = np.ascontiguousarray(e_ids[order], dtype=np.uint64)
+        days = np.ascontiguousarray(days[order], dtype=np.uint16)
+        rp_ids = np.ascontiguousarray(rp_ids[order], dtype=np.int32)
+        losses = np.ascontiguousarray(losses[order], dtype=np.float64)
 
     after_mask = _mask(rp_ids)
-    after_oep_vec, after_aep_vec = _oep_aep_by_trial(t_ids[after_mask], losses[after_mask], n_trials)
-    after_aal = float(np.sum(losses[after_mask])) / float(n_trials)
+    after_aal, after_multi_pct, after_rp_map = _summary_stats_for_reshape(
+        t_ids[after_mask], losses[after_mask], n_trials
+    )
     after_events = int(np.sum(after_mask))
-    after_multi_pct = _multi_event_yr_pct(t_ids[after_mask], n_trials)
-    after_oep_10 = _rp_value(after_oep_vec, 10)
-    after_aep_10 = _rp_value(after_aep_vec, 10)
+    after_oep_10, after_aep_10 = after_rp_map.get(10, (0.0, 0.0))
     after_aep_oep_10 = (after_aep_10 / after_oep_10) if after_oep_10 > 1e-9 else 1.0
 
     curve_rows = [
         ReshapeCurveRow(
             return_period=rp,
-            before_oep=round(_rp_value(before_oep_vec, rp), 3),
-            after_oep=round(_rp_value(after_oep_vec, rp), 3),
-            before_aep=round(_rp_value(before_aep_vec, rp), 3),
-            after_aep=round(_rp_value(after_aep_vec, rp), 3),
+            before_oep=round(before_rp_map[rp][0], 3),
+            after_oep=round(after_rp_map[rp][0], 3),
+            before_aep=round(before_rp_map[rp][1], 3),
+            after_aep=round(after_rp_map[rp][1], 3),
         )
         for rp in RESHA_RPS
     ]

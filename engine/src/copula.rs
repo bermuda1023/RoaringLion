@@ -1,0 +1,829 @@
+//! High-Throughput Parallel Copula Rank-Bridge (Iman-Conover) & YELT Reshaper Kernels (Rayon).
+//!
+//! Replaces NumPy/Python loops in `trial_map.py` and `yelt_reshaper.py`:
+//! - `iman_conover_sources_core`: Acklam exact inverse normal CDF + parallel stable rank sort.
+//! - `emit_mapped_years_core`: Single-pass CSR whole-year emission onto 100k book trials (with optional `group_losses`).
+//! - `map_cross_vendor_perils_core`: Parallel per-peril cross-vendor Gaussian copula mapping +
+//!   parallel trial-bucketed sort by `(trial_id, day_of_year, event_id)`.
+//! - `sort_yelt_parallel_core`: Parallel trial-bucketed sort replacing single-threaded `np.lexsort`.
+//! - `oep_aep_and_rps_core`: Single-pass OEP/AEP/multi-event-year & O(T) return-period quantiles.
+
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+use rayon::prelude::*;
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E3779B97F4A7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+struct FastRng {
+    s: [u64; 4],
+}
+
+impl FastRng {
+    fn from_seed(seed: u64) -> Self {
+        let s0 = splitmix64(seed);
+        let s1 = splitmix64(s0);
+        let s2 = splitmix64(s1);
+        let s3 = splitmix64(s2);
+        Self {
+            s: [s0, s1, s2, s3],
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let result = (self.s[0].wrapping_add(self.s[3]))
+            .rotate_left(23)
+            .wrapping_add(self.s[0]);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        result
+    }
+
+    #[inline]
+    fn next_f64_open(&mut self) -> f64 {
+        const SCALE: f64 = 1.0 / ((1u64 << 52) as f64);
+        (((self.next_u64() >> 12) as f64) + 0.5) * SCALE
+    }
+
+    #[inline]
+    fn next_normal_pair(&mut self) -> (f64, f64) {
+        let u1 = self.next_f64_open();
+        let u2 = self.next_f64_open();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 2.0 * PI * u2;
+        (r * theta.cos(), r * theta.sin())
+    }
+}
+
+/// Acklam's inverse standard normal CDF (1e-9+ relative accuracy, matches `trial_map.py::_norm_ppf`).
+#[inline]
+pub fn acklam_norm_ppf(p: f64) -> f64 {
+    const A: [f64; 6] = [
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    ];
+    const PLOW: f64 = 0.02425;
+    const PHIGH: f64 = 1.0 - PLOW;
+
+    let x = p.clamp(1e-12, 1.0 - 1e-12);
+    if x < PLOW {
+        let q = (-2.0 * x.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if x > PHIGH {
+        let q = (-2.0 * (1.0 - x).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else {
+        let q = x - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    }
+}
+
+/// Stable parallel argsort of an `f64` slice (NaN-safe via `total_cmp`).
+fn stable_argsort_f64(vals: &[f64]) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..vals.len() as u32).collect();
+    order.par_sort_unstable_by(|&a, &b| {
+        vals[a as usize]
+            .total_cmp(&vals[b as usize])
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
+/// Iman-Conover Gaussian copula rank mapping (`dest_year -> source_year`).
+///
+/// - `rho >= 1.0`: exact comonotonic target rank match.
+/// - `0 < rho < 1`: Van der Waerden normal scores of target (with random tie-break on zero-loss
+///   years) mixed with independent Gaussian noise at correlation `rho`.
+/// - `rho <= 0`: independent deterministic random permutation.
+pub fn iman_conover_sources_core(
+    source_annual: &[f64],
+    target_annual: &[f64],
+    rho: f64,
+    seed: u64,
+) -> Vec<i32> {
+    let n = source_annual.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let src_order = stable_argsort_f64(source_annual);
+    let mix = rho.clamp(0.0, 1.0);
+
+    let score: Vec<f64> = if mix >= 1.0 - 1e-12 {
+        if target_annual.len() == n {
+            target_annual.to_vec()
+        } else {
+            (0..n).map(|i| i as f64).collect()
+        }
+    } else if mix <= 1e-12 || target_annual.len() != n {
+        let mut rng = FastRng::from_seed(seed);
+        let mut out = Vec::with_capacity(n);
+        while out.len() + 1 < n {
+            let (z0, z1) = rng.next_normal_pair();
+            out.push(z0);
+            out.push(z1);
+        }
+        if out.len() < n {
+            out.push(rng.next_normal_pair().0);
+        }
+        out
+    } else {
+        let mut rng = FastRng::from_seed(seed);
+        let mut tie_noise = Vec::with_capacity(n);
+        for _ in 0..n {
+            tie_noise.push(rng.next_f64_open());
+        }
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        order.par_sort_unstable_by(|&a, &b| {
+            target_annual[a as usize]
+                .total_cmp(&target_annual[b as usize])
+                .then_with(|| tie_noise[a as usize].total_cmp(&tie_noise[b as usize]))
+                .then_with(|| a.cmp(&b))
+        });
+
+        let mut ranks = vec![0usize; n];
+        for (r, &idx) in order.iter().enumerate() {
+            ranks[idx as usize] = r;
+        }
+
+        let mut noise = Vec::with_capacity(n);
+        while noise.len() + 1 < n {
+            let (z0, z1) = rng.next_normal_pair();
+            noise.push(z0);
+            noise.push(z1);
+        }
+        if noise.len() < n {
+            noise.push(rng.next_normal_pair().0);
+        }
+
+        let nf = n as f64;
+        let sqrt_comp = (1.0 - mix * mix).max(0.0).sqrt();
+        (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let u = (ranks[i] as f64 + 0.5) / nf;
+                let tz = acklam_norm_ppf(u);
+                mix * tz + sqrt_comp * noise[i]
+            })
+            .collect()
+    };
+
+    let dest_order = stable_argsort_f64(&score);
+    let mut dest_to_src = vec![0i32; n];
+    for (rank, &dest_idx) in dest_order.iter().enumerate() {
+        dest_to_src[dest_idx as usize] = src_order[rank] as i32;
+    }
+    dest_to_src
+}
+
+fn expand_source_slots(rp_annual: &[f64], book_trials: usize) -> (Vec<i32>, f64) {
+    let n = rp_annual.len();
+    if n == 0 || book_trials == 0 {
+        return (Vec::new(), 1.0);
+    }
+    if n == book_trials {
+        return ((0..n as i32).collect(), 1.0);
+    }
+    if book_trials % n == 0 {
+        let rep = book_trials / n;
+        let mut slots = Vec::with_capacity(book_trials);
+        for i in 0..n as i32 {
+            for _ in 0..rep {
+                slots.push(i);
+            }
+        }
+        return (slots, 1.0);
+    }
+    let order = stable_argsort_f64(rp_annual);
+    let nf = n as f64;
+    let bf = book_trials as f64;
+    let mut slots = Vec::with_capacity(book_trials);
+    let mut mapped_sum = 0.0_f64;
+    for d in 0..book_trials {
+        let q = (d as f64 + 0.5) / bf;
+        let idx = ((q * nf) as usize).min(n - 1);
+        let src_yr = order[idx] as i32;
+        slots.push(src_yr);
+        mapped_sum += rp_annual[src_yr as usize];
+    }
+    let native_aal = rp_annual.iter().sum::<f64>() / nf;
+    let mapped_aal = mapped_sum / bf;
+    let scale = if mapped_aal > 0.0 {
+        native_aal / mapped_aal
+    } else {
+        1.0
+    };
+    (slots, scale)
+}
+
+/// Emit whole native years onto `1..=source_year_for_dest.len()` destination trials in one pass.
+/// Input rows MUST be sorted ascending by `trial_ids`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn emit_mapped_years_core(
+    trial_ids: &[u32],
+    event_ids: &[u64],
+    day_of_year: &[u16],
+    rp_ids: &[i32],
+    losses: &[f64],
+    group_cols: &[&[f64]],
+    num_native_trials: usize,
+    source_year_for_dest: &[i32],
+    scale: f64,
+) -> Result<
+    (
+        Vec<u32>,
+        Vec<u64>,
+        Vec<u16>,
+        Vec<i32>,
+        Vec<f64>,
+        Vec<Vec<f64>>,
+    ),
+    String,
+> {
+    let n = losses.len();
+    if trial_ids.len() != n
+        || event_ids.len() != n
+        || day_of_year.len() != n
+        || rp_ids.len() != n
+    {
+        return Err("YELT input column lengths do not match".to_string());
+    }
+    let n_groups = group_cols.len();
+    for g in group_cols {
+        if g.len() != n {
+            return Err("Group loss column length must match losses length".to_string());
+        }
+    }
+    let book_trials = source_year_for_dest.len();
+    if n == 0 || book_trials == 0 || num_native_trials == 0 {
+        return Ok((
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![Vec::new(); n_groups],
+        ));
+    }
+
+    // Build exact (start, end) spans for native years 1..=num_native_trials via binary search.
+    let mut starts = vec![0usize; num_native_trials];
+    let mut ends = vec![0usize; num_native_trials];
+    let mut cursor = 0usize;
+    for yr in 0..num_native_trials {
+        let target = (yr + 1) as u32;
+        while cursor < n && trial_ids[cursor] < target {
+            cursor += 1;
+        }
+        starts[yr] = cursor;
+        while cursor < n && trial_ids[cursor] == target {
+            cursor += 1;
+        }
+        ends[yr] = cursor;
+    }
+
+    // Compute exact destination offsets for every book trial.
+    let mut dest_offsets = Vec::with_capacity(book_trials + 1);
+    let mut total_out = 0usize;
+    dest_offsets.push(0);
+    for &src_yr in source_year_for_dest {
+        let cnt = if src_yr >= 0 && (src_yr as usize) < num_native_trials {
+            ends[src_yr as usize] - starts[src_yr as usize]
+        } else {
+            0
+        };
+        total_out += cnt;
+        dest_offsets.push(total_out);
+    }
+
+    if total_out == 0 {
+        return Ok((
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![Vec::new(); n_groups],
+        ));
+    }
+
+    let apply_scale = (scale - 1.0).abs() > 1e-12;
+    let mut out_t = vec![0u32; total_out];
+    let mut out_e = vec![0u64; total_out];
+    let mut out_d = vec![0u16; total_out];
+    let mut out_r = vec![0i32; total_out];
+    let mut out_l = vec![0.0_f64; total_out];
+    let mut out_g: Vec<Vec<f64>> = (0..n_groups).map(|_| vec![0.0_f64; total_out]).collect();
+
+    for d in 0..book_trials {
+        let src_yr = source_year_for_dest[d];
+        if src_yr < 0 || (src_yr as usize) >= num_native_trials {
+            continue;
+        }
+        let s = starts[src_yr as usize];
+        let e = ends[src_yr as usize];
+        if s >= e {
+            continue;
+        }
+        let dst = dest_offsets[d];
+        let len = e - s;
+        let dest_trial = (d + 1) as u32;
+        out_t[dst..dst + len].fill(dest_trial);
+        out_e[dst..dst + len].copy_from_slice(&event_ids[s..e]);
+        out_d[dst..dst + len].copy_from_slice(&day_of_year[s..e]);
+        out_r[dst..dst + len].copy_from_slice(&rp_ids[s..e]);
+        if apply_scale {
+            for (dst_l, &src_l) in out_l[dst..dst + len].iter_mut().zip(&losses[s..e]) {
+                *dst_l = src_l * scale;
+            }
+            for (dst_col, &src_col) in out_g.iter_mut().zip(group_cols.iter()) {
+                for (dst_v, &src_v) in dst_col[dst..dst + len].iter_mut().zip(&src_col[s..e]) {
+                    *dst_v = src_v * scale;
+                }
+            }
+        } else {
+            out_l[dst..dst + len].copy_from_slice(&losses[s..e]);
+            for (dst_col, &src_col) in out_g.iter_mut().zip(group_cols.iter()) {
+                dst_col[dst..dst + len].copy_from_slice(&src_col[s..e]);
+            }
+        }
+    }
+
+    Ok((out_t, out_e, out_d, out_r, out_l, out_g))
+}
+
+#[derive(Clone, Copy)]
+struct SortRow {
+    trial_id: u32,
+    day_of_year: u16,
+    event_id: u64,
+    orig_idx: u32,
+}
+
+/// Parallel trial-bucketed sort by `(trial_id, day_of_year, event_id)` (stable via `orig_idx`).
+/// Replaces single-threaded `np.lexsort((event_ids, days, trial_ids))` across multi-million-row YELTs.
+#[allow(clippy::type_complexity)]
+pub fn sort_yelt_parallel_core(
+    trial_ids: &[u32],
+    event_ids: &[u64],
+    day_of_year: &[u16],
+    rp_ids: &[i32],
+    losses: &[f64],
+    group_cols: &[&[f64]],
+    num_trials: usize,
+) -> Result<
+    (
+        Vec<u32>,
+        Vec<u64>,
+        Vec<u16>,
+        Vec<i32>,
+        Vec<f64>,
+        Vec<Vec<f64>>,
+    ),
+    String,
+> {
+    let n = losses.len();
+    if trial_ids.len() != n
+        || event_ids.len() != n
+        || day_of_year.len() != n
+        || rp_ids.len() != n
+    {
+        return Err("YELT input column lengths do not match".to_string());
+    }
+    let n_groups = group_cols.len();
+    for g in group_cols {
+        if g.len() != n {
+            return Err("Group loss column length must match losses length".to_string());
+        }
+    }
+    if n <= 1 {
+        return Ok((
+            trial_ids.to_vec(),
+            event_ids.to_vec(),
+            day_of_year.to_vec(),
+            rp_ids.to_vec(),
+            losses.to_vec(),
+            group_cols.iter().map(|g| g.to_vec()).collect(),
+        ));
+    }
+
+    let max_t = trial_ids
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(1)
+        .max(num_trials as u32) as usize;
+    let num_buckets = (rayon::current_num_threads() * 4).clamp(1, 256).min(max_t.max(1));
+    let span = max_t + 1;
+    let chunk = span.div_ceil(num_buckets).max(1);
+
+    let mut counts = vec![0usize; num_buckets];
+    for &t in trial_ids {
+        let b = ((t as usize) / chunk).min(num_buckets - 1);
+        counts[b] += 1;
+    }
+
+    let mut buckets: Vec<Vec<SortRow>> = counts.into_iter().map(Vec::with_capacity).collect();
+    for i in 0..n {
+        let t = trial_ids[i];
+        let b = ((t as usize) / chunk).min(num_buckets - 1);
+        buckets[b].push(SortRow {
+            trial_id: t,
+            day_of_year: day_of_year[i],
+            event_id: event_ids[i],
+            orig_idx: i as u32,
+        });
+    }
+
+    buckets.par_iter_mut().for_each(|bucket| {
+        bucket.sort_unstable_by(|a, b| {
+            a.trial_id
+                .cmp(&b.trial_id)
+                .then_with(|| a.day_of_year.cmp(&b.day_of_year))
+                .then_with(|| a.event_id.cmp(&b.event_id))
+                .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+        });
+    });
+
+    let mut out_t = Vec::with_capacity(n);
+    let mut out_e = Vec::with_capacity(n);
+    let mut out_d = Vec::with_capacity(n);
+    let mut out_r = Vec::with_capacity(n);
+    let mut out_l = Vec::with_capacity(n);
+    let mut out_g: Vec<Vec<f64>> = (0..n_groups).map(|_| Vec::with_capacity(n)).collect();
+
+    for bucket in buckets {
+        for row in bucket {
+            let idx = row.orig_idx as usize;
+            out_t.push(row.trial_id);
+            out_e.push(row.event_id);
+            out_d.push(row.day_of_year);
+            out_r.push(rp_ids[idx]);
+            out_l.push(losses[idx]);
+            for (dst_col, &src_col) in out_g.iter_mut().zip(group_cols.iter()) {
+                dst_col.push(src_col[idx]);
+            }
+        }
+    }
+
+    Ok((out_t, out_e, out_d, out_r, out_l, out_g))
+}
+
+/// Per-peril spec for `map_cross_vendor_perils_core`.
+pub struct PerilCopulaSpec<'a> {
+    pub rp_id: i32,
+    pub rho: f64,
+    pub seed: u64,
+    pub target_annual: &'a [f64],
+}
+
+/// Parallel cross-vendor per-peril Gaussian copula (Iman-Conover) mapping + parallel sort.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn map_cross_vendor_perils_core(
+    trial_ids: &[u32],
+    event_ids: &[u64],
+    day_of_year: &[u16],
+    rp_ids: &[i32],
+    losses: &[f64],
+    group_cols: &[&[f64]],
+    num_native_trials: usize,
+    book_trials: usize,
+    specs: &[PerilCopulaSpec<'_>],
+) -> Result<
+    (
+        Vec<u32>,
+        Vec<u64>,
+        Vec<u16>,
+        Vec<i32>,
+        Vec<f64>,
+        Vec<Vec<f64>>,
+    ),
+    String,
+> {
+    let n = losses.len();
+    if trial_ids.len() != n
+        || event_ids.len() != n
+        || day_of_year.len() != n
+        || rp_ids.len() != n
+    {
+        return Err("YELT input column lengths do not match".to_string());
+    }
+    let n_groups = group_cols.len();
+    for g in group_cols {
+        if g.len() != n {
+            return Err("Group loss column length must match losses length".to_string());
+        }
+    }
+    if n == 0 || specs.is_empty() || num_native_trials == 0 || book_trials == 0 {
+        return Ok((
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![Vec::new(); n_groups],
+        ));
+    }
+
+    // Partition native row indices by rp_id in a single linear pass (preserving native order).
+    let mut rp_to_slot: HashMap<i32, usize> = HashMap::with_capacity(specs.len());
+    for (slot, sp) in specs.iter().enumerate() {
+        rp_to_slot.insert(sp.rp_id, slot);
+    }
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); specs.len()];
+    for (i, &rp) in rp_ids.iter().enumerate() {
+        if let Some(&slot) = rp_to_slot.get(&rp) {
+            buckets[slot].push(i);
+        }
+    }
+
+    // Process every peril in parallel via Rayon: annualize -> expand -> Iman-Conover -> emit.
+    let emitted_parts: Result<Vec<_>, String> = specs
+        .par_iter()
+        .zip(buckets.par_iter())
+        .map(|(spec, indices)| {
+            if indices.is_empty() {
+                return Ok((
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    vec![Vec::new(); n_groups],
+                ));
+            }
+            let m = indices.len();
+            let mut sub_t = Vec::with_capacity(m);
+            let mut sub_e = Vec::with_capacity(m);
+            let mut sub_d = Vec::with_capacity(m);
+            let mut sub_r = Vec::with_capacity(m);
+            let mut sub_l = Vec::with_capacity(m);
+            let mut sub_g: Vec<Vec<f64>> = (0..n_groups).map(|_| Vec::with_capacity(m)).collect();
+            let mut rp_annual = vec![0.0_f64; num_native_trials];
+
+            for &idx in indices {
+                let tr = trial_ids[idx];
+                let ls = losses[idx];
+                sub_t.push(tr);
+                sub_e.push(event_ids[idx]);
+                sub_d.push(day_of_year[idx]);
+                sub_r.push(rp_ids[idx]);
+                sub_l.push(ls);
+                for (dst_g, &src_g) in sub_g.iter_mut().zip(group_cols.iter()) {
+                    dst_g.push(src_g[idx]);
+                }
+                if tr >= 1 && (tr as usize) <= num_native_trials {
+                    rp_annual[(tr - 1) as usize] += ls;
+                }
+            }
+
+            let (source_slots, scale) = expand_source_slots(&rp_annual, book_trials);
+            let expanded_annual: Vec<f64> = source_slots
+                .iter()
+                .map(|&yr| rp_annual[yr as usize])
+                .collect();
+            let dest_to_slot =
+                iman_conover_sources_core(&expanded_annual, spec.target_annual, spec.rho, spec.seed);
+            let source_year_for_dest: Vec<i32> = dest_to_slot
+                .iter()
+                .map(|&slot| source_slots[slot as usize])
+                .collect();
+
+            let sub_g_slices: Vec<&[f64]> = sub_g.iter().map(|v| v.as_slice()).collect();
+            emit_mapped_years_core(
+                &sub_t,
+                &sub_e,
+                &sub_d,
+                &sub_r,
+                &sub_l,
+                &sub_g_slices,
+                num_native_trials,
+                &source_year_for_dest,
+                scale,
+            )
+        })
+        .collect();
+
+    let parts = emitted_parts?;
+    let non_empty: Vec<_> = parts.into_iter().filter(|p| !p.4.is_empty()).collect();
+    if non_empty.is_empty() {
+        return Ok((
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![Vec::new(); n_groups],
+        ));
+    }
+    if non_empty.len() == 1 {
+        return Ok(non_empty.into_iter().next().unwrap());
+    }
+
+    let total: usize = non_empty.iter().map(|p| p.4.len()).sum();
+    let mut all_t = Vec::with_capacity(total);
+    let mut all_e = Vec::with_capacity(total);
+    let mut all_d = Vec::with_capacity(total);
+    let mut all_r = Vec::with_capacity(total);
+    let mut all_l = Vec::with_capacity(total);
+    let mut all_g: Vec<Vec<f64>> = (0..n_groups).map(|_| Vec::with_capacity(total)).collect();
+    for (pt, pe, pd, pr, pl, pg) in non_empty {
+        all_t.extend_from_slice(&pt);
+        all_e.extend_from_slice(&pe);
+        all_d.extend_from_slice(&pd);
+        all_r.extend_from_slice(&pr);
+        all_l.extend_from_slice(&pl);
+        for (dst_g, src_g) in all_g.iter_mut().zip(pg.iter()) {
+            dst_g.extend_from_slice(src_g);
+        }
+    }
+
+    let all_g_slices: Vec<&[f64]> = all_g.iter().map(|v| v.as_slice()).collect();
+    sort_yelt_parallel_core(
+        &all_t,
+        &all_e,
+        &all_d,
+        &all_r,
+        &all_l,
+        &all_g_slices,
+        book_trials,
+    )
+}
+
+/// Single-pass OEP/AEP vectors, AAL, multi-event year %, and O(T) return-period quantiles.
+#[allow(clippy::type_complexity)]
+pub fn oep_aep_and_rps_core(
+    trial_ids: &[u32],
+    losses: &[f64],
+    num_trials: usize,
+    return_periods: &[f64],
+) -> (f64, f64, Vec<(f64, f64, f64)>) {
+    if num_trials == 0 {
+        return (
+            0.0,
+            0.0,
+            return_periods.iter().map(|&rp| (rp, 0.0, 0.0)).collect(),
+        );
+    }
+    let mut oep = vec![0.0_f64; num_trials];
+    let mut aep = vec![0.0_f64; num_trials];
+    let mut counts = vec![0u32; num_trials];
+    let mut sum_loss = 0.0_f64;
+
+    for (&t, &l) in trial_ids.iter().zip(losses.iter()) {
+        sum_loss += l;
+        if t >= 1 && (t as usize) <= num_trials {
+            let ti = (t - 1) as usize;
+            if l > oep[ti] {
+                oep[ti] = l;
+            }
+            aep[ti] += l;
+            counts[ti] = counts[ti].saturating_add(1);
+        }
+    }
+
+    let aal = sum_loss / (num_trials as f64);
+    let multi_cnt = counts.iter().filter(|&&c| c >= 2).count();
+    let multi_pct = (multi_cnt as f64) / (num_trials as f64) * 100.0;
+
+    // Sort once in parallel so all requested RPs resolve in O(1) without repeated copies.
+    oep.par_sort_unstable_by(|a, b| a.total_cmp(b));
+    aep.par_sort_unstable_by(|a, b| a.total_cmp(b));
+
+    let rp_vals = return_periods
+        .iter()
+        .map(|&rp| {
+            let k = if !rp.is_finite() || rp <= 0.0 {
+                1usize
+            } else {
+                ((num_trials as f64) / rp)
+                    .round_ties_even()
+                    .clamp(1.0, num_trials as f64) as usize
+            };
+            let idx = num_trials.saturating_sub(k).min(num_trials - 1);
+            (rp, oep[idx], aep[idx])
+        })
+        .collect();
+
+    (aal, multi_pct, rp_vals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_acklam_norm_ppf_symmetry_and_values() {
+        assert!(acklam_norm_ppf(0.5).abs() < 1e-12);
+        assert!((acklam_norm_ppf(0.975) - 1.95996398454).abs() < 1e-6);
+        assert!((acklam_norm_ppf(0.025) + 1.95996398454).abs() < 1e-6);
+        assert!((acklam_norm_ppf(0.99) - 2.32634787404).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_iman_conover_and_cross_vendor_mapping_preserves_multiset() {
+        let n = 500usize;
+        let master: Vec<f64> = (0..n).map(|i| ((i * 37) % n) as f64 + 1.0).collect();
+        let src: Vec<f64> = (0..n).map(|i| ((i * 19) % n) as f64 + 0.5).collect();
+
+        // Comonotonic rho = 1.0 -> exact rank match
+        let map_1 = iman_conover_sources_core(&src, &master, 1.0, 42);
+        assert_eq!(map_1.len(), n);
+        let mapped_1: Vec<f64> = map_1.iter().map(|&idx| src[idx as usize]).collect();
+        let mut s1 = mapped_1.clone();
+        let mut s0 = src.clone();
+        s1.sort_by(|a, b| a.total_cmp(b));
+        s0.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(s1, s0);
+
+        // Emit + sort + cross-vendor test
+        let t_ids: Vec<u32> = (1..=10u32).collect();
+        let e_ids: Vec<u64> = (101..=110u64).collect();
+        let days: Vec<u16> = vec![200u16; 10];
+        let rp_ids: Vec<i32> = vec![0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+        let losses: Vec<f64> = vec![10.0, 20.0, 30.0, 40.0, 50.0, 5.0, 15.0, 25.0, 35.0, 45.0];
+        let grp: Vec<f64> = losses.iter().map(|x| x * 0.5).collect();
+        let target: Vec<f64> = (0..100).map(|i| (i % 13) as f64).collect();
+
+        let (ot, _oe, _od, _or, ol, og) = map_cross_vendor_perils_core(
+            &t_ids,
+            &e_ids,
+            &days,
+            &rp_ids,
+            &losses,
+            &[&grp],
+            10,
+            100,
+            &[
+                PerilCopulaSpec {
+                    rp_id: 0,
+                    rho: 0.70,
+                    seed: 123,
+                    target_annual: &target,
+                },
+                PerilCopulaSpec {
+                    rp_id: 1,
+                    rho: 0.0,
+                    seed: 456,
+                    target_annual: &[],
+                },
+            ],
+        )
+        .unwrap();
+
+        assert!(ot.windows(2).all(|w| w[0] <= w[1]));
+        let sum_native: f64 = losses.iter().sum();
+        let sum_mapped: f64 = ol.iter().sum();
+        assert!((sum_mapped - sum_native * 10.0).abs() < 1e-9);
+        assert_eq!(og.len(), 1);
+        assert!((og[0].iter().sum::<f64>() - sum_mapped * 0.5).abs() < 1e-9);
+
+        // OEP/AEP check
+        let (aal, multi_pct, rps) = oep_aep_and_rps_core(&ot, &ol, 100, &[10.0, 50.0]);
+        assert!((aal - sum_native / 10.0).abs() < 1e-9);
+        assert!(multi_pct >= 0.0);
+        assert_eq!(rps.len(), 2);
+        assert!(rps[1].1 >= rps[0].1);
+    }
+}

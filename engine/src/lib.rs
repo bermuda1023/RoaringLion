@@ -1,3 +1,5 @@
+pub mod copula;
+pub mod dag;
 pub mod elt;
 pub mod metrics;
 pub mod terms;
@@ -7,6 +9,11 @@ mod py_bindings {
     use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
     use pyo3::prelude::*;
 
+    use crate::copula::{
+        emit_mapped_years_core, iman_conover_sources_core, map_cross_vendor_perils_core,
+        oep_aep_and_rps_core, sort_yelt_parallel_core, PerilCopulaSpec,
+    };
+    use crate::dag::{eval_dag_core, eval_dags_batch_core, BatchDagInput, DagEvalOutput, DagPlan};
     use crate::elt::{
         aggregate_yelt_rows_parallel_core, reconcile_area_yelt_to_all_core,
         simulate_elt_beta_parallel_core,
@@ -17,12 +24,51 @@ mod py_bindings {
         compute_portfolio_tvar_weighted_f32, eval_retro_cat_xl_batch_parallel,
     };
     use crate::terms::{
-        apply_uplifts_parallel, eval_agg_xl_parallel, eval_cascading_parallel,
-        eval_event_order_filter_parallel, eval_occ_xl_parallel, eval_quota_share_parallel,
-        eval_surplus_share_parallel, trace_agg_xl_deterministic, trace_occ_xl_deterministic,
-        AggXlParams, EventOrderParams, OccXlParams, QuotaShareParams, SurplusShareParams,
-        UpliftRule,
+        apply_uplifts_and_thin_parallel, apply_uplifts_parallel, eval_agg_xl_parallel,
+        eval_cascading_parallel, eval_event_order_filter_parallel, eval_occ_xl_parallel,
+        eval_quota_share_parallel, eval_surplus_share_parallel, trace_agg_xl_deterministic,
+        trace_occ_xl_deterministic, AggXlParams, EventOrderParams, OccXlParams, QuotaShareParams,
+        SurplusShareParams, UpliftRule,
     };
+
+    #[allow(clippy::type_complexity)]
+    type PyDagEvalOutput<'py> = (
+        Vec<(String, Bound<'py, PyArray1<f64>>)>,
+        Vec<(String, Bound<'py, PyArray1<f64>>)>,
+        Vec<(String, Bound<'py, PyArray1<f64>>)>,
+        Vec<(String, Bound<'py, PyArray1<f64>>)>,
+    );
+
+    #[allow(clippy::type_complexity)]
+    type PyYeltWithGroups<'py> = (
+        Bound<'py, PyArray1<u32>>,
+        Bound<'py, PyArray1<u64>>,
+        Bound<'py, PyArray1<u16>>,
+        Bound<'py, PyArray1<i32>>,
+        Bound<'py, PyArray1<f64>>,
+        Vec<Bound<'py, PyArray1<f64>>>,
+    );
+
+    fn dag_output_to_py<'py>(py: Python<'py>, out: DagEvalOutput) -> PyDagEvalOutput<'py> {
+        (
+            out.annual
+                .into_iter()
+                .map(|(k, v)| (k, v.into_pyarray_bound(py)))
+                .collect(),
+            out.rip
+                .into_iter()
+                .map(|(k, v)| (k, v.into_pyarray_bound(py)))
+                .collect(),
+            out.events
+                .into_iter()
+                .map(|(k, v)| (k, v.into_pyarray_bound(py)))
+                .collect(),
+            out.occurrence
+                .into_iter()
+                .map(|(k, v)| (k, v.into_pyarray_bound(py)))
+                .collect(),
+        )
+    }
 
     #[pyfunction]
     fn apply_uplifts_yelt<'py>(
@@ -483,9 +529,304 @@ mod py_bindings {
         ))
     }
 
+    #[pyfunction]
+    fn apply_uplifts_and_thin_yelt<'py>(
+        py: Python<'py>,
+        losses: PyReadonlyArray1<'py, f64>,
+        event_ids: PyReadonlyArray1<'py, u64>,
+        rp_ids: PyReadonlyArray1<'py, i32>,
+        rules_json: &str,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let rules: Vec<UpliftRule> = serde_json::from_str(rules_json)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        let l_slice = losses.as_slice()?;
+        let e_slice = event_ids.as_slice()?;
+        let rp_slice = rp_ids.as_slice()?;
+        let out =
+            py.allow_threads(|| apply_uplifts_and_thin_parallel(l_slice, e_slice, rp_slice, &rules));
+        Ok(out.into_pyarray_bound(py))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (plan_json, trial_ids, event_ids, day_of_year, rp_ids, base_losses, num_trials, external_streams=None, parallel_inner=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_dag_rust<'py>(
+        py: Python<'py>,
+        plan_json: &str,
+        trial_ids: PyReadonlyArray1<'py, u32>,
+        event_ids: PyReadonlyArray1<'py, u64>,
+        day_of_year: PyReadonlyArray1<'py, u16>,
+        rp_ids: PyReadonlyArray1<'py, i32>,
+        base_losses: PyReadonlyArray1<'py, f64>,
+        num_trials: usize,
+        external_streams: Option<Vec<PyReadonlyArray1<'py, f64>>>,
+        parallel_inner: bool,
+    ) -> PyResult<PyDagEvalOutput<'py>> {
+        let plan: DagPlan = serde_json::from_str(plan_json)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        let tr_s = trial_ids.as_slice()?;
+        let ev_s = event_ids.as_slice()?;
+        let dy_s = day_of_year.as_slice()?;
+        let rp_s = rp_ids.as_slice()?;
+        let bl_s = base_losses.as_slice()?;
+        let ext_holder = external_streams.unwrap_or_default();
+        let mut ext_slices: Vec<&[f64]> = Vec::with_capacity(ext_holder.len());
+        for arr in &ext_holder {
+            ext_slices.push(arr.as_slice()?);
+        }
+        let out = py
+            .allow_threads(|| {
+                eval_dag_core(
+                    &plan,
+                    tr_s,
+                    ev_s,
+                    dy_s,
+                    rp_s,
+                    bl_s,
+                    num_trials,
+                    &ext_slices,
+                    parallel_inner,
+                )
+            })
+            .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)?;
+        Ok(dag_output_to_py(py, out))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::type_complexity)]
+    fn eval_dags_batch_rust<'py>(
+        py: Python<'py>,
+        items: Vec<(
+            String,
+            PyReadonlyArray1<'py, u32>,
+            PyReadonlyArray1<'py, u64>,
+            PyReadonlyArray1<'py, u16>,
+            PyReadonlyArray1<'py, i32>,
+            PyReadonlyArray1<'py, f64>,
+            usize,
+            Vec<PyReadonlyArray1<'py, f64>>,
+        )>,
+    ) -> PyResult<Vec<PyDagEvalOutput<'py>>> {
+        let mut plans: Vec<DagPlan> = Vec::with_capacity(items.len());
+        for item in &items {
+            let p: DagPlan = serde_json::from_str(&item.0)
+                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+            plans.push(p);
+        }
+        let mut inputs: Vec<BatchDagInput<'_>> = Vec::with_capacity(items.len());
+        for (plan, item) in plans.iter().zip(items.iter()) {
+            let mut ext_slices: Vec<&[f64]> = Vec::with_capacity(item.7.len());
+            for arr in &item.7 {
+                ext_slices.push(arr.as_slice()?);
+            }
+            inputs.push(BatchDagInput {
+                plan,
+                trial_ids: item.1.as_slice()?,
+                event_ids: item.2.as_slice()?,
+                day_of_year: item.3.as_slice()?,
+                rp_ids: item.4.as_slice()?,
+                base_losses: item.5.as_slice()?,
+                num_trials: item.6,
+                external_streams: ext_slices,
+            });
+        }
+        let outputs = py
+            .allow_threads(|| eval_dags_batch_core(&inputs))
+            .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)?;
+        Ok(outputs
+            .into_iter()
+            .map(|o| dag_output_to_py(py, o))
+            .collect())
+    }
+
+    #[pyfunction]
+    fn iman_conover_sources_rust<'py>(
+        py: Python<'py>,
+        source_annual: PyReadonlyArray1<'py, f64>,
+        target_annual: PyReadonlyArray1<'py, f64>,
+        rho: f64,
+        seed: u64,
+    ) -> PyResult<Bound<'py, PyArray1<i32>>> {
+        let s_slice = source_annual.as_slice()?;
+        let t_slice = target_annual.as_slice()?;
+        let out = py.allow_threads(|| iman_conover_sources_core(s_slice, t_slice, rho, seed));
+        Ok(out.into_pyarray_bound(py))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (trial_ids, event_ids, day_of_year, rp_ids, losses, num_native_trials, source_year_for_dest, scale, group_cols=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_mapped_years_rust<'py>(
+        py: Python<'py>,
+        trial_ids: PyReadonlyArray1<'py, u32>,
+        event_ids: PyReadonlyArray1<'py, u64>,
+        day_of_year: PyReadonlyArray1<'py, u16>,
+        rp_ids: PyReadonlyArray1<'py, i32>,
+        losses: PyReadonlyArray1<'py, f64>,
+        num_native_trials: usize,
+        source_year_for_dest: PyReadonlyArray1<'py, i32>,
+        scale: f64,
+        group_cols: Option<Vec<PyReadonlyArray1<'py, f64>>>,
+    ) -> PyResult<PyYeltWithGroups<'py>> {
+        let tr_s = trial_ids.as_slice()?;
+        let ev_s = event_ids.as_slice()?;
+        let dy_s = day_of_year.as_slice()?;
+        let rp_s = rp_ids.as_slice()?;
+        let ls_s = losses.as_slice()?;
+        let map_s = source_year_for_dest.as_slice()?;
+        let grp_holder = group_cols.unwrap_or_default();
+        let mut grp_slices: Vec<&[f64]> = Vec::with_capacity(grp_holder.len());
+        for g in &grp_holder {
+            grp_slices.push(g.as_slice()?);
+        }
+        let (ot, oe, od, or, ol, og) = py
+            .allow_threads(|| {
+                emit_mapped_years_core(
+                    tr_s,
+                    ev_s,
+                    dy_s,
+                    rp_s,
+                    ls_s,
+                    &grp_slices,
+                    num_native_trials,
+                    map_s,
+                    scale,
+                )
+            })
+            .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)?;
+        Ok((
+            ot.into_pyarray_bound(py),
+            oe.into_pyarray_bound(py),
+            od.into_pyarray_bound(py),
+            or.into_pyarray_bound(py),
+            ol.into_pyarray_bound(py),
+            og.into_iter().map(|v| v.into_pyarray_bound(py)).collect(),
+        ))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (trial_ids, event_ids, day_of_year, rp_ids, losses, num_native_trials, book_trials, specs, group_cols=None))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn map_cross_vendor_perils_rust<'py>(
+        py: Python<'py>,
+        trial_ids: PyReadonlyArray1<'py, u32>,
+        event_ids: PyReadonlyArray1<'py, u64>,
+        day_of_year: PyReadonlyArray1<'py, u16>,
+        rp_ids: PyReadonlyArray1<'py, i32>,
+        losses: PyReadonlyArray1<'py, f64>,
+        num_native_trials: usize,
+        book_trials: usize,
+        specs: Vec<(i32, f64, u64, PyReadonlyArray1<'py, f64>)>,
+        group_cols: Option<Vec<PyReadonlyArray1<'py, f64>>>,
+    ) -> PyResult<PyYeltWithGroups<'py>> {
+        let tr_s = trial_ids.as_slice()?;
+        let ev_s = event_ids.as_slice()?;
+        let dy_s = day_of_year.as_slice()?;
+        let rp_s = rp_ids.as_slice()?;
+        let ls_s = losses.as_slice()?;
+        let grp_holder = group_cols.unwrap_or_default();
+        let mut grp_slices: Vec<&[f64]> = Vec::with_capacity(grp_holder.len());
+        for g in &grp_holder {
+            grp_slices.push(g.as_slice()?);
+        }
+        let mut rust_specs: Vec<PerilCopulaSpec<'_>> = Vec::with_capacity(specs.len());
+        for sp in &specs {
+            rust_specs.push(PerilCopulaSpec {
+                rp_id: sp.0,
+                rho: sp.1,
+                seed: sp.2,
+                target_annual: sp.3.as_slice()?,
+            });
+        }
+        let (ot, oe, od, or, ol, og) = py
+            .allow_threads(|| {
+                map_cross_vendor_perils_core(
+                    tr_s,
+                    ev_s,
+                    dy_s,
+                    rp_s,
+                    ls_s,
+                    &grp_slices,
+                    num_native_trials,
+                    book_trials,
+                    &rust_specs,
+                )
+            })
+            .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)?;
+        Ok((
+            ot.into_pyarray_bound(py),
+            oe.into_pyarray_bound(py),
+            od.into_pyarray_bound(py),
+            or.into_pyarray_bound(py),
+            ol.into_pyarray_bound(py),
+            og.into_iter().map(|v| v.into_pyarray_bound(py)).collect(),
+        ))
+    }
+
+    #[pyfunction]
+    #[pyo3(signature = (trial_ids, event_ids, day_of_year, rp_ids, losses, num_trials, group_cols=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn sort_yelt_parallel_rust<'py>(
+        py: Python<'py>,
+        trial_ids: PyReadonlyArray1<'py, u32>,
+        event_ids: PyReadonlyArray1<'py, u64>,
+        day_of_year: PyReadonlyArray1<'py, u16>,
+        rp_ids: PyReadonlyArray1<'py, i32>,
+        losses: PyReadonlyArray1<'py, f64>,
+        num_trials: usize,
+        group_cols: Option<Vec<PyReadonlyArray1<'py, f64>>>,
+    ) -> PyResult<PyYeltWithGroups<'py>> {
+        let tr_s = trial_ids.as_slice()?;
+        let ev_s = event_ids.as_slice()?;
+        let dy_s = day_of_year.as_slice()?;
+        let rp_s = rp_ids.as_slice()?;
+        let ls_s = losses.as_slice()?;
+        let grp_holder = group_cols.unwrap_or_default();
+        let mut grp_slices: Vec<&[f64]> = Vec::with_capacity(grp_holder.len());
+        for g in &grp_holder {
+            grp_slices.push(g.as_slice()?);
+        }
+        let (ot, oe, od, or, ol, og) = py
+            .allow_threads(|| {
+                sort_yelt_parallel_core(tr_s, ev_s, dy_s, rp_s, ls_s, &grp_slices, num_trials)
+            })
+            .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)?;
+        Ok((
+            ot.into_pyarray_bound(py),
+            oe.into_pyarray_bound(py),
+            od.into_pyarray_bound(py),
+            or.into_pyarray_bound(py),
+            ol.into_pyarray_bound(py),
+            og.into_iter().map(|v| v.into_pyarray_bound(py)).collect(),
+        ))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::type_complexity)]
+    fn oep_aep_and_rps_rust<'py>(
+        py: Python<'py>,
+        trial_ids: PyReadonlyArray1<'py, u32>,
+        losses: PyReadonlyArray1<'py, f64>,
+        num_trials: usize,
+        return_periods: Vec<f64>,
+    ) -> PyResult<(f64, f64, Vec<(f64, f64, f64)>)> {
+        let tr_s = trial_ids.as_slice()?;
+        let ls_s = losses.as_slice()?;
+        let out = py.allow_threads(|| oep_aep_and_rps_core(tr_s, ls_s, num_trials, &return_periods));
+        Ok(out)
+    }
+
     #[pymodule]
     fn roaring_lion_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(apply_uplifts_yelt, m)?)?;
+        m.add_function(wrap_pyfunction!(apply_uplifts_and_thin_yelt, m)?)?;
+        m.add_function(wrap_pyfunction!(eval_dag_rust, m)?)?;
+        m.add_function(wrap_pyfunction!(eval_dags_batch_rust, m)?)?;
+        m.add_function(wrap_pyfunction!(iman_conover_sources_rust, m)?)?;
+        m.add_function(wrap_pyfunction!(emit_mapped_years_rust, m)?)?;
+        m.add_function(wrap_pyfunction!(map_cross_vendor_perils_rust, m)?)?;
+        m.add_function(wrap_pyfunction!(sort_yelt_parallel_rust, m)?)?;
+        m.add_function(wrap_pyfunction!(oep_aep_and_rps_rust, m)?)?;
         m.add_function(wrap_pyfunction!(eval_occ_xl_yelt, m)?)?;
         m.add_function(wrap_pyfunction!(eval_agg_xl_yelt, m)?)?;
         m.add_function(wrap_pyfunction!(eval_quota_share_yelt, m)?)?;

@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 
 import numpy as np
+import roaring_lion_engine as rle
 
 from app.engine.sim_generator import YeltTable, rp_keys_for
 from app.services.lineage import canonical_hash
@@ -93,6 +94,13 @@ def iman_conover_sources(
     n = int(len(source_annual))
     if n == 0:
         return np.zeros(0, dtype=np.int32)
+    if hasattr(rle, "iman_conover_sources_rust"):
+        src_arr = np.ascontiguousarray(source_annual, dtype=np.float64)
+        tgt_arr = np.ascontiguousarray(target_annual, dtype=np.float64)
+        return np.ascontiguousarray(
+            rle.iman_conover_sources_rust(src_arr, tgt_arr, float(rho), int(seed) & 0xFFFFFFFFFFFFFFFF),
+            dtype=np.int32,
+        )
     src_order = np.argsort(source_annual, kind="stable")
     mix = float(np.clip(rho, 0.0, 1.0))
     if mix >= 1.0 - 1e-12:
@@ -219,33 +227,57 @@ def _emit_years(
     scale: float,
 ) -> YeltTable:
     book_trials = int(len(source_year_for_dest))
-    dest_trials, row_idx = _compute_emit_row_idx(
-        native.trial_ids, native.losses, int(native.num_trials), source_year_for_dest
-    )
-    if row_idx is None:
-        trial_ids = np.zeros(0, dtype=np.uint32)
-        event_ids = np.zeros(0, dtype=np.uint64)
-        days = np.zeros(0, dtype=np.uint16)
-        rp_ids = np.zeros(0, dtype=np.int32)
-        losses = np.zeros(0, dtype=np.float64)
-    else:
-        trial_ids = dest_trials
-        event_ids = native.event_ids[row_idx].copy()
-        days = native.day_of_year[row_idx].copy()
-        rp_ids = native.rp_ids[row_idx].copy()
-        losses = native.losses[row_idx] * scale if abs(scale - 1.0) > 1e-12 else native.losses[row_idx].copy()
     native_gl = getattr(native, "group_losses", None)
+    valid_gl_keys = (
+        sorted(str(gk) for gk, gv in native_gl.items() if len(gv) == len(native.losses))
+        if isinstance(native_gl, dict) and native_gl
+        else []
+    )
+    native_sorted = bool(native.trial_ids.size <= 1 or np.all(native.trial_ids[:-1] <= native.trial_ids[1:]))
     emitted_gl: dict[str, np.ndarray] | None = None
-    if isinstance(native_gl, dict) and native_gl:
-        emitted_gl = {}
-        for gk, gv in native_gl.items():
-            if len(gv) != len(native.losses):
-                continue
-            if row_idx is None:
-                emitted_gl[str(gk)] = np.zeros(0, dtype=np.float64)
-            else:
-                g_arr = gv[row_idx] * scale if abs(scale - 1.0) > 1e-12 else gv[row_idx].copy()
-                emitted_gl[str(gk)] = np.ascontiguousarray(g_arr, dtype=np.float64)
+    if native_sorted and hasattr(rle, "emit_mapped_years_rust"):
+        grp_cols = [np.ascontiguousarray(native_gl[gk], dtype=np.float64) for gk in valid_gl_keys] if valid_gl_keys else None
+        trial_ids, event_ids, days, rp_ids, losses, out_groups = rle.emit_mapped_years_rust(
+            np.ascontiguousarray(native.trial_ids, dtype=np.uint32),
+            np.ascontiguousarray(native.event_ids, dtype=np.uint64),
+            np.ascontiguousarray(native.day_of_year, dtype=np.uint16),
+            np.ascontiguousarray(native.rp_ids, dtype=np.int32),
+            np.ascontiguousarray(native.losses, dtype=np.float64),
+            int(native.num_trials),
+            np.ascontiguousarray(source_year_for_dest, dtype=np.int32),
+            float(scale),
+            grp_cols,
+        )
+        if valid_gl_keys:
+            emitted_gl = {
+                gk: np.ascontiguousarray(g_arr, dtype=np.float64)
+                for gk, g_arr in zip(valid_gl_keys, out_groups)
+            }
+    else:
+        dest_trials, row_idx = _compute_emit_row_idx(
+            native.trial_ids, native.losses, int(native.num_trials), source_year_for_dest
+        )
+        if row_idx is None:
+            trial_ids = np.zeros(0, dtype=np.uint32)
+            event_ids = np.zeros(0, dtype=np.uint64)
+            days = np.zeros(0, dtype=np.uint16)
+            rp_ids = np.zeros(0, dtype=np.int32)
+            losses = np.zeros(0, dtype=np.float64)
+        else:
+            trial_ids = dest_trials
+            event_ids = native.event_ids[row_idx].copy()
+            days = native.day_of_year[row_idx].copy()
+            rp_ids = native.rp_ids[row_idx].copy()
+            losses = native.losses[row_idx] * scale if abs(scale - 1.0) > 1e-12 else native.losses[row_idx].copy()
+        if valid_gl_keys:
+            emitted_gl = {}
+            for gk in valid_gl_keys:
+                gv = native_gl[gk]
+                if row_idx is None:
+                    emitted_gl[gk] = np.zeros(0, dtype=np.float64)
+                else:
+                    g_arr = gv[row_idx] * scale if abs(scale - 1.0) > 1e-12 else gv[row_idx].copy()
+                    emitted_gl[gk] = np.ascontiguousarray(g_arr, dtype=np.float64)
     native_pvm = getattr(native, "peril_vendor_map", None)
     chash = canonical_hash({
         "sim_set_id": sim_set_id,
@@ -412,106 +444,165 @@ def map_cross_vendor_to_master(
         if isinstance(native_gl_raw, dict) and native_gl_raw
         else {}
     )
-    tr_parts: list[np.ndarray] = []
-    ev_parts: list[np.ndarray] = []
-    day_parts: list[np.ndarray] = []
-    rp_parts: list[np.ndarray] = []
-    loss_parts: list[np.ndarray] = []
-    gl_parts: dict[str, list[np.ndarray]] = {gk: [] for gk in valid_native_gl}
     meta_map: dict[str, float] = {}
+    unique_rp_ids = sorted(int(x) for x in np.unique(native.rp_ids))
+    native_sorted = bool(native.trial_ids.size <= 1 or np.all(native.trial_ids[:-1] <= native.trial_ids[1:]))
 
-    for rp_idx in sorted(int(x) for x in np.unique(native.rp_ids)):
-        rp_key = (
-            native_keys[rp_idx].strip().upper()
-            if 0 <= rp_idx < len(native_keys)
-            else f"RP-{rp_idx}"
-        )
-        mask = native.rp_ids == rp_idx
-        sub_trials = native.trial_ids[mask]
-        sub_events = native.event_ids[mask]
-        sub_days = native.day_of_year[mask]
-        sub_rps = native.rp_ids[mask]
-        sub_losses = native.losses[mask]
-
-        rp_annual = np.zeros(n, dtype=np.float64)
-        np.add.at(rp_annual, sub_trials.astype(np.int64) - 1, sub_losses)
-
-        target_annual: np.ndarray | None = None
-        overlaps = False
-        if master_valid and master is not None:
-            if rp_key in master_by_key:
-                target_annual = _annual_losses_for_rp_indices(master, {master_by_key[rp_key]})
-                overlaps = bool(np.any(target_annual > 0.0))
-            else:
-                peril = _peril_suffix(rp_key)
-                if peril and peril in master_by_peril:
-                    target_annual = _annual_losses_for_rp_indices(master, master_by_peril[peril])
+    if native_sorted and hasattr(rle, "map_cross_vendor_perils_rust"):
+        master_target_cache: dict[tuple[int, ...], np.ndarray] = {}
+        zero_target = np.zeros(0, dtype=np.float64)
+        rust_specs: list[tuple[int, float, int, np.ndarray]] = []
+        for rp_idx in unique_rp_ids:
+            rp_key = (
+                native_keys[rp_idx].strip().upper()
+                if 0 <= rp_idx < len(native_keys)
+                else f"RP-{rp_idx}"
+            )
+            target_annual: np.ndarray | None = None
+            overlaps = False
+            if master_valid and master is not None:
+                if rp_key in master_by_key:
+                    tkey = (master_by_key[rp_key],)
+                    if tkey not in master_target_cache:
+                        master_target_cache[tkey] = _annual_losses_for_rp_indices(master, set(tkey))
+                    target_annual = master_target_cache[tkey]
                     overlaps = bool(np.any(target_annual > 0.0))
+                else:
+                    peril = _peril_suffix(rp_key)
+                    if peril and peril in master_by_peril:
+                        tkey = tuple(sorted(master_by_peril[peril]))
+                        if tkey not in master_target_cache:
+                            master_target_cache[tkey] = _annual_losses_for_rp_indices(master, set(tkey))
+                        target_annual = master_target_cache[tkey]
+                        overlaps = bool(np.any(target_annual > 0.0))
+            if overlaps and target_annual is not None:
+                eff_rho = 1.0 if same_vendor else float(np.clip(rho_map.get(rp_key, default_overlap_rho), 0.0, 1.0))
+                tgt_vec = np.ascontiguousarray(target_annual, dtype=np.float64)
+            else:
+                eff_rho = 0.0
+                tgt_vec = zero_target
+            meta_map[rp_key] = round(eff_rho, 4)
+            seed_u64 = _seed_for(native.sim_set_id, rp_key, master.sim_set_id if master is not None else "")
+            rust_specs.append((rp_idx, eff_rho, int(seed_u64), tgt_vec))
 
-        if overlaps:
-            eff_rho = 1.0 if same_vendor else float(np.clip(rho_map.get(rp_key, default_overlap_rho), 0.0, 1.0))
-        else:
-            eff_rho = 0.0
-            target_annual = np.zeros(book_trials, dtype=np.float64)
-
-        meta_map[rp_key] = round(eff_rho, 4)
-        source_slots, scale = _expand_source_slots(rp_annual, book_trials)
-        dest_to_slot = iman_conover_sources(
-            rp_annual[source_slots],
-            target_annual if target_annual is not None else np.zeros(book_trials, dtype=np.float64),
-            rho=eff_rho,
-            seed=_seed_for(native.sim_set_id, rp_key, master.sim_set_id if master is not None else ""),
+        gl_keys = sorted(valid_native_gl.keys())
+        gl_cols = [np.ascontiguousarray(valid_native_gl[gk], dtype=np.float64) for gk in gl_keys] if gl_keys else None
+        trial_ids, event_ids, days, rp_ids, losses, out_groups = rle.map_cross_vendor_perils_rust(
+            np.ascontiguousarray(native.trial_ids, dtype=np.uint32),
+            np.ascontiguousarray(native.event_ids, dtype=np.uint64),
+            np.ascontiguousarray(native.day_of_year, dtype=np.uint16),
+            np.ascontiguousarray(native.rp_ids, dtype=np.int32),
+            np.ascontiguousarray(native.losses, dtype=np.float64),
+            n,
+            book_trials,
+            rust_specs,
+            gl_cols,
         )
-        source_year_for_dest = source_slots[dest_to_slot]
-        t_out, row_idx = _compute_emit_row_idx(sub_trials, sub_losses, n, source_year_for_dest)
-        if row_idx is not None and len(row_idx) > 0:
-            l_out = sub_losses[row_idx] * scale if abs(scale - 1.0) > 1e-12 else sub_losses[row_idx].copy()
-            tr_parts.append(t_out)
-            ev_parts.append(sub_events[row_idx].copy())
-            day_parts.append(sub_days[row_idx].copy())
-            rp_parts.append(sub_rps[row_idx].copy())
-            loss_parts.append(l_out)
-            for gk, gv in valid_native_gl.items():
-                sub_g = gv[mask]
-                g_out = sub_g[row_idx] * scale if abs(scale - 1.0) > 1e-12 else sub_g[row_idx].copy()
-                gl_parts[gk].append(g_out)
-
-    emitted_gl: dict[str, np.ndarray] | None = None
-    if not loss_parts:
-        trial_ids = np.zeros(0, dtype=np.uint32)
-        event_ids = np.zeros(0, dtype=np.uint64)
-        days = np.zeros(0, dtype=np.uint16)
-        rp_ids = np.zeros(0, dtype=np.int32)
-        losses = np.zeros(0, dtype=np.float64)
-        if valid_native_gl:
-            emitted_gl = {gk: np.zeros(0, dtype=np.float64) for gk in valid_native_gl}
-    elif len(loss_parts) == 1:
-        trial_ids, event_ids, days, rp_ids, losses = (
-            tr_parts[0],
-            ev_parts[0],
-            day_parts[0],
-            rp_parts[0],
-            loss_parts[0],
+        emitted_gl: dict[str, np.ndarray] | None = (
+            {gk: np.ascontiguousarray(gv, dtype=np.float64) for gk, gv in zip(gl_keys, out_groups)}
+            if gl_keys
+            else None
         )
-        if valid_native_gl:
-            emitted_gl = {gk: np.ascontiguousarray(gl_parts[gk][0], dtype=np.float64) for gk in valid_native_gl}
     else:
-        trial_ids = np.concatenate(tr_parts)
-        event_ids = np.concatenate(ev_parts)
-        days = np.concatenate(day_parts)
-        rp_ids = np.concatenate(rp_parts)
-        losses = np.concatenate(loss_parts)
-        order = np.lexsort((event_ids, days, trial_ids))
-        trial_ids = np.ascontiguousarray(trial_ids[order], dtype=np.uint32)
-        event_ids = np.ascontiguousarray(event_ids[order], dtype=np.uint64)
-        days = np.ascontiguousarray(days[order], dtype=np.uint16)
-        rp_ids = np.ascontiguousarray(rp_ids[order], dtype=np.int32)
-        losses = np.ascontiguousarray(losses[order], dtype=np.float64)
-        if valid_native_gl:
-            emitted_gl = {
-                gk: np.ascontiguousarray(np.concatenate(gl_parts[gk])[order], dtype=np.float64)
-                for gk in valid_native_gl
-            }
+        tr_parts: list[np.ndarray] = []
+        ev_parts: list[np.ndarray] = []
+        day_parts: list[np.ndarray] = []
+        rp_parts: list[np.ndarray] = []
+        loss_parts: list[np.ndarray] = []
+        gl_parts: dict[str, list[np.ndarray]] = {gk: [] for gk in valid_native_gl}
+
+        for rp_idx in unique_rp_ids:
+            rp_key = (
+                native_keys[rp_idx].strip().upper()
+                if 0 <= rp_idx < len(native_keys)
+                else f"RP-{rp_idx}"
+            )
+            mask = native.rp_ids == rp_idx
+            sub_trials = native.trial_ids[mask]
+            sub_events = native.event_ids[mask]
+            sub_days = native.day_of_year[mask]
+            sub_rps = native.rp_ids[mask]
+            sub_losses = native.losses[mask]
+
+            rp_annual = np.zeros(n, dtype=np.float64)
+            np.add.at(rp_annual, sub_trials.astype(np.int64) - 1, sub_losses)
+
+            target_annual_fb: np.ndarray | None = None
+            overlaps_fb = False
+            if master_valid and master is not None:
+                if rp_key in master_by_key:
+                    target_annual_fb = _annual_losses_for_rp_indices(master, {master_by_key[rp_key]})
+                    overlaps_fb = bool(np.any(target_annual_fb > 0.0))
+                else:
+                    peril = _peril_suffix(rp_key)
+                    if peril and peril in master_by_peril:
+                        target_annual_fb = _annual_losses_for_rp_indices(master, master_by_peril[peril])
+                        overlaps_fb = bool(np.any(target_annual_fb > 0.0))
+
+            if overlaps_fb:
+                eff_rho = 1.0 if same_vendor else float(np.clip(rho_map.get(rp_key, default_overlap_rho), 0.0, 1.0))
+            else:
+                eff_rho = 0.0
+                target_annual_fb = np.zeros(book_trials, dtype=np.float64)
+
+            meta_map[rp_key] = round(eff_rho, 4)
+            source_slots, scale = _expand_source_slots(rp_annual, book_trials)
+            dest_to_slot = iman_conover_sources(
+                rp_annual[source_slots],
+                target_annual_fb if target_annual_fb is not None else np.zeros(book_trials, dtype=np.float64),
+                rho=eff_rho,
+                seed=_seed_for(native.sim_set_id, rp_key, master.sim_set_id if master is not None else ""),
+            )
+            source_year_for_dest = source_slots[dest_to_slot]
+            t_out, row_idx = _compute_emit_row_idx(sub_trials, sub_losses, n, source_year_for_dest)
+            if row_idx is not None and len(row_idx) > 0:
+                l_out = sub_losses[row_idx] * scale if abs(scale - 1.0) > 1e-12 else sub_losses[row_idx].copy()
+                tr_parts.append(t_out)
+                ev_parts.append(sub_events[row_idx].copy())
+                day_parts.append(sub_days[row_idx].copy())
+                rp_parts.append(sub_rps[row_idx].copy())
+                loss_parts.append(l_out)
+                for gk, gv in valid_native_gl.items():
+                    sub_g = gv[mask]
+                    g_out = sub_g[row_idx] * scale if abs(scale - 1.0) > 1e-12 else sub_g[row_idx].copy()
+                    gl_parts[gk].append(g_out)
+
+        emitted_gl = None
+        if not loss_parts:
+            trial_ids = np.zeros(0, dtype=np.uint32)
+            event_ids = np.zeros(0, dtype=np.uint64)
+            days = np.zeros(0, dtype=np.uint16)
+            rp_ids = np.zeros(0, dtype=np.int32)
+            losses = np.zeros(0, dtype=np.float64)
+            if valid_native_gl:
+                emitted_gl = {gk: np.zeros(0, dtype=np.float64) for gk in valid_native_gl}
+        elif len(loss_parts) == 1:
+            trial_ids, event_ids, days, rp_ids, losses = (
+                tr_parts[0],
+                ev_parts[0],
+                day_parts[0],
+                rp_parts[0],
+                loss_parts[0],
+            )
+            if valid_native_gl:
+                emitted_gl = {gk: np.ascontiguousarray(gl_parts[gk][0], dtype=np.float64) for gk in valid_native_gl}
+        else:
+            trial_ids = np.concatenate(tr_parts)
+            event_ids = np.concatenate(ev_parts)
+            days = np.concatenate(day_parts)
+            rp_ids = np.concatenate(rp_parts)
+            losses = np.concatenate(loss_parts)
+            order = np.lexsort((event_ids, days, trial_ids))
+            trial_ids = np.ascontiguousarray(trial_ids[order], dtype=np.uint32)
+            event_ids = np.ascontiguousarray(event_ids[order], dtype=np.uint64)
+            days = np.ascontiguousarray(days[order], dtype=np.uint16)
+            rp_ids = np.ascontiguousarray(rp_ids[order], dtype=np.int32)
+            losses = np.ascontiguousarray(losses[order], dtype=np.float64)
+            if valid_native_gl:
+                emitted_gl = {
+                    gk: np.ascontiguousarray(np.concatenate(gl_parts[gk])[order], dtype=np.float64)
+                    for gk in valid_native_gl
+                }
 
     native_pvm = getattr(native, "peril_vendor_map", None)
     chash = canonical_hash(

@@ -111,6 +111,14 @@ from app.routes_extended import create_extended_router
 from app.jobs import register_background_jobs
 from app.routes_intake import create_intake_router
 from app.routes_live_weather import create_live_weather_router
+from app.routes_public_api import create_public_api_router
+from app.services.api_keys import (
+    api_key_actor_name,
+    extract_api_key_from_headers,
+    has_configured_api_keys,
+    summarize_api_keys_for_status,
+    verify_api_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,13 +133,132 @@ _RAW_CORS_ORIGINS = [
 ]
 _CORS_ALLOW_ORIGINS = _RAW_CORS_ORIGINS if _RAW_CORS_ORIGINS else ["*"]
 
+_OPENAPI_TAGS = [
+    {
+        "name": "v1 · Headless Engine",
+        "description": "Stable, versioned REST endpoints for headless pricing, stateless DAG & EP calculations, contract reads, and Rust-batched portfolio rollups.",
+    },
+    {
+        "name": "Contracts & Programmes",
+        "description": "Programme CMS ledger, layers, renewals, prior-year linkage, notes, and programme file buckets.",
+    },
+    {
+        "name": "Pricing & DAG Studio",
+        "description": "DAG evaluation, uplift sets, experience blending, curve reshaper, deterministic traces, deal analytics, and YoY model EP comparisons.",
+    },
+    {
+        "name": "Portfolio & Rollups",
+        "description": "Bound/planned portfolio rollups, Euler Co-TVaR attribution, What-If branches, hedge comparisons, and business planning.",
+    },
+    {
+        "name": "Portfolio Optimizer",
+        "description": "HiGHS LP/MILP portfolio optimization, efficient frontier sweeps, and saved optimizer runs.",
+    },
+    {
+        "name": "Loss Sets & ELT",
+        "description": "YELT/ELT Parquet ingestion, Rust Rayon ELT simulation, event rate tables, RMS RDM connectors, and region mapping taxonomy.",
+    },
+    {
+        "name": "Exposure & Map",
+        "description": "EDM/CEDE location ingestion, geo rollups, hurricane/wildfire footprint impacts, and YoY exposure diffs.",
+    },
+    {
+        "name": "Exports & Tear-Sheets",
+        "description": "Formula-driven Excel (.xlsx) and HTML deal tear-sheets, YELT exports, and audit lineage manifests.",
+    },
+    {
+        "name": "System & Governance",
+        "description": "Health probes, enterprise deployment diagnostics, license/auth status, and platform settings.",
+    },
+]
+
 app = FastAPI(
-    title="RoaringLion Catastrophe Reinsurance Platform",
+    title="Kraken / RoaringLion Catastrophe Reinsurance Engine API",
     version="0.2.0",
+    description=(
+        "Headless catastrophe reinsurance pricing, portfolio rollup, and HiGHS LP/MILP optimization API "
+        "backed by the compiled Rust + Rayon `roaring_lion_engine` kernel. "
+        "Authenticate programmatic integrations via `Authorization: Bearer <api-key>` or `X-API-Key: <api-key>`, "
+        "or human sessions via corporate SSO reverse-proxy (`KRAKEN_AUTH_MODE=trusted_proxy`)."
+    ),
+    openapi_tags=_OPENAPI_TAGS,
     docs_url=None if _DISABLE_OPENAPI else "/docs",
     redoc_url=None if _DISABLE_OPENAPI else "/redoc",
     openapi_url=None if _DISABLE_OPENAPI else "/openapi.json",
 )
+
+
+def _infer_openapi_tag(path: str) -> str:
+    p = (path or "").lower()
+    if p.startswith("/api/v1/"):
+        return "v1 · Headless Engine"
+    if p.startswith(("/api/health", "/api/system/", "/api/settings", "/api/directory", "/api/benchmarks")):
+        return "System & Governance"
+    if p.startswith("/api/exports"):
+        return "Exports & Tear-Sheets"
+    if p.startswith("/api/optimizer"):
+        return "Portfolio Optimizer"
+    if p.startswith(("/api/portfolio", "/api/branches", "/api/business-plans", "/api/fund", "/api/retro")):
+        return "Portfolio & Rollups"
+    if p.startswith(("/api/sim-sets", "/api/cat-models", "/api/master-catalog", "/api/event-rates", "/api/region-taxonomy")):
+        return "Loss Sets & ELT"
+    if p.startswith(("/api/exposure", "/api/live-weather")):
+        return "Exposure & Map"
+    if p.startswith(("/api/contracts", "/api/intake", "/api/submissions", "/api/program-watch", "/api/program-changes")):
+        return "Contracts & Programmes"
+    return "Pricing & DAG Studio"
+
+
+def _custom_openapi() -> dict[str, Any]:
+    if app.openapi_schema is not None:
+        return app.openapi_schema
+    from fastapi.openapi.utils import get_openapi
+
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+        tags=_OPENAPI_TAGS,
+    )
+    comps = schema.setdefault("components", {})
+    schemes = comps.setdefault("securitySchemes", {})
+    schemes["BearerAuth"] = {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Scoped service API key configured via KRAKEN_API_KEYS_JSON or KRAKEN_API_KEYS_FILE.",
+    }
+    schemes["ApiKeyHeader"] = {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key",
+        "description": "Alternative header for scoped service API keys.",
+    }
+    schemes["SsoProxyUser"] = {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Auth-Request-User",
+        "description": "Corporate SSO identity header injected by a trusted reverse proxy (KRAKEN_AUTH_MODE=trusted_proxy).",
+    }
+    schema["security"] = [
+        {"BearerAuth": []},
+        {"ApiKeyHeader": []},
+        {"SsoProxyUser": []},
+    ]
+    for path, path_item in (schema.get("paths") or {}).items():
+        if not isinstance(path_item, dict):
+            continue
+        inferred = _infer_openapi_tag(path)
+        for method_key, op in path_item.items():
+            if method_key.lower() not in {"get", "post", "put", "patch", "delete", "head", "options"}:
+                continue
+            if isinstance(op, dict) and not op.get("tags"):
+                op["tags"] = [inferred]
+    app.openapi_schema = schema
+    return schema
+
+
+app.openapi = _custom_openapi  # type: ignore[method-assign]
 
 _LICENSE_EXEMPT_PATHS = frozenset({"/api/health", "/api/system/deployment-status"})
 
@@ -150,7 +277,11 @@ def _apply_security_headers(request: Request, response: Response, request_id: st
 
 def _active_auth_mode() -> str:
     raw = (os.environ.get("KRAKEN_AUTH_MODE") or "none").strip().lower().replace("-", "_")
-    return "trusted_proxy" if raw in {"trusted_proxy", "proxy", "sso"} else "none"
+    if raw in {"trusted_proxy", "proxy", "sso"}:
+        return "trusted_proxy"
+    if raw in {"api_key", "apikey", "bearer"}:
+        return "api_key"
+    return "none"
 
 
 def _allow_unauthenticated_lan() -> bool:
@@ -185,8 +316,10 @@ def _is_auth_configured() -> bool:
         has_secret = bool((os.environ.get("KRAKEN_AUTH_PROXY_SECRET") or "").strip())
         has_cidrs = bool(_trusted_proxy_networks())
         return has_secret or has_cidrs
+    if mode == "api_key":
+        return has_configured_api_keys()
     if APPLIANCE_LOCKED:
-        return _allow_unauthenticated_lan()
+        return _allow_unauthenticated_lan() or has_configured_api_keys()
     return True
 
 
@@ -284,54 +417,115 @@ async def enterprise_governance_middleware(request: Request, call_next):
     # 2. Authentication & Actor Identity (fails closed on locked appliances unless configured)
     auth_mode = _active_auth_mode()
     name: str | None = None
-    if auth_mode == "trusted_proxy":
+    presented_api_key = extract_api_key_from_headers(request.headers)
+    api_keys_enabled = has_configured_api_keys()
+
+    if auth_mode == "api_key":
         if not is_exempt:
-            ok_proxy, err_status, err_msg = _verify_trusted_proxy_origin(request)
-            if not ok_proxy:
-                return JSONResponse(status_code=err_status, content={"detail": err_msg})
-            primary_hdr = (os.environ.get("KRAKEN_AUTH_USER_HEADER") or "x-auth-request-user").strip().lower()
-            raw_sso = (
-                request.headers.get(primary_hdr)
-                or request.headers.get("x-auth-request-email")
-                or request.headers.get("x-forwarded-user")
-                or ""
-            ).strip()
-            if not raw_sso:
+            if not api_keys_enabled:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": (
+                            "KRAKEN_AUTH_MODE=api_key requires configured keys in "
+                            "KRAKEN_API_KEYS_JSON or KRAKEN_API_KEYS_FILE."
+                        ),
+                        "authMode": auth_mode,
+                    },
+                )
+            key_res = verify_api_key(presented_api_key or "", method=method, path=request.url.path)
+            if not key_res.authenticated:
+                return JSONResponse(status_code=key_res.status_code, content={"detail": key_res.detail})
+            name = api_key_actor_name(key_res.key_id)
+    elif auth_mode == "trusted_proxy":
+        if not is_exempt:
+            used_api_key = False
+            if presented_api_key is not None and api_keys_enabled:
+                key_res = verify_api_key(presented_api_key, method=method, path=request.url.path)
+                if key_res.authenticated:
+                    name = api_key_actor_name(key_res.key_id)
+                    used_api_key = True
+                elif key_res.status_code == 403:
+                    return JSONResponse(status_code=403, content={"detail": key_res.detail})
+                else:
+                    # Unknown Bearer token may be a corporate OIDC JWT forwarded by OAuth2-Proxy/Entra.
+                    # Only fall through when the request genuinely originates from the trusted SSO proxy.
+                    ok_proxy_probe, _, _ = _verify_trusted_proxy_origin(request)
+                    primary_hdr_probe = (
+                        os.environ.get("KRAKEN_AUTH_USER_HEADER") or "x-auth-request-user"
+                    ).strip().lower()
+                    has_sso_hdr = bool(
+                        (
+                            request.headers.get(primary_hdr_probe)
+                            or request.headers.get("x-auth-request-email")
+                            or request.headers.get("x-forwarded-user")
+                            or ""
+                        ).strip()
+                    )
+                    if not (ok_proxy_probe and has_sso_hdr):
+                        return JSONResponse(status_code=key_res.status_code, content={"detail": key_res.detail})
+            if not used_api_key:
+                ok_proxy, err_status, err_msg = _verify_trusted_proxy_origin(request)
+                if not ok_proxy:
+                    return JSONResponse(status_code=err_status, content={"detail": err_msg})
+                primary_hdr = (os.environ.get("KRAKEN_AUTH_USER_HEADER") or "x-auth-request-user").strip().lower()
+                raw_sso = (
+                    request.headers.get(primary_hdr)
+                    or request.headers.get("x-auth-request-email")
+                    or request.headers.get("x-forwarded-user")
+                    or ""
+                ).strip()
+                if not raw_sso:
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Corporate SSO identity header required (KRAKEN_AUTH_MODE=trusted_proxy)."},
+                    )
+                try:
+                    name = _validate_sso_identity(raw_sso)
+                except ActorNameError as exc:
+                    return JSONResponse(status_code=422, content={"detail": str(exc)})
+                if lic is not None and lic.enforced and lic.max_seats is not None:
+                    try:
+                        record_and_enforce_seat(name, lic)
+                    except LicenseEntitlementError as exc:
+                        return JSONResponse(
+                            status_code=403,
+                            content={"detail": str(exc), "licenseStatus": exc.code},
+                        )
+    else:
+        if not is_exempt and presented_api_key is not None and api_keys_enabled:
+            key_res = verify_api_key(presented_api_key, method=method, path=request.url.path)
+            if not key_res.authenticated:
+                return JSONResponse(status_code=key_res.status_code, content={"detail": key_res.detail})
+            name = api_key_actor_name(key_res.key_id)
+        elif not is_exempt and APPLIANCE_LOCKED and not _allow_unauthenticated_lan():
+            if api_keys_enabled:
                 return JSONResponse(
                     status_code=401,
-                    content={"detail": "Corporate SSO identity header required (KRAKEN_AUTH_MODE=trusted_proxy)."},
+                    content={
+                        "detail": "Authentication required: supply a valid Authorization: Bearer or X-API-Key header.",
+                        "authMode": auth_mode,
+                    },
                 )
-            try:
-                name = _validate_sso_identity(raw_sso)
-            except ActorNameError as exc:
-                return JSONResponse(status_code=422, content={"detail": str(exc)})
-            if lic is not None and lic.enforced and lic.max_seats is not None:
-                try:
-                    record_and_enforce_seat(name, lic)
-                except LicenseEntitlementError as exc:
-                    return JSONResponse(
-                        status_code=403,
-                        content={"detail": str(exc), "licenseStatus": exc.code},
-                    )
-    else:
-        if not is_exempt and APPLIANCE_LOCKED and not _allow_unauthenticated_lan():
             return JSONResponse(
                 status_code=503,
                 content={
                     "detail": (
                         "Enterprise appliance requires authentication. Configure KRAKEN_AUTH_MODE=trusted_proxy "
-                        "with KRAKEN_AUTH_PROXY_SECRET or KRAKEN_TRUSTED_PROXY_CIDRS (or set "
+                        "with KRAKEN_AUTH_PROXY_SECRET or KRAKEN_TRUSTED_PROXY_CIDRS, or configure "
+                        "KRAKEN_AUTH_MODE=api_key with KRAKEN_API_KEYS_JSON (or set "
                         "KRAKEN_ALLOW_UNAUTHENTICATED_LAN=1 for isolated evaluations)."
                     ),
                     "authMode": auth_mode,
                 },
             )
-        raw_name = request.headers.get(NAME_HEADER)
-        if method in {"POST", "PUT", "PATCH", "DELETE"} and raw_name and raw_name.strip():
-            try:
-                name = validate_actor_name(raw_name)
-            except ActorNameError as exc:
-                return JSONResponse(status_code=422, content={"detail": str(exc)})
+        else:
+            raw_name = request.headers.get(NAME_HEADER)
+            if method in {"POST", "PUT", "PATCH", "DELETE"} and raw_name and raw_name.strip():
+                try:
+                    name = validate_actor_name(raw_name)
+                except ActorNameError as exc:
+                    return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     peer = request.client.host if request.client else None
     address = client_address(
@@ -519,6 +713,8 @@ def system_deployment_status() -> dict:
         "profile": prof.profile,
         "authMode": _active_auth_mode(),
         "authConfigured": auth_ok,
+        "apiKeys": summarize_api_keys_for_status(),
+        "headlessApiVersion": "v1",
         "applianceLocked": APPLIANCE_LOCKED,
         "computeMode": compute_mode,
         "pageCalcOffloaded": page_calc_remote,
@@ -2119,6 +2315,18 @@ try:
         seed_mock_air_cede_demo(CONTRACT_STORE, SIM_STORE, LINEAGE, CAT_ORCH)
 except Exception:
     pass
+
+app.include_router(
+    create_public_api_router(
+        contract_store=CONTRACT_STORE,
+        sim_store=SIM_STORE,
+        lineage=LINEAGE,
+        base_sim_id=_base_yelt.sim_set_id,
+        ind_sim_id=_ind_yelt.sim_set_id,
+        get_auth_mode=_active_auth_mode,
+        openapi_enabled=not _DISABLE_OPENAPI,
+    )
+)
 
 app.include_router(
     create_extended_router(
