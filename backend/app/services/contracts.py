@@ -2535,6 +2535,7 @@ class ContractStore:
             ),
             seed_lineage,
             _existing_contracts=existing,
+            _enforce_license=False,
         )
         self.create_contract(
             ContractCreate(
@@ -2586,6 +2587,7 @@ class ContractStore:
             ),
             seed_lineage,
             _existing_contracts=existing,
+            _enforce_license=False,
         )
         with get_session() as db:
             _sync_issued_registry(db)
@@ -2899,6 +2901,7 @@ class ContractStore:
         commit: bool = True,
         record_lineage: bool = True,
         allow_empty_layers: bool = False,
+        _enforce_license: bool = True,
     ) -> ContractFull:
         direction = payload.direction
         if payload.is_hedge is True and not is_hedge_direction(direction):
@@ -2928,6 +2931,16 @@ class ContractStore:
         owns_session = session is None
         db = session if session is not None else get_session()
         try:
+            if _enforce_license:
+                from app.services.licensing import enforce_programme_cap
+
+                persisted_live = int(db.query(ContractRecord).filter(ContractRecord.seeded_demo.is_(False)).count())
+                pending_live = sum(
+                    1
+                    for obj in getattr(db, "new", ())
+                    if isinstance(obj, ContractRecord) and not bool(getattr(obj, "seeded_demo", False))
+                )
+                enforce_programme_cap(persisted_live + pending_live)
             if payload.programme_id is not None:
                 prog_id = payload.programme_id.strip()
                 if not prog_id:
@@ -4390,6 +4403,10 @@ class ContractStore:
                 raise ValueError("expiryDate must be on or after inceptionDate")
 
             base_name = src.programme_name.replace(f" ({src.treaty_year} Expiring)", "").strip()
+            from app.services.licensing import enforce_programme_cap
+
+            live_count = int(db.query(ContractRecord).filter(ContractRecord.seeded_demo.is_(False)).count())
+            enforce_programme_cap(live_count)
             rec = ContractRecord(
                 programme_id=new_id,
                 unique_code_key=new_unique_code.strip().lower() or None,

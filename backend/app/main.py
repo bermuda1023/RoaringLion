@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -134,38 +136,6 @@ app = FastAPI(
 _LICENSE_EXEMPT_PATHS = frozenset({"/api/health", "/api/system/deployment-status"})
 
 
-@app.middleware("http")
-async def enterprise_governance_middleware(request: Request, call_next):
-    """Enforce enterprise license entitlements (when KRAKEN_REQUIRE_LICENSE=1) and attach S&P 500 security headers."""
-    from app.services.licensing import is_license_enforced, verify_license
-    from app.services.runtime_profile import resolve_profile_name
-
-    raw_req_id = (request.headers.get("x-request-id") or "").strip()
-    req_id = (
-        raw_req_id[:64]
-        if (raw_req_id and all(ch.isalnum() or ch in "-_." for ch in raw_req_id))
-        else uuid.uuid4().hex
-    )
-
-    if request.method.upper() != "OPTIONS" and request.url.path not in _LICENSE_EXEMPT_PATHS:
-        if is_license_enforced():
-            lic = verify_license(active_profile=resolve_profile_name())
-            if not lic.permitted:
-                response = JSONResponse(
-                    status_code=403,
-                    content={
-                        "detail": lic.reason,
-                        "licenseStatus": lic.status,
-                    },
-                )
-                _apply_security_headers(request, response, req_id)
-                return response
-
-    response = await call_next(request)
-    _apply_security_headers(request, response, req_id)
-    return response
-
-
 def _apply_security_headers(request: Request, response: Response, request_id: str) -> None:
     response.headers["X-Request-ID"] = request_id
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -177,9 +147,72 @@ def _apply_security_headers(request: Request, response: Response, request_id: st
     if hsts_forced or is_https:
         response.headers.setdefault("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 
+
 def _active_auth_mode() -> str:
     raw = (os.environ.get("KRAKEN_AUTH_MODE") or "none").strip().lower().replace("-", "_")
     return "trusted_proxy" if raw in {"trusted_proxy", "proxy", "sso"} else "none"
+
+
+def _allow_unauthenticated_lan() -> bool:
+    return (os.environ.get("KRAKEN_ALLOW_UNAUTHENTICATED_LAN") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    raw = (os.environ.get("KRAKEN_TRUSTED_PROXY_CIDRS") or "").strip()
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid CIDR in KRAKEN_TRUSTED_PROXY_CIDRS: %s", token)
+    return nets
+
+
+def _is_auth_configured() -> bool:
+    """True when request authentication posture is valid (fail closed on locked appliances)."""
+    from app.services.licensing import APPLIANCE_LOCKED
+
+    mode = _active_auth_mode()
+    if mode == "trusted_proxy":
+        has_secret = bool((os.environ.get("KRAKEN_AUTH_PROXY_SECRET") or "").strip())
+        has_cidrs = bool(_trusted_proxy_networks())
+        return has_secret or has_cidrs
+    if APPLIANCE_LOCKED:
+        return _allow_unauthenticated_lan()
+    return True
+
+
+def _verify_trusted_proxy_origin(request: Request) -> tuple[bool, int, str]:
+    """Verify request genuinely arrived via the configured corporate SSO reverse proxy."""
+    proxy_secret = (os.environ.get("KRAKEN_AUTH_PROXY_SECRET") or "").strip()
+    proxy_nets = _trusted_proxy_networks()
+    if not proxy_secret and not proxy_nets:
+        return (
+            False,
+            503,
+            "KRAKEN_AUTH_MODE=trusted_proxy requires KRAKEN_AUTH_PROXY_SECRET or KRAKEN_TRUSTED_PROXY_CIDRS.",
+        )
+    if proxy_secret:
+        hdr_secret = (request.headers.get("x-kraken-proxy-secret") or "").strip()
+        if not hdr_secret or not hmac.compare_digest(proxy_secret, hdr_secret):
+            return False, 401, "Untrusted proxy request: invalid or missing X-Kraken-Proxy-Secret."
+    if proxy_nets:
+        peer_host = (request.client.host if request.client else "") or ""
+        try:
+            peer_ip = ipaddress.ip_address(peer_host)
+        except ValueError:
+            return False, 401, "Untrusted proxy request: non-IP socket peer."
+        if not any(peer_ip in net for net in proxy_nets):
+            return False, 401, "Untrusted proxy request: peer IP is outside KRAKEN_TRUSTED_PROXY_CIDRS."
+    return True, 200, ""
 
 
 def _cors_headers_for_origin(origin: str | None) -> dict[str, str]:
@@ -212,14 +245,50 @@ def _validate_sso_identity(raw: str) -> str:
 
 
 @app.middleware("http")
-async def bind_actor_identity(request: Request, call_next):
-    """Record who is calling. Uses verified corporate SSO headers when KRAKEN_AUTH_MODE=trusted_proxy."""
-    method = request.method.upper()
-    auth_mode = _active_auth_mode()
-    name = None
+async def enterprise_governance_middleware(request: Request, call_next):
+    """Enforce license, features, seats, SSO proxy trust, and actor identity in one ordered pipeline."""
+    from app.services.licensing import (
+        APPLIANCE_LOCKED,
+        LicenseEntitlementError,
+        is_feature_permitted,
+        is_license_enforced,
+        record_and_enforce_seat,
+        required_feature_for_path,
+        verify_license,
+    )
+    from app.services.runtime_profile import resolve_profile_name
 
+    method = request.method.upper()
+    is_exempt = method == "OPTIONS" or request.url.path in _LICENSE_EXEMPT_PATHS
+    lic = None
+
+    if not is_exempt:
+        # 1. Offline cryptographic license, clock-rollback, and feature-flag verification
+        if is_license_enforced():
+            lic = verify_license(active_profile=resolve_profile_name(), check_clock_hwm=True)
+            if not lic.permitted:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": lic.reason, "licenseStatus": lic.status},
+                )
+            req_feat = required_feature_for_path(request.url.path)
+            if req_feat and not is_feature_permitted(lic, req_feat):
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": f"Enterprise license does not include feature '{req_feat}'.",
+                        "licenseStatus": "FEATURE_NOT_LICENSED",
+                    },
+                )
+
+    # 2. Authentication & Actor Identity (fails closed on locked appliances unless configured)
+    auth_mode = _active_auth_mode()
+    name: str | None = None
     if auth_mode == "trusted_proxy":
-        if method != "OPTIONS" and request.url.path not in _LICENSE_EXEMPT_PATHS:
+        if not is_exempt:
+            ok_proxy, err_status, err_msg = _verify_trusted_proxy_origin(request)
+            if not ok_proxy:
+                return JSONResponse(status_code=err_status, content={"detail": err_msg})
             primary_hdr = (os.environ.get("KRAKEN_AUTH_USER_HEADER") or "x-auth-request-user").strip().lower()
             raw_sso = (
                 request.headers.get(primary_hdr)
@@ -236,7 +305,27 @@ async def bind_actor_identity(request: Request, call_next):
                 name = _validate_sso_identity(raw_sso)
             except ActorNameError as exc:
                 return JSONResponse(status_code=422, content={"detail": str(exc)})
+            if lic is not None and lic.enforced and lic.max_seats is not None:
+                try:
+                    record_and_enforce_seat(name, lic)
+                except LicenseEntitlementError as exc:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": str(exc), "licenseStatus": exc.code},
+                    )
     else:
+        if not is_exempt and APPLIANCE_LOCKED and not _allow_unauthenticated_lan():
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": (
+                        "Enterprise appliance requires authentication. Configure KRAKEN_AUTH_MODE=trusted_proxy "
+                        "with KRAKEN_AUTH_PROXY_SECRET or KRAKEN_TRUSTED_PROXY_CIDRS (or set "
+                        "KRAKEN_ALLOW_UNAUTHENTICATED_LAN=1 for isolated evaluations)."
+                    ),
+                    "authMode": auth_mode,
+                },
+            )
         raw_name = request.headers.get(NAME_HEADER)
         if method in {"POST", "PUT", "PATCH", "DELETE"} and raw_name and raw_name.strip():
             try:
@@ -257,6 +346,18 @@ async def bind_actor_identity(request: Request, call_next):
         reset_request_identity(token)
 
 
+from app.services.licensing import LicenseEntitlementError
+
+
+@app.exception_handler(LicenseEntitlementError)
+async def _license_entitlement_exceeded(request: Request, exc: LicenseEntitlementError) -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={"detail": str(exc), "licenseStatus": exc.code},
+        headers=_cors_headers_for_origin(request.headers.get("origin")),
+    )
+
+
 @app.exception_handler(FundAssumptionsReadError)
 async def _fund_assumptions_unread(_request: Request, exc: FundAssumptionsReadError) -> JSONResponse:
     return JSONResponse(status_code=503, content={"detail": str(exc)})
@@ -265,6 +366,14 @@ async def _fund_assumptions_unread(_request: Request, exc: FundAssumptionsReadEr
 @app.exception_handler(Exception)
 async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Ensure unexpected 500s still return JSON + strict CORS headers without reflecting untrusted origins."""
+    from app.services.licensing import LicenseEntitlementError
+
+    if isinstance(exc, LicenseEntitlementError):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": str(exc), "licenseStatus": exc.code},
+            headers=_cors_headers_for_origin(request.headers.get("origin")),
+        )
     logger.error(
         "Unhandled error on %s %s: %s",
         request.method,
@@ -282,7 +391,13 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
 
 @app.middleware("http")
 async def _redact_secrets_middleware(request: Request, call_next):
-    """Strip stored secrets from every response body, including later routes."""
+    """Strip stored secrets from every response body and apply S&P 500 security & correlation headers."""
+    raw_req_id = (request.headers.get("x-request-id") or "").strip()
+    req_id = (
+        raw_req_id[:64]
+        if (raw_req_id and all(ch.isalnum() or ch in "-_." for ch in raw_req_id))
+        else uuid.uuid4().hex
+    )
     response = await call_next(request)
     body = b""
     async for chunk in response.body_iterator:
@@ -291,13 +406,15 @@ async def _redact_secrets_middleware(request: Request, call_next):
     redacted = scrub_response_body(body, content_type)
     headers = dict(response.headers)
     headers.pop("content-length", None)
-    return Response(
+    out = Response(
         content=redacted,
         status_code=response.status_code,
         headers=headers,
         media_type=response.media_type,
         background=response.background,
     )
+    _apply_security_headers(request, out, req_id)
+    return out
 
 
 # Register CORSMiddleware after @app.middleware("http") hooks so CORS wraps outermost (including 403/422 early returns)
@@ -370,13 +487,13 @@ def system_deployment_status() -> dict:
     """Governance-safe diagnostic view of active deployment profile, worker topology, DB dialect, and license."""
     from app.db import database as db_mod
     from app.services.http_worker import is_http_worker_configured, page_calc_uses_http_worker
-    from app.services.licensing import APPLIANCE_LOCKED, verify_license
+    from app.services.licensing import APPLIANCE_LOCKED, count_active_seats, verify_license
     from app.services.calc_dispatch import page_calc_uses_modal
     from app.services.optimizer_dispatch import is_modal_configured, optimizer_compute_status
     from app.services.runtime_profile import get_runtime_profile
 
     prof = get_runtime_profile()
-    lic = verify_license(active_profile=prof.profile)
+    lic = verify_license(active_profile=prof.profile, check_clock_hwm=True)
     if is_http_worker_configured():
         compute_mode = "http_worker"
         page_calc_remote = page_calc_uses_http_worker()
@@ -390,11 +507,14 @@ def system_deployment_status() -> dict:
     dialect = getattr(getattr(db_mod._engine, "dialect", None), "name", "unknown")
     contracts = CONTRACT_STORE.list_contracts()
     live_programmes = CONTRACT_STORE.count_customer_contracts()
+    auth_ok = _is_auth_configured()
+    overall = "ok" if (lic.permitted and auth_ok) else ("license_blocked" if not lic.permitted else "auth_unconfigured")
 
     return {
-        "status": "ok" if lic.permitted else "license_blocked",
+        "status": overall,
         "profile": prof.profile,
         "authMode": _active_auth_mode(),
+        "authConfigured": auth_ok,
         "applianceLocked": APPLIANCE_LOCKED,
         "computeMode": compute_mode,
         "pageCalcOffloaded": page_calc_remote,
@@ -414,6 +534,7 @@ def system_deployment_status() -> dict:
         "usage": {
             "totalProgrammes": len(contracts),
             "customerProgrammes": live_programmes,
+            "activeSeats": count_active_seats(),
         },
         "license": lic.to_public_dict(),
     }
@@ -669,17 +790,6 @@ def list_contracts(
 
 @app.post("/api/contracts", response_model=ContractFull)
 def create_contract(payload: ContractCreate) -> ContractFull:
-    from app.services.licensing import APPLIANCE_LOCKED, verify_license
-    from app.services.runtime_profile import resolve_profile_name
-
-    lic = verify_license(active_profile=resolve_profile_name())
-    if lic.enforced and lic.max_programmes is not None:
-        live_count = CONTRACT_STORE.count_customer_contracts()
-        if live_count >= lic.max_programmes:
-            raise HTTPException(
-                status_code=403,
-                detail=f"Licensed programme cap reached ({live_count}/{lic.max_programmes} customer programmes).",
-            )
     if (payload.sim_set_id or "").strip():
         try:
             SIM_STORE.get_yelt(payload.sim_set_id)

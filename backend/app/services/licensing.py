@@ -6,10 +6,16 @@ Why asymmetric offline verification:
 - Only the 32-byte Ed25519 PUBLIC key ships inside the compiled customer appliance.
   The 32-byte Ed25519 PRIVATE signing seed stays strictly offline with the vendor
   (used via ``backend/scripts/issue_license.py`` to mint signed ``KRL1.<payload>.<sig>`` tokens).
-- Even with full container/binary access, a customer sysadmin cannot forge, alter, or
-  extend a license key from the public key.
-- Pure standard-library RFC 8032 implementation requires zero external C dependencies
-  and interoperates bit-for-bit with OpenSSL / PyCA ``cryptography`` Ed25519 keys.
+- In compiled appliances (``APPLIANCE_LOCKED = True``), mandatory enforcement and the vendor
+  public key are baked directly into the native ``.so`` binary so environment variables can
+  never disable licensing or substitute an untrusted public key.
+- Enforces:
+  1. Cryptographic signature, deployment profile, expiry + grace window, and monotonic
+     server clock-rollback protection (high-water mark persisted in ``DeskPreferenceRecord``).
+  2. ``maxProgrammes`` across ALL contract creation paths (API, ILW, renewal, intake confirm).
+  3. ``features`` route gating (``optimizer``, ``live_weather``, ``cat_model_api``,
+     ``shadow_revaluation``, or ``all``).
+  4. ``maxSeats`` rolling 30-day active SSO user enforcement (persisted in ``DeskPreferenceRecord``).
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
+import threading
 from typing import Any, Literal, Mapping
 
 LICENSE_KEY_ENV = "KRAKEN_LICENSE_KEY"
@@ -36,6 +43,11 @@ DEFAULT_VENDOR_PUBLIC_KEY_HEX = (
 )
 APPLIANCE_LOCKED = False
 
+CLOCK_HWM_PREF_KEY = "kraken_license_clock_hwm"
+ACTIVE_SEATS_PREF_KEY = "kraken_license_active_seats"
+CLOCK_ROLLBACK_TOLERANCE_S = 900  # Allow up to 15 minutes benign NTP adjustment
+SEAT_WINDOW_DAYS = 30
+
 LicenseStatusCode = Literal[
     "UNENFORCED_DEV",
     "VALID",
@@ -44,8 +56,18 @@ LicenseStatusCode = Literal[
     "INVALID_FORMAT",
     "INVALID_SIGNATURE",
     "EXPIRED",
+    "CLOCK_ROLLBACK",
     "MODE_NOT_PERMITTED",
 ]
+
+
+class LicenseEntitlementError(PermissionError):
+    """Raised when a licensed entitlement cap (programmes, seats, or feature) is exceeded."""
+
+    def __init__(self, message: str, *, code: str = "ENTITLEMENT_EXCEEDED") -> None:
+        super().__init__(message)
+        self.code = code
+
 
 # ─────────────────────────── Pure-Stdlib RFC 8032 Ed25519 ───────────────────────────
 
@@ -173,6 +195,202 @@ def ed25519_verify(public_key32: bytes, message: bytes, signature64: bytes) -> b
     return _encode_point(lhs) == _encode_point(rhs)
 
 
+# ─────────────────────────── Monotonic Clock HWM & Seat Store ───────────────────────────
+
+_STATE_LOCK = threading.Lock()
+_CACHED_CLOCK_HWM: datetime | None = None
+_LAST_HWM_DB_WRITE: datetime | None = None
+_CACHED_SEATS: dict[str, str] | None = None
+_LAST_SEAT_DB_WRITE: dict[str, datetime] = {}
+
+
+def _read_pref_json(pref_key: str) -> dict[str, Any]:
+    try:
+        from app.db.database import get_session
+        from app.db.models import DeskPreferenceRecord
+
+        with get_session() as db:
+            rec = db.get(DeskPreferenceRecord, pref_key)
+            if rec is None or not rec.value_json:
+                return {}
+            parsed = json.loads(rec.value_json)
+            return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_pref_json(pref_key: str, payload: dict[str, Any]) -> None:
+    try:
+        from app.db.database import get_session
+        from app.db.models import DeskPreferenceRecord
+
+        raw = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+        with get_session() as db:
+            rec = db.get(DeskPreferenceRecord, pref_key)
+            if rec is None:
+                db.add(DeskPreferenceRecord(pref_key=pref_key, value_json=raw))
+            else:
+                rec.value_json = raw
+            db.commit()
+    except Exception:
+        pass
+
+
+def reset_license_runtime_state(*, clear_db: bool = False) -> None:
+    """Reset in-memory clock HWM and seat caches (and optionally persisted rows in tests)."""
+    global _CACHED_CLOCK_HWM, _LAST_HWM_DB_WRITE, _CACHED_SEATS
+    with _STATE_LOCK:
+        _CACHED_CLOCK_HWM = None
+        _LAST_HWM_DB_WRITE = None
+        _CACHED_SEATS = None
+        _LAST_SEAT_DB_WRITE.clear()
+    if clear_db:
+        try:
+            from app.db.database import get_session
+            from app.db.models import DeskPreferenceRecord
+
+            with get_session() as db:
+                for key in (CLOCK_HWM_PREF_KEY, ACTIVE_SEATS_PREF_KEY):
+                    rec = db.get(DeskPreferenceRecord, key)
+                    if rec is not None:
+                        db.delete(rec)
+                db.commit()
+        except Exception:
+            pass
+
+
+def _observe_clock_hwm(wall_now: datetime) -> tuple[datetime, bool]:
+    """Return ``(effective_now, rollback_detected)`` using a persisted monotonic high-water mark."""
+    global _CACHED_CLOCK_HWM, _LAST_HWM_DB_WRITE
+    with _STATE_LOCK:
+        if _CACHED_CLOCK_HWM is None:
+            stored = _read_pref_json(CLOCK_HWM_PREF_KEY).get("hwmUtc")
+            if isinstance(stored, str) and stored.strip():
+                try:
+                    _CACHED_CLOCK_HWM = _parse_iso_utc(stored)
+                except Exception:
+                    _CACHED_CLOCK_HWM = None
+
+        hwm = _CACHED_CLOCK_HWM
+        if hwm is not None:
+            if wall_now < hwm - timedelta(seconds=CLOCK_ROLLBACK_TOLERANCE_S):
+                return hwm, True
+            effective = max(wall_now, hwm)
+        else:
+            effective = wall_now
+
+        should_write = (
+            _CACHED_CLOCK_HWM is None
+            or _LAST_HWM_DB_WRITE is None
+            or effective >= _CACHED_CLOCK_HWM + timedelta(seconds=60)
+        )
+        _CACHED_CLOCK_HWM = effective
+        if should_write:
+            _LAST_HWM_DB_WRITE = effective
+            _write_pref_json(CLOCK_HWM_PREF_KEY, {"hwmUtc": effective.replace(microsecond=0).isoformat()})
+        return effective, False
+
+
+def _load_pruned_seats_locked(ref_now: datetime) -> tuple[dict[str, str], bool]:
+    global _CACHED_SEATS
+    if _CACHED_SEATS is None:
+        raw = _read_pref_json(ACTIVE_SEATS_PREF_KEY)
+        _CACHED_SEATS = {str(k).strip().lower(): str(v) for k, v in raw.items() if str(k).strip() and isinstance(v, str)}
+    cutoff = ref_now - timedelta(days=SEAT_WINDOW_DAYS)
+    pruned: dict[str, str] = {}
+    changed = False
+    for uid, ts_str in _CACHED_SEATS.items():
+        try:
+            seen_dt = _parse_iso_utc(ts_str)
+            if seen_dt >= cutoff:
+                pruned[uid] = ts_str
+            else:
+                changed = True
+        except Exception:
+            changed = True
+    if changed:
+        _CACHED_SEATS = pruned
+    return _CACHED_SEATS, changed
+
+
+def count_active_seats(*, now: datetime | None = None) -> int:
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    with _STATE_LOCK:
+        seats, changed = _load_pruned_seats_locked(ref_now)
+        if changed:
+            _write_pref_json(ACTIVE_SEATS_PREF_KEY, seats)
+        return len(seats)
+
+
+def record_and_enforce_seat(
+    user_identity: str,
+    lic: LicenseEvaluation,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Record a verified corporate SSO user against rolling 30-day active seats and enforce ``maxSeats``."""
+    uid = user_identity.strip().lower()
+    if not uid:
+        return count_active_seats(now=now)
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    with _STATE_LOCK:
+        seats, changed = _load_pruned_seats_locked(ref_now)
+        if uid not in seats:
+            if lic.enforced and lic.max_seats is not None and len(seats) >= lic.max_seats:
+                raise LicenseEntitlementError(
+                    f"Licensed seat limit reached ({len(seats)}/{lic.max_seats} active users in trailing {SEAT_WINDOW_DAYS}d).",
+                    code="SEAT_LIMIT_REACHED",
+                )
+            seats[uid] = ref_now.replace(microsecond=0).isoformat()
+            _LAST_SEAT_DB_WRITE[uid] = ref_now
+            _write_pref_json(ACTIVE_SEATS_PREF_KEY, seats)
+        else:
+            last_w = _LAST_SEAT_DB_WRITE.get(uid)
+            if changed or last_w is None or (ref_now - last_w) >= timedelta(hours=1):
+                seats[uid] = ref_now.replace(microsecond=0).isoformat()
+                _LAST_SEAT_DB_WRITE[uid] = ref_now
+                _write_pref_json(ACTIVE_SEATS_PREF_KEY, seats)
+        return len(seats)
+
+
+# ─────────────────────────── Feature & Programme Entitlements ───────────────────────────
+
+
+def required_feature_for_path(path: str) -> str | None:
+    """Return the license feature key gating an API path, or None for core underwriting routes."""
+    p = (path or "").strip().lower()
+    if p.startswith("/api/optimizer"):
+        return "optimizer"
+    if p.startswith("/api/exposure/live-weather") or p.startswith("/api/live-weather"):
+        return "live_weather"
+    if p.startswith("/api/cat-models/book-revaluation"):
+        return "shadow_revaluation"
+    if p.startswith("/api/cat-models") or p.startswith("/api/model-runs"):
+        return "cat_model_api"
+    return None
+
+
+def is_feature_permitted(lic: LicenseEvaluation, feature: str | None) -> bool:
+    if not feature or not lic.enforced:
+        return True
+    norm = {f.strip().lower() for f in lic.features if f.strip()}
+    if not norm or "all" in norm:
+        return True
+    return feature.strip().lower() in norm
+
+
+def enforce_programme_cap(live_count: int, *, env: Mapping[str, str] | None = None) -> None:
+    """Enforce licensed customer programme cap centrally across every contract creation/renewal path."""
+    from app.services.runtime_profile import resolve_profile_name
+
+    lic = verify_license(env, active_profile=resolve_profile_name(env), check_clock_hwm=False)
+    if lic.enforced and lic.max_programmes is not None and live_count >= lic.max_programmes:
+        raise LicenseEntitlementError(
+            f"Licensed programme cap reached ({live_count}/{lic.max_programmes} customer programmes).",
+            code="PROGRAMME_CAP_REACHED",
+        )
+
+
 # ─────────────────────────── Token Encoding & Verification ───────────────────────────
 
 
@@ -289,6 +507,7 @@ def verify_license(
     *,
     now: datetime | None = None,
     active_profile: str | None = None,
+    check_clock_hwm: bool = False,
 ) -> LicenseEvaluation:
     """Evaluate active license offline in <0.5 ms with zero network calls."""
     source = os.environ if env is None else env
@@ -379,7 +598,23 @@ def verify_license(
             **common,
         )
 
-    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    wall_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    rollback_detected = False
+    ref_now = wall_now
+    if check_clock_hwm:
+        ref_now, rollback_detected = _observe_clock_hwm(wall_now)
+        if rollback_detected and enforced:
+            return LicenseEvaluation(
+                enforced=enforced,
+                permitted=False,
+                status="CLOCK_ROLLBACK",
+                reason=(
+                    f"System clock rollback detected (clock {wall_now.isoformat()} is behind monotonic "
+                    f"high-water mark {ref_now.isoformat()})."
+                ),
+                **common,
+            )
+
     if ref_now <= expires_dt:
         return LicenseEvaluation(
             enforced=enforced,

@@ -240,10 +240,33 @@ def test_middleware_enforces_license_gate_max_programmes_and_security_headers(mo
         )
         assert r2.status_code == 403
         assert "Licensed programme cap reached" in r2.json()["detail"]
+
+        # 3. ILW promotion and renewal paths MUST NOT bypass maxProgrammes either
+        ilw_blocked = client.post(
+            "/api/ilw/promote",
+            json={
+                "name": "Cap Bypass Attempt ILW",
+                "regionPerils": ["US-FL-WS"],
+                "triggerType": "BINARY",
+                "triggerBn": 50.0,
+                "limitM": 20.0,
+                "rol": 0.15,
+                "direction": "EXTERNAL_RETRO",
+            },
+        )
+        assert ilw_blocked.status_code == 403
+        assert ilw_blocked.json()["licenseStatus"] == "PROGRAMME_CAP_REACHED"
+
+        renew_blocked = client.post(f"/api/contracts/{created_id}/renew", json={})
+        assert renew_blocked.status_code == 403
+        assert renew_blocked.json()["licenseStatus"] == "PROGRAMME_CAP_REACHED"
     finally:
+        from app.services.licensing import reset_license_runtime_state
+
         if created_id:
             CONTRACT_STORE.delete_contract(created_id, purge_completely=True)
             _sync_memory_aliases()
+        reset_license_runtime_state(clear_db=True)
 
 
 def test_runtime_profiles_scale_onprem_and_cloud_without_changing_starter_defaults(monkeypatch: pytest.MonkeyPatch):
@@ -378,20 +401,22 @@ def test_http_compute_worker_hmac_auth_and_end_to_end_optimizer_and_calc_dispatc
         local_da.json()["views"]["ADJUSTED"]["programmeLine"]["expectedLoss"], abs=1e-4
     )
 
-    # 5. Anti-replay timestamp window & gzip decompression-bomb (HTTP 413) protection
+    # 5. Anti-replay timestamp + nonce replay guard & gzip decompression-bomb (HTTP 413) protection
     import gzip
     import time
     from app.services.http_worker import compute_hmac_signature
 
     stale_ts = str(int(time.time()) - 900)
+    stale_nonce = secrets.token_hex(16)
     stale_body = gzip.compress(b'{"operation":"solve"}')
-    stale_sig = compute_hmac_signature(shared_secret, stale_body, timestamp=stale_ts)
+    stale_sig = compute_hmac_signature(shared_secret, stale_body, timestamp=stale_ts, nonce=stale_nonce)
     replay_resp = worker_client.post(
         "/internal/v1/optimizer",
         content=stale_body,
         headers={
             "Content-Encoding": "gzip",
             "X-Kraken-Timestamp": stale_ts,
+            "X-Kraken-Nonce": stale_nonce,
             "X-Kraken-Signature": stale_sig,
         },
     )
@@ -399,17 +424,36 @@ def test_http_compute_worker_hmac_auth_and_end_to_end_optimizer_and_calc_dispatc
     assert replay_resp.headers["x-content-type-options"] == "nosniff"
     assert replay_resp.headers["x-frame-options"] == "DENY"
 
+    # Intra-window replay of a validly signed fresh payload (same nonce within ±300s) MUST return 401
+    fresh_ts = str(int(time.time()))
+    reused_nonce = secrets.token_hex(16)
+    tiny_body = gzip.compress(b"not-json")
+    reused_sig = compute_hmac_signature(shared_secret, tiny_body, timestamp=fresh_ts, nonce=reused_nonce)
+    replay_hdrs = {
+        "Content-Encoding": "gzip",
+        "X-Kraken-Timestamp": fresh_ts,
+        "X-Kraken-Nonce": reused_nonce,
+        "X-Kraken-Signature": reused_sig,
+    }
+    first_try = worker_client.post("/internal/v1/calc", content=tiny_body, headers=replay_hdrs)
+    assert first_try.status_code == 400  # Passed HMAC + nonce gate; failed JSON unpack
+    second_try = worker_client.post("/internal/v1/calc", content=tiny_body, headers=replay_hdrs)
+    assert second_try.status_code == 401
+    assert "Replayed" in second_try.json()["detail"]
+
     # Gzip bomb: 2 MB of spaces compresses to ~2 KB, exceeding 1 MB decompressed cap -> HTTP 413
     monkeypatch.setenv("KRAKEN_WORKER_MAX_DECOMPRESSED_MB", "1")
     bomb_body = gzip.compress(b"{" + (b" " * (2 * 1024 * 1024)) + b"}")
-    fresh_ts = str(int(time.time()))
-    bomb_sig = compute_hmac_signature(shared_secret, bomb_body, timestamp=fresh_ts)
+    bomb_ts = str(int(time.time()))
+    bomb_nonce = secrets.token_hex(16)
+    bomb_sig = compute_hmac_signature(shared_secret, bomb_body, timestamp=bomb_ts, nonce=bomb_nonce)
     bomb_resp = worker_client.post(
         "/internal/v1/optimizer",
         content=bomb_body,
         headers={
             "Content-Encoding": "gzip",
-            "X-Kraken-Timestamp": fresh_ts,
+            "X-Kraken-Timestamp": bomb_ts,
+            "X-Kraken-Nonce": bomb_nonce,
             "X-Kraken-Signature": bomb_sig,
         },
     )
@@ -417,54 +461,129 @@ def test_http_compute_worker_hmac_auth_and_end_to_end_optimizer_and_calc_dispatc
 
 
 def test_appliance_lock_blocks_env_license_bypass_and_sso_and_cors_hardening(monkeypatch: pytest.MonkeyPatch):
+    from datetime import timedelta
     from app.main import _cors_headers_for_origin
     from app.services import licensing
 
-    # 1. APPLIANCE_LOCKED prevents env-var bypass of enforcement or public-key substitution
-    monkeypatch.setattr(licensing, "APPLIANCE_LOCKED", True)
-    rogue_seed = secrets.token_bytes(32)
-    rogue_pub = ed25519_public_key_from_seed(rogue_seed).hex()
-    rogue_token = issue_license_token(
-        private_seed_hex=rogue_seed.hex(),
-        customer="Self-Signed Attacker",
-        license_id="lic-rogue",
-        expires_at="2099-12-31T23:59:59Z",
-    )
-    bypass_env = {
-        REQUIRE_LICENSE_ENV: "0",
-        LICENSE_PUBLIC_KEY_ENV: rogue_pub,
-        LICENSE_KEY_ENV: rogue_token,
-    }
-    assert licensing.is_license_enforced(bypass_env) is True
-    assert licensing.resolve_public_key_bytes(bypass_env) == bytes.fromhex(
-        licensing.DEFAULT_VENDOR_PUBLIC_KEY_HEX
-    )
-    ev = verify_license(bypass_env)
-    assert ev.permitted is False
-    assert ev.status == "INVALID_SIGNATURE"
+    licensing.reset_license_runtime_state(clear_db=True)
+    try:
+        # 1. APPLIANCE_LOCKED prevents env-var bypass of enforcement or public-key substitution
+        monkeypatch.setattr(licensing, "APPLIANCE_LOCKED", True)
+        rogue_seed = secrets.token_bytes(32)
+        rogue_pub = ed25519_public_key_from_seed(rogue_seed).hex()
+        rogue_token = issue_license_token(
+            private_seed_hex=rogue_seed.hex(),
+            customer="Self-Signed Attacker",
+            license_id="lic-rogue",
+            expires_at="2099-12-31T23:59:59Z",
+        )
+        bypass_env = {
+            REQUIRE_LICENSE_ENV: "0",
+            LICENSE_PUBLIC_KEY_ENV: rogue_pub,
+            LICENSE_KEY_ENV: rogue_token,
+        }
+        assert licensing.is_license_enforced(bypass_env) is True
+        assert licensing.resolve_public_key_bytes(bypass_env) == bytes.fromhex(
+            licensing.DEFAULT_VENDOR_PUBLIC_KEY_HEX
+        )
+        ev = verify_license(bypass_env)
+        assert ev.permitted is False
+        assert ev.status == "INVALID_SIGNATURE"
 
-    # Restore unlocked mode for SSO & CORS assertions below
-    monkeypatch.setattr(licensing, "APPLIANCE_LOCKED", False)
+        # 1b. Locked appliance fails closed (HTTP 503) when unauthenticated even WITH a valid license
+        vendor_seed = secrets.token_bytes(32)
+        vendor_pub = ed25519_public_key_from_seed(vendor_seed).hex()
+        monkeypatch.setattr(licensing, "DEFAULT_VENDOR_PUBLIC_KEY_HEX", vendor_pub)
+        valid_locked_tok = issue_license_token(
+            private_seed_hex=vendor_seed.hex(),
+            customer="Locked Carrier",
+            license_id="lic-locked-1",
+            expires_at="2099-12-31T23:59:59Z",
+            max_seats=2,
+            features=["live_weather"],
+        )
+        monkeypatch.setenv(LICENSE_KEY_ENV, valid_locked_tok)
+        monkeypatch.setenv("KRAKEN_AUTH_MODE", "none")
+        monkeypatch.delenv("KRAKEN_ALLOW_UNAUTHENTICATED_LAN", raising=False)
 
-    # 2. Strict CORS_ALLOW_ORIGINS never reflects untrusted origins on 500 error responses
-    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "https://kraken.carrier.com,https://uw.carrier.com")
-    ok_cors = _cors_headers_for_origin("https://kraken.carrier.com")
-    assert ok_cors["Access-Control-Allow-Origin"] == "https://kraken.carrier.com"
-    assert ok_cors["Access-Control-Allow-Credentials"] == "true"
+        locked_unauth = client.get("/api/contracts")
+        assert locked_unauth.status_code == 503
+        st_unauth = client.get("/api/system/deployment-status").json()
+        assert st_unauth["status"] == "auth_unconfigured"
+        assert st_unauth["authConfigured"] is False
 
-    bad_cors = _cors_headers_for_origin("https://evil-attacker.example")
-    assert "Access-Control-Allow-Origin" not in bad_cors
+        # Restore unlocked mode for CORS tests
+        monkeypatch.setattr(licensing, "APPLIANCE_LOCKED", False)
 
-    # 3. Trusted-proxy SSO auth mode enforces corporate identity header and leaves health probes open
-    monkeypatch.setenv("KRAKEN_AUTH_MODE", "trusted_proxy")
-    monkeypatch.setenv("KRAKEN_AUTH_USER_HEADER", "X-Auth-Request-User")
+        # 2. Strict CORS_ALLOW_ORIGINS never reflects untrusted origins on 500 error responses
+        monkeypatch.setenv("CORS_ALLOW_ORIGINS", "https://kraken.carrier.com,https://uw.carrier.com")
+        ok_cors = _cors_headers_for_origin("https://kraken.carrier.com")
+        assert ok_cors["Access-Control-Allow-Origin"] == "https://kraken.carrier.com"
+        assert ok_cors["Access-Control-Allow-Credentials"] == "true"
 
-    unauth = client.get("/api/contracts")
-    assert unauth.status_code == 401
+        bad_cors = _cors_headers_for_origin("https://evil-attacker.example")
+        assert "Access-Control-Allow-Origin" not in bad_cors
 
-    probe = client.get("/api/system/deployment-status")
-    assert probe.status_code == 200
-    assert probe.json()["authMode"] == "trusted_proxy"
+        # 3. Trusted-proxy SSO auth mode fails closed without proxy secret/CIDR and rejects spoofed headers
+        monkeypatch.setenv(REQUIRE_LICENSE_ENV, "1")
+        monkeypatch.setenv(LICENSE_PUBLIC_KEY_ENV, vendor_pub)
+        monkeypatch.setenv("KRAKEN_AUTH_MODE", "trusted_proxy")
+        monkeypatch.setenv("KRAKEN_AUTH_USER_HEADER", "X-Auth-Request-User")
+        monkeypatch.delenv("KRAKEN_AUTH_PROXY_SECRET", raising=False)
+        monkeypatch.delenv("KRAKEN_TRUSTED_PROXY_CIDRS", raising=False)
 
-    authed = client.get("/api/contracts", headers={"X-Auth-Request-User": "j.anfossi@carrier.com"})
-    assert authed.status_code == 200
+        no_anchor = client.get("/api/contracts", headers={"X-Auth-Request-User": "alice@carrier.com"})
+        assert no_anchor.status_code == 503
+
+        proxy_secret = "proxy-trust-secret-8f4e2a1c9b7d6e5f"
+        monkeypatch.setenv("KRAKEN_AUTH_PROXY_SECRET", proxy_secret)
+
+        # Spoofed SSO header without proxy secret -> 401
+        spoofed = client.get("/api/contracts", headers={"X-Auth-Request-User": "ceo@carrier.com"})
+        assert spoofed.status_code == 401
+
+        # Missing SSO user header even with proxy secret -> 401
+        missing_user = client.get("/api/contracts", headers={"X-Kraken-Proxy-Secret": proxy_secret})
+        assert missing_user.status_code == 401
+
+        # 4. Seat cap (maxSeats=2) and feature-flag gating (features=["live_weather"]) enforced live
+        h_alice = {"X-Kraken-Proxy-Secret": proxy_secret, "X-Auth-Request-User": "alice@carrier.com"}
+        h_bob = {"X-Kraken-Proxy-Secret": proxy_secret, "X-Auth-Request-User": "bob@carrier.com"}
+        h_charlie = {"X-Kraken-Proxy-Secret": proxy_secret, "X-Auth-Request-User": "charlie@carrier.com"}
+
+        assert client.get("/api/contracts", headers=h_alice).status_code == 200
+        assert client.get("/api/contracts", headers=h_bob).status_code == 200
+        assert client.get("/api/contracts", headers=h_alice).status_code == 200
+
+        # 3rd unique SSO user exceeds maxSeats=2 -> 403 SEAT_LIMIT_REACHED
+        third_seat = client.get("/api/contracts", headers=h_charlie)
+        assert third_seat.status_code == 403
+        assert third_seat.json()["licenseStatus"] == "SEAT_LIMIT_REACHED"
+
+        probe = client.get("/api/system/deployment-status").json()
+        assert probe["status"] == "ok"
+        assert probe["authMode"] == "trusted_proxy"
+        assert probe["authConfigured"] is True
+        assert probe["usage"]["activeSeats"] == 2
+
+        # Unlicensed feature route (/api/optimizer/* when only live_weather is licensed) -> 403 FEATURE_NOT_LICENSED
+        feat_blocked = client.post("/api/optimizer/solve", json={}, headers=h_alice)
+        assert feat_blocked.status_code == 403
+        assert feat_blocked.json()["licenseStatus"] == "FEATURE_NOT_LICENSED"
+
+        # 5. Monotonic server clock-rollback protection blocks backward clock tampering
+        licensing.reset_license_runtime_state(clear_db=True)
+        t_high = datetime(2028, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+        t_rolled_back = t_high - timedelta(hours=2)
+        env_clk = {
+            REQUIRE_LICENSE_ENV: "1",
+            LICENSE_PUBLIC_KEY_ENV: vendor_pub,
+            LICENSE_KEY_ENV: valid_locked_tok,
+        }
+        ev_hi = verify_license(env_clk, now=t_high, check_clock_hwm=True)
+        assert ev_hi.permitted is True
+        ev_rb = verify_license(env_clk, now=t_rolled_back, check_clock_hwm=True)
+        assert ev_rb.permitted is False
+        assert ev_rb.status == "CLOCK_ROLLBACK"
+    finally:
+        licensing.reset_license_runtime_state(clear_db=True)

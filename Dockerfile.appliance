@@ -113,12 +113,16 @@ with tempfile.TemporaryDirectory(prefix="kraken-smoke-") as tmp_dir:
 
     api_c = TestClient(app)
     assert api_c.get("/api/health").status_code == 200
+    status_body = api_c.get("/api/system/deployment-status").json()
+    assert status_body["applianceLocked"] is True
+    assert status_body["authConfigured"] is False, "Locked appliance must fail closed until SSO proxy or explicit LAN opt-in is configured"
     blocked = api_c.get("/api/contracts")
     assert blocked.status_code == 403, f"Expected 403 without license, got {blocked.status_code}"
 
     wk_c = TestClient(worker_app)
     assert wk_c.get("/internal/v1/health").status_code == 200
-    print("Closed-source appliance build-time smoke test PASSED (UID 10001, APPLIANCE_LOCKED verified)")
+    assert wk_c.post("/internal/v1/optimizer", content=b"{}").status_code == 503, "Locked worker must fail closed without KRAKEN_WORKER_SECRET"
+    print("Closed-source appliance build-time smoke test PASSED (UID 10001, APPLIANCE_LOCKED & fail-closed auth verified)")
 PY
 
 EXPOSE 8000 8001

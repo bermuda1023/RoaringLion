@@ -5,14 +5,16 @@ VPC or on-premise network:
 - Uses strict JSON + base64 byte-buffer envelopes (zero Python ``pickle`` RCE surface).
 - Compresses wire payloads with gzip and enforces streaming decompression size caps to defeat
   gzip decompression bombs.
-- Authenticates requests with timestamped HMAC-SHA256 (``X-Kraken-Timestamp`` +
-  ``X-Kraken-Signature``) over ``"{ts}." + raw_body`` with a bounded replay window.
+- Authenticates requests with timestamped + nonce-bound HMAC-SHA256 (``X-Kraken-Timestamp`` +
+  ``X-Kraken-Nonce`` + ``X-Kraken-Signature``) over ``"{ts}.{nonce}." + raw_body``, paired with
+  a bounded TTL nonce cache on the worker to defeat both cross-window and intra-window replays.
 - Never logs or echoes ``KRAKEN_WORKER_SECRET``.
 """
 
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 import gzip
 import hashlib
@@ -20,6 +22,8 @@ import hmac
 import io
 import json
 import os
+import secrets
+import threading
 import time
 from typing import Any
 
@@ -51,6 +55,52 @@ _CUSTOM_TRANSPORT_DISPATCHER: Callable[[str, bytes, dict[str, str], float], tupl
 
 class PayloadTooLargeError(ValueError):
     """Raised when a compressed or decompressed worker envelope exceeds configured safety caps."""
+
+
+class NonceReplayGuard:
+    """Thread-safe bounded TTL cache rejecting replayed request nonces inside the skew window."""
+
+    def __init__(self, max_entries: int = 50_000) -> None:
+        self._lock = threading.Lock()
+        self._seen: OrderedDict[str, float] = OrderedDict()
+        self._max_entries = max(100, int(max_entries))
+
+    def check_and_record(self, nonce: str, *, ttl_s: float, now_epoch: float | None = None) -> bool:
+        """Return True on first unseen nonce and record it; return False if replayed."""
+        key = nonce.strip()
+        if not key:
+            return False
+        now_val = time.time() if now_epoch is None else float(now_epoch)
+        expiry = now_val + max(1.0, float(ttl_s))
+        with self._lock:
+            # Evict expired entries from the oldest end first
+            while self._seen:
+                oldest_k, oldest_exp = next(iter(self._seen.items()))
+                if oldest_exp <= now_val:
+                    self._seen.pop(oldest_k, None)
+                else:
+                    break
+            existing_exp = self._seen.get(key)
+            if existing_exp is not None and existing_exp > now_val:
+                return False
+            self._seen[key] = expiry
+            self._seen.move_to_end(key)
+            while len(self._seen) > self._max_entries:
+                self._seen.popitem(last=False)
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._seen.clear()
+
+
+def is_valid_nonce(raw: str | None) -> bool:
+    if not raw:
+        return False
+    text = raw.strip()
+    if not (16 <= len(text) <= 128):
+        return False
+    return all(ch.isalnum() or ch in "-_" for ch in text)
 
 
 def is_http_worker_configured(env: Mapping[str, str] | None = None) -> bool:
@@ -129,8 +179,20 @@ def decode_wire_value(value: Any) -> Any:
     return value
 
 
-def compute_hmac_signature(secret: str, body: bytes, *, timestamp: str | int | None = None) -> str:
-    mac_input = body if timestamp is None else f"{str(timestamp).strip()}.".encode("ascii") + body
+def compute_hmac_signature(
+    secret: str,
+    body: bytes,
+    *,
+    timestamp: str | int | None = None,
+    nonce: str | None = None,
+) -> str:
+    if timestamp is not None and nonce is not None:
+        prefix = f"{str(timestamp).strip()}.{nonce.strip()}.".encode("ascii")
+        mac_input = prefix + body
+    elif timestamp is not None:
+        mac_input = f"{str(timestamp).strip()}.".encode("ascii") + body
+    else:
+        mac_input = body
     digest = hmac.new(secret.encode("utf-8"), mac_input, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
 
@@ -141,10 +203,11 @@ def verify_hmac_signature(
     header_sig: str | None,
     *,
     timestamp: str | None = None,
+    nonce: str | None = None,
     max_skew_s: int | None = None,
     now_epoch: float | None = None,
 ) -> bool:
-    """Verify constant-time HMAC-SHA256 signature bound to an anti-replay Unix timestamp."""
+    """Verify constant-time HMAC-SHA256 signature bound to an anti-replay Unix timestamp and nonce."""
     if not header_sig:
         return False
     if timestamp is not None:
@@ -157,7 +220,9 @@ def verify_hmac_signature(
         skew = max_worker_clock_skew_s() if max_skew_s is None else int(max_skew_s)
         if abs(now_val - ts_int) > skew:
             return False
-        expected = compute_hmac_signature(secret, body, timestamp=ts_str)
+        if nonce is not None and not is_valid_nonce(nonce):
+            return False
+        expected = compute_hmac_signature(secret, body, timestamp=ts_str, nonce=nonce)
     else:
         expected = compute_hmac_signature(secret, body)
     return hmac.compare_digest(expected, header_sig.strip())
@@ -222,7 +287,7 @@ def invoke_http_worker(
     *,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Send a compressed, timestamped HMAC-authenticated compute job to ``kraken-worker``."""
+    """Send a compressed, timestamped & nonce-signed HMAC compute job to ``kraken-worker``."""
     source = os.environ if env is None else env
     base_url = (source.get(WORKER_URL_ENV) or "").strip().rstrip("/")
     if not base_url:
@@ -241,8 +306,12 @@ def invoke_http_worker(
     }
     if secret:
         ts = str(int(time.time()))
+        nonce = secrets.token_hex(16)
         headers["X-Kraken-Timestamp"] = ts
-        headers["X-Kraken-Signature"] = compute_hmac_signature(secret, wire_bytes, timestamp=ts)
+        headers["X-Kraken-Nonce"] = nonce
+        headers["X-Kraken-Signature"] = compute_hmac_signature(
+            secret, wire_bytes, timestamp=ts, nonce=nonce
+        )
 
     url = f"{base_url}/{endpoint_path.lstrip('/')}"
     if _CUSTOM_TRANSPORT_DISPATCHER is not None:

@@ -5,11 +5,13 @@ Launch with the exact same container image as the API:
 
 Security & operational invariants:
 - Never holds customer database credentials (operates strictly on self-contained job envelopes).
-- Requires timestamped constant-time HMAC-SHA256 verification (``X-Kraken-Timestamp`` +
-  ``X-Kraken-Signature``) with bounded anti-replay clock skew whenever ``KRAKEN_WORKER_SECRET``
-  is configured (and fails closed when ``KRAKEN_REQUIRE_WORKER_SECRET=1``).
+- Requires timestamped + nonce-bound constant-time HMAC-SHA256 verification
+  (``X-Kraken-Timestamp`` + ``X-Kraken-Nonce`` + ``X-Kraken-Signature``) paired with a bounded
+  TTL nonce cache so captured payloads cannot be replayed even inside the ±300s clock window.
+- Fails closed automatically in compiled appliances (``APPLIANCE_LOCKED=True``) when
+  ``KRAKEN_WORKER_SECRET`` is unset.
 - Enforces streaming compressed & decompressed payload caps (defeats gzip bombs with HTTP 413).
-- Bounds concurrent heavy jobs through ``heavy_eval()`` so burst solves never OOM the worker.
+- Bounds concurrent heavy jobs via an independent worker semaphore sized by runtime profile.
 - Zero Python ``pickle`` deserialization: strictly JSON + base64 byte-buffer envelopes.
 """
 
@@ -24,9 +26,12 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from app.engine.retro_market import RETRO_ENGINE_REV
 from app.services.calc_dispatch import execute_calc_payload
 from app.services.http_worker import (
+    NonceReplayGuard,
     PayloadTooLargeError,
     WORKER_SECRET_ENV,
+    is_valid_nonce,
     max_compressed_wire_bytes,
+    max_worker_clock_skew_s,
     pack_wire_body,
     unpack_wire_body,
     verify_hmac_signature,
@@ -42,6 +47,8 @@ worker_app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+
+_NONCE_GUARD = NonceReplayGuard()
 
 
 @worker_app.middleware("http")
@@ -77,8 +84,13 @@ async def _read_verified_payload(request: Request) -> dict:
     if secret:
         sig = request.headers.get("x-kraken-signature")
         ts = request.headers.get("x-kraken-timestamp")
-        if not ts or not verify_hmac_signature(secret, raw_body, sig, timestamp=ts):
+        nonce = request.headers.get("x-kraken-nonce")
+        if not ts or not is_valid_nonce(nonce) or not verify_hmac_signature(
+            secret, raw_body, sig, timestamp=ts, nonce=nonce
+        ):
             raise HTTPException(status_code=401, detail="Invalid, expired, or missing worker HMAC signature.")
+        if not _NONCE_GUARD.check_and_record(nonce or "", ttl_s=float(max_worker_clock_skew_s() * 2)):
+            raise HTTPException(status_code=401, detail="Replayed worker request nonce detected.")
     try:
         return unpack_wire_body(raw_body, content_encoding=request.headers.get("content-encoding"))
     except PayloadTooLargeError as exc:
@@ -126,6 +138,7 @@ def worker_health() -> dict:
         "solverEngineRev": SOLVER_ENGINE_REV,
         "retroEngineRev": RETRO_ENGINE_REV,
         "hmacAuthEnabled": bool((os.environ.get(WORKER_SECRET_ENV) or "").strip()),
+        "antiReplayNonceEnabled": True,
     }
 
 
