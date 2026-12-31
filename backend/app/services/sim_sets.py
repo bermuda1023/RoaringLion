@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import threading
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -29,7 +30,21 @@ from app.engine.elt_simulator import (
     simulate_elt_to_yelt,
 )
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, generate_synthetic_sim_set, rp_keys_for
-from app.engine.trial_map import BOOK_TRIALS, book_sim_set_id, is_book_sim_set_id, map_cross_vendor_to_master, map_to_book_view
+from app.engine.trial_map import (
+    BOOK_TRIALS,
+    BookYearMap,
+    book_sim_set_id,
+    book_view_report,
+    build_book_year_map,
+    is_book_sim_set_id,
+    keys_missing_from_year_map,
+    map_cross_vendor_to_master,
+    map_to_book_view,
+    merge_sketches,
+    occurrence_sketch,
+    sketch_overlap,
+    year_map_hash,
+)
 from app.services.event_rates import apply_event_rates, join_event_rates_arrays
 from app.models.domain import BreadcrumbStep
 from app.models.enums import SimSetFormat
@@ -73,6 +88,25 @@ def _effective_yelt_cache_max() -> int:
     if prof.profile == "starter_cloud" and "KRAKEN_YELT_CACHE_MAX" not in os.environ:
         return _YELT_CACHE_MAX
     return max(1, prof.yelt_cache_max)
+
+
+# One book view is built at a time, so two tables on one catalogue cannot write its year map at once.
+_BOOK_VIEW_LOCK = threading.RLock()
+# A table joins a catalogue's shared year map when at least this share of its (trial, event)
+# pairs (or of the map's) is found in the other. Unrelated tables that only share a label score near 0.
+_SAME_CATALOGUE_MIN_OVERLAP = 0.25
+
+
+def _catalogue_key(vendor: Any, event_catalog_id: str, num_trials: int) -> str:
+    """Label part of the 'same vendor catalogue' test: vendor, catalogue id and native trial count."""
+    vendor_txt = str(getattr(vendor, "value", vendor) or "NONE").upper()
+    return f"{vendor_txt}|{(event_catalog_id or '').strip()}|{int(num_trials)}"
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
 
 
 def _sim_dir() -> Path:
@@ -281,6 +315,11 @@ class SimSetStore:
     def __init__(self) -> None:
         self._cache: OrderedDict[str, YeltTable] = OrderedDict()
         self._aal_cache: OrderedDict[tuple[str, str], float] = OrderedDict()
+        # Catalogue year-map index files read from disk, keyed by path, with the file stamp they were read at.
+        self._year_map_index_memo: dict[str, tuple[tuple[int, int], dict]] = {}
+        self._year_map_memo: OrderedDict[tuple[str, str], BookYearMap] = OrderedDict()
+        # Counts year-map builds, so a caller loading several book views can tell that one changed under it.
+        self._year_map_builds = 0
 
     def _remember_aal(self, sim_set_id: str, content_hash: str, aal: float) -> None:
         key = (sim_set_id, content_hash or "")
@@ -434,19 +473,250 @@ class SimSetStore:
     def _book_meta_path(self, book_id: str) -> Path:
         return _sim_dir() / f"{book_id}.meta.json"
 
-    def _read_book_sig(self, book_id: str) -> str:
+    def _read_book_meta(self, book_id: str) -> dict:
         meta_path = self._book_meta_path(book_id)
         if not meta_path.exists():
-            return ""
+            return {}
         try:
             payload = json.loads(meta_path.read_text(encoding="utf-8"))
-            return str(payload.get("master_sig") or "")
+            return payload if isinstance(payload, dict) else {}
         except Exception:
-            return ""
+            return {}
 
-    def _write_book_sig(self, book_id: str, sig: str) -> None:
+    def _read_book_sig(self, book_id: str) -> str:
+        return str(self._read_book_meta(book_id).get("master_sig") or "")
+
+    def _write_book_sig(self, book_id: str, sig: str, info: dict | None = None) -> None:
         meta_path = self._book_meta_path(book_id)
-        meta_path.write_text(json.dumps({"master_sig": sig}), encoding="utf-8")
+        payload: dict[str, Any] = {"master_sig": sig}
+        if info is not None:
+            payload["book_view"] = info
+        meta_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def book_view_info(self, sim_set_id: str) -> dict | None:
+        """What the book mapper applied to this table: rho per key, master keys tied, keys not tied."""
+        sid = (sim_set_id or "").strip()
+        if not sid:
+            return None
+        info = self._read_book_meta(book_sim_set_id(sid)).get("book_view")
+        return info if isinstance(info, dict) else None
+
+    # --- catalogue year maps -------------------------------------------------
+    # Tables on one vendor catalogue share ONE native-year to book-year map. The maps
+    # of a catalogue label are kept in one index file; each entry ("family") is a set
+    # of tables that really share occurrences, with the map they all use.
+
+    def _year_map_index_path(self, catalogue_key: str) -> Path:
+        return _sim_dir() / f"bookmaps-{canonical_hash({'catalogue': catalogue_key})}.json"
+
+    def _read_year_map_index(self, catalogue_key: str) -> dict:
+        path = self._year_map_index_path(catalogue_key)
+        try:
+            st = path.stat()
+        except OSError:
+            return {"catalogue_key": catalogue_key, "families": []}
+        stamp = (int(st.st_mtime_ns), int(st.st_size))
+        memo = self._year_map_index_memo.get(str(path))
+        if memo is not None and memo[0] == stamp:
+            return memo[1]
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict) or not isinstance(payload.get("families"), list):
+            payload = {"catalogue_key": catalogue_key, "families": []}
+        self._year_map_index_memo[str(path)] = (stamp, payload)
+        return payload
+
+    def _write_year_map_index(self, catalogue_key: str, families: list[dict]) -> None:
+        path = self._year_map_index_path(catalogue_key)
+        payload = {"catalogue_key": catalogue_key, "families": families}
+        _write_atomic(path, json.dumps(payload).encode("utf-8"))
+        self._year_map_index_memo.pop(str(path), None)
+
+    def _family_file(self, family_id: str, kind: str) -> Path:
+        return _sim_dir() / f"bookmap-{safe_file_id(family_id, 'year map')}.{kind}.npy"
+
+    def _load_family_array(self, family_id: str, kind: str, dtype: Any) -> np.ndarray | None:
+        try:
+            path = self._family_file(family_id, kind)
+            return np.ascontiguousarray(np.load(path, allow_pickle=False), dtype=dtype)
+        except Exception:
+            return None
+
+    def _save_family_array(self, family_id: str, kind: str, arr: np.ndarray) -> None:
+        buf = io.BytesIO()
+        np.save(buf, arr, allow_pickle=False)
+        _write_atomic(self._family_file(family_id, kind), buf.getvalue())
+
+    def _drop_family_files(self, family_id: str) -> None:
+        for kind in ("years", "sketch"):
+            try:
+                self._family_file(family_id, kind).unlink()
+            except (OSError, ValueError):
+                pass
+
+    def _load_family_map(self, family: dict) -> BookYearMap | None:
+        memo_key = (str(family.get("family_id") or ""), str(family.get("map_hash") or ""))
+        hit = self._year_map_memo.get(memo_key)
+        if hit is not None:
+            self._year_map_memo.move_to_end(memo_key)
+            return hit
+        years = self._load_family_array(memo_key[0], "years", np.int32)
+        if years is None or int(years.size) != int(family.get("book_trials") or 0):
+            return None
+        year_map = BookYearMap.from_payload(family, years)
+        # A map file that does not match its recorded hash is not used; the map is built again.
+        stored_ok = (
+            years.size > 0
+            and int(years.min()) >= 0
+            and int(years.max()) < int(year_map.num_native_trials)
+            and year_map_hash(year_map.catalogue_key, year_map.num_native_trials, year_map.book_trials, years)
+            == year_map.map_hash
+        )
+        if not stored_ok:
+            return None
+        self._year_map_memo[memo_key] = year_map
+        while len(self._year_map_memo) > 8:
+            self._year_map_memo.popitem(last=False)
+        return year_map
+
+    @staticmethod
+    def _master_content_hash(db: Any, master_sim_id: str) -> str:
+        """Content hash of the master table as stored now."""
+        master_rec = db.get(SimSetRecord, master_sim_id)
+        return (master_rec.content_hash or "") if master_rec is not None else ""
+
+    def _book_master_sig(self, settings: Any, master_sim_id: str, master_hash: str) -> tuple[str, dict[str, list[str]]]:
+        from app.services.master_catalog import book_region_members, master_config_signature
+
+        region_members, region_sig = book_region_members()
+        sig = master_config_signature(
+            settings,
+            master_sim_id,
+            region_mapping_sig=region_sig,
+            master_content_hash=(master_hash or "")[:32],
+        )
+        return sig, region_members
+
+    @staticmethod
+    def _book_view_sig(master_sig: str, map_hash: str, native_hash: str) -> str:
+        return canonical_hash({"master_sig": master_sig, "year_map": map_hash, "native": (native_hash or "")[:32]})
+
+    def _current_book_sig(self, settings: Any, master_sim_id: str, master_hash: str, rec: SimSetRecord, vendor: Any) -> str:
+        """Signature a stored book view of `rec` must carry to be served. Empty when it has to be rebuilt."""
+        master_sig, _members = self._book_master_sig(settings, master_sim_id, master_hash)
+        if int(rec.total_events or 0) == 0:
+            return self._book_view_sig(master_sig, "empty", rec.content_hash)
+        index = self._read_year_map_index(_catalogue_key(vendor, rec.event_catalog_id, rec.num_trials))
+        for family in index.get("families", []):
+            if rec.sim_set_id in (family.get("member_ids") or []):
+                if family.get("master_sig") != master_sig or not family.get("map_hash"):
+                    return ""
+                return self._book_view_sig(master_sig, str(family["map_hash"]), rec.content_hash)
+        return ""
+
+    def _year_map_for(
+        self,
+        native: YeltTable,
+        vendor: Any,
+        target: YeltTable | None,
+        settings: Any,
+        master_sig: str,
+        region_members: dict[str, list[str]],
+    ) -> BookYearMap:
+        """The shared year map of the catalogue `native` sits on, built or extended when needed."""
+        cat_key = _catalogue_key(vendor, native.event_catalog_id, native.num_trials)
+        families = [dict(f) for f in self._read_year_map_index(cat_key).get("families", [])]
+        sketch, complete = occurrence_sketch(native)
+
+        # Families this table belongs to: already a member, or it shares occurrences with them.
+        hits: list[int] = []
+        fam_sketch: dict[int, tuple[np.ndarray, bool]] = {}
+        for i, family in enumerate(families):
+            stored = self._load_family_array(str(family.get("family_id") or ""), "sketch", np.uint64)
+            fam_sketch[i] = (stored if stored is not None else np.zeros(0, dtype=np.uint64), bool(family.get("sketch_complete", False)))
+            if native.sim_set_id in (family.get("member_ids") or []):
+                hits.append(i)
+            elif sketch_overlap(sketch, complete, *fam_sketch[i]) >= _SAME_CATALOGUE_MIN_OVERLAP:
+                hits.append(i)
+
+        year_map: BookYearMap | None = None
+        changed = True
+        if not hits:
+            family = {
+                "family_id": canonical_hash({"catalogue": cat_key, "first": native.sim_set_id}),
+                "reference_ids": [],
+                "member_ids": [],
+            }
+            families.append(family)
+            merged_sketch, merged_complete = sketch, complete
+        else:
+            family = families[hits[0]]
+            merged_sketch, merged_complete = merge_sketches(*fam_sketch[hits[0]], sketch, complete)
+            if len(hits) == 1 and family.get("master_sig") == master_sig:
+                year_map = self._load_family_map(family)
+                # Nothing to store when the table is already a member and the map stands.
+                changed = native.sim_set_id not in (family.get("member_ids") or [])
+            # The table ties several families together: they become one family with one map.
+            for j in hits[1:]:
+                other = families[j]
+                family["reference_ids"] = list(dict.fromkeys(list(family.get("reference_ids") or []) + list(other.get("reference_ids") or [])))
+                family["member_ids"] = list(dict.fromkeys(list(family.get("member_ids") or []) + list(other.get("member_ids") or [])))
+                merged_sketch, merged_complete = merge_sketches(merged_sketch, merged_complete, *fam_sketch[j])
+                self._drop_family_files(str(other.get("family_id") or ""))
+            families = [f for i, f in enumerate(families) if i not in hits[1:]]
+
+        if year_map is not None and keys_missing_from_year_map(year_map, native, target, region_members=region_members):
+            year_map = None
+        if year_map is None:
+            changed = True
+            ref_tables: list[YeltTable] = []
+            for rid in family.get("reference_ids") or []:
+                if rid == native.sim_set_id:
+                    continue
+                try:
+                    ref = self.get_yelt(rid)
+                except KeyError:
+                    continue
+                if int(ref.num_trials) == int(native.num_trials):
+                    ref_tables.append(ref)
+
+            def _build(tables: list[YeltTable]) -> BookYearMap:
+                return build_book_year_map(
+                    tables,
+                    target,
+                    book_trials=BOOK_TRIALS,
+                    catalogue_key=cat_key,
+                    default_overlap_rho=settings.default_overlap_rho,
+                    peril_region_rho=settings.peril_region_rho,
+                    region_members=region_members,
+                )
+
+            was_reference = native.sim_set_id in (family.get("reference_ids") or [])
+            if ref_tables and not was_reference:
+                year_map = _build(ref_tables)
+                if keys_missing_from_year_map(year_map, native, target, region_members=region_members):
+                    ref_tables.append(native)
+                    year_map = _build(ref_tables)
+            else:
+                ref_tables.append(native)
+                year_map = _build(ref_tables)
+            self._year_map_builds += 1
+            family.update(year_map.to_payload())
+            family["master_sig"] = master_sig
+            self._save_family_array(str(family["family_id"]), "years", year_map.source_year_for_dest)
+            self._year_map_memo.pop((str(family["family_id"]), year_map.map_hash), None)
+
+        if changed:
+            members = list(family.get("member_ids") or [])
+            if native.sim_set_id not in members:
+                members.append(native.sim_set_id)
+            family["member_ids"] = members
+            family["sketch_complete"] = bool(merged_complete)
+            self._save_family_array(str(family["family_id"]), "sketch", merged_sketch)
+            self._write_year_map_index(cat_key, families)
+        return year_map
 
     def book_pointer(self, sim_set_id: str, *, fallback_master_id: str = "sim-synth-cat-v1-100k") -> str:
         sid = (sim_set_id or "").strip()
@@ -454,7 +724,6 @@ class SimSetStore:
             return ""
         from app.services.master_catalog import (
             get_master_catalog_settings,
-            master_config_signature,
             resolve_master_sim_set_id,
         )
         from app.services.model_views import vendor_from_sim
@@ -472,25 +741,57 @@ class SimSetStore:
             if same_vendor and int(rec.num_trials) == BOOK_TRIALS:
                 return sid
             book_id = book_sim_set_id(sid)
-            expected_sig = master_config_signature(settings, master_sim_id)
             existing = db.get(SimSetRecord, book_id)
-            if (
-                existing is not None
-                and Path(existing.parquet_path).exists()
-                and self._read_book_sig(book_id) == expected_sig
-            ):
-                return book_id
+            if existing is not None and Path(existing.parquet_path).exists():
+                master_hash = self._master_content_hash(db, master_sim_id)
+                expected_sig = self._current_book_sig(settings, master_sim_id, master_hash, rec, vendor)
+                if expected_sig and self._read_book_sig(book_id) == expected_sig:
+                    return book_id
         return self.ensure_book_view(sid, fallback_master_id=fallback_master_id)
 
     def get_book_yelt(self, sim_set_id: str, *, fallback_master_id: str = "sim-synth-cat-v1-100k") -> YeltTable:
         """100k book view aligned to the active master catalogue for portfolio UNL."""
         return self.get_yelt(self.book_pointer(sim_set_id, fallback_master_id=fallback_master_id))
 
+    def get_book_yelts(
+        self,
+        sim_set_ids: list[str],
+        *,
+        fallback_master_id: str = "sim-synth-cat-v1-100k",
+    ) -> dict[str, YeltTable]:
+        """Book views for several tables that are going to be added together.
+
+        A catalogue year map can be rebuilt while the views are resolved (a table brings
+        regions the map did not know). Views resolved before that would sit on the old map,
+        so when any map was built during the first pass every view is resolved again.
+        Unknown ids are left out.
+        """
+        ids = list(dict.fromkeys((s or "").strip() for s in sim_set_ids if (s or "").strip()))
+        builds_before = self._year_map_builds
+        pointers: dict[str, str] = {}
+        for sid in ids:
+            try:
+                pointers[sid] = self.book_pointer(sid, fallback_master_id=fallback_master_id)
+            except KeyError:
+                continue
+        if self._year_map_builds != builds_before:
+            for sid in list(pointers):
+                try:
+                    pointers[sid] = self.book_pointer(sid, fallback_master_id=fallback_master_id)
+                except KeyError:
+                    pointers.pop(sid, None)
+        out: dict[str, YeltTable] = {}
+        for sid, pointer in pointers.items():
+            try:
+                out[sid] = self.get_yelt(pointer)
+            except KeyError:
+                continue
+        return out
+
     def ensure_book_view(self, sim_set_id: str, *, fallback_master_id: str = "sim-synth-cat-v1-100k") -> str:
         """Persist a 100k master-aligned book view for short or cross-vendor tables."""
         from app.services.master_catalog import (
             get_master_catalog_settings,
-            master_config_signature,
             resolve_master_sim_set_id,
         )
         from app.services.model_views import vendor_from_sim
@@ -503,56 +804,73 @@ class SimSetStore:
             native_rec = db.get(SimSetRecord, sid)
             vendor = vendor_from_sim(native_rec)
             same_vendor = vendor is None or vendor == settings.master_catalog_vendor
+            native_hash = native_rec.content_hash if native_rec is not None else (native.content_hash or "")
             if sid == master_sim_id or (same_vendor and int(native.num_trials) == BOOK_TRIALS):
                 if native_rec is not None and (native_rec.book_sim_set_id or "").strip() != sid:
                     native_rec.book_sim_set_id = sid
                     db.commit()
                 return sid
         book_id = book_sim_set_id(sid)
-        expected_sig = master_config_signature(settings, master_sim_id)
-        with get_session() as db:
-            existing = db.get(SimSetRecord, book_id)
-            native_rec = db.get(SimSetRecord, sid)
-            if (
-                existing is not None
-                and Path(existing.parquet_path).exists()
-                and self._read_book_sig(book_id) == expected_sig
-            ):
-                if native_rec is not None and native_rec.book_sim_set_id != book_id:
-                    native_rec.book_sim_set_id = book_id
-                    db.commit()
-                return book_id
         target = None
         try:
             target = self.get_yelt(master_sim_id)
         except KeyError:
             target = None
-        book = map_cross_vendor_to_master(
-            native,
-            target,
-            book_trials=BOOK_TRIALS,
-            sim_set_id=book_id,
-            default_overlap_rho=settings.default_overlap_rho,
-            peril_region_rho=settings.peril_region_rho,
-            same_vendor=same_vendor,
-        )
-        if getattr(native, "peril_vendor_map", None):
-            book.peril_vendor_map = dict(native.peril_vendor_map)
         with get_session() as db:
-            native_rec = db.get(SimSetRecord, sid)
-            files = json.loads(native_rec.loss_files_json) if native_rec and native_rec.loss_files_json else None
-            self._persist(
-                db,
-                book,
-                SimSetFormat.DERIVED,
-                is_industry=bool(native_rec.is_industry_catalog) if native_rec else False,
-                loss_files=files,
-                book_sim_set_id=book_id,
+            master_hash = self._master_content_hash(db, master_sim_id)
+        master_sig, region_members = self._book_master_sig(settings, master_sim_id, master_hash)
+        with _BOOK_VIEW_LOCK:
+            year_map: BookYearMap | None = None
+            if native.losses.size == 0:
+                expected_sig = self._book_view_sig(master_sig, "empty", native_hash)
+            else:
+                year_map = self._year_map_for(native, vendor, target, settings, master_sig, region_members)
+                expected_sig = self._book_view_sig(master_sig, year_map.map_hash, native_hash)
+            with get_session() as db:
+                existing = db.get(SimSetRecord, book_id)
+                native_rec = db.get(SimSetRecord, sid)
+                if (
+                    existing is not None
+                    and Path(existing.parquet_path).exists()
+                    and self._read_book_sig(book_id) == expected_sig
+                ):
+                    if native_rec is not None and native_rec.book_sim_set_id != book_id:
+                        native_rec.book_sim_set_id = book_id
+                        db.commit()
+                    return book_id
+            book = map_cross_vendor_to_master(
+                native,
+                target,
+                book_trials=BOOK_TRIALS,
+                sim_set_id=book_id,
+                default_overlap_rho=settings.default_overlap_rho,
+                peril_region_rho=settings.peril_region_rho,
+                same_vendor=same_vendor,
+                year_map=year_map,
+                region_members=region_members,
             )
-            if native_rec is not None:
-                native_rec.book_sim_set_id = book_id
-            db.commit()
-        self._write_book_sig(book_id, expected_sig)
+            if getattr(native, "peril_vendor_map", None):
+                book.peril_vendor_map = dict(native.peril_vendor_map)
+            info = (
+                book_view_report(native, year_map, target, region_members=region_members)
+                if year_map is not None
+                else None
+            )
+            with get_session() as db:
+                native_rec = db.get(SimSetRecord, sid)
+                files = json.loads(native_rec.loss_files_json) if native_rec and native_rec.loss_files_json else None
+                self._persist(
+                    db,
+                    book,
+                    SimSetFormat.DERIVED,
+                    is_industry=bool(native_rec.is_industry_catalog) if native_rec else False,
+                    loss_files=files,
+                    book_sim_set_id=book_id,
+                )
+                if native_rec is not None:
+                    native_rec.book_sim_set_id = book_id
+                db.commit()
+            self._write_book_sig(book_id, expected_sig, info)
         if get_runtime_profile().trim_memory_after_eval:
             self._cache.pop(native.sim_set_id, None)
             self._cache.pop(book_id, None)

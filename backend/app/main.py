@@ -1486,10 +1486,10 @@ def _book_yelts_for_deals(deals: list[ProgrammeDeal], master_sim_id: str) -> dic
     from app.services.vendor_yelts import has_explicit_loss_source
 
     settings = get_master_catalog_settings()
-    out: dict[str, YeltTable] = {}
+    source_by_sid: dict[str, str] = {}
     for d in deals:
         sid = (d.sim_set_id or "").strip()
-        if not sid or sid in out:
+        if not sid or sid in source_by_sid:
             continue
         source_id = sid
         if not has_explicit_loss_source(getattr(d, "graph", None)):
@@ -1499,10 +1499,14 @@ def _book_yelts_for_deals(deals: list[ProgrammeDeal], master_sim_id: str) -> dic
                     break
         if source_id == master_sim_id and sid == master_sim_id:
             continue
-        try:
-            out[sid] = SIM_STORE.get_book_yelt(source_id, fallback_master_id=_base_yelt.sim_set_id)
-        except KeyError:
-            pass
+        source_by_sid[sid] = source_id
+    # Resolve all views in one call: tables on one vendor catalogue must all sit on the
+    # same catalogue year map, also when that map is rebuilt while the views are loaded.
+    tables = SIM_STORE.get_book_yelts(list(source_by_sid.values()), fallback_master_id=_base_yelt.sim_set_id)
+    out: dict[str, YeltTable] = {}
+    for sid, source_id in source_by_sid.items():
+        if source_id in tables:
+            out[sid] = tables[source_id]
     return out
 
 
