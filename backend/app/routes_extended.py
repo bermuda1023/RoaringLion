@@ -420,10 +420,10 @@ def create_extended_router(
 
         settings = get_master_catalog_settings()
         master_id = _master_yelt().sim_set_id
-        out: dict = {}
+        source_by_sid: dict = {}
         for deal in deals:
             sid = (getattr(deal, "sim_set_id", "") or "").strip()
-            if not sid or sid in out:
+            if not sid or sid in source_by_sid:
                 continue
             source_id = sid
             if not has_explicit_loss_source(getattr(deal, "graph", None)):
@@ -433,11 +433,10 @@ def create_extended_router(
                         break
             if source_id == master_id and sid == master_id:
                 continue
-            try:
-                out[sid] = sim_store.get_book_yelt(source_id, fallback_master_id=base_sim_id)
-            except KeyError:
-                pass
-        return out
+            source_by_sid[sid] = source_id
+        # One call for all views, so tables on one vendor catalogue sit on the same year map.
+        tables = sim_store.get_book_yelts(list(source_by_sid.values()), fallback_master_id=base_sim_id)
+        return {sid: tables[src] for sid, src in source_by_sid.items() if src in tables}
 
     def _eval_yoy_rate_change_pair(
         cur_c: Any,

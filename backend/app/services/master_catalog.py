@@ -8,7 +8,7 @@ from pydantic import Field, field_validator
 
 from app.db.database import get_session
 from app.db.models import SimSetRecord
-from app.engine.trial_map import BOOK_TRIALS, is_book_sim_set_id
+from app.engine.trial_map import BOOK_MAPPER_VERSION, BOOK_TRIALS, is_book_sim_set_id
 from app.models.common import CamelModel
 from app.models.enums import ModelVendor
 from app.services.lineage import canonical_hash
@@ -62,6 +62,8 @@ class MasterCatalogResponse(MasterCatalogSettings):
     resolved_master_sim_set_id: str
     resolved_master_catalog_id: str
     available_masters: list[MasterCatalogCandidate] = []
+    # What the book mapper applied to each stored book view: rho per key and keys not tied to the master.
+    book_views: list[dict[str, Any]] = []
 
 
 def get_master_catalog_settings() -> MasterCatalogSettings:
@@ -170,18 +172,68 @@ def resolve_master_sim_set_id(
     return fallback_sim_id
 
 
+def book_region_members() -> tuple[dict[str, list[str]], str]:
+    """The client's saved region mapping as 'region code -> area codes', and a short signature of it.
+
+    Used by the book mapper to relate a client-defined region (for example GULF covering
+    TX, AL, MS) to the master regions it overlaps. Only a mapping the client has saved is
+    used; the unsaved starter template is not, so nothing is guessed from a house list.
+    It is used whether or not the mapping is switched on for EP splits: that switch is a
+    reporting choice and must not move the book view.
+    """
+    from app.services.region_taxonomy import load_region_taxonomy
+
+    taxonomy = load_region_taxonomy()
+    if taxonomy.source != "saved":
+        return {}, "none"
+    members = {str(r.region_code): [str(a) for a in r.areas] for r in taxonomy.regions}
+    return members, canonical_hash(sorted((k, sorted(v)) for k, v in members.items()))
+
+
 def master_config_signature(
     settings: MasterCatalogSettings,
     resolved_master_sim_set_id: str,
+    *,
+    region_mapping_sig: str = "",
+    master_content_hash: str = "",
 ) -> str:
+    """Signature of everything a stored book view depends on besides its own table.
+
+    It carries the mapper version, so views built by an older mapping rule are rebuilt,
+    and the region mapping and master content, so a change to either rebuilds them too.
+    """
     return canonical_hash(
         {
+            "mapper_version": BOOK_MAPPER_VERSION,
             "vendor": settings.master_catalog_vendor.value,
             "master_sim_set_id": resolved_master_sim_set_id,
+            "master_content_hash": master_content_hash,
             "default_overlap_rho": round(float(settings.default_overlap_rho), 4),
             "peril_region_rho": {k: round(float(v), 4) for k, v in sorted(settings.peril_region_rho.items())},
+            "region_mapping": region_mapping_sig,
         }
     )
+
+
+def list_book_view_reports() -> list[dict[str, Any]]:
+    """For every stored book view: the rho applied per region-peril key and the keys not tied to the master."""
+    import json
+
+    from app.db.database import get_data_dir
+
+    out: list[dict[str, Any]] = []
+    with get_session() as db:
+        ids = [str(r[0]) for r in db.query(SimSetRecord.sim_set_id).all()]
+    for book_id in sorted(i for i in ids if is_book_sim_set_id(i)):
+        meta_path = get_data_dir() / "sim_sets" / f"{book_id}.meta.json"
+        try:
+            payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        info = payload.get("book_view") if isinstance(payload, dict) else None
+        if isinstance(info, dict):
+            out.append({"simSetId": book_id[: -len("-b100k")], "bookSimSetId": book_id, **info})
+    return out
 
 
 def describe_master_catalog(fallback_sim_id: str) -> MasterCatalogResponse:
@@ -200,4 +252,5 @@ def describe_master_catalog(fallback_sim_id: str) -> MasterCatalogResponse:
         resolved_master_sim_set_id=resolved_id,
         resolved_master_catalog_id=resolved_catalog,
         available_masters=list_master_candidates(),
+        book_views=list_book_view_reports(),
     )

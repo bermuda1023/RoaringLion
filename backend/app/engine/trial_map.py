@@ -1,27 +1,34 @@
-"""Map native YELTs onto the 100,000-year book clock and cross-vendor master catalogue.
+"""Map native YELTs onto the 100,000-year book clock and the master catalogue.
 
 Standalone pricing always keeps the uploaded native table so deal EL, OEP, and
 AEP stay exact. The book view is a separate Parquet file used for portfolio UNL
 and retro roll-up.
 
-Same-vendor short tables (N != 100,000):
-- When N divides 100,000 (10k, 20k, 25k, 50k), each native year is repeated
-  100000/N times so the annual-loss multiset is unchanged, then whole years are
-  Iman-Conover reordered onto the target rank. Raw tiling is never left in place.
-- When N does not divide 100,000, years are drawn by empirical quantile onto
-  100,000 years and losses are scaled once so mapped AAL equals native AAL.
+How a table gets onto the book years (`map_cross_vendor_to_master`):
 
-Cross-vendor / single-vendor tables on a different vendor than the active master:
-- Each overlapping peril-region (exact region-peril on the master, else same
-  peril proxy on the master) maps whole year blocks onto the master target
-  vector via a Gaussian copula (Iman-Conover) at configurable rho (default 0.70).
-- Non-overlapping perils map independently (rho = 0.0) so they still enter UNL
-  without inheriting another peril's tail.
+- One vendor catalogue has ONE native-year to book-year map (`build_book_year_map`).
+  Every table on that catalogue is moved with it, so the same native year, and with
+  it the same events, lands in the same book year for every deal.
+- Whole native years move. An occurrence (rows sharing trial, event id and day) is
+  never split, and the table's own annual-loss distribution is unchanged.
+- When N divides 100,000 each native year is used 100000/N times. When it does not,
+  years are taken evenly along the ranking of annual loss (each year floor or
+  floor + 1 times) and each region-peril is scaled once so its AAL equals native.
+- Region-perils that share an occurrence form a link group. A link group with a
+  master match is tied to the master's annual loss by a Gaussian copula at one rho
+  (the loss-weighted average of its keys' settings, default 0.70). Groups with no
+  master match are not tied.
+
+`map_to_book_view` is the older single-table mapper. The product path only reaches
+it for tables that are already at book length, which it returns as they are.
 """
 
 from __future__ import annotations
 
 import hashlib
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Sequence
 
 import numpy as np
 import roaring_lion_engine as rle
@@ -52,28 +59,29 @@ def annual_losses(table: YeltTable) -> np.ndarray:
     return out
 
 
-def _annual_losses_for_rp_indices(table: YeltTable, rp_indices: set[int]) -> np.ndarray:
-    out = np.zeros(int(table.num_trials), dtype=np.float64)
-    if not table.losses.size or not rp_indices:
-        return out
-    mask = np.isin(table.rp_ids, list(rp_indices))
-    if np.any(mask):
-        np.add.at(out, table.trial_ids[mask].astype(np.int64) - 1, table.losses[mask])
-    return out
-
-
 def _peril_suffix(rp_key: str) -> str:
     parts = (rp_key or "").strip().upper().split("-")
     return parts[-1] if parts else ""
 
 
-def _country_peril_key(rp_key: str) -> tuple[str, str]:
-    parts = [p for p in (rp_key or "").strip().upper().split("-") if p]
-    if len(parts) >= 2:
-        return parts[0], parts[-1]
-    if len(parts) == 1:
-        return "", parts[0]
-    return "", ""
+def _occurrence_sorted(
+    trial_ids: np.ndarray,
+    event_ids: np.ndarray,
+    day_of_year: np.ndarray | None,
+) -> bool:
+    """True when rows are ordered so that all rows of one occurrence sit next to each other.
+
+    With days: ordered by (trial, day, event id), the order product loaders write.
+    Without days: ordered by (trial, event id).
+    """
+    if trial_ids.size <= 1:
+        return True
+    t0, t1 = trial_ids[:-1], trial_ids[1:]
+    e_ok = event_ids[1:] >= event_ids[:-1]
+    if day_of_year is None:
+        return bool(np.all((t1 > t0) | ((t1 == t0) & e_ok)))
+    d0, d1 = day_of_year[:-1], day_of_year[1:]
+    return bool(np.all((t1 > t0) | ((t1 == t0) & ((d1 > d0) | ((d1 == d0) & e_ok)))))
 
 
 def _event_connected_rp_groups(
@@ -81,12 +89,17 @@ def _event_connected_rp_groups(
     event_ids: np.ndarray,
     rp_ids: np.ndarray,
     unique_rp_ids: list[int],
+    day_of_year: np.ndarray | None = None,
 ) -> list[list[int]]:
-    """Group `rp_ids` that ever share a `(trial_id, event_id)` into atomic components.
+    """Group `rp_ids` that ever share an occurrence into connected sets.
 
-    Mapping each connected component with a single destination-year permutation guarantees
-    multi-region events (e.g. a hurricane hitting FL + SE under one `event_id`) are never
-    torn apart across different book years, while unrelated perils remain separate.
+    An occurrence is the set of rows that share `(trial_id, event_id, day_of_year)`
+    (`(trial_id, event_id)` when no days are given). Two region-perils are in one
+    set when some occurrence has rows in both, directly or through a chain.
+
+    The row scan is done in NumPy. Only the distinct region-peril pairs (at most
+    R x R) go through the small Python union loop, so the cost does not grow with
+    the number of rows that cross regions.
     """
     if len(unique_rp_ids) <= 1 or trial_ids.size <= 1:
         return [[rp] for rp in unique_rp_ids]
@@ -107,27 +120,40 @@ def _event_connected_rp_groups(
             else:
                 parent[ra] = rb
 
-    te_sorted = bool(
-        np.all(
-            (trial_ids[1:] > trial_ids[:-1])
-            | ((trial_ids[1:] == trial_ids[:-1]) & (event_ids[1:] >= event_ids[:-1]))
-        )
-    )
-    if te_sorted:
-        t_s, e_s, r_s = trial_ids, event_ids, rp_ids
+    if _occurrence_sorted(trial_ids, event_ids, day_of_year):
+        t_s, e_s, r_s, d_s = trial_ids, event_ids, rp_ids, day_of_year
     else:
-        order = np.lexsort((event_ids, trial_ids))
+        if day_of_year is None:
+            order = np.lexsort((event_ids, trial_ids))
+            d_s = None
+        else:
+            order = np.lexsort((event_ids, day_of_year, trial_ids))
+            d_s = day_of_year[order]
         t_s = trial_ids[order]
         e_s = event_ids[order]
         r_s = rp_ids[order]
 
-    cross_pos = np.flatnonzero(
-        (t_s[1:] == t_s[:-1]) & (e_s[1:] == e_s[:-1]) & (r_s[1:] != r_s[:-1])
-    )
+    cross = (t_s[1:] == t_s[:-1]) & (e_s[1:] == e_s[:-1]) & (r_s[1:] != r_s[:-1])
+    if d_s is not None:
+        cross &= d_s[1:] == d_s[:-1]
+    cross_pos = np.flatnonzero(cross)
     if cross_pos.size > 0:
-        for a, b in zip(r_s[cross_pos].tolist(), r_s[cross_pos + 1].tolist()):
-            if a in parent and b in parent:
-                _union(int(a), int(b))
+        uniq = np.asarray(unique_rp_ids, dtype=np.int64)
+        n_rp = int(uniq.size)
+        left = r_s[cross_pos].astype(np.int64)
+        right = r_s[cross_pos + 1].astype(np.int64)
+        li = np.minimum(np.searchsorted(uniq, left), n_rp - 1)
+        ri = np.minimum(np.searchsorted(uniq, right), n_rp - 1)
+        known = (uniq[li] == left) & (uniq[ri] == right)
+        codes = li[known] * n_rp + ri[known]
+        if n_rp <= 4096:
+            seen = np.zeros(n_rp * n_rp, dtype=bool)
+            seen[codes] = True
+            pair_codes = np.flatnonzero(seen)
+        else:
+            pair_codes = np.unique(codes)
+        for code in pair_codes.tolist():
+            _union(int(uniq[code // n_rp]), int(uniq[code % n_rp]))
 
     groups: dict[int, list[int]] = {}
     for rp in unique_rp_ids:
@@ -452,6 +478,770 @@ def map_to_book_view(
     return _emit_years(native, source_year_for_dest, sim_set_id=out_id, name=out_name, scale=scale)
 
 
+# ---------------------------------------------------------------------------
+# Catalogue year map
+#
+# One vendor catalogue gets ONE map from native year to book year. Every table
+# on that catalogue is moved with the same map, so the same native year, and
+# with it the same events, lands in the same book year for every deal.
+# Whole native years move together, so a table's own annual-loss distribution
+# and every occurrence stay as they were.
+# ---------------------------------------------------------------------------
+
+# Change this string whenever the mapping rule changes. It is part of the
+# book-view cache signature, so stored views from an older rule are rebuilt.
+BOOK_MAPPER_VERSION = "catalogue-year-map-v1"
+
+# At most this many link groups get their own tie to the master. Smaller
+# groups beyond the limit are pooled into one.
+MAX_LINK_GROUPS = 5
+# Share of ranks, at the top of each link group, that gets half of the rank bins in the year match.
+_TAIL_SHARE = 0.05
+
+MATCH_EXACT = "exact"
+MATCH_REGION_MAPPING = "region-mapping"
+MATCH_COUNTRY_PERIL = "country-peril"
+MATCH_SUFFIX = "suffix"
+MATCH_NONE = "none"
+
+
+def normalise_rp_key(rp_key: str) -> str:
+    """Upper-case a region-peril key and use '-' as the only separator (matching only)."""
+    raw = (rp_key or "").strip().upper().replace("_", "-")
+    return "-".join(p for p in raw.split("-") if p)
+
+
+def _split_area_peril(norm_key: str) -> tuple[str, str]:
+    parts = norm_key.split("-") if norm_key else []
+    if len(parts) >= 2:
+        return "-".join(parts[:-1]), parts[-1]
+    return "", (parts[0] if parts else "")
+
+
+class _RegionIndex:
+    """The client's region mapping, read as 'region code -> the area codes it covers'."""
+
+    def __init__(self, region_members: dict[str, list[str]] | None) -> None:
+        self.members: dict[str, set[str]] = {}
+        known: set[str] = set()
+        for raw_region, raw_areas in (region_members or {}).items():
+            region = normalise_rp_key(str(raw_region))
+            if not region:
+                continue
+            areas = {normalise_rp_key(str(a)) for a in (raw_areas or [])}
+            areas.discard("")
+            self.members.setdefault(region, set()).update(areas)
+            known.add(region)
+            known.update(areas)
+        # A name without its country prefix ("GULF" for "US-GULF", "TX" for "US-TX")
+        # is accepted when exactly one known code ends that way.
+        bare: dict[str, set[str]] = {}
+        for code in known:
+            if "-" in code:
+                bare.setdefault(code.split("-", 1)[1], set()).add(code)
+        self.alias: dict[str, str] = {
+            short: next(iter(full)) for short, full in bare.items() if short not in known and len(full) == 1
+        }
+        self.known = known
+
+    def footprint(self, area: str) -> set[str]:
+        """The area itself plus, when it is a client region, every area that region covers."""
+        code = area if area in self.known else self.alias.get(area, area)
+        out = {code}
+        out.update(self.members.get(code, ()))
+        return out
+
+
+def resolve_master_links(
+    native_keys: list[str],
+    master_keys: list[str],
+    region_members: dict[str, list[str]] | None = None,
+) -> dict[str, tuple[list[str], str]]:
+    """For each native region-peril key, the master keys it is tied to and how the tie was found.
+
+    Tried in this order, first hit wins:
+    1. exact: the same key is on the master.
+    2. region-mapping: same peril, and the two areas overlap under the client's region
+       mapping (a client region covers its member areas; "GULF-WS" covering TX, AL, MS
+       relates to master "US-TX-WS", and a state relates to the master region that holds it).
+    3. country-peril: same first key part and same peril (the long-standing proxy).
+    4. suffix: the key has no country part and equals a master key once that key's
+       country part is dropped ("TX-WS" and "US-TX-WS"), in one country only.
+    A key with no hit gets an empty list and 'none': it is not tied to the master.
+    """
+    m_norm = [normalise_rp_key(k) for k in master_keys]
+    m_exact: dict[str, str] = {}
+    m_parts: list[tuple[str, str, str]] = []  # (area, peril, original key)
+    by_country_peril: dict[tuple[str, str], list[str]] = {}
+    by_suffix: dict[tuple[str, str], list[str]] = {}
+    for orig, nk in zip(master_keys, m_norm):
+        if not nk:
+            continue
+        m_exact.setdefault(nk, orig)
+        area, peril = _split_area_peril(nk)
+        m_parts.append((area, peril, orig))
+        toks = nk.split("-")
+        if len(toks) >= 2:
+            by_country_peril.setdefault((toks[0], toks[-1]), []).append(orig)
+        if len(toks) >= 3:
+            by_suffix.setdefault(("-".join(toks[1:-1]), toks[-1]), []).append(orig)
+
+    regions = _RegionIndex(region_members)
+    master_foot = [(regions.footprint(area), peril, orig) for area, peril, orig in m_parts if area]
+
+    out: dict[str, tuple[list[str], str]] = {}
+    for key in native_keys:
+        nk = normalise_rp_key(key)
+        if nk in out:
+            continue
+        if not nk:
+            out[nk] = ([], MATCH_NONE)
+            continue
+        if nk in m_exact:
+            out[nk] = ([m_exact[nk]], MATCH_EXACT)
+            continue
+        area, peril = _split_area_peril(nk)
+        hits: list[str] = []
+        if area and peril and regions.known:
+            foot = regions.footprint(area)
+            hits = [orig for m_foot, m_peril, orig in master_foot if m_peril == peril and not foot.isdisjoint(m_foot)]
+        if hits:
+            out[nk] = (sorted(set(hits)), MATCH_REGION_MAPPING)
+            continue
+        toks = nk.split("-")
+        if len(toks) >= 2 and (toks[0], toks[-1]) in by_country_peril:
+            out[nk] = (sorted(set(by_country_peril[(toks[0], toks[-1])])), MATCH_COUNTRY_PERIL)
+            continue
+        if area and peril:
+            cand = by_suffix.get((area, peril), [])
+            countries = {normalise_rp_key(c).split("-")[0] for c in cand}
+            if cand and len(countries) == 1:
+                out[nk] = (sorted(set(cand)), MATCH_SUFFIX)
+                continue
+        out[nk] = ([], MATCH_NONE)
+    return out
+
+
+@dataclass
+class BookYearMap:
+    """One native-year to book-year map for a vendor catalogue, plus what it was built from."""
+
+    catalogue_key: str
+    num_native_trials: int
+    book_trials: int
+    # For each book year (index 0..book_trials-1) the native year placed there (0-based).
+    source_year_for_dest: np.ndarray
+    # Per region-peril key of the reference tables: the rho applied and how it was tied to the master.
+    key_links: dict[str, dict]
+    # The link groups the map was built from (keys, rho applied, master keys).
+    link_groups: list[dict]
+    reference_ids: list[str]
+    master_id: str
+    map_hash: str
+
+    def to_payload(self) -> dict:
+        return {
+            "mapper_version": BOOK_MAPPER_VERSION,
+            "catalogue_key": self.catalogue_key,
+            "num_native_trials": int(self.num_native_trials),
+            "book_trials": int(self.book_trials),
+            "key_links": self.key_links,
+            "link_groups": self.link_groups,
+            "reference_ids": list(self.reference_ids),
+            "master_id": self.master_id,
+            "map_hash": self.map_hash,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: dict, source_year_for_dest: np.ndarray) -> "BookYearMap":
+        return cls(
+            catalogue_key=str(payload.get("catalogue_key") or ""),
+            num_native_trials=int(payload.get("num_native_trials") or 0),
+            book_trials=int(payload.get("book_trials") or 0),
+            source_year_for_dest=np.ascontiguousarray(source_year_for_dest, dtype=np.int32),
+            key_links=dict(payload.get("key_links") or {}),
+            link_groups=list(payload.get("link_groups") or []),
+            reference_ids=[str(x) for x in (payload.get("reference_ids") or [])],
+            master_id=str(payload.get("master_id") or ""),
+            map_hash=str(payload.get("map_hash") or ""),
+        )
+
+
+def _rng_for(*parts: str) -> np.random.Generator:
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).digest()
+    return np.random.default_rng(int.from_bytes(digest[:8], "big"))
+
+
+def _random_tie_ranks(values: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Ranks 0..n-1 of `values`, equal values ordered at random (not by position)."""
+    n = int(len(values))
+    order = np.lexsort((rng.random(n), values))
+    ranks = np.empty(n, dtype=np.int64)
+    ranks[order] = np.arange(n, dtype=np.int64)
+    return ranks
+
+
+def _nested_order(rank_cols: list[np.ndarray]) -> np.ndarray:
+    """Order items by the first columns in rank bins and, inside those, by the last column.
+
+    Used on both sides of the year match. Bin sizes depend only on the item count and
+    the number of columns, so the k-th item of this order on the native side and the
+    k-th on the book side sit in the same bin of every column. With one column this
+    is a plain sort (the classic rank match).
+
+    Half of the bins of a column cover its top `_TAIL_SHARE` of ranks, so the largest
+    years of every column are matched finely; the rest of the ranks share the other half.
+    """
+    n = int(len(rank_cols[0]))
+    g = len(rank_cols)
+    if g == 1:
+        return np.argsort(rank_cols[0], kind="stable")
+    bins = max(2, int(round(n ** (1.0 / g))))
+    top_bins = max(1, bins // 2)
+    low_bins = max(1, bins - top_bins)
+    cell = np.zeros(n, dtype=np.int64)
+    for col in rank_cols[:-1]:
+        order = np.lexsort((col, cell))
+        cell_sorted = cell[order]
+        starts = np.flatnonzero(np.concatenate(([True], cell_sorted[1:] != cell_sorted[:-1])))
+        sizes = np.diff(np.concatenate((starts, [n])))
+        seg = np.repeat(np.arange(len(starts), dtype=np.int64), sizes)
+        pos = np.arange(n, dtype=np.int64) - starts[seg]
+        size = sizes[seg]
+        low = size - np.ceil(size * _TAIL_SHARE).astype(np.int64)
+        sub = np.where(
+            pos < low,
+            (pos * low_bins) // np.maximum(low, 1),
+            low_bins + ((pos - low) * top_bins) // np.maximum(size - low, 1),
+        )
+        new_cell = np.empty(n, dtype=np.int64)
+        new_cell[order] = seg * bins + sub
+        cell = new_cell
+    return np.lexsort((rank_cols[-1], cell))
+
+
+def _expand_slots(total_annual: np.ndarray, book_trials: int) -> np.ndarray:
+    """Which native year fills each of the `book_trials` slots before the slots are reordered.
+
+    N == book: each year once. N divides book: each year book/N times. Otherwise years are
+    taken evenly along the ranking of `total_annual`, so every year is used floor(book/N)
+    or floor(book/N) + 1 times (0 or 1 times when N is larger than the book).
+    """
+    n = int(len(total_annual))
+    if n == book_trials:
+        return np.arange(n, dtype=np.int32)
+    if book_trials % n == 0:
+        return np.repeat(np.arange(n, dtype=np.int32), book_trials // n)
+    return _quantile_source_years(total_annual, book_trials)
+
+
+_MASTER_PRESENT_CACHE: OrderedDict[tuple[str, str, int], np.ndarray] = OrderedDict()
+
+
+def _master_present_rp(master: YeltTable) -> np.ndarray:
+    """Indices of master region-perils that carry loss. Cached per master content."""
+    cache_key = (str(master.sim_set_id), str(master.content_hash), int(master.losses.size))
+    hit = _MASTER_PRESENT_CACHE.get(cache_key)
+    if hit is not None:
+        return hit
+    sums = np.bincount(master.rp_ids.astype(np.int64), weights=master.losses) if master.losses.size else np.zeros(0)
+    present = np.flatnonzero(sums > 0.0)
+    _MASTER_PRESENT_CACHE[cache_key] = present
+    while len(_MASTER_PRESENT_CACHE) > 4:
+        _MASTER_PRESENT_CACHE.popitem(last=False)
+    return present
+
+
+def _master_key_view(master: YeltTable | None, book_trials: int) -> tuple[list[str], dict[str, int]]:
+    """Master keys that carry loss, and key -> master rp index. Empty when the master cannot be used."""
+    if master is None or int(master.num_trials) != int(book_trials) or master.losses.size == 0:
+        return [], {}
+    m_keys = rp_keys_for(master)
+    keys: list[str] = []
+    index: dict[str, int] = {}
+    for idx in _master_present_rp(master).tolist():
+        if 0 <= idx < len(m_keys):
+            keys.append(m_keys[idx])
+            index[m_keys[idx]] = int(idx)
+    return keys, index
+
+
+def _rho_for_key(rho_map: dict[str, float], raw_key: str, default_rho: float) -> float:
+    upper = (raw_key or "").strip().upper()
+    if upper in rho_map:
+        return float(np.clip(rho_map[upper], 0.0, 1.0))
+    norm = normalise_rp_key(raw_key)
+    if norm in rho_map:
+        return float(np.clip(rho_map[norm], 0.0, 1.0))
+    return float(np.clip(default_rho, 0.0, 1.0))
+
+
+def build_book_year_map(
+    references: Sequence[YeltTable],
+    master: YeltTable | None,
+    *,
+    book_trials: int = BOOK_TRIALS,
+    catalogue_key: str = "",
+    default_overlap_rho: float = DEFAULT_OVERLAP_RHO,
+    peril_region_rho: dict[str, float] | None = None,
+    region_members: dict[str, list[str]] | None = None,
+) -> BookYearMap:
+    """Build the one native-year to book-year map for a vendor catalogue.
+
+    `references` are tables on the catalogue (same trial count). Their annual losses
+    rank the native years; nothing else of them is used. Rules:
+
+    - Region-perils that ever share an occurrence form one link group.
+    - A link group is tied to the master when any of its keys has a master match
+      (`resolve_master_links`). Its target is the master's annual loss over the matched
+      master keys. Its rho is ONE number: the loss-weighted average of the settings of
+      its matched keys (a per-key setting where given, else the default). A group must
+      have one rho because its years move as one block.
+    - At most `MAX_LINK_GROUPS` groups are tied separately (largest loss first); the
+      smaller ones are pooled into one group.
+    - Native years are matched to book years so that each link group's annual loss has
+      a Gaussian-copula rank tie of its rho to its master target, all with ONE whole-year
+      permutation. With one link group this is the classic exact rank match. With several,
+      the largest group is matched in fine rank bins and each further group inside the
+      bins of the ones before it, so the ties of the smaller groups are a little looser.
+    - Groups with no master match, or rho 0, are not tied; their years ride along.
+    """
+    refs = [r for r in references if r is not None]
+    if not refs:
+        raise ValueError("At least one reference table is needed to build a catalogue year map.")
+    n = int(refs[0].num_trials)
+    book_trials = int(book_trials)
+    if n <= 0 or book_trials <= 0:
+        raise ValueError("Trial counts must be positive to map a YELT onto the master book.")
+    if any(int(r.num_trials) != n for r in refs):
+        raise ValueError("All reference tables of one catalogue must have the same trial count.")
+    rho_map = {str(k).strip().upper(): float(v) for k, v in (peril_region_rho or {}).items()}
+    master_id = master.sim_set_id if master is not None else ""
+    master_keys, master_index = _master_key_view(master, book_trials)
+
+    # One global key list across the references; rows are stacked with each table
+    # weighted by 1 / its total loss so no single table sets the ranking by size alone.
+    key_ids: dict[str, int] = {}
+    raw_key_of: list[str] = []
+    t_parts: list[np.ndarray] = []
+    e_parts: list[np.ndarray] = []
+    d_parts: list[np.ndarray] = []
+    g_parts: list[np.ndarray] = []
+    w_parts: list[np.ndarray] = []
+    for ref in refs:
+        if ref.losses.size == 0:
+            continue
+        keys = rp_keys_for(ref)
+        present = np.flatnonzero(np.bincount(ref.rp_ids.astype(np.int64), minlength=len(keys)) > 0)
+        lut = np.full(max(len(keys), int(present.max()) + 1 if present.size else 0), -1, dtype=np.int64)
+        for idx in present.tolist():
+            raw = keys[idx] if 0 <= idx < len(keys) else f"RP-{idx}"
+            nk = normalise_rp_key(raw)
+            if nk not in key_ids:
+                key_ids[nk] = len(raw_key_of)
+                raw_key_of.append(raw)
+            lut[idx] = key_ids[nk]
+        total = float(ref.losses.sum())
+        weight = (1.0 / total) if (len(refs) > 1 and total > 0.0) else 1.0
+        t_parts.append(ref.trial_ids)
+        e_parts.append(ref.event_ids)
+        d_parts.append(ref.day_of_year)
+        g_parts.append(lut[ref.rp_ids])
+        w_parts.append(ref.losses * weight if weight != 1.0 else ref.losses)
+
+    norm_keys = list(key_ids.keys())
+    n_keys = len(norm_keys)
+    ref_ids = sorted(f"{r.sim_set_id}:{r.content_hash}" for r in refs)
+    seed_parts = (BOOK_MAPPER_VERSION, catalogue_key, ",".join(ref_ids), master_id, str(n), str(book_trials))
+
+    if n_keys == 0:
+        slots = _expand_slots(np.zeros(n, dtype=np.float64), book_trials)
+        perm = _rng_for(*seed_parts, "free").permutation(book_trials)
+        source_year_for_dest = np.ascontiguousarray(slots[perm], dtype=np.int32)
+        return _finish_year_map(catalogue_key, n, book_trials, source_year_for_dest, {}, [], refs, master_id)
+
+    if len(t_parts) == 1:
+        trials, events, days, gids, weights = t_parts[0], e_parts[0], d_parts[0], g_parts[0], w_parts[0]
+    else:
+        trials = np.concatenate(t_parts)
+        events = np.concatenate(e_parts)
+        days = np.concatenate(d_parts)
+        gids = np.concatenate(g_parts)
+        weights = np.concatenate(w_parts)
+    trial_idx = trials.astype(np.int64) - 1
+
+    key_weight = np.bincount(gids, weights=weights, minlength=n_keys)
+    total_annual = np.bincount(trial_idx, weights=weights, minlength=n)[:n]
+    groups = _event_connected_rp_groups(trials, events, gids, list(range(n_keys)), days)
+
+    links = resolve_master_links(norm_keys, master_keys, region_members) if master_keys else {}
+
+    # Work out each group's master target keys and its one rho.
+    specs: list[dict] = []
+    key_links: dict[str, dict] = {}
+    for group in groups:
+        target_keys: set[str] = set()
+        num = 0.0
+        den = 0.0
+        for gid in group:
+            nk = norm_keys[gid]
+            hit_keys, kind = links.get(nk, ([], MATCH_NONE))
+            configured = _rho_for_key(rho_map, raw_key_of[gid], default_overlap_rho) if hit_keys else 0.0
+            key_links[nk] = {
+                "key": raw_key_of[gid],
+                "configuredRho": round(configured, 4),
+                "appliedRho": 0.0,
+                "match": kind,
+                "masterKeys": list(hit_keys),
+                "linkGroup": -1,
+                "pooled": False,
+            }
+            if hit_keys:
+                target_keys.update(hit_keys)
+                w = max(float(key_weight[gid]), 1e-12)
+                num += w * configured
+                den += w
+        rho = (num / den) if den > 0.0 else 0.0
+        specs.append(
+            {
+                "gids": list(group),
+                "target_keys": sorted(target_keys),
+                "rho": float(rho),
+                "weight": float(key_weight[group].sum()),
+            }
+        )
+
+    linked = [sp for sp in specs if sp["target_keys"] and sp["rho"] > 1e-12]
+    linked.sort(key=lambda sp: (-sp["weight"], sp["gids"][0]))
+    if len(linked) > MAX_LINK_GROUPS:
+        keep, rest = linked[: MAX_LINK_GROUPS - 1], linked[MAX_LINK_GROUPS - 1 :]
+        pooled_weight = sum(max(sp["weight"], 1e-12) for sp in rest)
+        pooled = {
+            "gids": sorted(g for sp in rest for g in sp["gids"]),
+            "target_keys": sorted({k for sp in rest for k in sp["target_keys"]}),
+            "rho": sum(max(sp["weight"], 1e-12) * sp["rho"] for sp in rest) / pooled_weight,
+            "weight": float(sum(sp["weight"] for sp in rest)),
+            "pooled": True,
+        }
+        linked = keep + [pooled]
+
+    # Master annual loss for every master key that is needed, in one pass over the master.
+    targets: list[np.ndarray] = []
+    if linked and master is not None:
+        needed = sorted({master_index[k] for sp in linked for k in sp["target_keys"]})
+        col_of = np.full(int(master.rp_ids.max()) + 1, -1, dtype=np.int64)
+        col_of[needed] = np.arange(len(needed), dtype=np.int64)
+        m_col = col_of[master.rp_ids]
+        keep_rows = m_col >= 0
+        flat = m_col[keep_rows] * book_trials + (master.trial_ids[keep_rows].astype(np.int64) - 1)
+        m_annual = np.bincount(flat, weights=master.losses[keep_rows], minlength=len(needed) * book_trials).reshape(
+            len(needed), book_trials
+        )
+        pos = {idx: j for j, idx in enumerate(needed)}
+        for sp in linked:
+            targets.append(m_annual[[pos[master_index[k]] for k in sp["target_keys"]]].sum(axis=0))
+        usable = [i for i, tgt in enumerate(targets) if bool(np.any(tgt > 0.0))]
+        linked = [linked[i] for i in usable]
+        targets = [targets[i] for i in usable]
+
+    link_groups: list[dict] = []
+    for gi, sp in enumerate(linked):
+        applied = round(float(np.clip(sp["rho"], 0.0, 1.0)), 4)
+        for gid in sp["gids"]:
+            entry = key_links[norm_keys[gid]]
+            entry["appliedRho"] = applied
+            entry["linkGroup"] = gi
+            entry["pooled"] = bool(sp.get("pooled", False))
+        link_groups.append(
+            {
+                "group": gi,
+                "keys": [raw_key_of[g] for g in sp["gids"]],
+                "appliedRho": applied,
+                "masterKeys": list(sp["target_keys"]),
+                "pooled": bool(sp.get("pooled", False)),
+            }
+        )
+
+    slots = _expand_slots(total_annual, book_trials)
+    if not linked:
+        perm = _rng_for(*seed_parts, "free").permutation(book_trials)
+        source_year_for_dest = np.ascontiguousarray(slots[perm], dtype=np.int32)
+        return _finish_year_map(catalogue_key, n, book_trials, source_year_for_dest, key_links, link_groups, refs, master_id)
+
+    # Annual loss per link group over native years, one pass over the rows.
+    col_of_gid = np.full(n_keys, -1, dtype=np.int64)
+    for gi, sp in enumerate(linked):
+        col_of_gid[sp["gids"]] = gi
+    row_col = col_of_gid[gids]
+    in_link = row_col >= 0
+    group_annual = np.bincount(
+        row_col[in_link] * n + trial_idx[in_link], weights=weights[in_link], minlength=len(linked) * n
+    ).reshape(len(linked), n)
+
+    # Largest group first: the first column gets the finest rank bins over all years,
+    # each later column is matched inside the bins of the ones before it.
+    col_order = list(range(len(linked)))
+    native_cols: list[np.ndarray] = []
+    book_cols: list[np.ndarray] = []
+    for gi in col_order:
+        sp = linked[gi]
+        label = ",".join(norm_keys[g] for g in sp["gids"])
+        rng = _rng_for(*seed_parts, "link", label)
+        native_cols.append(_random_tie_ranks(group_annual[gi][slots], rng))
+        target_ranks = _random_tie_ranks(targets[gi], rng)
+        target_z = _norm_ppf((target_ranks.astype(np.float64) + 0.5) / book_trials)
+        rho = float(np.clip(sp["rho"], 0.0, 1.0))
+        if rho >= 1.0 - 1e-12:
+            score = target_z
+        else:
+            score = rho * target_z + np.sqrt(max(0.0, 1.0 - rho * rho)) * rng.standard_normal(book_trials)
+        book_cols.append(_random_tie_ranks(score, rng))
+
+    native_order = _nested_order(native_cols)
+    book_order = _nested_order(book_cols)
+    dest_to_slot = np.empty(book_trials, dtype=np.int64)
+    dest_to_slot[book_order] = native_order
+    source_year_for_dest = np.ascontiguousarray(slots[dest_to_slot], dtype=np.int32)
+    return _finish_year_map(catalogue_key, n, book_trials, source_year_for_dest, key_links, link_groups, refs, master_id)
+
+
+def year_map_hash(catalogue_key: str, n: int, book_trials: int, source_year_for_dest: np.ndarray) -> str:
+    """Hash that names a catalogue year map. Also used to check a map read back from disk."""
+    return canonical_hash(
+        {
+            "mapper": BOOK_MAPPER_VERSION,
+            "catalogue": catalogue_key,
+            "n": int(n),
+            "book": int(book_trials),
+            "years": hashlib.sha256(np.ascontiguousarray(source_year_for_dest, dtype=np.int32).tobytes()).hexdigest(),
+        }
+    )
+
+
+def _finish_year_map(
+    catalogue_key: str,
+    n: int,
+    book_trials: int,
+    source_year_for_dest: np.ndarray,
+    key_links: dict[str, dict],
+    link_groups: list[dict],
+    refs: Sequence[YeltTable],
+    master_id: str,
+) -> BookYearMap:
+    map_hash = year_map_hash(catalogue_key, n, book_trials, source_year_for_dest)
+    return BookYearMap(
+        catalogue_key=catalogue_key,
+        num_native_trials=int(n),
+        book_trials=int(book_trials),
+        source_year_for_dest=source_year_for_dest,
+        key_links=key_links,
+        link_groups=link_groups,
+        reference_ids=[str(r.sim_set_id) for r in refs],
+        master_id=master_id,
+        map_hash=map_hash,
+    )
+
+
+def table_rp_keys_present(table: YeltTable) -> list[str]:
+    """Region-peril keys that have rows in the table, as written on the table."""
+    if table.losses.size == 0:
+        return []
+    keys = rp_keys_for(table)
+    present = np.flatnonzero(np.bincount(table.rp_ids.astype(np.int64), minlength=len(keys)) > 0)
+    return [keys[i] if 0 <= i < len(keys) else f"RP-{i}" for i in present.tolist()]
+
+
+def keys_missing_from_year_map(
+    year_map: BookYearMap,
+    table: YeltTable,
+    master: YeltTable | None,
+    *,
+    region_members: dict[str, list[str]] | None = None,
+) -> list[str]:
+    """Keys of `table` that have a master match but were not in the tables the map was built from.
+
+    Such keys are moved with the catalogue map (so events stay together) but were not used
+    to tie the map to the master. The store rebuilds the map with this table added.
+    """
+    master_keys, _ = _master_key_view(master, year_map.book_trials)
+    if not master_keys:
+        return []
+    present = table_rp_keys_present(table)
+    unknown = [k for k in present if normalise_rp_key(k) not in year_map.key_links]
+    if not unknown:
+        return []
+    links = resolve_master_links([normalise_rp_key(k) for k in unknown], master_keys, region_members)
+    return [k for k in unknown if links.get(normalise_rp_key(k), ([], MATCH_NONE))[0]]
+
+
+def book_view_report(
+    table: YeltTable,
+    year_map: BookYearMap,
+    master: YeltTable | None = None,
+    *,
+    region_members: dict[str, list[str]] | None = None,
+) -> dict:
+    """What was applied to this table: per key the rho used, the master keys it is tied to, and how.
+
+    `appliedRho` is the one rho of the key's link group (0 when the key is not tied to the
+    master). `configuredRho` is the per-key setting or the default, shown so a difference is visible.
+    """
+    master_keys, _ = _master_key_view(master, year_map.book_trials)
+    rows: list[dict] = []
+    untied: list[str] = []
+    for raw in table_rp_keys_present(table):
+        nk = normalise_rp_key(raw)
+        entry = year_map.key_links.get(nk)
+        if entry is not None:
+            row = dict(entry)
+            row["key"] = raw
+            row["note"] = ""
+            if row["match"] == MATCH_NONE:
+                row["note"] = "No master region matches this key. It is not tied to the master book."
+            elif row["appliedRho"] <= 0.0:
+                row["note"] = "Matched, but the rho applied is 0. It is not tied to the master book."
+            elif abs(float(row["appliedRho"]) - float(row["configuredRho"])) > 5e-5:
+                row["note"] = (
+                    "This key shares events with other keys, so one loss-weighted rho is used for the whole group."
+                )
+        else:
+            hit_keys, kind = ([], MATCH_NONE)
+            if master_keys:
+                hit_keys, kind = resolve_master_links([nk], master_keys, region_members).get(nk, ([], MATCH_NONE))
+            row = {
+                "key": raw,
+                "configuredRho": 0.0,
+                "appliedRho": 0.0,
+                "match": kind,
+                "masterKeys": list(hit_keys),
+                "linkGroup": -1,
+                "pooled": False,
+                "note": "This key was not in the tables the catalogue year map was built from. "
+                "It moves with the catalogue's years and has no tie of its own to the master.",
+            }
+        if row["appliedRho"] <= 0.0:
+            untied.append(raw)
+        rows.append(row)
+    return {
+        "catalogueKey": year_map.catalogue_key,
+        "mapperVersion": BOOK_MAPPER_VERSION,
+        "mapHash": year_map.map_hash,
+        "referenceSimSetIds": list(year_map.reference_ids),
+        "masterSimSetId": year_map.master_id,
+        "keys": rows,
+        "keysNotTiedToMaster": untied,
+    }
+
+
+def _apply_year_map(native: YeltTable, year_map: BookYearMap, *, out_id: str, out_name: str, master_hash: str) -> YeltTable:
+    """Move whole native years of `native` onto book years with the catalogue map."""
+    n = int(native.num_trials)
+    book_trials = int(year_map.book_trials)
+    native_gl_raw = getattr(native, "group_losses", None)
+    valid_gl: dict[str, np.ndarray] = (
+        {str(k): v for k, v in native_gl_raw.items() if len(v) == len(native.losses)}
+        if isinstance(native_gl_raw, dict) and native_gl_raw
+        else {}
+    )
+    if _occurrence_sorted(native.trial_ids, native.event_ids, native.day_of_year):
+        src_trials, src_events, src_days = native.trial_ids, native.event_ids, native.day_of_year
+        src_rps, src_losses, src_gl = native.rp_ids, native.losses, valid_gl
+    else:
+        s_ord = np.lexsort((native.event_ids, native.day_of_year, native.trial_ids))
+        src_trials = native.trial_ids[s_ord]
+        src_events = native.event_ids[s_ord]
+        src_days = native.day_of_year[s_ord]
+        src_rps = native.rp_ids[s_ord]
+        src_losses = native.losses[s_ord]
+        src_gl = {gk: gv[s_ord] for gk, gv in valid_gl.items()}
+
+    gl_keys = sorted(src_gl.keys())
+    source_year_for_dest = np.ascontiguousarray(year_map.source_year_for_dest, dtype=np.int32)
+    if hasattr(rle, "emit_mapped_years_rust"):
+        gl_cols = [np.ascontiguousarray(src_gl[gk], dtype=np.float64) for gk in gl_keys] if gl_keys else None
+        trial_ids, event_ids, days, rp_ids, losses, out_groups = rle.emit_mapped_years_rust(
+            np.ascontiguousarray(src_trials, dtype=np.uint32),
+            np.ascontiguousarray(src_events, dtype=np.uint64),
+            np.ascontiguousarray(src_days, dtype=np.uint16),
+            np.ascontiguousarray(src_rps, dtype=np.int32),
+            np.ascontiguousarray(src_losses, dtype=np.float64),
+            n,
+            source_year_for_dest,
+            1.0,
+            gl_cols,
+        )
+        trial_ids = np.ascontiguousarray(trial_ids, dtype=np.uint32)
+        event_ids = np.ascontiguousarray(event_ids, dtype=np.uint64)
+        days = np.ascontiguousarray(days, dtype=np.uint16)
+        rp_ids = np.ascontiguousarray(rp_ids, dtype=np.int32)
+        losses = np.ascontiguousarray(losses, dtype=np.float64)
+        emitted_gl = {gk: np.ascontiguousarray(g, dtype=np.float64) for gk, g in zip(gl_keys, out_groups)}
+    else:
+        dest_trials, row_idx = _compute_emit_row_idx(src_trials, src_losses, n, source_year_for_dest)
+        if row_idx is None:
+            trial_ids = np.zeros(0, dtype=np.uint32)
+            event_ids = np.zeros(0, dtype=np.uint64)
+            days = np.zeros(0, dtype=np.uint16)
+            rp_ids = np.zeros(0, dtype=np.int32)
+            losses = np.zeros(0, dtype=np.float64)
+            emitted_gl = {gk: np.zeros(0, dtype=np.float64) for gk in gl_keys}
+        else:
+            trial_ids = dest_trials
+            event_ids = np.ascontiguousarray(src_events[row_idx], dtype=np.uint64)
+            days = np.ascontiguousarray(src_days[row_idx], dtype=np.uint16)
+            rp_ids = np.ascontiguousarray(src_rps[row_idx], dtype=np.int32)
+            losses = np.ascontiguousarray(src_losses[row_idx], dtype=np.float64)
+            emitted_gl = {gk: np.ascontiguousarray(src_gl[gk][row_idx], dtype=np.float64) for gk in gl_keys}
+
+    # When N does not divide the book, native years are not all used the same number of
+    # times. Scale each region-peril so its average annual loss equals the native one.
+    scale_by_rp: dict[str, float] = {}
+    if losses.size and n != book_trials and book_trials % n != 0:
+        n_rp = int(max(int(src_rps.max()), int(rp_ids.max()))) + 1
+        native_sum = np.bincount(src_rps.astype(np.int64), weights=src_losses, minlength=n_rp)
+        book_sum = np.bincount(rp_ids.astype(np.int64), weights=losses, minlength=n_rp)
+        factor = np.ones(n_rp, dtype=np.float64)
+        ok = book_sum > 0.0
+        factor[ok] = (native_sum[ok] / n) / (book_sum[ok] / book_trials)
+        row_factor = factor[rp_ids]
+        losses = losses * row_factor
+        emitted_gl = {gk: g * row_factor for gk, g in emitted_gl.items()}
+        keys = rp_keys_for(native)
+        for idx in np.flatnonzero(ok).tolist():
+            scale_by_rp[keys[idx] if 0 <= idx < len(keys) else f"RP-{idx}"] = round(float(factor[idx]), 8)
+
+    native_pvm = getattr(native, "peril_vendor_map", None)
+    chash = canonical_hash(
+        {
+            "sim_set_id": out_id,
+            "native": native.content_hash,
+            "master": master_hash,
+            "book_trials": book_trials,
+            "mapper": BOOK_MAPPER_VERSION,
+            "year_map": year_map.map_hash,
+            "scale_by_rp": scale_by_rp,
+            "sum_loss": round(float(losses.sum()) if losses.size else 0.0, 4),
+            "events": int(len(losses)),
+        }
+    )
+    return YeltTable(
+        sim_set_id=out_id,
+        name=out_name,
+        event_catalog_id=native.event_catalog_id,
+        num_trials=book_trials,
+        currency=native.currency,
+        trial_ids=trial_ids,
+        event_ids=event_ids,
+        day_of_year=days,
+        rp_ids=rp_ids,
+        losses=losses,
+        content_hash=chash,
+        region_peril_keys=list(native.region_peril_keys) if native.region_peril_keys else None,
+        group_losses=emitted_gl if valid_gl else None,
+        peril_vendor_map=dict(native_pvm) if isinstance(native_pvm, dict) and native_pvm else None,
+    )
+
+
 def map_cross_vendor_to_master(
     native: YeltTable,
     master: YeltTable | None,
@@ -461,15 +1251,17 @@ def map_cross_vendor_to_master(
     default_overlap_rho: float = DEFAULT_OVERLAP_RHO,
     peril_region_rho: dict[str, float] | None = None,
     same_vendor: bool = False,
+    year_map: BookYearMap | None = None,
+    region_members: dict[str, list[str]] | None = None,
 ) -> YeltTable:
-    """Map a deal YELT onto the active master catalogue while preserving multi-region events.
+    """Map a deal YELT onto the book years with its catalogue's year map.
 
-    Region-perils sharing any `(trial_id, event_id)` in `native` are grouped into one atomic
-    component so multi-region storms are never split across different book years. Overlapping
-    components (exact region-peril on master, else same country+peril proxy) map whole year
-    blocks via Iman-Conover at the configured `rho` (default 0.70, never forcing comonotonic
-    `rho=1.0` across unrelated short tables). Non-overlapping components map independently
-    (`rho=0.0`) with a per-deal deterministic seed.
+    Whole native years are moved, so every occurrence and the table's own annual
+    distribution are kept. Pass the SAME `year_map` for every table on one vendor
+    catalogue (see `build_book_year_map`); then the same native year, and with it the
+    same events, lands in the same book year for all of them. When `year_map` is not
+    given, a map is built from this table alone: right for a table that is the only
+    one on its catalogue, but two tables mapped that way do not share book years.
     """
     book_trials = int(book_trials)
     n = int(native.num_trials)
@@ -499,238 +1291,103 @@ def map_cross_vendor_to_master(
             peril_vendor_map=dict(native_pvm) if isinstance(native_pvm, dict) and native_pvm else None,
         )
 
-    native_keys = rp_keys_for(native)
-    rho_map = {str(k).strip().upper(): float(v) for k, v in (peril_region_rho or {}).items()}
-
-    master_by_key: dict[str, int] = {}
-    master_by_country_peril: dict[tuple[str, str], set[int]] = {}
-    master_valid = master is not None and int(master.num_trials) == book_trials and master.losses.size > 0
-    if master_valid and master is not None:
-        m_keys = rp_keys_for(master)
-        present_m = set(int(x) for x in np.unique(master.rp_ids))
-        for idx in present_m:
-            if 0 <= idx < len(m_keys):
-                key = m_keys[idx].strip().upper()
-                master_by_key[key] = idx
-                cp = _country_peril_key(key)
-                if cp[0] and cp[1]:
-                    master_by_country_peril.setdefault(cp, set()).add(idx)
-
-    native_gl_raw = getattr(native, "group_losses", None)
-    valid_native_gl: dict[str, np.ndarray] = (
-        {str(k): v for k, v in native_gl_raw.items() if len(v) == len(native.losses)}
-        if isinstance(native_gl_raw, dict) and native_gl_raw
-        else {}
-    )
-    meta_map: dict[str, float] = {}
-    unique_rp_ids = sorted(int(x) for x in np.unique(native.rp_ids))
-    rp_groups = _event_connected_rp_groups(native.trial_ids, native.event_ids, native.rp_ids, unique_rp_ids)
-    native_sorted = bool(native.trial_ids.size <= 1 or np.all(native.trial_ids[:-1] <= native.trial_ids[1:]))
-    if native_sorted:
-        src_trials = native.trial_ids
-        src_events = native.event_ids
-        src_days = native.day_of_year
-        src_rps = native.rp_ids
-        src_losses = native.losses
-        src_gl = valid_native_gl
-    else:
-        s_ord = np.lexsort((native.event_ids, native.day_of_year, native.trial_ids))
-        src_trials = np.ascontiguousarray(native.trial_ids[s_ord], dtype=np.uint32)
-        src_events = np.ascontiguousarray(native.event_ids[s_ord], dtype=np.uint64)
-        src_days = np.ascontiguousarray(native.day_of_year[s_ord], dtype=np.uint16)
-        src_rps = np.ascontiguousarray(native.rp_ids[s_ord], dtype=np.int32)
-        src_losses = np.ascontiguousarray(native.losses[s_ord], dtype=np.float64)
-        src_gl = {gk: np.ascontiguousarray(gv[s_ord], dtype=np.float64) for gk, gv in valid_native_gl.items()}
-
-    # Precompute loss weight per native rp_idx so multi-RP groups compute an AAL-weighted rho.
-    rp_total_loss: dict[int, float] = {}
-    for rp_idx in unique_rp_ids:
-        rp_total_loss[rp_idx] = float(src_losses[src_rps == rp_idx].sum())
-
-    def _resolve_group_target(rp_group: list[int]) -> tuple[float, np.ndarray | None, list[str]]:
-        group_keys: list[str] = []
-        matched_master_indices: set[int] = set()
-        weighted_rho_num = 0.0
-        weighted_rho_den = 0.0
-        for rp_idx in rp_group:
-            rp_key = (
-                native_keys[rp_idx].strip().upper()
-                if 0 <= rp_idx < len(native_keys)
-                else f"RP-{rp_idx}"
-            )
-            group_keys.append(rp_key)
-            if not master_valid or master is None:
-                continue
-            hit: set[int] = set()
-            if rp_key in master_by_key:
-                hit.add(master_by_key[rp_key])
-            else:
-                cp = _country_peril_key(rp_key)
-                if cp[0] and cp[1] and cp in master_by_country_peril:
-                    hit.update(master_by_country_peril[cp])
-            if hit:
-                matched_master_indices.update(hit)
-                w = max(rp_total_loss.get(rp_idx, 0.0), 1e-9)
-                r = float(np.clip(rho_map.get(rp_key, default_overlap_rho), 0.0, 1.0))
-                weighted_rho_num += w * r
-                weighted_rho_den += w
-        if matched_master_indices and master is not None:
-            tkey = tuple(sorted(matched_master_indices))
-            if tkey not in master_target_cache:
-                master_target_cache[tkey] = _annual_losses_for_rp_indices(master, matched_master_indices)
-            target_annual = master_target_cache[tkey]
-            if bool(np.any(target_annual > 0.0)):
-                eff_rho = (weighted_rho_num / weighted_rho_den) if weighted_rho_den > 0.0 else float(np.clip(default_overlap_rho, 0.0, 1.0))
-                return eff_rho, target_annual, group_keys
-        return 0.0, None, group_keys
-
-    master_target_cache: dict[tuple[int, ...], np.ndarray] = {}
-    master_id_str = master.sim_set_id if master is not None else ""
-
-    if hasattr(rle, "map_cross_vendor_groups_rust"):
-        zero_target = np.zeros(0, dtype=np.float64)
-        rust_specs: list[tuple[list[int], float, int, np.ndarray]] = []
-        for rp_group in rp_groups:
-            eff_rho, target_annual, group_keys = _resolve_group_target(rp_group)
-            tgt_vec = (
-                np.ascontiguousarray(target_annual, dtype=np.float64)
-                if target_annual is not None and eff_rho > 0.0
-                else zero_target
-            )
-            for rk in group_keys:
-                meta_map[rk] = round(eff_rho, 4)
-            comp_label = ",".join(sorted(group_keys))
-            seed_u64 = _seed_for(native.sim_set_id, comp_label, master_id_str)
-            rust_specs.append((list(rp_group), eff_rho, int(seed_u64), tgt_vec))
-
-        gl_keys = sorted(src_gl.keys())
-        gl_cols = [np.ascontiguousarray(src_gl[gk], dtype=np.float64) for gk in gl_keys] if gl_keys else None
-        trial_ids, event_ids, days, rp_ids, losses, out_groups = rle.map_cross_vendor_groups_rust(
-            np.ascontiguousarray(src_trials, dtype=np.uint32),
-            np.ascontiguousarray(src_events, dtype=np.uint64),
-            np.ascontiguousarray(src_days, dtype=np.uint16),
-            np.ascontiguousarray(src_rps, dtype=np.int32),
-            np.ascontiguousarray(src_losses, dtype=np.float64),
-            n,
-            book_trials,
-            rust_specs,
-            gl_cols,
+    if year_map is None:
+        year_map = build_book_year_map(
+            [native],
+            master,
+            book_trials=book_trials,
+            catalogue_key=f"{native.event_catalog_id}|{n}",
+            default_overlap_rho=default_overlap_rho,
+            peril_region_rho=peril_region_rho,
+            region_members=region_members,
         )
-        emitted_gl: dict[str, np.ndarray] | None = (
-            {gk: np.ascontiguousarray(gv, dtype=np.float64) for gk, gv in zip(gl_keys, out_groups)}
-            if gl_keys
-            else None
+    if int(year_map.num_native_trials) != n or int(year_map.book_trials) != book_trials:
+        raise ValueError(
+            "The catalogue year map does not fit this table: "
+            f"map is {year_map.num_native_trials} -> {year_map.book_trials} years, "
+            f"table is {n} -> {book_trials}."
         )
-    else:
-        tr_parts: list[np.ndarray] = []
-        ev_parts: list[np.ndarray] = []
-        day_parts: list[np.ndarray] = []
-        rp_parts: list[np.ndarray] = []
-        loss_parts: list[np.ndarray] = []
-        gl_parts: dict[str, list[np.ndarray]] = {gk: [] for gk in src_gl}
-
-        for rp_group in rp_groups:
-            eff_rho, target_annual_fb, group_keys = _resolve_group_target(rp_group)
-            for rk in group_keys:
-                meta_map[rk] = round(eff_rho, 4)
-            mask = (
-                src_rps == rp_group[0]
-                if len(rp_group) == 1
-                else np.isin(src_rps, rp_group)
-            )
-            sub_trials = src_trials[mask]
-            sub_events = src_events[mask]
-            sub_days = src_days[mask]
-            sub_rps = src_rps[mask]
-            sub_losses = src_losses[mask]
-
-            rp_annual = np.zeros(n, dtype=np.float64)
-            np.add.at(rp_annual, sub_trials.astype(np.int64) - 1, sub_losses)
-
-            comp_label = ",".join(sorted(group_keys))
-            source_slots, scale = _expand_source_slots(rp_annual, book_trials)
-            dest_to_slot = iman_conover_sources(
-                rp_annual[source_slots],
-                target_annual_fb if target_annual_fb is not None else np.zeros(book_trials, dtype=np.float64),
-                rho=eff_rho,
-                seed=_seed_for(native.sim_set_id, comp_label, master_id_str),
-            )
-            source_year_for_dest = source_slots[dest_to_slot]
-            t_out, row_idx = _compute_emit_row_idx(sub_trials, sub_losses, n, source_year_for_dest)
-            if row_idx is not None and len(row_idx) > 0:
-                l_out = sub_losses[row_idx] * scale if abs(scale - 1.0) > 1e-12 else sub_losses[row_idx].copy()
-                tr_parts.append(t_out)
-                ev_parts.append(sub_events[row_idx].copy())
-                day_parts.append(sub_days[row_idx].copy())
-                rp_parts.append(sub_rps[row_idx].copy())
-                loss_parts.append(l_out)
-                for gk, gv in src_gl.items():
-                    sub_g = gv[mask]
-                    g_out = sub_g[row_idx] * scale if abs(scale - 1.0) > 1e-12 else sub_g[row_idx].copy()
-                    gl_parts[gk].append(g_out)
-
-        emitted_gl = None
-        if not loss_parts:
-            trial_ids = np.zeros(0, dtype=np.uint32)
-            event_ids = np.zeros(0, dtype=np.uint64)
-            days = np.zeros(0, dtype=np.uint16)
-            rp_ids = np.zeros(0, dtype=np.int32)
-            losses = np.zeros(0, dtype=np.float64)
-            if valid_native_gl:
-                emitted_gl = {gk: np.zeros(0, dtype=np.float64) for gk in valid_native_gl}
-        elif len(loss_parts) == 1:
-            trial_ids, event_ids, days, rp_ids, losses = (
-                tr_parts[0],
-                ev_parts[0],
-                day_parts[0],
-                rp_parts[0],
-                loss_parts[0],
-            )
-            if valid_native_gl:
-                emitted_gl = {gk: np.ascontiguousarray(gl_parts[gk][0], dtype=np.float64) for gk in valid_native_gl}
-        else:
-            trial_ids = np.concatenate(tr_parts)
-            event_ids = np.concatenate(ev_parts)
-            days = np.concatenate(day_parts)
-            rp_ids = np.concatenate(rp_parts)
-            losses = np.concatenate(loss_parts)
-            order = np.lexsort((event_ids, days, trial_ids))
-            trial_ids = np.ascontiguousarray(trial_ids[order], dtype=np.uint32)
-            event_ids = np.ascontiguousarray(event_ids[order], dtype=np.uint64)
-            days = np.ascontiguousarray(days[order], dtype=np.uint16)
-            rp_ids = np.ascontiguousarray(rp_ids[order], dtype=np.int32)
-            losses = np.ascontiguousarray(losses[order], dtype=np.float64)
-            if valid_native_gl:
-                emitted_gl = {
-                    gk: np.ascontiguousarray(np.concatenate(gl_parts[gk])[order], dtype=np.float64)
-                    for gk in valid_native_gl
-                }
-
-    native_pvm = getattr(native, "peril_vendor_map", None)
-    chash = canonical_hash(
-        {
-            "sim_set_id": out_id,
-            "native": native.content_hash,
-            "master": master.content_hash if master is not None else "",
-            "book_trials": book_trials,
-            "rho_by_rp": meta_map,
-            "sum_loss": round(float(losses.sum()) if losses.size else 0.0, 4),
-            "events": int(len(losses)),
-        }
+    return _apply_year_map(
+        native,
+        year_map,
+        out_id=out_id,
+        out_name=out_name,
+        master_hash=master.content_hash if master is not None else "",
     )
-    return YeltTable(
-        sim_set_id=out_id,
-        name=out_name,
-        event_catalog_id=native.event_catalog_id,
-        num_trials=book_trials,
-        currency=native.currency,
-        trial_ids=trial_ids,
-        event_ids=event_ids,
-        day_of_year=days,
-        rp_ids=rp_ids,
-        losses=losses,
-        content_hash=chash,
-        region_peril_keys=list(native.region_peril_keys) if native.region_peril_keys else None,
-        group_losses=emitted_gl,
-        peril_vendor_map=dict(native_pvm) if isinstance(native_pvm, dict) and native_pvm else None,
-    )
+
+
+# ---------------------------------------------------------------------------
+# Deciding whether two tables really sit on the same vendor catalogue
+#
+# Labels alone (vendor, catalogue id, trial count) are not enough: uploads get a
+# default catalogue id. Tables on one catalogue share occurrences: the same event
+# id in the same native trial. A small sample of each table's (trial, event)
+# pairs is kept so that this can be checked without loading the other tables.
+# ---------------------------------------------------------------------------
+
+OCCURRENCE_SKETCH_SIZE = 8192
+_U64_MAX = np.uint64(0xFFFFFFFFFFFFFFFF)
+
+
+def occurrence_sketch(table: YeltTable, size: int = OCCURRENCE_SKETCH_SIZE) -> tuple[np.ndarray, bool]:
+    """The `size` smallest hashes of the table's distinct (trial, event) pairs, sorted.
+
+    The flag is True when the sketch holds every pair of the table (fewer than `size`).
+    """
+    if table.losses.size == 0:
+        return np.zeros(0, dtype=np.uint64), True
+    with np.errstate(over="ignore"):
+        h = table.trial_ids.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)
+        h ^= table.event_ids.astype(np.uint64) + np.uint64(0xD1B54A32D192ED03)
+        h ^= h >> np.uint64(30)
+        h *= np.uint64(0xBF58476D1CE4E5B9)
+        h ^= h >> np.uint64(27)
+        h *= np.uint64(0x94D049BB133111EB)
+        h ^= h >> np.uint64(31)
+    if h.size <= size:
+        distinct = np.unique(h)
+        return distinct, bool(distinct.size < size)
+    take = min(int(h.size) - 1, size * 4)
+    while True:
+        cut = np.partition(h, take)[take]
+        distinct = np.unique(h[h <= cut])
+        if distinct.size >= size:
+            return distinct[:size], False
+        if take >= int(h.size) - 1:
+            return distinct, True
+        take = min(int(h.size) - 1, take * 4)
+
+
+def merge_sketches(
+    a: np.ndarray,
+    a_complete: bool,
+    b: np.ndarray,
+    b_complete: bool,
+    size: int = OCCURRENCE_SKETCH_SIZE,
+) -> tuple[np.ndarray, bool]:
+    """Sketch of the union of two sets, from their sketches."""
+    cut = _U64_MAX
+    if not a_complete and a.size:
+        cut = min(cut, a[-1])
+    if not b_complete and b.size:
+        cut = min(cut, b[-1])
+    union = np.unique(np.concatenate((a[a <= cut], b[b <= cut])))
+    complete = bool(a_complete and b_complete and union.size < size)
+    return union[:size], complete
+
+
+def sketch_overlap(a: np.ndarray, a_complete: bool, b: np.ndarray, b_complete: bool) -> float:
+    """Estimated share of the smaller set's (trial, event) pairs that are also in the other set."""
+    if a.size == 0 or b.size == 0:
+        return 0.0
+    cut = _U64_MAX
+    if not a_complete:
+        cut = min(cut, a[-1])
+    if not b_complete:
+        cut = min(cut, b[-1])
+    sa = a[a <= cut]
+    sb = b[b <= cut]
+    if sa.size == 0 or sb.size == 0:
+        return 0.0
+    common = int(np.intersect1d(sa, sb, assume_unique=True).size)
+    return max(common / sa.size, common / sb.size)
