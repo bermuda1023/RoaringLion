@@ -190,7 +190,7 @@ class _Bucket:
     hedge_recovery: float = 0.0
     hedge_rip: float = 0.0
     covers: list[tuple[set[str], float, bool]] = field(default_factory=list)
-    extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=list)
+    extra_chunks: list[tuple[np.ndarray, ...]] = field(default_factory=list)
     deployed_collateral: float = 0.0
     collateral_tracked: bool = False
 
@@ -245,6 +245,7 @@ def _accumulate_entry(
                             prog_yelt.trial_ids[nz],
                             prog_yelt.event_ids[nz],
                             chunk_rps,
+                            prog_yelt.day_of_year[nz],
                         )
                     )
     if entry.is_hedge:
@@ -542,7 +543,7 @@ def _negate_bucket(bucket: _Bucket) -> _Bucket:
         hedge_premium=-bucket.hedge_premium,
         hedge_recovery=-bucket.hedge_recovery,
         hedge_rip=-bucket.hedge_rip,
-        extra_chunks=[(np.negative(values), trials, event_ids, rps) for values, trials, event_ids, rps in bucket.extra_chunks],
+        extra_chunks=[(np.negative(chunk[0]), *chunk[1:]) for chunk in bucket.extra_chunks],
         deployed_collateral=0.0,
         collateral_tracked=False,
     )
@@ -856,59 +857,79 @@ def _retro_cover(
 
 def _subject_rows(
     events: np.ndarray,
-    extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None,
+    extra_chunks: list[tuple[np.ndarray, ...]] | None,
     yelt: YeltTable,
     region_ids: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Losses, trial ids, and event ids the retro layer sees, including non-aligned YELTs."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Losses, trial ids, event ids and days the retro layer sees, including non-aligned YELTs.
+
+    The day column is None when a chunk carries no day; the layer then groups rows on
+    (trial, event id) only.
+    """
     losses: list[np.ndarray] = []
     trials: list[np.ndarray] = []
     ev_ids: list[np.ndarray] = []
+    days: list[np.ndarray] | None = []
     if events is not None and len(events):
         chosen = np.asarray(events, dtype=np.float64)
         trial_ids = np.asarray(yelt.trial_ids[: len(chosen)], dtype=np.uint32)
         e_ids = np.asarray(yelt.event_ids[: len(chosen)], dtype=np.uint64)
+        d_ids = np.asarray(yelt.day_of_year[: len(chosen)], dtype=np.uint16)
         if region_ids is not None and len(yelt.rp_ids) >= len(chosen):
             keep = np.isin(yelt.rp_ids[: len(chosen)], region_ids)
             chosen = chosen[keep]
             trial_ids = trial_ids[keep]
             e_ids = e_ids[keep]
+            d_ids = d_ids[keep]
         if chosen.size:
             losses.append(np.ascontiguousarray(chosen, dtype=np.float64))
             trials.append(np.ascontiguousarray(trial_ids, dtype=np.uint32))
             ev_ids.append(np.ascontiguousarray(e_ids, dtype=np.uint64))
-    for values, trial_ids, chunk_event_ids, rp_ids in extra_chunks or []:
+            days.append(np.ascontiguousarray(d_ids, dtype=np.uint16))
+    for chunk in extra_chunks or []:
+        values, trial_ids, chunk_event_ids, rp_ids = chunk[0], chunk[1], chunk[2], chunk[3]
         if values.size == 0:
             continue
         chunk_values = np.asarray(values, dtype=np.float64)
         chunk_trials = np.asarray(trial_ids, dtype=np.uint32)
         chunk_events = np.asarray(chunk_event_ids, dtype=np.uint64)
+        chunk_days = np.asarray(chunk[4], dtype=np.uint16) if len(chunk) > 4 else None
         if region_ids is not None:
             keep = np.isin(rp_ids, region_ids)
             chunk_values = chunk_values[keep]
             chunk_trials = chunk_trials[keep]
             chunk_events = chunk_events[keep]
+            if chunk_days is not None:
+                chunk_days = chunk_days[keep]
         if chunk_values.size == 0:
             continue
         losses.append(np.ascontiguousarray(chunk_values, dtype=np.float64))
         trials.append(np.ascontiguousarray(chunk_trials, dtype=np.uint32))
         ev_ids.append(np.ascontiguousarray(chunk_events, dtype=np.uint64))
+        if chunk_days is None:
+            days = None
+        elif days is not None:
+            days.append(np.ascontiguousarray(chunk_days, dtype=np.uint16))
     if not losses:
         return (
             np.zeros(0, dtype=np.float64),
             np.zeros(0, dtype=np.uint32),
             np.zeros(0, dtype=np.uint64),
+            np.zeros(0, dtype=np.uint16),
         )
     if len(losses) == 1:
-        return losses[0], trials[0], ev_ids[0]
+        return losses[0], trials[0], ev_ids[0], (days[0] if days is not None else None)
     all_l = np.concatenate(losses)
     all_t = np.concatenate(trials)
     all_e = np.concatenate(ev_ids)
-    order = np.lexsort((all_e, all_t))
+    all_d = np.concatenate(days) if days is not None else None
+    # One table sorted by (trial, day, event id), the order the loaders write.
+    order = np.lexsort((all_e, all_d, all_t)) if all_d is not None else np.lexsort((all_e, all_t))
     return (
         np.ascontiguousarray(all_l[order], dtype=np.float64),
         np.ascontiguousarray(all_t[order], dtype=np.uint32),
         np.ascontiguousarray(all_e[order], dtype=np.uint64),
+        np.ascontiguousarray(all_d[order], dtype=np.uint16) if all_d is not None else None,
     )
 
 
@@ -916,17 +937,18 @@ def _recovery_mean(
     events: np.ndarray,
     cover: _RetroCover,
     yelt: YeltTable,
-    extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None = None,
+    extra_chunks: list[tuple[np.ndarray, ...]] | None = None,
 ) -> float:
-    subject, trial_ids, event_ids = _subject_rows(events, extra_chunks, yelt, cover.region_ids)
+    subject, trial_ids, event_ids, days = _subject_rows(events, extra_chunks, yelt, cover.region_ids)
     subject = np.ascontiguousarray(subject, dtype=np.float64)
     trial_ids = np.ascontiguousarray(trial_ids, dtype=np.uint32)
     event_ids = np.ascontiguousarray(event_ids, dtype=np.uint64)
     n = int(yelt.num_trials)
+    # Rows of one occurrence (trial, event id, day) are summed before the cover applies.
     if cover.kind == "AGG":
-        _ev, ann, _mx = rle.eval_agg_xl_yelt(trial_ids, subject, n, cover.params_json, event_ids)
+        _ev, ann, _mx = rle.eval_agg_xl_yelt(trial_ids, subject, n, cover.params_json, event_ids, days)
     else:
-        _ev, ann, _mx, _rip = rle.eval_occ_xl_yelt(trial_ids, subject, n, cover.params_json, event_ids)
+        _ev, ann, _mx, _rip = rle.eval_occ_xl_yelt(trial_ids, subject, n, cover.params_json, event_ids, days)
     return float(np.mean(ann)) if len(ann) else 0.0
 
 
@@ -1009,8 +1031,8 @@ def _scale_bucket(bucket: _Bucket, scale: float) -> _Bucket:
         hedge_rip=bucket.hedge_rip * scale,
         covers=list(bucket.covers),
         extra_chunks=[
-            (np.asarray(values, dtype=np.float64) * scale, trials, event_ids, rps)
-            for values, trials, event_ids, rps in bucket.extra_chunks
+            (np.asarray(chunk[0], dtype=np.float64) * scale, *chunk[1:])
+            for chunk in bucket.extra_chunks
         ],
         deployed_collateral=bucket.deployed_collateral * scale,
         collateral_tracked=bucket.collateral_tracked,
@@ -1393,6 +1415,7 @@ def build_deal_analytics(
                         port_yelt.trial_ids[nz_f],
                         port_yelt.event_ids[nz_f],
                         port_yelt.rp_ids[nz_f],
+                        port_yelt.day_of_year[nz_f],
                     )
                 )
             nz_l = np.flatnonzero(np.abs(port_line) > 1e-12)
@@ -1403,6 +1426,7 @@ def build_deal_analytics(
                         port_yelt.trial_ids[nz_l],
                         port_yelt.event_ids[nz_l],
                         port_yelt.rp_ids[nz_l],
+                        port_yelt.day_of_year[nz_l],
                     )
                 )
         if subject_hedge:

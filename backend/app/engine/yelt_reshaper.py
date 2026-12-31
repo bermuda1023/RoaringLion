@@ -19,6 +19,7 @@ import numpy as np
 import roaring_lion_engine as rle
 from pydantic import Field
 
+from app.engine.occurrences import OccurrenceIndex, build_occurrence_index, occurrence_index
 from app.engine.sim_generator import REGION_PERILS, YeltTable, rp_keys_for
 from app.engine.uplift_frequency import frequency_keep_mask, thin_losses_for_rules
 from app.models.common import CamelModel
@@ -170,30 +171,35 @@ def _oep_aep_by_trial(
     losses: np.ndarray,
     num_trials: int,
     event_ids: np.ndarray | None = None,
+    day_of_year: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Largest occurrence and annual total per trial.
+
+    Rows sharing `(trial_id, event_id, day_of_year)` are one occurrence. The grouping comes
+    from `app.engine.occurrences`: a sorted table is grouped in one pass, and the same table
+    asked for again reuses the grouping.
+    """
     oep = np.zeros(num_trials, dtype=np.float64)
     aep = np.zeros(num_trials, dtype=np.float64)
     if trial_ids.size == 0:
         return oep, aep
     t_idx = trial_ids.astype(np.int64) - 1
     valid = (t_idx >= 0) & (t_idx < num_trials)
-    t_idx = t_idx[valid]
-    l_v = losses[valid]
+    grouped = event_ids is not None and event_ids.size == trial_ids.size
+    if day_of_year is not None and day_of_year.size != trial_ids.size:
+        day_of_year = None
+    if bool(valid.all()):
+        # Keep the caller's arrays so a repeat call on the same table reuses its grouping.
+        t_v, l_v, ev_v, day_v = trial_ids, losses, (event_ids if grouped else None), day_of_year
+    else:
+        t_idx = t_idx[valid]
+        t_v = trial_ids[valid]
+        l_v = losses[valid]
+        ev_v = event_ids[valid] if grouped else None
+        day_v = day_of_year[valid] if day_of_year is not None else None
     np.add.at(aep, t_idx, l_v)
-    if event_ids is not None and event_ids.size == trial_ids.size and t_idx.size > 1:
-        ev_v = event_ids[valid]
-        order = np.lexsort((ev_v, t_idx))
-        ts = t_idx[order]
-        es = ev_v[order]
-        ls = l_v[order]
-        is_new = np.empty(ts.size, dtype=bool)
-        is_new[0] = True
-        is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
-        if not np.all(is_new):
-            starts = np.flatnonzero(is_new)
-            ev_sums = np.add.reduceat(ls, starts)
-            np.maximum.at(oep, ts[starts], ev_sums)
-            return oep, aep
+    if ev_v is not None and t_idx.size > 1:
+        return occurrence_index(t_v, ev_v, day_v).max_by_trial(l_v, num_trials), aep
     np.maximum.at(oep, t_idx, l_v)
     return oep, aep
 
@@ -211,6 +217,7 @@ def _multi_event_yr_pct(
     trial_ids: np.ndarray,
     num_trials: int,
     event_ids: np.ndarray | None = None,
+    day_of_year: np.ndarray | None = None,
 ) -> float:
     if trial_ids.size == 0 or num_trials <= 0:
         return 0.0
@@ -220,14 +227,9 @@ def _multi_event_yr_pct(
         return 0.0
     t_v = t_idx[valid]
     if event_ids is not None and event_ids.size == trial_ids.size and t_v.size > 1:
-        ev_v = event_ids[valid]
-        order = np.lexsort((ev_v, t_v))
-        ts = t_v[order]
-        es = ev_v[order]
-        is_new = np.empty(ts.size, dtype=bool)
-        is_new[0] = True
-        is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
-        t_v = ts[is_new]
+        day_v = day_of_year[valid] if day_of_year is not None and day_of_year.size == trial_ids.size else None
+        # One count per occurrence (trial, event id, day), not per row.
+        t_v = build_occurrence_index(trial_ids[valid], event_ids[valid], day_v).occ_trial
     counts = np.bincount(t_v, minlength=num_trials)
     return float(np.sum(counts >= 2)) / float(num_trials) * 100.0
 
@@ -237,6 +239,7 @@ def _summary_stats_for_reshape(
     losses: np.ndarray,
     num_trials: int,
     event_ids: np.ndarray | None = None,
+    day_of_year: np.ndarray | None = None,
 ) -> tuple[float, float, dict[int, tuple[float, float]]]:
     """Compute `(aal, multi_event_yr_pct, {rp: (oep, aep)})` via Rust Rayon when available."""
     rps_f = [float(rp) for rp in RESHA_RPS]
@@ -246,18 +249,25 @@ def _summary_stats_for_reshape(
             if event_ids is not None and len(event_ids) == len(trial_ids)
             else None
         )
+        # Occurrence key is (trial, event id, day); the day only counts with event ids.
+        day_arg = (
+            np.ascontiguousarray(day_of_year, dtype=np.uint16)
+            if ev_arg is not None and day_of_year is not None and len(day_of_year) == len(trial_ids)
+            else None
+        )
         aal, multi_pct, rp_rows = rle.oep_aep_and_rps_rust(
             np.ascontiguousarray(trial_ids, dtype=np.uint32),
             np.ascontiguousarray(losses, dtype=np.float64),
             int(num_trials),
             rps_f,
             ev_arg,
+            day_arg,
         )
         rp_map = {int(round(rp)): (float(oep_v), float(aep_v)) for rp, oep_v, aep_v in rp_rows}
         return float(aal), float(multi_pct), rp_map
-    oep_v, aep_v = _oep_aep_by_trial(trial_ids, losses, num_trials, event_ids=event_ids)
+    oep_v, aep_v = _oep_aep_by_trial(trial_ids, losses, num_trials, event_ids=event_ids, day_of_year=day_of_year)
     aal_v = float(np.sum(losses)) / float(max(1, num_trials))
-    multi_v = _multi_event_yr_pct(trial_ids, num_trials, event_ids=event_ids)
+    multi_v = _multi_event_yr_pct(trial_ids, num_trials, event_ids=event_ids, day_of_year=day_of_year)
     rp_map = {rp: (_rp_value(oep_v, rp), _rp_value(aep_v, rp)) for rp in RESHA_RPS}
     return aal_v, multi_v, rp_map
 
@@ -287,7 +297,11 @@ def reshape_yelt_curve(
 
     before_mask = _mask(rp_ids)
     before_aal, before_multi_pct, before_rp_map = _summary_stats_for_reshape(
-        t_ids[before_mask], losses[before_mask], n_trials, event_ids=e_ids[before_mask]
+        t_ids[before_mask],
+        losses[before_mask],
+        n_trials,
+        event_ids=e_ids[before_mask],
+        day_of_year=days[before_mask],
     )
     before_events = int(np.sum(before_mask))
     before_oep_10, before_aep_10 = before_rp_map.get(10, (0.0, 0.0))
@@ -414,7 +428,9 @@ def reshape_yelt_curve(
             window_low = float(pt.target_loss)
             target_prob = 1.0 / float(pt.return_period)
             m = _mask(rp_ids)
-            cur_oep, _ = _oep_aep_by_trial(t_ids[m], losses[m], n_trials, event_ids=e_ids[m])
+            cur_oep, _ = _oep_aep_by_trial(
+                t_ids[m], losses[m], n_trials, event_ids=e_ids[m], day_of_year=days[m]
+            )
             cur_count = int(np.sum(cur_oep > window_low))
             target_count = int(round(target_prob * n_trials))
             delta = target_count - cur_count
@@ -471,7 +487,9 @@ def reshape_yelt_curve(
             m_idx = np.flatnonzero(m)
             if m_idx.size == 0:
                 continue
-            _, cur_aep = _oep_aep_by_trial(t_ids[m], losses[m], n_trials, event_ids=e_ids[m])
+            _, cur_aep = _oep_aep_by_trial(
+                t_ids[m], losses[m], n_trials, event_ids=e_ids[m], day_of_year=days[m]
+            )
             cur_count = int(np.sum(cur_aep > aep_low))
             target_count = int(round(target_prob * n_trials))
             delta = target_count - cur_count
@@ -570,7 +588,11 @@ def reshape_yelt_curve(
 
     after_mask = _mask(rp_ids)
     after_aal, after_multi_pct, after_rp_map = _summary_stats_for_reshape(
-        t_ids[after_mask], losses[after_mask], n_trials, event_ids=e_ids[after_mask]
+        t_ids[after_mask],
+        losses[after_mask],
+        n_trials,
+        event_ids=e_ids[after_mask],
+        day_of_year=days[after_mask],
     )
     after_events = int(np.sum(after_mask))
     after_oep_10, after_aep_10 = after_rp_map.get(10, (0.0, 0.0))
@@ -831,28 +853,28 @@ def _occurrence_layer_el(
     reinstatements: float | None,
     *,
     event_ids: np.ndarray | None = None,
+    day_of_year: np.ndarray | None = None,
+    occ: OccurrenceIndex | None = None,
     raw: np.ndarray | None = None,
     annual: np.ndarray | None = None,
     idx: np.ndarray | None = None,
     valid_lo: np.ndarray | None = None,
     valid_hi: np.ndarray | None = None,
 ) -> float:
-    """Occurrence expected loss, collapsing multi-row events sharing `(trial_id, event_id)`."""
+    """Occurrence expected loss; rows sharing `(trial_id, event_id, day_of_year)` are summed first.
+
+    `occ` is the table's occurrence grouping. A caller that prices many layers on one table
+    passes it so the table is grouped once, not once per call.
+    """
     if limit <= 1e-12 or num_trials <= 0 or losses.size == 0:
         return 0.0
     eff_losses = losses
     eff_trials = trial_ids
-    if event_ids is not None and event_ids.size == losses.size and losses.size > 1:
-        order = np.lexsort((event_ids, trial_ids))
-        ts = trial_ids[order]
-        es = event_ids[order]
-        is_new = np.empty(ts.size, dtype=bool)
-        is_new[0] = True
-        is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
-        if not bool(np.all(is_new)):
-            starts = np.flatnonzero(is_new)
-            eff_trials = ts[starts]
-            eff_losses = np.add.reduceat(losses[order], starts)
+    if occ is None and event_ids is not None and event_ids.size == losses.size and losses.size > 1:
+        occ = occurrence_index(trial_ids, event_ids, day_of_year)
+    if occ is not None and not occ.is_plain:
+        eff_trials = occ.occ_trial + 1
+        eff_losses = occ.totals(losses)
     n_events = int(eff_losses.shape[0])
     if raw is None or raw.shape[0] != n_events:
         raw = np.empty(n_events, dtype=np.float64)
@@ -911,6 +933,7 @@ def _fit_layer_el_curve(
     blend_weight: float,
     annual_frequency_lambda: float | None,
     threshold_m: float | None,
+    day_of_year: np.ndarray | None = None,
 ) -> tuple[list[CurvePoint], float | None]:
     """Fit a short severity curve so layer expected loss meets the blended target.
 
@@ -934,7 +957,13 @@ def _fit_layer_el_curve(
             freq = 1.0 + w * (raw - 1.0)
 
     keep = frequency_keep_mask(event_ids, freq) if freq < 0.999 else None
-    n_events = int(losses.shape[0])
+    # Group the table into occurrences once; every layer and every search step reuses it.
+    occ = (
+        occurrence_index(trial_ids, event_ids, day_of_year)
+        if event_ids is not None and event_ids.size == losses.size and losses.size > 1
+        else None
+    )
+    n_events = int(losses.shape[0]) if occ is None or occ.is_plain else occ.n_occ
     raw = np.empty(n_events, dtype=np.float64)
     annual = np.empty(num_trials, dtype=np.float64)
     idx = np.empty(n_events, dtype=np.int64)
@@ -950,6 +979,7 @@ def _fit_layer_el_curve(
             layer.limit,
             layer.reinstatements,
             event_ids=event_ids,
+            occ=occ,
             raw=raw,
             annual=annual,
             idx=idx,
@@ -1055,13 +1085,14 @@ def calibrate_uplift_curve(
     t_sub = yelt.trial_ids[mask]
     rp_sub = yelt.rp_ids[mask]
     e_sub = yelt.event_ids[mask]
+    d_sub = yelt.day_of_year[mask]
     l_unadj = np.asarray(yelt.losses[mask], dtype=np.float64)
 
-    unadj_oep_vec, unadj_aep_vec = _oep_aep_by_trial(t_sub, l_unadj, n_trials, event_ids=e_sub)
+    unadj_oep_vec, unadj_aep_vec = _oep_aep_by_trial(t_sub, l_unadj, n_trials, event_ids=e_sub, day_of_year=d_sub)
     unadj_aal = float(np.sum(l_unadj)) / float(n_trials)
 
     l_cur = _apply_rules_preview(l_unadj, rp_sub, list(current_rules or []), e_sub, rp_keys=yelt_keys)
-    cur_oep_vec, cur_aep_vec = _oep_aep_by_trial(t_sub, l_cur, n_trials, event_ids=e_sub)
+    cur_oep_vec, cur_aep_vec = _oep_aep_by_trial(t_sub, l_cur, n_trials, event_ids=e_sub, day_of_year=d_sub)
     cur_aal = float(np.sum(l_cur)) / float(n_trials)
 
     w = max(0.0, min(1.0, float(blend_weight_pct) / 100.0))
@@ -1084,6 +1115,7 @@ def calibrate_uplift_curve(
             w,
             annual_frequency_lambda,
             threshold_m,
+            day_of_year=d_sub,
         )
         if dedup:
             l_prop = np.maximum(0.0, l_unadj * _interpolate_curve_vec(l_unadj, dedup))
@@ -1113,7 +1145,7 @@ def calibrate_uplift_curve(
         else:
             l_prop = l_unadj.copy()
 
-    prop_oep_vec, prop_aep_vec = _oep_aep_by_trial(t_sub, l_prop, n_trials, event_ids=e_sub)
+    prop_oep_vec, prop_aep_vec = _oep_aep_by_trial(t_sub, l_prop, n_trials, event_ids=e_sub, day_of_year=d_sub)
     prop_aal = float(np.sum(l_prop)) / float(n_trials)
 
     ep_rows = [

@@ -577,6 +577,7 @@ def cascading_tower_events_100(node: Any, prog: Any, yelt: Any, ev_view: dict[st
         yelt.num_trials,
         layers_json,
         np.ascontiguousarray(yelt.event_ids, dtype=np.uint64),
+        np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16),
     )
     return ev_100
 

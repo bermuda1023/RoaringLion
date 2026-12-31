@@ -13,6 +13,8 @@ use std::f64::consts::PI;
 
 use rayon::prelude::*;
 
+use crate::occurrence::{trial_occurrences, GroupScratch, OccScratch};
+
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E3779B97F4A7C15);
@@ -759,6 +761,79 @@ pub fn oep_aep_and_rps_with_events_core(
     num_trials: usize,
     return_periods: &[f64],
 ) -> (f64, f64, Vec<(f64, f64, f64)>) {
+    oep_aep_and_rps_occurrences_core(trial_ids, event_ids, None, losses, num_trials, return_periods)
+}
+
+/// One pass over a table sorted by trial: per trial, the largest occurrence total, the sum,
+/// and the number of occurrences. Returns the sum of all rows, or `None` (results unusable)
+/// when the trial ids are not sorted or one is outside `1..=oep.len()`.
+fn oep_aep_stream(
+    trial_ids: &[u32],
+    event_ids: &[u64],
+    days: Option<&[u16]>,
+    losses: &[f64],
+    oep: &mut [f64],
+    aep: &mut [f64],
+    counts: &mut [u32],
+) -> Option<f64> {
+    let n = trial_ids.len();
+    let num_trials = oep.len();
+    let mut sc = OccScratch::default();
+    let mut gs = GroupScratch::default();
+    let mut sum_loss = 0.0_f64;
+    let mut prev = 0u32;
+    let mut s = 0usize;
+    while s < n {
+        let t = trial_ids[s];
+        if t <= prev || (t as usize) > num_trials {
+            return None;
+        }
+        prev = t;
+        let mut e = s + 1;
+        while e < n && trial_ids[e] == t {
+            e += 1;
+        }
+        let ls = &losses[s..e];
+        let (nocc, ro) = trial_occurrences(event_ids, days, s, e, &mut gs);
+        let vals: &[f64] = if nocc == 0 {
+            ls
+        } else {
+            sc.sum_totals(ls, ro, nocc);
+            &sc.totals
+        };
+        for &l in ls {
+            sum_loss += l;
+        }
+        let mut m = 0.0_f64;
+        let mut a = 0.0_f64;
+        for &l in vals {
+            if l > m {
+                m = l;
+            }
+            a += l;
+        }
+        let ti = (t - 1) as usize;
+        oep[ti] = m;
+        aep[ti] = a;
+        counts[ti] = vals.len().min(u32::MAX as usize) as u32;
+        s = e;
+    }
+    Some(sum_loss)
+}
+
+/// OEP/AEP per occurrence. An occurrence is the set of rows sharing
+/// `(trial_id, event_id, day_of_year)`; OEP is the largest occurrence total in the trial and a
+/// multi-event year has two or more occurrences. `event_ids = None` means per-row.
+/// `day_of_year = None` groups on `(trial_id, event_id)` only.
+#[allow(clippy::type_complexity)]
+pub fn oep_aep_and_rps_occurrences_core(
+    trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
+    day_of_year: Option<&[u16]>,
+    losses: &[f64],
+    num_trials: usize,
+    return_periods: &[f64],
+) -> (f64, f64, Vec<(f64, f64, f64)>) {
     if num_trials == 0 {
         return (
             0.0,
@@ -772,82 +847,30 @@ pub fn oep_aep_and_rps_with_events_core(
     let mut sum_loss = 0.0_f64;
 
     if let Some(eids) = event_ids.filter(|e| e.len() == trial_ids.len() && e.len() == losses.len()) {
-        let sorted = trial_ids.windows(2).all(|w| w[0] <= w[1]);
-        if sorted {
-            // O(N) single-pass per-trial run scan: zero global HashSet/HashMap allocation on
-            // single-region 5M-10M row YELTs, and tiny reusable per-trial buffers when duplicates occur.
-            let mut trial_groups: Vec<(u64, f64)> = Vec::new();
-            let mut trial_map: HashMap<u64, f64> = HashMap::new();
-            let n = trial_ids.len();
-            let mut s = 0usize;
-            while s < n {
-                let t = trial_ids[s];
-                let mut e = s + 1;
-                while e < n && trial_ids[e] == t {
-                    e += 1;
-                }
-                for &l in &losses[s..e] {
-                    sum_loss += l;
-                }
-                if t >= 1 && (t as usize) <= num_trials {
-                    let ti = (t - 1) as usize;
-                    let run_eids = &eids[s..e];
-                    let run_losses = &losses[s..e];
-                    if !crate::terms::has_duplicate_events(run_eids) {
-                        for &l in run_losses {
-                            if l > oep[ti] {
-                                oep[ti] = l;
-                            }
-                            aep[ti] += l;
-                            counts[ti] = counts[ti].saturating_add(1);
-                        }
-                    } else if run_eids.len() <= 32 {
-                        trial_groups.clear();
-                        for (&eid, &l) in run_eids.iter().zip(run_losses.iter()) {
-                            if let Some(g) = trial_groups.iter_mut().find(|g| g.0 == eid) {
-                                g.1 += l;
-                            } else {
-                                trial_groups.push((eid, l));
-                            }
-                        }
-                        for &(_, ev_l) in &trial_groups {
-                            if ev_l > oep[ti] {
-                                oep[ti] = ev_l;
-                            }
-                            aep[ti] += ev_l;
-                            counts[ti] = counts[ti].saturating_add(1);
-                        }
-                    } else {
-                        trial_map.clear();
-                        for (&eid, &l) in run_eids.iter().zip(run_losses.iter()) {
-                            *trial_map.entry(eid).or_insert(0.0) += l;
-                        }
-                        for &ev_l in trial_map.values() {
-                            if ev_l > oep[ti] {
-                                oep[ti] = ev_l;
-                            }
-                            aep[ti] += ev_l;
-                            counts[ti] = counts[ti].saturating_add(1);
-                        }
-                    }
-                }
-                s = e;
-            }
-        } else {
-            let mut ev_totals: HashMap<(u32, u64), f64> = HashMap::with_capacity(losses.len());
-            for ((&t, &e), &l) in trial_ids.iter().zip(eids.iter()).zip(losses.iter()) {
-                sum_loss += l;
-                if t >= 1 && (t as usize) <= num_trials {
-                    *ev_totals.entry((t, e)).or_insert(0.0) += l;
-                }
-            }
-            for ((t, _), ev_l) in ev_totals {
-                let ti = (t - 1) as usize;
-                if ev_l > oep[ti] {
-                    oep[ti] = ev_l;
-                }
-                aep[ti] += ev_l;
-                counts[ti] = counts[ti].saturating_add(1);
+        let days = day_of_year.filter(|d| d.len() == eids.len());
+        match oep_aep_stream(trial_ids, eids, days, losses, &mut oep, &mut aep, &mut counts) {
+            Some(total) => sum_loss = total,
+            None => {
+                // Trial ids are not sorted, or some are outside 1..=num_trials. Rows with a
+                // trial id outside the range are left out of the trial figures (as before);
+                // the rest are put in trial order once, keeping their order inside a trial.
+                oep.fill(0.0);
+                aep.fill(0.0);
+                counts.fill(0);
+                let mut idx: Vec<u32> = (0..trial_ids.len() as u32)
+                    .filter(|&i| {
+                        let t = trial_ids[i as usize];
+                        t >= 1 && (t as usize) <= num_trials
+                    })
+                    .collect();
+                idx.sort_by_key(|&i| trial_ids[i as usize]);
+                let t_s: Vec<u32> = idx.iter().map(|&i| trial_ids[i as usize]).collect();
+                let e_s: Vec<u64> = idx.iter().map(|&i| eids[i as usize]).collect();
+                let d_s: Option<Vec<u16>> =
+                    days.map(|d| idx.iter().map(|&i| d[i as usize]).collect());
+                let l_s: Vec<f64> = idx.iter().map(|&i| losses[i as usize]).collect();
+                let _ = oep_aep_stream(&t_s, &e_s, d_s.as_deref(), &l_s, &mut oep, &mut aep, &mut counts);
+                sum_loss = losses.iter().sum();
             }
         }
     } else {

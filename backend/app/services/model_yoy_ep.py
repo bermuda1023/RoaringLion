@@ -401,6 +401,8 @@ def _eval_node_ep_splits(
     ev_contig = np.ascontiguousarray(ev_100, dtype=np.float64)
     trials_contig = np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32)
     eids_contig = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
+    # Occurrence key is (trial, event id, day).
+    days_contig = np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16)
     rps_contig = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
     norm_keys = _normalize_rp_keys(rp_keys_for(yelt))
     mapped_keys, region_names, rp_lut, _extra_labels = remap_keys_for_ep_splits(norm_keys)
@@ -425,6 +427,7 @@ def _eval_node_ep_splits(
                 return_periods,
                 mapped_keys,
                 region_names,
+                days_contig,
             )
         )
     else:
@@ -437,6 +440,8 @@ def _eval_node_ep_splits(
                 num_trials,
                 return_periods,
                 mapped_keys,
+                None,
+                days_contig,
             )
         )
 

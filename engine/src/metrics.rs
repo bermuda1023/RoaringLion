@@ -1,6 +1,8 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::occurrence::{scan_table, GroupScratch, LazyGroups, OccScratch, TrialGroups};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpPoint {
     pub return_period: f64,
@@ -236,8 +238,41 @@ pub fn compute_portfolio_ep_splits_with_regions(
     region_peril_keys: &[String],
     region_overrides: Option<&[String]>,
 ) -> Result<PortfolioEpSplits, String> {
+    compute_portfolio_ep_splits_occurrences(
+        events,
+        trial_ids,
+        event_ids,
+        None,
+        rp_ids,
+        num_trials,
+        return_periods,
+        region_peril_keys,
+        region_overrides,
+    )
+}
+
+/// Same as `compute_portfolio_ep_splits_with_regions`, with the day column. With it, an
+/// occurrence is the set of rows sharing `(trial_id, event_id, day_of_year)`, so the same event
+/// id on two days of one trial is two occurrences. Without it the key is `(trial_id, event_id)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_portfolio_ep_splits_occurrences(
+    events: &[f64],
+    trial_ids: &[u32],
+    event_ids: &[u64],
+    day_of_year: Option<&[u16]>,
+    rp_ids: &[i32],
+    num_trials: usize,
+    return_periods: &[f64],
+    region_peril_keys: &[String],
+    region_overrides: Option<&[String]>,
+) -> Result<PortfolioEpSplits, String> {
     if events.len() != trial_ids.len() || events.len() != event_ids.len() || events.len() != rp_ids.len() {
         return Err("event, trial, event-id, and region-peril arrays must be the same length".to_string());
+    }
+    if let Some(d) = day_of_year {
+        if d.len() != events.len() {
+            return Err("day-of-year array must be the same length as the event array".to_string());
+        }
     }
     if num_trials == 0 || return_periods.is_empty() {
         return Ok(PortfolioEpSplits {
@@ -252,6 +287,7 @@ pub fn compute_portfolio_ep_splits_with_regions(
     struct CompactEventRow {
         trial: u32,
         rp_idx: i32,
+        day: u16,
         event_id: u64,
         loss: f64,
     }
@@ -301,6 +337,7 @@ pub fn compute_portfolio_ep_splits_with_regions(
         buckets[trial / chunk_size].push(CompactEventRow {
             trial: trial as u32,
             rp_idx,
+            day: day_of_year.map(|d| d[i]).unwrap_or(0),
             event_id: event_ids[i],
             loss,
         });
@@ -383,7 +420,7 @@ pub fn compute_portfolio_ep_splits_with_regions(
             let mut rp_oep = vec![f64::NEG_INFINITY; num_present * local_len];
 
             if !rows.is_empty() && local_len > 0 {
-                rows.sort_unstable_by_key(|r| (r.trial, r.event_id, r.rp_idx));
+                rows.sort_unstable_by_key(|r| (r.trial, r.event_id, r.day, r.rp_idx));
 
                 let mut reg_evt_sum = vec![0.0_f64; num_regions];
                 let mut reg_evt_seen = vec![false; num_regions];
@@ -397,15 +434,21 @@ pub fn compute_portfolio_ep_splits_with_regions(
                 while i < n {
                     let cur_trial = rows[i].trial;
                     let cur_event = rows[i].event_id;
+                    let cur_day = rows[i].day;
                     let local_t = (cur_trial as usize) - b_start;
                     let mut evt_total = 0.0_f64;
 
-                    while i < n && rows[i].trial == cur_trial && rows[i].event_id == cur_event {
+                    while i < n
+                        && rows[i].trial == cur_trial
+                        && rows[i].event_id == cur_event
+                        && rows[i].day == cur_day
+                    {
                         let cur_rp = rows[i].rp_idx;
                         let mut rp_net = 0.0_f64;
                         while i < n
                             && rows[i].trial == cur_trial
                             && rows[i].event_id == cur_event
+                            && rows[i].day == cur_day
                             && rows[i].rp_idx == cur_rp
                         {
                             rp_net += rows[i].loss;
@@ -764,109 +807,81 @@ pub fn eval_retro_cat_xl_batch_parallel_with_events(
     num_trials: usize,
     specs: &[(f64, f64, f64)],
 ) -> Vec<Vec<f64>> {
+    eval_retro_cat_xl_batch_occurrences(trial_ids, event_ids, None, event_subject, num_trials, specs)
+}
+
+/// Cat XL retro covers per occurrence. Rows sharing `(trial_id, event_id, day_of_year)` are
+/// summed to one occurrence before the attachment and limit apply. The rows are collapsed once
+/// and every cover in the batch reads the collapsed table.
+/// `event_ids = None` means per-row. `day_of_year = None` groups on `(trial_id, event_id)` only.
+pub fn eval_retro_cat_xl_batch_occurrences(
+    trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
+    day_of_year: Option<&[u16]>,
+    event_subject: &[f64],
+    num_trials: usize,
+    specs: &[(f64, f64, f64)],
+) -> Vec<Vec<f64>> {
     if num_trials == 0 || specs.is_empty() {
         return vec![vec![0.0; num_trials]; specs.len()];
     }
     let collapsed: Option<(Vec<u32>, Vec<f64>)> = match event_ids {
         Some(eids) if eids.len() == trial_ids.len() && eids.len() == event_subject.len() => {
-            let sorted = trial_ids.windows(2).all(|w| w[0] <= w[1]);
-            if sorted {
-                let n = trial_ids.len();
-                let mut has_dup = false;
-                let mut s = 0usize;
-                while s < n {
-                    let t = trial_ids[s];
-                    let mut e = s + 1;
-                    while e < n && trial_ids[e] == t {
-                        e += 1;
-                    }
-                    if crate::terms::has_duplicate_events(&eids[s..e]) {
-                        has_dup = true;
-                        break;
-                    }
-                    s = e;
-                }
-                if has_dup {
+            let days = day_of_year.filter(|d| d.len() == eids.len());
+            match scan_table(trial_ids, Some(eids), days, num_trials) {
+                // Every trial already has one row per occurrence: read the table as it is.
+                Ok(scan) if scan.sorted && !scan.needs_map => None,
+                Ok(scan) if scan.sorted => {
+                    let groups = LazyGroups {
+                        offsets: &scan.offsets,
+                        event_ids: Some(eids),
+                        day_of_year: days,
+                    };
+                    let n = trial_ids.len();
                     let mut c_trials: Vec<u32> = Vec::with_capacity(n);
                     let mut c_losses: Vec<f64> = Vec::with_capacity(n);
-                    let mut trial_groups: Vec<(u64, f64)> = Vec::new();
-                    let mut trial_map: std::collections::HashMap<u64, usize> =
-                        std::collections::HashMap::new();
-                    let mut s = 0usize;
-                    while s < n {
-                        let t = trial_ids[s];
-                        let mut e = s + 1;
-                        while e < n && trial_ids[e] == t {
-                            e += 1;
+                    let mut sc = OccScratch::default();
+                    let mut gs = GroupScratch::default();
+                    for t in 0..num_trials {
+                        let s = scan.offsets[t];
+                        let e = scan.offsets[t + 1];
+                        if s >= e {
+                            continue;
                         }
-                        let run_eids = &eids[s..e];
-                        let run_losses = &event_subject[s..e];
-                        if !crate::terms::has_duplicate_events(run_eids) {
-                            c_trials.resize(c_trials.len() + run_losses.len(), t);
-                            c_losses.extend_from_slice(run_losses);
-                        } else if run_eids.len() <= 32 {
-                            trial_groups.clear();
-                            for (&eid, &l) in run_eids.iter().zip(run_losses.iter()) {
-                                if let Some(g) = trial_groups.iter_mut().find(|g| g.0 == eid) {
-                                    g.1 += l;
-                                } else {
-                                    trial_groups.push((eid, l));
-                                }
-                            }
-                            for &(_, ev_l) in &trial_groups {
-                                c_trials.push(t);
-                                c_losses.push(ev_l);
-                            }
+                        let (nocc, ro) = groups.trial(t, &mut gs);
+                        if nocc == 0 {
+                            c_trials.resize(c_trials.len() + (e - s), (t + 1) as u32);
+                            c_losses.extend_from_slice(&event_subject[s..e]);
                         } else {
-                            trial_map.clear();
-                            for (&eid, &l) in run_eids.iter().zip(run_losses.iter()) {
-                                if let Some(&pos) = trial_map.get(&eid) {
-                                    c_losses[pos] += l;
-                                } else {
-                                    let pos = c_losses.len();
-                                    trial_map.insert(eid, pos);
-                                    c_trials.push(t);
-                                    c_losses.push(l);
-                                }
-                            }
+                            sc.sum_totals(&event_subject[s..e], ro, nocc);
+                            c_trials.resize(c_trials.len() + nocc, (t + 1) as u32);
+                            c_losses.extend_from_slice(&sc.totals);
                         }
-                        s = e;
                     }
                     Some((c_trials, c_losses))
-                } else {
-                    None
                 }
-            } else {
-                let mut has_dup = false;
-                let mut seen: std::collections::HashSet<(u32, u64)> =
-                    std::collections::HashSet::with_capacity(trial_ids.len());
-                for (&t, &e) in trial_ids.iter().zip(eids.iter()) {
-                    if !seen.insert((t, e)) {
-                        has_dup = true;
-                        break;
-                    }
-                }
-                if has_dup {
-                    let mut index_map: std::collections::HashMap<(u32, u64), usize> =
+                // Trial ids not sorted, or outside 1..=num_trials: collapse by key instead.
+                _ => {
+                    let mut index_map: std::collections::HashMap<(u32, u64, u16), usize> =
                         std::collections::HashMap::with_capacity(trial_ids.len());
                     let mut c_trials: Vec<u32> = Vec::with_capacity(trial_ids.len());
                     let mut c_losses: Vec<f64> = Vec::with_capacity(trial_ids.len());
-                    for ((&t, &e), &l) in trial_ids
+                    for (i, ((&t, &e), &l)) in trial_ids
                         .iter()
                         .zip(eids.iter())
                         .zip(event_subject.iter())
+                        .enumerate()
                     {
-                        if let Some(&pos) = index_map.get(&(t, e)) {
+                        let d = days.map(|d| d[i]).unwrap_or(0);
+                        if let Some(&pos) = index_map.get(&(t, e, d)) {
                             c_losses[pos] += l;
                         } else {
-                            index_map.insert((t, e), c_trials.len());
+                            index_map.insert((t, e, d), c_trials.len());
                             c_trials.push(t);
                             c_losses.push(l);
                         }
                     }
                     Some((c_trials, c_losses))
-                } else {
-                    None
                 }
             }
         }

@@ -25,6 +25,7 @@ import numpy as np
 import roaring_lion_engine as rle
 
 from app.engine.experience_blend import region_peril_contributions
+from app.engine.occurrences import occurrence_index
 from app.engine.pricing_link import (
     LAYER_NODE_TYPES,
     PricingLink,
@@ -290,30 +291,18 @@ def _programme_fx_rate(programme: ProgrammeDeal, yelt: YeltTable) -> tuple[float
 def _find_trial_event_groups(
     trial_ids: np.ndarray,
     event_ids: np.ndarray,
+    day_of_year: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Return `(order, starts, grp_idx)` if any two rows share `(trial_id, event_id)`, else `None`."""
+    """Return `(order, starts, grp_idx)` when rows have to be grouped into occurrences, else `None`.
+
+    An occurrence is the rows sharing `(trial_id, event_id, day_of_year)`. The groups come in
+    trial order, then day, then first row. The grouping is worked out once per table (see
+    `app.engine.occurrences`) and reused, so no call sorts the table again.
+    """
     n = int(trial_ids.size)
     if n <= 1 or event_ids.size != n:
         return None
-    strictly_increasing = bool(
-        np.all(
-            (trial_ids[1:] > trial_ids[:-1])
-            | ((trial_ids[1:] == trial_ids[:-1]) & (event_ids[1:] > event_ids[:-1]))
-        )
-    )
-    if strictly_increasing:
-        return None
-    order = np.lexsort((event_ids, trial_ids))
-    ts = trial_ids[order]
-    es = event_ids[order]
-    is_new = np.empty(n, dtype=bool)
-    is_new[0] = True
-    is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
-    if bool(np.all(is_new)):
-        return None
-    starts = np.flatnonzero(is_new)
-    grp_idx = np.cumsum(is_new) - 1
-    return order, starts, grp_idx
+    return occurrence_index(trial_ids, event_ids, day_of_year).sorted_groups()
 
 
 def _max_occ_by_trial(
@@ -321,21 +310,16 @@ def _max_occ_by_trial(
     event_ids: np.ndarray,
     losses: np.ndarray,
     num_trials: int,
+    day_of_year: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Largest per-event loss in each trial, collapsing multi-row events sharing `(trial_id, event_id)`."""
+    """Largest occurrence loss in each trial; rows sharing `(trial_id, event_id, day_of_year)` are summed first."""
     mx = np.zeros(num_trials, dtype=np.float64)
     if losses.size == 0 or num_trials <= 0:
         return mx
-    t_idx = trial_ids.astype(np.int64) - 1
-    grouped = _find_trial_event_groups(trial_ids, event_ids)
-    if grouped is not None:
-        order, starts, _grp_idx = grouped
-        ts = t_idx[order]
-        ev_sums = np.add.reduceat(losses[order], starts)
-        np.maximum.at(mx, ts[starts], ev_sums)
+    if event_ids.size != trial_ids.size:
+        np.maximum.at(mx, trial_ids.astype(np.int64) - 1, losses)
         return mx
-    np.maximum.at(mx, t_idx, losses)
-    return mx
+    return occurrence_index(trial_ids, event_ids, day_of_year).max_by_trial(losses, num_trials)
 
 
 def _ep_stats_from_vector(vec: np.ndarray, return_periods: list[float] | None = None) -> dict[str, Any]:
@@ -1373,12 +1357,13 @@ def evaluate_programme_dag(
         resolved_snapshots: dict[str, tuple[np.ndarray, str]] = {}
         remaining_uses = dict(out_counts)
         ev_ids_u64 = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
+        day_u16 = np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16)
 
         def _ann_and_mx(ev: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             if not compute_metrics:
                 return _ZERO_TRIALS, _ZERO_TRIALS
             ann_v = np.bincount(yelt.trial_ids - 1, weights=ev, minlength=yelt.num_trials)
-            mx_v = _max_occ_by_trial(yelt.trial_ids, ev_ids_u64, ev, yelt.num_trials)
+            mx_v = _max_occ_by_trial(yelt.trial_ids, ev_ids_u64, ev, yelt.num_trials, yelt.day_of_year)
             return ann_v, mx_v
 
         for nid in topo:
@@ -1605,7 +1590,7 @@ def evaluate_programme_dag(
                 elif node.node_type == NodeType.LOSS_SIZE_FILTER:
                     min_l = _opt_float(node.params.get("minLoss"), 0.0)
                     max_l = _opt_nullable_float(node, "maxLoss")
-                    grouped = _find_trial_event_groups(yelt.trial_ids, ev_ids_u64)
+                    grouped = _find_trial_event_groups(yelt.trial_ids, ev_ids_u64, yelt.day_of_year)
                     if grouped is not None:
                         te_ord, starts, grp_idx = grouped
                         ev_sums = np.add.reduceat(combined[te_ord], starts)
@@ -1633,6 +1618,7 @@ def evaluate_programme_dag(
                         yelt.num_trials,
                         eo_json,
                         ev_ids_u64,
+                        day_u16,
                     )
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.UPLIFT:
@@ -1660,6 +1646,7 @@ def evaluate_programme_dag(
                         yelt.num_trials,
                         p_json,
                         ev_ids_u64,
+                        day_u16,
                     )
                 elif node.node_type == NodeType.AGG_XL:
                     p_json = json.dumps({
@@ -1675,6 +1662,7 @@ def evaluate_programme_dag(
                         yelt.num_trials,
                         p_json,
                         ev_ids_u64,
+                        day_u16,
                     )
                 elif node.node_type in (NodeType.QUOTA_SHARE, NodeType.AGG_QUOTA_SHARE):
                     p_json = json.dumps({
@@ -1689,6 +1677,7 @@ def evaluate_programme_dag(
                         yelt.num_trials,
                         p_json,
                         ev_ids_u64,
+                        day_u16,
                     )
                 elif node.node_type == NodeType.SURPLUS_SHARE:
                     p_json = json.dumps({
@@ -1703,6 +1692,7 @@ def evaluate_programme_dag(
                         yelt.num_trials,
                         p_json,
                         ev_ids_u64,
+                        day_u16,
                     )
                 elif node.node_type == NodeType.ILW_OPTION:
                     trig = _opt_float(node.params.get("trigger"), 40.0)
@@ -1714,7 +1704,7 @@ def evaluate_programme_dag(
                     cap = lim * placed
                     trial_idx = yelt.trial_ids - 1
                     grouped_ilw = (
-                        _find_trial_event_groups(yelt.trial_ids, ev_ids_u64)
+                        _find_trial_event_groups(yelt.trial_ids, ev_ids_u64, yelt.day_of_year)
                         if trig_type != "AGGREGATE"
                         else None
                     )
@@ -1790,7 +1780,9 @@ def evaluate_programme_dag(
                             0.0,
                         )
                         if compute_metrics:
-                            mx = _max_occ_by_trial(yelt.trial_ids, ev_ids_u64, ev_out, yelt.num_trials)
+                            mx = _max_occ_by_trial(
+                                yelt.trial_ids, ev_ids_u64, ev_out, yelt.num_trials, yelt.day_of_year
+                            )
                         else:
                             mx = _ZERO_TRIALS
                     elif trig_type == "SECOND_EVENT":
@@ -1837,13 +1829,16 @@ def evaluate_programme_dag(
                         yelt.num_trials,
                         layers_json,
                         ev_ids_u64,
+                        day_u16,
                     )
                 else:
                     # Multi-input or weighted COMBINATION / PRICING_OUTPUT / YELT_OUTPUT / EP_OUTPUT
                     ev_out = combined
                     ann = np.bincount(yelt.trial_ids - 1, weights=ev_out, minlength=yelt.num_trials)
                     if compute_metrics:
-                        mx = _max_occ_by_trial(yelt.trial_ids, ev_ids_u64, ev_out, yelt.num_trials)
+                        mx = _max_occ_by_trial(
+                            yelt.trial_ids, ev_ids_u64, ev_out, yelt.num_trials, yelt.day_of_year
+                        )
                     else:
                         mx = _ZERO_TRIALS
                     rip_acc = np.zeros(yelt.num_trials, dtype=np.float64)
@@ -1867,7 +1862,11 @@ def evaluate_programme_dag(
             if need_occurrence and mx is _ZERO_TRIALS:
                 if ev_out is not None and len(ev_out) == len(yelt.trial_ids):
                     mx = _max_occ_by_trial(
-                        yelt.trial_ids, ev_ids_u64, np.asarray(ev_out, dtype=np.float64), yelt.num_trials
+                        yelt.trial_ids,
+                        ev_ids_u64,
+                        np.asarray(ev_out, dtype=np.float64),
+                        yelt.num_trials,
+                        yelt.day_of_year,
                     )
                 else:
                     mx = np.zeros(yelt.num_trials, dtype=np.float64)
@@ -2127,8 +2126,15 @@ def _resolve_prog_yelt(
     return blank_yelt(num_trials=default_yelt.num_trials, sim_set_id=sid)
 
 
-# Loss, trial id, event id, region-peril id. Same-event rows net before occurrence is taken.
-EventChunk = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+# Loss, trial id, event id, region-peril id, and day of year. Same-event rows net before
+# occurrence is taken. The day is the fifth column; a chunk without it still works, and the
+# whole call then groups on (trial, event id) only.
+EventChunk = tuple[np.ndarray, ...]
+
+
+def _chunk_day(chunk: EventChunk) -> np.ndarray | None:
+    """Day-of-year column of an event chunk, or None when the chunk carries no day."""
+    return chunk[4] if len(chunk) > 4 else None
 
 
 def _compute_portfolio_ep_splits(
@@ -2148,21 +2154,35 @@ def _compute_portfolio_ep_splits(
         tr_parts = [np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32)]
         eid_parts = [np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)]
         rp_parts = [np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)]
-        for ev_c, tr_c, eid_c, rp_c in extra_event_chunks:
+        # Occurrence key is (trial, event id, day). The day is used only when every part has it.
+        day_parts: list[np.ndarray] | None = [np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16)]
+        for chunk in extra_event_chunks:
+            ev_c, tr_c, eid_c, rp_c = chunk[0], chunk[1], chunk[2], chunk[3]
             if len(ev_c):
                 ev_parts.append(np.ascontiguousarray(ev_c, dtype=np.float64))
                 tr_parts.append(np.ascontiguousarray(tr_c, dtype=np.uint32))
                 eid_parts.append(np.ascontiguousarray(eid_c, dtype=np.uint64))
                 rp_parts.append(np.ascontiguousarray(rp_c, dtype=np.int32))
+                day_c = _chunk_day(chunk)
+                if day_c is None:
+                    day_parts = None
+                elif day_parts is not None:
+                    day_parts.append(np.ascontiguousarray(day_c, dtype=np.uint16))
         all_events = np.ascontiguousarray(np.concatenate(ev_parts), dtype=np.float64)
         all_trials = np.ascontiguousarray(np.concatenate(tr_parts), dtype=np.uint32)
         all_event_ids = np.ascontiguousarray(np.concatenate(eid_parts), dtype=np.uint64)
         all_rps = np.ascontiguousarray(np.concatenate(rp_parts), dtype=np.int32)
+        all_days = (
+            np.ascontiguousarray(np.concatenate(day_parts), dtype=np.uint16) if day_parts is not None else None
+        )
     else:
         all_events = np.ascontiguousarray(port_events, dtype=np.float64)
         all_trials = np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32)
         all_event_ids = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
         all_rps = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
+        all_days = np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16)
+    if all_days is not None and len(all_days) != len(all_trials):
+        all_days = None
 
     from app.services.region_taxonomy import remap_keys_for_ep_splits
 
@@ -2188,6 +2208,7 @@ def _compute_portfolio_ep_splits(
                 PORTFOLIO_EP_RETURN_PERIODS,
                 mapped_keys,
                 region_names,
+                all_days,
             )
         )
     else:
@@ -2200,6 +2221,8 @@ def _compute_portfolio_ep_splits(
                 int(yelt.num_trials),
                 PORTFOLIO_EP_RETURN_PERIODS,
                 mapped_keys,
+                None,
+                all_days,
             )
         )
 
@@ -2445,6 +2468,7 @@ def evaluate_portfolio_rollup(
                         prog_yelt.trial_ids[nz],
                         prog_yelt.event_ids[nz],
                         mapped_rps,
+                        prog_yelt.day_of_year[nz],
                     )
                 )
 

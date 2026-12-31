@@ -348,6 +348,7 @@ def create_public_api_router(
                         rps,
                         mapped_keys,
                         region_names,
+                        np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16),
                     )
                 )
             else:
@@ -360,6 +361,8 @@ def create_public_api_router(
                         int(yelt.num_trials),
                         rps,
                         mapped_keys,
+                        None,
+                        np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16),
                     )
                 )
 
