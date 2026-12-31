@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from app.models.domain import PricingEconomics
+from app.models.domain import MAX_BROKERAGE_PCT, PricingEconomics
 from app.models.enums import ContractDirection, NodeType, is_hedge_direction
 from app.services.layer_bind import layer_counts_in_bound_totals, layer_status
 
@@ -231,11 +231,14 @@ def _node_brokerage_pct(
     is_hedge: bool,
     default_brokerage: float = 0.0,
 ) -> float:
-    """Brokerage stored on the layer, falling back to the contract's `brokerage_pct`.
+    """The one brokerage rule. Every screen gets its rate from here.
 
-    Matches `graph_layers` in `contracts.py` so Dossier, Pricing Output, Portfolio Rollup,
-    Optimizer, and Deal Analytics all apply the exact same brokerage fraction.
-    Hedges do not pay assumed brokerage.
+    A layer uses its own `brokeragePct` when one is set, else the contract rate passed as
+    `default_brokerage` (the rate the user typed for the deal, never a blended average).
+    A hedge pays no brokerage. The rate is kept inside 0 to `MAX_BROKERAGE_PCT`; a value that
+    is not a number counts as 0. The layer list (`graph_layers` in `contracts.py`), Pricing
+    Output, Dossier, Portfolio Rollup, Optimizer, Deal Analytics and the tear sheets all call
+    this function, so they cannot disagree.
     """
     if is_hedge:
         return 0.0
@@ -248,7 +251,7 @@ def _node_brokerage_pct(
         return 0.0
     if value != value or value < 0.0:
         return 0.0
-    return min(value, 0.9)
+    return min(value, MAX_BROKERAGE_PCT)
 
 
 def _layer_limit_1x(node: Any, fallback_limit: float) -> float:

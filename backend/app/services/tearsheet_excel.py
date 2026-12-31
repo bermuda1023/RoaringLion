@@ -1371,14 +1371,31 @@ def build_programme_tearsheet_excel(
     _set_cell(ws_exec, er, 4, "Linked to Deal Analytics / Active Programme Layers", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
 
+    # Without Deal Analytics the workbook has loss and RIP at our line only (from the layer
+    # sheet). The 100% loss, RIP and everything built on them are then not available. An empty
+    # cell would count as 0 and show 100% profit as premium less brokerage, so say "n/a".
+    full_basis_missing = "el_full" not in marg_refs and layer_tot_row is not None
+    _NA = "n/a"
+
     r_eel = er
     _set_cell(ws_exec, er, 1, "Expected Loss (Adjusted / Mix)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
     if "el_full" in marg_refs:
         _set_cell(ws_exec, er, 2, f"={marg_refs['el_full']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"={marg_refs['el_line']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     elif layer_tot_row is not None:
+        _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"='Layer Structure'!O{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-    _set_cell(ws_exec, er, 4, "Includes active Experience Mix weights", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
+    _set_cell(
+        ws_exec,
+        er,
+        4,
+        "Deal Analytics unavailable: 100% basis not available; At Line is modelled loss from Layer Structure"
+        if full_basis_missing
+        else "Includes active Experience Mix weights",
+        font=_FONT_MUTED,
+        align=_ALIGN_LEFT,
+        border=_BORDER_CELL,
+    )
     er += 1
 
     r_erip = er
@@ -1387,24 +1404,34 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_exec, er, 2, f"={marg_refs['rip_full']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"={marg_refs['rip_line']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     elif layer_tot_row is not None:
+        _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"='Layer Structure'!Q{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     er += 1
 
     r_eprof = er
     _set_cell(ws_exec, er, 1, "Expected Profit", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
-    _set_cell(ws_exec, er, 2, f"=B{r_eel}-B{r_eprem}-B{r_erip}" if is_hedge else f"=B{r_eprem}-B{r_ebrok}+B{r_erip}-B{r_eel}", num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+    if full_basis_missing:
+        _set_cell(ws_exec, er, 2, _NA, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+    else:
+        _set_cell(ws_exec, er, 2, f"=B{r_eel}-B{r_eprem}-B{r_erip}" if is_hedge else f"=B{r_eprem}-B{r_ebrok}+B{r_erip}-B{r_eel}", num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
     _set_cell(ws_exec, er, 3, f"=C{r_eel}-C{r_eprem}-C{r_erip}" if is_hedge else f"=C{r_eprem}-C{r_ebrok}+C{r_erip}-C{r_eel}", num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
     _set_cell(ws_exec, er, 4, "= EL - Prem - RIP" if is_hedge else "= Prem - Brok + RIP - EL", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
     er += 1
 
     _set_cell(ws_exec, er, 1, "Expected Loss Ratio (ELR)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
-    _set_cell(ws_exec, er, 2, f"=IF(B{r_eprem}>0,B{r_eel}/B{r_eprem},0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    if full_basis_missing:
+        _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    else:
+        _set_cell(ws_exec, er, 2, f"=IF(B{r_eprem}>0,B{r_eel}/B{r_eprem},0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     _set_cell(ws_exec, er, 3, f"=IF(C{r_eprem}>0,C{r_eel}/C{r_eprem},0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     _set_cell(ws_exec, er, 4, "= Expected Loss / Premium", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
 
     _set_cell(ws_exec, er, 1, "Loss on Line (LOL)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
-    _set_cell(ws_exec, er, 2, f"=IF(B{r_lim}>0,B{r_eel}/B{r_lim},0)", num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    if full_basis_missing:
+        _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    else:
+        _set_cell(ws_exec, er, 2, f"=IF(B{r_lim}>0,B{r_eel}/B{r_lim},0)", num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     _set_cell(ws_exec, er, 3, f"=IF(C{r_lim}>0,C{r_eel}/C{r_lim},0)", num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     _set_cell(ws_exec, er, 4, "= Expected Loss / Limit", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1

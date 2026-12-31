@@ -22,7 +22,7 @@ from app.engine.slice_runner import evaluate_portfolio_rollup
 from app.services.calc_dispatch import dispatch_portfolio_comparison
 from app.services.fund_assumptions import rollup_rate_kwargs
 from app.models.common import CamelModel
-from app.models.domain import PortfolioCompareResponse, ProgrammeDeal
+from app.models.domain import MAX_BROKERAGE_PCT, PortfolioCompareResponse, ProgrammeDeal
 from app.models.enums import (
     ContractDirection,
     InstrumentType,
@@ -100,6 +100,9 @@ class HypotheticalPlanDeal(CamelModel):
     office: str = "BDA"
     region_perils: list[str] = ["US-FL-WS"]
     signed_line: float = Field(default=0.10, ge=0.0, le=1.0, allow_inf_nan=False)
+    # Contract brokerage rate for the planned deal. Left out, it takes the same default a new
+    # contract gets, so a planned deal and the same deal booked as a contract price alike.
+    brokerage_pct: float | None = Field(default=None, ge=0.0, le=MAX_BROKERAGE_PCT, allow_inf_nan=False)
     layers: list[HypotheticalLayerSpec] = []
 
 
@@ -679,6 +682,7 @@ def _build_hypothetical_deal(
         sim_set_id=sim_id,
         region_perils=rps,
         layers=layer_specs,
+        **({} if h.brokerage_pct is None else {"brokerage_pct": h.brokerage_pct}),
     )
     graph = _default_graph_for_contract(create_spec, prog_id, all_contracts=all_contracts)
     graph.content_hash = canonical_hash(
@@ -728,6 +732,9 @@ def _build_hypothetical_deal(
         deposit_premium=round(total_prem_100, 6),
         limit=round(total_limit_100, 6),
         rol=round(rol_val, 6),
+        # Same brokerage rule as a booked contract: the planned layers carry no rate of their
+        # own, so they price at this contract rate (the rule function gives 0 on a hedge).
+        brokerage_pct=create_spec.brokerage_pct,
         collateral_required=round(collateral, 6),
         region_perils=rps,
         perils=sorted({rp.split("-")[-1] for rp in rps if "-" in rp}),

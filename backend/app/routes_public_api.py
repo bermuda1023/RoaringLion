@@ -30,6 +30,7 @@ from app.engine.slice_runner import (
 from app.services.calc_dispatch import dispatch_portfolio_rollup
 from app.models.common import CamelModel
 from app.models.domain import (
+    MAX_BROKERAGE_PCT,
     DagEvalResponse,
     EpPoint,
     GraphSpec,
@@ -88,7 +89,7 @@ class StatelessDagCalculateRequest(CamelModel):
     signed_line: float = Field(default=1.0, ge=0.0, le=1.5)
     deposit_premium: float = Field(default=0.0, ge=0.0)
     limit: float = Field(default=0.0, ge=0.0)
-    brokerage_pct: float = Field(default=0.0, ge=0.0, le=1.0)
+    brokerage_pct: float = Field(default=0.0, ge=0.0, le=MAX_BROKERAGE_PCT, allow_inf_nan=False)
     industry_sim_set_id: str | None = None
     active_model_view: str | None = None
     programme_id: str = "stateless-ephemeral"
@@ -235,6 +236,8 @@ def create_public_api_router(
             signed_line=req.signed_line,
             deposit_premium=req.deposit_premium,
             limit=req.limit,
+            # The contract rate sent with the request: layers with no rate of their own use it.
+            brokerage_pct=req.brokerage_pct,
             rol=(req.deposit_premium / req.limit) if req.limit > 0 else 0.0,
             collateral_required=req.limit,
             sim_set_id=req.sim_set_id,

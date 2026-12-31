@@ -26,7 +26,7 @@ def _validate_iso_date_str(v: str | None, field_name: str) -> str | None:
     return s
 
 from .common import CamelModel
-from .domain import GraphSpec, ModelView, RunManifest, SimSetSummary, UpliftSet
+from .domain import MAX_BROKERAGE_PCT, GraphSpec, ModelView, RunManifest, SimSetSummary, UpliftSet
 from .enums import (
     ContractDirection,
     IlwTriggerType,
@@ -244,7 +244,7 @@ class ContractLayerSpec(CamelModel):
     written_line: float | None = Field(default=None, ge=0, le=1)
     estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
     signed_line: float | None = Field(default=None, ge=0, le=1)
-    brokerage_pct: float | None = Field(default=None, ge=0, le=0.9)
+    brokerage_pct: float | None = Field(default=None, ge=0, le=MAX_BROKERAGE_PCT, allow_inf_nan=False)
     rarc_pct: float | None = Field(default=None, ge=-100.0, le=500.0, allow_inf_nan=False)
 
 
@@ -362,7 +362,8 @@ class ContractCreate(CamelModel):
     attachment: float = 50.0
     deposit_premium: float = 4.0
     rol: float = 0.16
-    brokerage_pct: float = 0.10
+    # The contract rate: what the user typed for the deal. A layer with no rate of its own uses it.
+    brokerage_pct: float = Field(default=0.10, ge=0, le=MAX_BROKERAGE_PCT, allow_inf_nan=False)
     fronting_fee_pct: float = 0.02
     collateral_required: float = 25.0
     currency: str = "USD"
@@ -426,7 +427,12 @@ class ContractUpdate(CamelModel):
     limit: float | None = None
     attachment: float | None = None
     rol: float | None = None
-    brokerage_pct: float | None = None
+    # Both names set the contract rate (the fallback for layers with no rate of their own).
+    # `contract_brokerage_pct` wins when both are sent. A `brokerage_pct` that only repeats the
+    # blended display figure this API returned is ignored, so reading a contract and saving it
+    # back can never replace the typed rate with a derived one.
+    brokerage_pct: float | None = Field(default=None, ge=0, le=MAX_BROKERAGE_PCT, allow_inf_nan=False)
+    contract_brokerage_pct: float | None = Field(default=None, ge=0, le=MAX_BROKERAGE_PCT, allow_inf_nan=False)
     fronting_fee_pct: float | None = None
     collateral_required: float | None = None
     underwriter: str | None = None
@@ -494,7 +500,12 @@ class ContractFull(CamelModel):
     attachment: float = 0.0
     deposit_premium: float = 0.0
     rol: float = 0.0
+    # Display only: premium-weighted rate over the layers that count in the deal total, worked
+    # out when the contract is read. It is never stored and never used as a fallback.
     brokerage_pct: float = 0.10
+    # The contract rate as typed. A layer with no rate of its own prices at this rate.
+    # None only on objects built by hand without it; then `brokerage_pct` stands in.
+    contract_brokerage_pct: float | None = None
     fronting_fee_pct: float = 0.02
     collateral_required: float = 0.0
     currency: str = "USD"

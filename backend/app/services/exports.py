@@ -28,6 +28,29 @@ def _unit_label(currency: str | None) -> str:
     return "$M" if code == "USD" else f"{code} M"
 
 
+def _build_up_amount(rollup: PortfolioRollupResponse, key: str) -> float:
+    """One line of the rollup's own profit build-up ($M, signed as it enters profit). 0 when absent."""
+    build_up = getattr(rollup, "profit_build_up", None)
+    if build_up is None:
+        return 0.0
+    for line in build_up.lines:
+        if line.key == key:
+            return float(line.amount_m)
+    return 0.0
+
+
+def _row_brokerage(row: Any) -> float | None:
+    """Brokerage on one layer row ($M). None on a row saved before the figure was carried."""
+    value = getattr(row, "brokerage", None)
+    return None if value is None else float(value)
+
+
+def _row_profit(row: Any) -> float | str:
+    """Expected profit on one layer row ($M). Empty on a row saved without it."""
+    value = getattr(row, "expected_profit", None)
+    return "" if value is None else float(value)
+
+
 def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
     """Serialize a PortfolioRollupResponse to an Excel-compatible CSV with manifest provenance."""
     buf = io.StringIO()
@@ -59,6 +82,10 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
     w.writerow([f"Gross Premium ({unit})", rollup.gross_premium])
     w.writerow([f"Hedge Premium ({unit})", rollup.hedge_premium])
     w.writerow([f"Net Premium ({unit})", rollup.net_premium])
+    # Net Premium here is gross premium less hedge premium, before brokerage.
+    total_brokerage = getattr(rollup, "brokerage", None)
+    if total_brokerage is not None:
+        w.writerow([f"Brokerage ({unit})", total_brokerage])
     w.writerow([f"Expected RIP ({unit})", rollup.expected_rip])
     w.writerow([f"Expected Loss ({unit})", "unknown" if rollup.loss_data_incomplete and rollup.expected_loss == 0 else rollup.expected_loss])
     if rollup.loss_data_incomplete:
@@ -67,7 +94,24 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
             "A deal in this book has no loss file. Its expected loss is unknown, not zero.",
         ])
     w.writerow([f"Expected Hedge Recovery ({unit})", rollup.expected_hedge_recovery])
+    # Fund yield and management fee are part of Expected Profit once fund rates are saved.
+    # They are printed only when they are not zero, so the rows above still add up.
+    collateral_yield = _build_up_amount(rollup, "collateralYield")
+    management_fee = _build_up_amount(rollup, "managementFee")
+    if collateral_yield:
+        w.writerow([f"Gross Collateral Yield ({unit})", collateral_yield])
+    if management_fee:
+        w.writerow([f"Management Fee ({unit})", -management_fee])
     w.writerow([f"Expected Profit ({unit})", rollup.expected_profit])
+    w.writerow([
+        "Expected Profit build-up",
+        "Net Premium"
+        + (" - Brokerage" if total_brokerage is not None else "")
+        + " + Expected RIP - Expected Loss"
+        + (" + Gross Collateral Yield" if collateral_yield else "")
+        + (" - Management Fee" if management_fee else "")
+        + ". Expected Loss is already net of Expected Hedge Recovery.",
+    ])
     w.writerow(["Mean ROC (%)", rollup.mean_roc_pct])
     w.writerow(["No-Event ROC (%)", rollup.no_event_roc_pct])
     w.writerow(["Break-Even Prob (%)", rollup.break_even_prob_pct])
@@ -105,6 +149,9 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
         f"Euler Co-TVaR 250 ({unit})",
         "Div Credit (%)",
         "Marginal ROC (%)",
+        # New columns go last so the columns before them keep their place.
+        f"Brokerage ({unit})",
+        f"Expected Profit ({unit})",
     ])
     for r in rollup.layer_allocations:
         w.writerow([
@@ -121,6 +168,10 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
             r.euler_cotvar_250,
             r.diversification_credit_pct,
             r.marginal_roc_pct,
+            # Premium - Brokerage + Expected RIP - EL = Expected Profit on every row
+            # (a hedge row carries negative premium, RIP and EL, and no brokerage).
+            "" if _row_brokerage(r) is None else _row_brokerage(r),
+            "unknown" if r.no_loss_data else _row_profit(r),
         ])
     w.writerow([])
     w.writerow(["Breadcrumb Trail"])
@@ -154,6 +205,10 @@ def _portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
             return "unknown"
         return f"{_cur()}{amount:.2f}m"
 
+    def _alloc_brok(row: Any) -> str:
+        amount = _row_brokerage(row)
+        return "n/a" if amount is None else f"{_cur()}{amount:.2f}m"
+
     def _alloc_roc(pct: float | None, note: str | None) -> str:
         # A return past six digits is stored as None with note "n/m".
         if pct is None:
@@ -164,7 +219,10 @@ def _portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
         f"<tr><td>{esc(r.cedent_name)}</td><td>{esc(r.layer_name)}</td>"
         f"<td>{'Hedge' if r.is_hedge else 'Long'}</td>"
         f"<td class='num'>{_cur()}{r.limit:.1f}m</td><td class='num'>{_cur()}{r.premium:.2f}m</td>"
-        f"<td class='num'>{_alloc_el(r.el, r.no_loss_data)}</td><td class='num'>{_cur()}{r.standalone_tvar_250:.2f}m</td>"
+        f"<td class='num'>{_alloc_brok(r)}</td>"
+        f"<td class='num'>{_alloc_el(r.el, r.no_loss_data)}</td>"
+        f"<td class='num'>{_alloc_el(getattr(r, 'expected_profit', None), r.no_loss_data)}</td>"
+        f"<td class='num'>{_cur()}{r.standalone_tvar_250:.2f}m</td>"
         f"<td class='num'><b>{_cur()}{r.euler_cotvar_250:.2f}m</b></td>"
         f"<td class='num'>{r.diversification_credit_pct:.1f}%</td>"
         f"<td class='num'>{_alloc_roc(r.marginal_roc_pct, r.marginal_roc_note)}</td></tr>"
@@ -174,6 +232,26 @@ def _portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
         f"<span><b>{esc(b.entity_type)}</b>: {esc(b.label)}{' ' + esc(b.version) if b.version else ''}</span>"
         for b in rollup.manifest.breadcrumb
     )
+    # The lines a reader needs to re-add Expected Profit, brokerage included.
+    collateral_yield = _build_up_amount(rollup, "collateralYield")
+    management_fee = _build_up_amount(rollup, "managementFee")
+    profit_lines: list[tuple[str, float]] = [
+        ("Net premium (gross less hedge premium)", rollup.net_premium),
+        ("Less: Brokerage", -float(getattr(rollup, "brokerage", 0.0) or 0.0)),
+        ("Plus: Expected RIP", rollup.expected_rip),
+        ("Less: Expected loss (net of hedge recovery)", -rollup.expected_loss),
+    ]
+    if collateral_yield:
+        profit_lines.append(("Plus: Gross collateral yield", collateral_yield))
+    if management_fee:
+        profit_lines.append(("Less: Management fee", management_fee))
+
+    def _signed_m(amount: float) -> str:
+        return f"{'-' if amount < 0 else ''}{_cur()}{abs(amount):.4f}m"
+
+    profit_rows = "".join(
+        f"<tr><td>{esc(label)}</td><td class='num'>{_signed_m(amount)}</td></tr>" for label, amount in profit_lines
+    ) + f"<tr><td><b>Expected profit</b></td><td class='num'><b>{_signed_m(rollup.expected_profit)}</b></td></tr>"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/>
 <title>RoaringLion Portfolio Tear-Sheet — {esc(rollup.portfolio_name)}</title>
@@ -210,10 +288,12 @@ def _portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
   <div class="kpi"><div class="lbl">1-in-250 TVaR</div><div class="val">{_cur()}{rollup.portfolio_tvar_250:.2f}m</div></div>
   <div class="kpi"><div class="lbl">Fund / Deployed Cap</div><div class="val">{_cur()}{rollup.total_capital:.0f}m / {_cur()}{rollup.deployed_collateral:.1f}m</div></div>
 </div>
+<h2>Expected Profit Build-Up</h2>
+<table><thead><tr><th>Line</th><th class="num">Amount</th></tr></thead><tbody>{profit_rows}</tbody></table>
 <h2>Computed Return Period Losses (OEP / AEP / TVaR)</h2>
 <table><thead><tr><th>Return Period</th><th class="num">Exceedance Prob</th><th class="num">OEP</th><th class="num">OEP TVaR</th><th class="num">AEP</th><th class="num">AEP TVaR</th></tr></thead><tbody>{ep_rows}</tbody></table>
 <h2>Euler Co-TVaR Marginal Capital Allocation (1-in-250 / 99.6th%)</h2>
-<table><thead><tr><th>Cedent</th><th>Layer</th><th>Dir</th><th class="num">Limit</th><th class="num">Premium</th><th class="num">EL</th><th class="num">Standalone TVaR</th><th class="num">Euler Co-TVaR</th><th class="num">Div Credit</th><th class="num">Marginal ROC</th></tr></thead><tbody>{alloc_rows}</tbody></table>
+<table><thead><tr><th>Cedent</th><th>Layer</th><th>Dir</th><th class="num">Limit</th><th class="num">Premium</th><th class="num">Brokerage</th><th class="num">EL</th><th class="num">Exp Profit</th><th class="num">Standalone TVaR</th><th class="num">Euler Co-TVaR</th><th class="num">Div Credit</th><th class="num">Marginal ROC</th></tr></thead><tbody>{alloc_rows}</tbody></table>
 <div class="crumb"><b>Breadcrumb Provenance:</b> {crumbs}</div>
 </body></html>"""
 

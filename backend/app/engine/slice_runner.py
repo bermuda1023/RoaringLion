@@ -3299,6 +3299,7 @@ def evaluate_portfolio_rollup(
                 el=None if unknown_loss else round(el_signed, 4),
                 no_loss_data=unknown_loss,
                 expected_rip=round(exp_rip_l, 4),
+                brokerage=round(float(meta["brokerage_cash"]), 4),
                 expected_profit=round(exp_profit_l, 4),
                 standalone_tvar_250=round(sa_tvar_signed, 4),
                 euler_cotvar_250=round(co_tvar, 4),
