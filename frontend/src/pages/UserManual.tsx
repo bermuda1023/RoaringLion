@@ -1564,9 +1564,9 @@ const MANUAL_SECTIONS: ManualSection[] = [
             <tr>
               <td><strong>HTTP 503 — Enterprise Auth Unconfigured</strong></td>
               <td>
-                Compiled customer appliances fail closed until corporate SSO reverse-proxy trust (
-                <code>KRAKEN_AUTH_MODE=trusted_proxy</code> with non-placeholder <code>KRAKEN_AUTH_PROXY_SECRET</code>{' '}
-                and/or <code>KRAKEN_TRUSTED_PROXY_CIDRS</code>) or headless service API keys (
+                Every build refuses to serve data until sign-in is set up: corporate SSO reverse-proxy trust (
+                <code>KRAKEN_AUTH_MODE=trusted_proxy</code> with a non-placeholder <code>KRAKEN_AUTH_PROXY_SECRET</code>;{' '}
+                <code>KRAKEN_TRUSTED_PROXY_CIDRS</code> is an extra check, not a replacement) or headless service API keys (
                 <code>KRAKEN_AUTH_MODE=api_key</code> with <code>KRAKEN_API_KEYS_FILE</code> /{' '}
                 <code>KRAKEN_API_KEYS_JSON</code>) are configured.
               </td>
