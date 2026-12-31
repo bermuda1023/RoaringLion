@@ -17,8 +17,8 @@ mod py_bindings {
     };
     use crate::dag::{eval_dag_core, eval_dags_batch_core, BatchDagInput, DagEvalOutput, DagPlan};
     use crate::elt::{
-        aggregate_yelt_rows_parallel_core, reconcile_area_yelt_to_all_core,
-        simulate_elt_beta_parallel_core,
+        aggregate_yelt_rows_parallel_core, elt_input_report_core,
+        reconcile_area_yelt_to_all_occurrences_core, simulate_elt_beta_keyed_core,
     };
     use crate::metrics::{
         compute_ep_stats, compute_euler_cotvar, compute_euler_cotvar_multi,
@@ -494,7 +494,11 @@ mod py_bindings {
         Ok(cov.into_pyarray_bound(py))
     }
 
+    /// `row_keys` (optional, one uint64 per ELT row): a stable key for the row, such as
+    /// a hash of its region-peril key. With it the same rows in another order give the
+    /// same losses. Without it the independent draw is seeded by the row position.
     #[pyfunction]
+    #[pyo3(signature = (event_ids, annual_rates, mean_losses, sd_indep, sd_corr, max_losses, days, rp_ids, existing_occ_events, existing_occ_trials, existing_occ_days, existing_occ_z_corr, num_trials, catalog_seed, deal_seed, max_rate, max_expected_events, row_keys=None))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn simulate_elt_beta_parallel<'py>(
         py: Python<'py>,
@@ -515,6 +519,7 @@ mod py_bindings {
         deal_seed: u64,
         max_rate: f64,
         max_expected_events: f64,
+        row_keys: Option<PyReadonlyArray1<'py, u64>>,
     ) -> PyResult<(
         (
             Bound<'py, PyArray1<u32>>,
@@ -531,6 +536,10 @@ mod py_bindings {
         ),
         f64,
     )> {
+        let keys_s = match &row_keys {
+            Some(arr) => Some(arr.as_slice()?),
+            None => None,
+        };
         let ev_s = event_ids.as_slice()?;
         let rt_s = annual_rates.as_slice()?;
         let mn_s = mean_losses.as_slice()?;
@@ -546,7 +555,7 @@ mod py_bindings {
 
         let sim = py
             .allow_threads(|| {
-                simulate_elt_beta_parallel_core(
+                simulate_elt_beta_keyed_core(
                     ev_s,
                     rt_s,
                     mn_s,
@@ -564,6 +573,7 @@ mod py_bindings {
                     deal_seed,
                     max_rate,
                     max_expected_events,
+                    keys_s,
                 )
             })
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
@@ -586,7 +596,42 @@ mod py_bindings {
         ))
     }
 
+    /// Counts the ELT rows the simulator has to cut and gives the AAL it aims at.
+    /// Returns (sd_cut_rows, first_sd_cut_row, exposure_below_mean_rows,
+    /// first_exposure_below_mean_row, stated_aal, simulated_aal). A "first row" is a
+    /// 0-based row position, or -1 when there is none.
     #[pyfunction]
+    fn elt_input_report<'py>(
+        py: Python<'py>,
+        annual_rates: PyReadonlyArray1<'py, f64>,
+        mean_losses: PyReadonlyArray1<'py, f64>,
+        sd_indep: PyReadonlyArray1<'py, f64>,
+        sd_corr: PyReadonlyArray1<'py, f64>,
+        max_losses: PyReadonlyArray1<'py, f64>,
+    ) -> PyResult<(usize, i64, usize, i64, f64, f64)> {
+        let rt_s = annual_rates.as_slice()?;
+        let mn_s = mean_losses.as_slice()?;
+        let si_s = sd_indep.as_slice()?;
+        let sc_s = sd_corr.as_slice()?;
+        let mx_s = max_losses.as_slice()?;
+        let rep = py
+            .allow_threads(|| elt_input_report_core(rt_s, mn_s, si_s, sc_s, mx_s))
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
+        Ok((
+            rep.sd_cut_rows,
+            rep.first_sd_cut_row.map_or(-1, |v| v as i64),
+            rep.exposure_below_mean_rows,
+            rep.first_exposure_below_mean_row.map_or(-1, |v| v as i64),
+            rep.stated_aal,
+            rep.simulated_aal,
+        ))
+    }
+
+    /// `area_days` / `all_days` (optional): the day of year of each row. Give both so
+    /// that two occurrences of one event in one trial are scaled one by one.
+    #[pyfunction]
+    #[pyo3(signature = (area_trials, area_events, area_losses, all_trials, all_events, all_losses, area_days=None, all_days=None))]
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_area_yelt_to_all<'py>(
         py: Python<'py>,
         area_trials: PyReadonlyArray1<'py, u32>,
@@ -595,6 +640,8 @@ mod py_bindings {
         all_trials: PyReadonlyArray1<'py, u32>,
         all_events: PyReadonlyArray1<'py, u64>,
         all_losses: PyReadonlyArray1<'py, f64>,
+        area_days: Option<PyReadonlyArray1<'py, u16>>,
+        all_days: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let a_tr = area_trials.as_slice()?;
         let a_ev = area_events.as_slice()?;
@@ -602,8 +649,20 @@ mod py_bindings {
         let p_tr = all_trials.as_slice()?;
         let p_ev = all_events.as_slice()?;
         let p_ls = all_losses.as_slice()?;
+        let a_dy = match &area_days {
+            Some(arr) => Some(arr.as_slice()?),
+            None => None,
+        };
+        let p_dy = match &all_days {
+            Some(arr) => Some(arr.as_slice()?),
+            None => None,
+        };
         let out = py
-            .allow_threads(|| reconcile_area_yelt_to_all_core(a_tr, a_ev, a_ls, p_tr, p_ev, p_ls))
+            .allow_threads(|| {
+                reconcile_area_yelt_to_all_occurrences_core(
+                    a_tr, a_ev, a_dy, a_ls, p_tr, p_ev, p_dy, p_ls,
+                )
+            })
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
         Ok(out.into_pyarray_bound(py))
     }
@@ -1066,6 +1125,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(loss_covariance_f32, m)?)?;
         m.add_function(wrap_pyfunction!(simulate_elt_beta_parallel, m)?)?;
         m.add_function(wrap_pyfunction!(reconcile_area_yelt_to_all, m)?)?;
+        m.add_function(wrap_pyfunction!(elt_input_report, m)?)?;
         m.add_function(wrap_pyfunction!(aggregate_yelt_rows_parallel, m)?)?;
         Ok(())
     }

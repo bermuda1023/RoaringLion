@@ -35,7 +35,10 @@ import pyarrow as pa
 from app.db.database import get_session
 from app.engine.elt_simulator import (
     VENDOR_ELT_TRIALS,
+    elt_content_seed,
+    elt_input_warnings,
     reconcile_area_yelt_to_portfolio_all,
+    repeat_days_for,
     simulate_elt_arrays_to_yelt,
 )
 from app.engine.sim_generator import YeltTable
@@ -419,7 +422,31 @@ def ingest_rdm_elt_table(
     eff_trials = int(num_trials)
 
     sim_id = f"sim-rdm-{uuid.uuid4().hex[:8]}"
-    deal_seed = int(uuid.uuid4().hex[:8], 16)
+    # The per-deal seed comes from the ELT itself, so the same pull always gives the same losses.
+    deal_seed = elt_content_seed(
+        event_catalog_id=event_catalog_id,
+        seed=seed,
+        num_trials=eff_trials,
+        event_ids=ev_arr,
+        annual_rates=rate_arr,
+        mean_losses=mean_arr,
+        sd_indep=sdi_arr,
+        sd_corr=sdc_arr,
+        max_losses=cap_arr,
+        days=dy_arr,
+        rp_ids=rp_ids,
+        region_peril_keys=key_list,
+    )
+    elt_warnings, elt_report = elt_input_warnings(
+        event_ids=ev_arr,
+        annual_rates=rate_arr,
+        mean_losses=mean_arr,
+        sd_indep=sdi_arr,
+        sd_corr=sdc_arr,
+        max_losses=cap_arr,
+        rp_ids=rp_ids,
+        region_peril_keys=key_list,
+    )
     table, theoretical_aal = simulate_elt_arrays_to_yelt(
         sim_set_id=sim_id,
         name=name,
@@ -438,6 +465,7 @@ def ingest_rdm_elt_table(
         seed=seed,
         deal_seed=deal_seed,
         allow_non_seasonal_days=allow_non_seasonal_days,
+        repeat_days=repeat_days_for(allow_non_seasonal_days),
     )
 
     if all_elt_table is not None and all_elt_table.num_rows > 0:
@@ -479,6 +507,7 @@ def ingest_rdm_elt_table(
             seed=seed,
             deal_seed=deal_seed,
             allow_non_seasonal_days=allow_non_seasonal_days,
+            repeat_days=repeat_days_for(allow_non_seasonal_days),
         )
         table = reconcile_area_yelt_to_portfolio_all(table, all_yelt)
 
@@ -501,6 +530,8 @@ def ingest_rdm_elt_table(
             parameters={
                 "source": "RMS_RDM",
                 "num_trials": eff_trials,
+                "seed": seed,
+                "deal_seed": deal_seed,
                 "event_catalog_id": event_catalog_id,
                 "loss_unit": unit,
                 "area_keys": key_list,
@@ -510,6 +541,8 @@ def ingest_rdm_elt_table(
                 "sim_set_id": sim_id,
                 "simulated_aal": sim_aal,
                 "theoretical_aal": round(theoretical_aal, 4),
+                "theoretical_aal_after_exposure_cap": round(float(elt_report["simulated_aal"]), 4),
+                "warnings": elt_warnings,
             },
             breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=table.content_hash)],
         )
@@ -533,6 +566,7 @@ def ingest_rdm_elt_table(
         parquet_path=rec.parquet_path,
         is_industry_catalog=False,
         expected_annual_loss=sim_aal,
+        warnings=elt_warnings,
         manifest=manifest,
     )
 
