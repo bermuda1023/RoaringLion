@@ -4633,3 +4633,67 @@ tr.el-mix-off > td { background: rgba(254, 243, 199, 0.45); }
   background: var(--positive-bg);
   color: var(--positive);
 }
+
+/* Front-door password box (demo gate, not security). */
+.password-gate {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+}
+.password-gate__card {
+  width: 100%;
+  max-width: 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 28px 24px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.password-gate__title {
+  margin: 0 0 4px;
+  font-size: 22px;
+  color: var(--text-strong);
+}
+.password-gate__label {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.password-gate__input {
+  padding: 10px 12px;
+  font-size: 16px;
+  color: var(--text);
+  background: #fff;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+}
+.password-gate__input[aria-invalid='true'] {
+  border-color: #b91c1c;
+}
+.password-gate__button {
+  padding: 10px 12px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--navy);
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.password-gate__button:hover {
+  background: var(--navy-mid);
+}
+.password-gate__error {
+  margin: 0;
+  font-size: 13px;
+  color: #b91c1c;
+}
+.password-gate__hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
