@@ -15,6 +15,10 @@ from app.models.phase1 import IlwPriceRequest, IlwPriceResponse
 from app.services.lineage import LineageRegistry, canonical_hash
 
 
+class UnknownRegionPerilError(ValueError):
+    """The request names a region-peril the industry table does not have."""
+
+
 def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tuple[np.ndarray, float, float]:
     """Compute annual ILW payout vector ($M) across all trials, plus attach & exhaust probabilities (%).
 
@@ -23,20 +27,31 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
     yelt_keys = rp_keys_for(ind_yelt)
     key_to_id = {str(k).strip().upper(): idx for idx, k in enumerate(yelt_keys)}
     allowed = set(req.region_perils)
-    if not allowed or "ALL" in allowed:
+    if not allowed or any(str(k).strip().upper() == "ALL" for k in allowed):
         mask = np.ones(len(ind_yelt.losses), dtype=bool)
     else:
-        # US-ALL-WS means the four US wind codes, and any other code in the same
-        # selection stays. It does not replace the rest of the set.
-        expanded = set(allowed)
-        if "US-ALL-WS" in expanded:
-            expanded.discard("US-ALL-WS")
-            expanded.update(("US-FL-WS", "US-TX-WS", "US-SE-WS", "US-NE-WS"))
-        unknown = sorted(k for k in expanded if str(k).strip().upper() not in key_to_id)
+        # US-ALL-WS means every US wind key this table has, read from the table's own
+        # key list (US-FL-WS, US-TX-WS, ... on the house table; state keys on a state
+        # table). Any other code in the same selection stays.
+        wanted = {str(k).strip().upper() for k in allowed if str(k).strip()}
+        allowed_ids: set[int] = set()
+        if "US-ALL-WS" in wanted:
+            wanted.discard("US-ALL-WS")
+            us_wind = [idx for key, idx in key_to_id.items() if key.startswith("US-") and key.endswith("-WS")]
+            if not us_wind:
+                raise UnknownRegionPerilError(
+                    "US-ALL-WS matches no key on this industry table. "
+                    f"The table has: {', '.join(sorted(key_to_id)[:12])}."
+                )
+            allowed_ids.update(us_wind)
+        unknown = sorted(k for k in wanted if k not in key_to_id)
         if unknown:
-            raise ValueError(f"Unknown region-peril code(s): {', '.join(unknown[:8])}.")
-        allowed_ids = [key_to_id[str(k).strip().upper()] for k in expanded]
-        mask = np.isin(ind_yelt.rp_ids, allowed_ids)
+            raise UnknownRegionPerilError(
+                f"Unknown region-peril code(s): {', '.join(unknown[:8])}. "
+                f"The table has: {', '.join(sorted(key_to_id)[:12])}."
+            )
+        allowed_ids.update(key_to_id[k] for k in wanted)
+        mask = np.isin(ind_yelt.rp_ids, sorted(allowed_ids))
 
     ind_vals = np.where(mask, ind_yelt.losses, 0.0)
     n_trials = ind_yelt.num_trials

@@ -1738,6 +1738,61 @@ class SimSetStore:
             manifest=manifest,
         )
 
+    def _derived_loss_files(self, db, table: YeltTable, source_sim_set_id: str) -> list[dict] | None:
+        """Loss files for a table made from another table, with the source's vendor on each.
+
+        The file list is still one entry per key the new table holds. Only the vendor is
+        carried over: from the source file with the same key, else the vendor the table
+        or the source records for that peril, else the one vendor the whole source has.
+        Returns None when the source has no vendor, so nothing changes for such tables.
+        """
+        src = db.get(SimSetRecord, source_sim_set_id) if source_sim_set_id else None
+        if src is None or src.sim_set_id == table.sim_set_id:
+            return None
+        from app.services.model_views import vendor_from_sim
+
+        try:
+            src_files = json.loads(src.loss_files_json or "[]")
+        except json.JSONDecodeError:
+            src_files = []
+        by_key: dict[str, str] = {}
+        by_peril: dict[str, set[str]] = {}
+        every: set[str] = set()
+        for item in src_files if isinstance(src_files, list) else []:
+            if not isinstance(item, dict):
+                continue
+            vendor = str(item.get("vendor") or "").strip()
+            if not vendor:
+                continue
+            every.add(vendor)
+            pair = str(item.get("regionPeril") or f"{item.get('region')}-{item.get('peril')}").strip().upper()
+            by_key.setdefault(pair, vendor)
+            by_peril.setdefault(str(item.get("peril") or "").strip().upper(), set()).add(vendor)
+        guessed = vendor_from_sim(src)
+        whole = next(iter(every)) if len(every) == 1 else (guessed.value if guessed is not None and not every else None)
+        table_perils = {
+            str(k).strip().upper(): str(v).strip()
+            for k, v in (getattr(table, "peril_vendor_map", None) or {}).items()
+            if str(v or "").strip()
+        }
+        if not by_key and not table_perils and not whole:
+            return None
+
+        keys = rp_keys_for(table)
+        present = sorted({keys[int(i)] for i in np.unique(table.rp_ids) if 0 <= int(i) < len(keys)})
+        files: list[dict] = []
+        for key in present:
+            peril = str(key).rsplit("-", 1)[-1].strip().upper() if "-" in str(key) else ""
+            same_peril = by_peril.get(peril) or set()
+            vendor = (
+                by_key.get(str(key).strip().upper())
+                or table_perils.get(peril)
+                or (next(iter(same_peril)) if len(same_peril) == 1 else None)
+                or whole
+            )
+            files.extend(files_from_keys([key], sim_set_id=table.sim_set_id, name=table.name, vendor=vendor))
+        return files
+
     def register_derived(
         self,
         table: YeltTable,
@@ -1746,10 +1801,22 @@ class SimSetStore:
         breadcrumb: list[BreadcrumbStep],
         parameters: dict,
         is_industry: bool = False,
+        source_sim_set_id: str | None = None,
     ) -> SimSetDetail:
-        """Persist a YELT produced by a graph node or curve reshaper so it can be priced, exported or reused like any sim set."""
+        """Persist a YELT produced by a graph node or curve reshaper so it can be priced, exported or reused like any sim set.
+
+        The saved table keeps the vendor of the table it was made from. The source is
+        ``source_sim_set_id`` when given, otherwise the first sim set in ``breadcrumb``.
+        """
+        source_id = (source_sim_set_id or "").strip()
+        if not source_id:
+            source_id = next(
+                (str(step.entity_id) for step in breadcrumb if step.entity_type == "SIM_SET" and step.entity_id),
+                "",
+            )
         with get_session() as db:
-            rec = self._persist(db, table, SimSetFormat.DERIVED, is_industry=is_industry)
+            files = self._derived_loss_files(db, table, source_id)
+            rec = self._persist(db, table, SimSetFormat.DERIVED, is_industry=is_industry, loss_files=files)
             db.commit()
         aal = round(float(table.losses.sum()) / max(table.num_trials, 1), 4)
         manifest = lineage.record_manifest(

@@ -496,6 +496,7 @@ def require_known_region_peril(code: str, *, row_label: str) -> str:
 
     Blank codes are rejected. A vendor key is stored as given and is not mapped
     onto US-FL-WS. House REGION_PERILS remains the synthetic book catalogue.
+    A key must have a region part and a peril part (GULF-WS, not GULF).
     """
     key = (code or "").strip()
     if not key:
@@ -503,7 +504,20 @@ def require_known_region_peril(code: str, *, row_label: str) -> str:
             f"{row_label} has no region-peril code. Add a region_peril_key such as US-FL-WS or US-HI-WS, "
             "or declare the region and peril on the upload. Blank codes are not mapped to US-FL-WS."
         )
-    if key in RP_TO_ID or _VENDOR_RP.match(key):
+    if key in RP_TO_ID:
+        return key
+    if _VENDOR_RP.match(key):
+        # Every key is REGION-PERIL. The part after the last hyphen is the peril. A key
+        # with no peril part (GULF) cannot be listed as a loss file, picked in a filter,
+        # given an uplift or matched to a vendor by peril, so it is turned away here
+        # instead of being stored and then priced only under ALL.
+        region, _, peril = key.rpartition("-")
+        if not region.strip("-") or not peril:
+            raise CatalogueError(
+                f"{row_label} has region-peril code '{key}' with no peril part. "
+                f"Write it as REGION-PERIL, for example {key.strip('-') or 'GULF'}-WS, and upload again. "
+                "A code without a peril cannot be listed or filtered."
+            )
         return key
     raise CatalogueError(
         f"{row_label} has an unusable region-peril code '{key}'. "

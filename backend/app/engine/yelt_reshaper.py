@@ -272,6 +272,112 @@ def _summary_stats_for_reshape(
     return aal_v, multi_v, rp_map
 
 
+def _occurrence_groups(
+    t_ids: np.ndarray,
+    e_ids: np.ndarray,
+    days: np.ndarray,
+    rows: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Group the given rows into occurrences: rows that share (trial, event, day).
+
+    Returns ``(rows_in_group_order, group_starts, group_counts)``. Loaders keep a table
+    sorted by (trial, day, event), so the rows of one occurrence already sit together
+    and no sort is needed; an unsorted table is sorted here.
+    """
+    if rows.size == 0:
+        empty = np.zeros(0, dtype=np.int64)
+        return rows.astype(np.int64), empty, empty
+    t = t_ids[rows]
+    e = e_ids[rows]
+    d = days[rows]
+    in_order = bool(
+        np.all(
+            (t[1:] > t[:-1])
+            | ((t[1:] == t[:-1]) & ((d[1:] > d[:-1]) | ((d[1:] == d[:-1]) & (e[1:] >= e[:-1]))))
+        )
+    )
+    ordered = rows.astype(np.int64)
+    if not in_order:
+        order = np.lexsort((e, d, t))
+        ordered = ordered[order]
+        t, e, d = t[order], e[order], d[order]
+    is_new = np.empty(ordered.size, dtype=bool)
+    is_new[0] = True
+    is_new[1:] = (t[1:] != t[:-1]) | (e[1:] != e[:-1]) | (d[1:] != d[:-1])
+    starts = np.flatnonzero(is_new).astype(np.int64)
+    counts = np.diff(np.append(starts, ordered.size)).astype(np.int64)
+    return ordered, starts, counts
+
+
+def _occurrence_tag(t: np.ndarray, e: np.ndarray, d: np.ndarray) -> np.ndarray:
+    """One 64-bit tag per (trial, event, day). Equal occurrences always get equal tags.
+
+    Two different occurrences can share a tag by chance; the caller only uses a tag to
+    ask "might this year already hold this event on this day", and redraws when it might.
+    """
+    year_day = (t.astype(np.uint64) << np.uint64(16)) | d.astype(np.uint64)
+    return (e.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) ^ (year_day * np.uint64(0xC2B2AE3D27D4EB4F))
+
+
+def _place_clones(
+    new_trials: np.ndarray,
+    clone_events: np.ndarray,
+    clone_days: np.ndarray,
+    t_ids: np.ndarray,
+    e_ids: np.ndarray,
+    days: np.ndarray,
+    draw_years,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Years and days for cloned occurrences, so that no clone lands on an occurrence that is already there.
+
+    A clone that fell into a year which already holds the same event on the same day
+    would be read as one bigger event, not as one more event. Such a clone gets a new
+    year from ``draw_years``. If a free year cannot be found (very few years), the clone
+    moves to the next free day, which makes it a separate occurrence by definition.
+    """
+    new_trials = new_trials.copy()
+    new_days = clone_days.astype(np.uint16).copy()
+    n_clones = int(new_trials.size)
+    taken = np.sort(_occurrence_tag(t_ids, e_ids, days))
+    last = max(int(taken.size) - 1, 0)
+    tags = _occurrence_tag(new_trials, clone_events, new_days)
+    settled = np.zeros(n_clones, dtype=bool)
+    pending = np.arange(n_clones)
+    for _ in range(40):
+        p_tags = tags[pending]
+        if taken.size:
+            clash = taken[np.minimum(np.searchsorted(taken, p_tags), last)] == p_tags
+        else:
+            clash = np.zeros(pending.size, dtype=bool)
+        if settled.any():
+            clash |= np.isin(p_tags, tags[settled])
+        # Among the clones still looking for a year, the first to claim a slot keeps it.
+        _, first_pos = np.unique(p_tags, return_index=True)
+        repeat = np.ones(pending.size, dtype=bool)
+        repeat[first_pos] = False
+        clash |= repeat
+        settled[pending[~clash]] = True
+        pending = pending[clash]
+        if pending.size == 0:
+            return new_trials, new_days
+        new_trials[pending] = draw_years(int(pending.size))
+        tags[pending] = _occurrence_tag(new_trials[pending], clone_events[pending], new_days[pending])
+    # Not enough free years. Check exactly and move what still collides to a free day.
+    used = set(zip(t_ids.tolist(), e_ids.tolist(), days.tolist()))
+    used.update(
+        zip(new_trials[settled].tolist(), clone_events[settled].tolist(), new_days[settled].tolist())
+    )
+    for pos in pending.tolist():
+        key = (int(new_trials[pos]), int(clone_events[pos]), int(new_days[pos]))
+        tries = 0
+        while key in used and tries < 365:
+            key = (key[0], key[1], key[2] % 365 + 1)
+            tries += 1
+        used.add(key)
+        new_days[pos] = key[2]
+    return new_trials, new_days
+
+
 def reshape_yelt_curve(
     yelt: YeltTable,
     req: YeltReshapeRequest,
@@ -316,7 +422,8 @@ def reshape_yelt_curve(
         notes.append(f"Applied {req.severity_factor:.2f}× severity multiplier to {req.region_peril_key}.")
 
     # 2. Frequency scaling on matching region-peril events
-    #    - POISSON: independent uniform trial injection / event-level thinning
+    #    - POISSON: independent uniform trial injection / event-level thinning.
+    #      POISSON and NEGATIVE_BINOMIAL act on whole occurrences (see below).
     #    - NEGATIVE_BINOMIAL: Gamma-Poisson clustered injection (overdispersed active burst years)
     #    - YEAR_BLOCK: clones/drops entire active season blocks, preserving intra-year clustering & correlation
     freq_mode = req.frequency_mode or "POISSON"
@@ -380,9 +487,15 @@ def reshape_yelt_curve(
                             f"Year-Block Resampling ({req.frequency_factor:.2f}×): cleared {n_drop_yrs:,} active seasons ({n_drop:,} events)."
                         )
             elif req.frequency_factor > 1.0:
-                n_add = int(round((req.frequency_factor - 1.0) * m_idx.size))
+                # The unit is the occurrence: the matching rows that share
+                # (trial, event, day). All of them are cloned together into one new
+                # year and keep their day, so a multi-state event is never split.
+                occ_rows, occ_starts, occ_counts = _occurrence_groups(t_ids, e_ids, days, m_idx)
+                n_occ = int(occ_starts.size)
+                n_add = int(round((req.frequency_factor - 1.0) * n_occ))
                 if n_add > 0:
-                    chosen = rng.choice(m_idx, size=n_add, replace=True)
+                    picked = rng.choice(n_occ, size=n_add, replace=True)
+                    probs = None
                     if freq_mode == "NEGATIVE_BINOMIAL" and req.clustering_dispersion > 1.01:
                         mu_add = float(n_add) / float(n_trials)
                         # Exact Gamma-Poisson mixture: Var(N_add)/E[N_add] = 1 + mu_add / k = dispersion
@@ -391,33 +504,47 @@ def reshape_yelt_curve(
                         w_sum = float(np.sum(weights))
                         if w_sum > 0.0 and np.isfinite(w_sum):
                             probs = weights / w_sum
-                            new_trials = (rng.choice(n_trials, size=n_add, replace=True, p=probs) + 1).astype(np.uint32)
-                        else:
-                            new_trials = rng.integers(1, n_trials + 1, size=n_add, dtype=np.uint32)
                         notes.append(
                             f"Clustered NegBin ({req.frequency_factor:.2f}×, D={req.clustering_dispersion:.1f}): injected {n_add:,} events into bursty active years."
                         )
                     else:
-                        new_trials = rng.integers(1, n_trials + 1, size=n_add, dtype=np.uint32)
                         notes.append(f"Injected {n_add:,} cloned events ({req.frequency_factor:.2f}× Poisson frequency).")
-                    t_ids = np.concatenate([t_ids, new_trials])
+
+                    def _draw_years(size: int) -> np.ndarray:
+                        if probs is not None:
+                            return (rng.choice(n_trials, size=size, replace=True, p=probs) + 1).astype(np.uint32)
+                        return rng.integers(1, n_trials + 1, size=size, dtype=np.uint32)
+
+                    first_row = occ_rows[occ_starts[picked]]
+                    new_trials, new_days = _place_clones(
+                        _draw_years(n_add), e_ids[first_row], days[first_row], t_ids, e_ids, days, _draw_years
+                    )
+                    cnt = occ_counts[picked]
+                    within = np.arange(int(cnt.sum()), dtype=np.int64) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+                    chosen = occ_rows[np.repeat(occ_starts[picked], cnt) + within]
+                    t_ids = np.concatenate([t_ids, np.repeat(new_trials, cnt)])
                     e_ids = np.concatenate([e_ids, e_ids[chosen]])
-                    days = np.concatenate([days, days[chosen]])
+                    days = np.concatenate([days, np.repeat(new_days, cnt)])
                     rp_ids = np.concatenate([rp_ids, rp_ids[chosen]])
                     losses = np.concatenate([losses, losses[chosen]])
             else:
-                keep_prob = float(req.frequency_factor)
-                keep_mask = np.ones(losses.shape[0], dtype=bool)
-                drop_draw = rng.random(m_idx.size) > keep_prob
-                keep_mask[m_idx[drop_draw]] = False
-                n_drop = int(np.sum(drop_draw))
-                t_ids, e_ids, days, rp_ids, losses = (
-                    t_ids[keep_mask],
-                    e_ids[keep_mask],
-                    days[keep_mask],
-                    rp_ids[keep_mask],
-                    losses[keep_mask],
-                )
+                # Drop whole occurrences: every matching row of a dropped occurrence
+                # goes together. The number dropped is the target, not a per-row draw.
+                occ_rows, occ_starts, occ_counts = _occurrence_groups(t_ids, e_ids, days, m_idx)
+                n_occ = int(occ_starts.size)
+                n_drop = min(n_occ, int(round((1.0 - float(req.frequency_factor)) * n_occ)))
+                if n_drop > 0:
+                    drop_flag = np.zeros(n_occ, dtype=bool)
+                    drop_flag[rng.choice(n_occ, size=n_drop, replace=False)] = True
+                    keep_mask = np.ones(losses.shape[0], dtype=bool)
+                    keep_mask[occ_rows[np.repeat(drop_flag, occ_counts)]] = False
+                    t_ids, e_ids, days, rp_ids, losses = (
+                        t_ids[keep_mask],
+                        e_ids[keep_mask],
+                        days[keep_mask],
+                        rp_ids[keep_mask],
+                        losses[keep_mask],
+                    )
                 notes.append(f"Thinned {n_drop:,} events ({req.frequency_factor:.2f}× frequency).")
 
     # 3. Two-way top-down OEP curve-shaping (handles both frequency injection AND thinning)
