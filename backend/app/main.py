@@ -883,8 +883,13 @@ def _book_snapshot() -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]:
     return deals, {deal.programme_id: deal for deal in deals}
 
 
-def _compute_bound_gross_loss_vector(view: ViewOfRisk, currency: str | None = None) -> np.ndarray:
-    """Bound assumed book loss by trial. With `currency`, restated in it at the plan rate."""
+def _compute_bound_gross_loss_vector(
+    view: ViewOfRisk, currency: str | None = None, fx_out: dict[str, str] | None = None
+) -> np.ndarray:
+    """Bound assumed book loss by trial. With `currency`, restated in it at the plan rate.
+
+    `fx_out` receives the manifest entries for that restatement (rate and rate table id).
+    """
     all_contracts = CONTRACT_STORE.list_contracts()
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
     bound = [
@@ -897,13 +902,22 @@ def _compute_bound_gross_loss_vector(view: ViewOfRisk, currency: str | None = No
     if currency is not None:
         # The vector comes back in the book currency. A hedge quoted in another currency
         # is compared with the book in the hedge's own currency.
-        from app.services.currency import book_currency, fx_rate, require_known_currency, shown_currency
+        from app.services.currency import (
+            FX_PLAN_PROFILE_ID,
+            book_currency,
+            fx_rate,
+            fx_tag,
+            require_known_currency,
+            shown_currency,
+        )
 
         target = require_known_currency(currency, what="currency")
         book_ccy = book_currency((p.currency for p in bound), fallback=shown_currency(yelt.currency))
         rate = fx_rate(book_ccy, target)
         if abs(rate - 1.0) > 1e-15:
             vec = np.asarray(vec, dtype=np.float64) * rate
+            if fx_out is not None:
+                fx_out.update({"portfolio_fx": fx_tag(book_ccy, target, rate), "fx_profile": FX_PLAN_PROFILE_ID})
     return vec
 
 
@@ -1947,12 +1961,14 @@ def price_ilw(req: IlwPriceRequest) -> IlwPriceResponse:
         ind_yelt = SIM_STORE.get_yelt(req.industry_sim_set_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    gross_vec = _compute_bound_gross_loss_vector(req.portfolio_view, req.currency)
+    portfolio_fx: dict[str, str] = {}
+    gross_vec = _compute_bound_gross_loss_vector(req.portfolio_view, req.currency, portfolio_fx)
     return price_ilw_with_portfolio_hedge(
         req=req,
         ind_yelt=ind_yelt,
         portfolio_gross_loss_by_trial=gross_vec,
         lineage=LINEAGE,
+        portfolio_fx=portfolio_fx,
     )
 
 

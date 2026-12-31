@@ -40,7 +40,8 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
     w.writerow(["View", rollup.view.value])
     w.writerow(["Currency", rollup.currency])
     # Say which rate table and which rates turned each programme into the book currency.
-    fx_rows = sorted((k, v) for k, v in rollup.manifest.input_hashes.items() if k.startswith("fx_"))
+    hashes = getattr(rollup.manifest, "input_hashes", None) or {}
+    fx_rows = sorted((k, v) for k, v in hashes.items() if k.startswith("fx_"))
     for key, value in fx_rows:
         w.writerow(["FX" if key == "fx_profile" else f"FX {key.split(':', 1)[-1]}", value])
     w.writerow(["Trials", rollup.num_trials])

@@ -949,6 +949,7 @@ def test_api_ilw_pays_the_same_in_every_contract_currency(api):
     want = float(np.where(largest >= trigger, limit, 0.0).mean())
     assert 1.0 < want < limit
 
+    book_tvar: dict[str, float] = {}
     for currency in ("USD", "EUR", "GBP", "JPY"):
         graph = _graph(
             api,
@@ -981,6 +982,16 @@ def test_api_ilw_pays_the_same_in_every_contract_currency(api):
         assert priced.status_code == 200, priced.text[:300]
         assert priced.json()["expectedLossM"] == pytest.approx(want, abs=1e-4)
         assert priced.json()["currency"] == currency
+        # The hedge figures compare the payout with the book. The book is restated in the ILW's currency.
+        book_tvar[currency] = priced.json()["grossPortfolioTvar250M"]
+        ilw_hashes = priced.json()["manifest"]["inputHashes"]
+        if currency == "USD":
+            assert "portfolio_fx" not in ilw_hashes
+        else:
+            assert ilw_hashes["portfolio_fx"].startswith(f"USD->{currency}@"), ilw_hashes
+            assert ilw_hashes["fx_profile"] == FX_PLAN_PROFILE_ID
+            rate = _rate("USD", currency)
+            assert book_tvar[currency] == pytest.approx(book_tvar["USD"] * rate, abs=6e-5 * rate + 6e-5)
 
     bad = api.client.post("/api/ilw/price", json={"triggerBn": trigger, "limitM": limit, "currency": "ZZZ"})
     assert bad.status_code == 422, bad.text[:300]
