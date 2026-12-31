@@ -189,12 +189,28 @@ def compute_gross_net_retro_allocation(
 
         fits_by_programme = load_fit_map(p.programme_id for p in programmes)
     catalog_by_id = link_catalog_for_programmes(programmes, all_programmes)
-    for entry in extract_rollup_layers(
+    # One currency for the whole allocation: the programmes' own when they share one, else the
+    # reporting currency at the plan rate. An unknown currency is refused by name.
+    from app.services.currency import (
+        book_currency,
+        book_fx_manifest_entries,
+        book_fx_rates,
+        convert_rollup_entries,
+        shown_currency,
+    )
+
+    currency = book_currency((p.currency for p in programmes), fallback=shown_currency(yelt.currency))
+    book_fx_rates(programmes, currency)
+    alloc_entries = extract_rollup_layers(
         programmes,
         ann_by_prog,
         rip_by_prog,
         all_programmes=catalog_by_id,
-    ):
+    )
+    ccy_by_pid = {pid: p.currency for pid, p in catalog_by_id.items()}
+    ccy_by_pid.update({p.programme_id: p.currency for p in programmes})
+    fx_converted = convert_rollup_entries(alloc_entries, ccy_by_pid, currency)
+    for entry in alloc_entries:
         sign = -1.0 if entry.is_hedge else 1.0
         loss = np.asarray(entry.loss_vec, dtype=np.float64)
         rip = np.asarray(entry.rip_vec, dtype=np.float64)
@@ -212,14 +228,17 @@ def compute_gross_net_retro_allocation(
 
             share = float(entry.signed_line)
             entry_prog = catalog_by_id.get(getattr(entry, "source_programme_id", "") or "") or catalog_by_id.get(entry.programme_id)
+            # The saved mix is in the programme's currency: blend there, then restate.
+            entry_fx = fx_converted.get((entry.programme_id, entry.layer_id), 1.0)
             blended_el = float(
                 economics_from_candidates(
                     rollup_mix_keys(entry, entry.programme_id),
-                    model_el,
+                    model_el / entry_fx,
                     share,
                     fits_by_programme,
                     active_vendor=getattr(entry_prog, "active_model_view", None),
                 )
+                * entry_fx
             )
             blend_delta = blended_el - model_el
             max_rip_1x = getattr(entry, "max_rip_1x", None)
@@ -245,15 +264,6 @@ def compute_gross_net_retro_allocation(
             "rip_blend_delta": rip_blend_delta,
             "is_hedge": bool(entry.is_hedge),
         })
-
-    currencies = {(p.currency or "USD") for p in programmes}
-    if len(currencies) > 1:
-        raise ValueError(
-            "These programmes are not in one currency ("
-            + ", ".join(sorted(currencies))
-            + "). Convert them before allocating."
-        )
-    currency = next(iter(currencies), "USD")
 
     mat = np.vstack(layer_vecs) if layer_vecs else np.zeros((0, yelt.num_trials))
     rip_mat = np.vstack(rip_vecs) if rip_vecs else np.zeros((0, yelt.num_trials))
@@ -457,7 +467,12 @@ def compute_gross_net_retro_allocation(
     compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     manifest = lineage.record_manifest(
         run_type="GROSS_NET_RETRO_ALLOCATION",
-        input_hashes={"sim_set": yelt.content_hash, "ind_sim_set": ind_yelt.content_hash, "req": canonical_hash(req.model_dump())},
+        input_hashes={
+            "sim_set": yelt.content_hash,
+            "ind_sim_set": ind_yelt.content_hash,
+            "req": canonical_hash(req.model_dump()),
+            **(book_fx_manifest_entries(programmes, currency) if fx_converted else {}),
+        },
         parameters=req.model_dump(),
         output_payload={"net_mean_roc_pct": waterfall.net_mean_roc_pct, "net_tvar_250": waterfall.net_tvar_250},
         breadcrumb=[

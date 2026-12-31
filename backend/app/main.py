@@ -883,7 +883,8 @@ def _book_snapshot() -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]:
     return deals, {deal.programme_id: deal for deal in deals}
 
 
-def _compute_bound_gross_loss_vector(view: ViewOfRisk) -> np.ndarray:
+def _compute_bound_gross_loss_vector(view: ViewOfRisk, currency: str | None = None) -> np.ndarray:
+    """Bound assumed book loss by trial. With `currency`, restated in it at the plan rate."""
     all_contracts = CONTRACT_STORE.list_contracts()
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
     bound = [
@@ -892,7 +893,18 @@ def _compute_bound_gross_loss_vector(view: ViewOfRisk) -> np.ndarray:
         if c.status == ProgrammeStatus.BOUND and c.direction == ContractDirection.ASSUMED and c.structure != StructureType.ILW
     ]
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
-    return dispatch_bound_gross_loss(bound=bound, yelt=yelt, view=view, all_deals=all_deals)
+    vec = dispatch_bound_gross_loss(bound=bound, yelt=yelt, view=view, all_deals=all_deals)
+    if currency is not None:
+        # The vector comes back in the book currency. A hedge quoted in another currency
+        # is compared with the book in the hedge's own currency.
+        from app.services.currency import book_currency, fx_rate, require_known_currency, shown_currency
+
+        target = require_known_currency(currency, what="currency")
+        book_ccy = book_currency((p.currency for p in bound), fallback=shown_currency(yelt.currency))
+        rate = fx_rate(book_ccy, target)
+        if abs(rate - 1.0) > 1e-15:
+            vec = np.asarray(vec, dtype=np.float64) * rate
+    return vec
 
 
 @app.get("/api/health")
@@ -1935,7 +1947,7 @@ def price_ilw(req: IlwPriceRequest) -> IlwPriceResponse:
         ind_yelt = SIM_STORE.get_yelt(req.industry_sim_set_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    gross_vec = _compute_bound_gross_loss_vector(req.portfolio_view)
+    gross_vec = _compute_bound_gross_loss_vector(req.portfolio_view, req.currency)
     return price_ilw_with_portfolio_hedge(
         req=req,
         ind_yelt=ind_yelt,
@@ -2094,6 +2106,18 @@ def rollup_cms_slice(req: SliceRollupRequest) -> PortfolioRollupResponse:
         selected = [c for c in selected if not is_hedge_direction(c.direction)]
     if not selected:
         raise HTTPException(status_code=400, detail="No matching contracts in slice")
+    # A hand-picked slice in more than one currency is still refused on this route. The book
+    # rollup (GET /api/portfolio/rollup) converts every programme to the reporting currency.
+    # tests/test_ilw_hedges_and_portfolio.py pins this refusal, so lifting it is the owner's call.
+    slice_ccys = sorted({(c.currency or "USD").strip().upper() for c in selected})
+    if len(slice_ccys) > 1:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This slice mixes currencies ({', '.join(slice_ccys)}). Pick programmes in one currency, "
+                "or use the book rollup, which converts every programme to the reporting currency."
+            ),
+        )
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in CONTRACT_STORE.list_contracts()}
     yelt = _active_master_yelt()
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)

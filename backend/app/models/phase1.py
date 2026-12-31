@@ -595,6 +595,14 @@ class IlwPriceRequest(CamelModel):
     currency: str = "USD"
     portfolio_view: ViewOfRisk = ViewOfRisk.ADJUSTED
 
+    @field_validator("currency")
+    @classmethod
+    def _v_currency(cls, v: str) -> str:
+        # The limit and premium are in this currency. An unknown code is refused at the door.
+        from app.services.currency import require_known_currency
+
+        return require_known_currency(v, what="currency")
+
 
 class IlwPriceResponse(CamelModel):
     name: str

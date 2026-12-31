@@ -259,7 +259,16 @@ def currency_from_values(values: Iterable[Any], *, what: str = "The loss file") 
 
 
 def currency_from_header(column_name: Any) -> str | None:
-    """Currency named in a loss column header, e.g. `loss_eur` or `Loss (GBP m)`. None when there is none."""
+    """Currency named in a loss column header, e.g. `loss_eur` or `Loss (GBP m)`. None when there is none.
+
+    The upload template's own unit headers (`loss_usd`, `loss_usd_m`, `mean_loss_usd_k` and the
+    like) use "usd" as a unit word: whole amounts, thousands or millions. They are used for
+    files in any currency, so they do not count as stating the currency.
+    """
+    from app.services.loss_catalogue import unit_from_header
+
+    if unit_from_header(str(column_name or "")) is not None:
+        return None
     token = ""
     tokens: list[str] = []
     for ch in str(column_name or ""):
@@ -316,3 +325,64 @@ def is_stated_currency(raw: Any) -> bool:
 def shown_currency(raw: Any, default: Any = "USD") -> str:
     """Currency to show for a loss table: its own, or `default` when it was never stated."""
     return normalise_currency(raw) if is_stated_currency(raw) else normalise_currency(default) or "USD"
+
+
+# ---------------------------------------------------------------------------
+# Book-level totals in one currency
+# ---------------------------------------------------------------------------
+
+def convert_rollup_entries(entries: Iterable[Any], currency_of: dict[str, str], target: Any) -> dict[tuple[str, str], float]:
+    """Restate rollup layer entries in the book currency `target`, in place.
+
+    `entries` are `RollupLayerEntry` objects (one contract layer each). `currency_of`
+    maps a programme id to the currency that programme is priced in.
+
+    Two rates can apply to one entry. Terms (limit, premium, attachment, RIP cap) are
+    in the currency of the programme that owns the layer. Loss and reinstatement
+    vectors come from the programme that models the layer, which a pricing link can
+    make a different programme. Each part is converted from its own currency.
+
+    Returns `(programme id, layer id) -> loss rate` for entries that were converted,
+    so a caller can restate amounts it adds later (such as an experience blend).
+    An entry already in the book currency is left untouched, bit for bit.
+    """
+    dst = normalise_currency(target) or REPORTING_CURRENCY
+    converted: dict[tuple[str, str], float] = {}
+    for entry in entries:
+        owner_ccy = normalise_currency(currency_of.get(entry.programme_id)) or dst
+        source_id = getattr(entry, "source_programme_id", "") or entry.programme_id
+        model_ccy = normalise_currency(currency_of.get(source_id)) or owner_ccy
+        if owner_ccy == dst and model_ccy == dst:
+            continue
+        try:
+            term_rate = fx_rate(owner_ccy, dst)
+            loss_rate = fx_rate(model_ccy, dst)
+        except ValueError as exc:
+            raise CurrencyError(
+                f"Layer '{entry.layer_name}' of programme {entry.programme_id} cannot be converted to the "
+                f"book currency {dst}: {exc}"
+            ) from exc
+        if abs(term_rate - 1.0) > 1e-15:
+            entry.limit_1x = float(entry.limit_1x) * term_rate
+            entry.prem_1x = float(entry.prem_1x) * term_rate
+            entry.limit = float(entry.limit) * term_rate
+            entry.premium = float(entry.premium) * term_rate
+            if entry.attachment_1x_m is not None:
+                entry.attachment_1x_m = float(entry.attachment_1x_m) * term_rate
+            if entry.max_rip_1x is not None:
+                entry.max_rip_1x = float(entry.max_rip_1x) * term_rate
+        if abs(loss_rate - 1.0) > 1e-15:
+            # New arrays: the originals can be shared with the programme's own result maps.
+            entry.loss_vec = entry.loss_vec * loss_rate
+            entry.rip_vec = entry.rip_vec * loss_rate
+            entry.loss_vec_1x = entry.loss_vec_1x * loss_rate
+            entry.rip_vec_1x = entry.rip_vec_1x * loss_rate
+            entry.occ_vec_1x = entry.occ_vec_1x * loss_rate
+            entry.expected_rip = float(entry.expected_rip) * loss_rate
+            entry.expected_rip_1x = float(entry.expected_rip_1x) * loss_rate
+            # Event streams are scaled by `event_scale` when they are added to the book.
+            entry.event_scale = float(entry.event_scale) * loss_rate
+            if entry.event_scale_1x is not None:
+                entry.event_scale_1x = float(entry.event_scale_1x) * loss_rate
+        converted[(entry.programme_id, entry.layer_id)] = loss_rate
+    return converted

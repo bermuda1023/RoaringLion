@@ -370,7 +370,13 @@ def _programme_fx_rate(programme: ProgrammeDeal, yelt: YeltTable) -> tuple[float
         return 1.0, None
     from app.services.currency import fx_rate_between
 
-    rate = fx_rate_between(src_ccy, deal_ccy)
+    try:
+        rate = fx_rate_between(src_ccy, deal_ccy)
+    except ValueError as exc:
+        # Name the programme, so a book-level run says which deal has the bad currency.
+        raise CurrencyError(
+            f"Programme {programme.programme_id} is in {deal_ccy} and its loss table is in {src_ccy}: {exc}"
+        ) from exc
     return rate, f"{src_ccy}->{deal_ccy}@{rate:.6f}"
 
 
@@ -2710,10 +2716,25 @@ def evaluate_portfolio_rollup(
         return cached
     t0 = time.perf_counter()
     active_progs = [p for p in programmes if include_hedges or not is_hedge_direction(p.direction)]
-    currencies = {p.currency for p in active_progs}
-    if len(currencies) > 1:
-        raise ValueError(f"Cannot silently mix currencies in portfolio rollup without FX_CONVERSION: {sorted(currencies)}")
-    portfolio_currency = next(iter(currencies), yelt.currency)
+    # Book totals are stated in one currency. A book in one currency stays in it. A mixed book
+    # is converted, programme by programme, to the reporting currency at the plan rate. A
+    # currency the rate table does not hold raises CurrencyError: nothing is added one-for-one.
+    from app.services.currency import (
+        book_currency,
+        book_fx_manifest_entries,
+        book_fx_rates,
+        convert_rollup_entries,
+        shown_currency,
+    )
+
+    portfolio_currency = book_currency(
+        (p.currency for p in active_progs), fallback=shown_currency(yelt.currency)
+    )
+    book_fx_rates(active_progs, portfolio_currency)  # fail early, naming the programme
+    ccy_by_pid: dict[str, str] = {pid: p.currency for pid, p in (all_programmes or {}).items()}
+    ccy_by_pid.update({p.programme_id: p.currency for p in active_progs})
+    # (programme id, layer id) -> rate applied, for layers that were converted.
+    fx_converted: dict[tuple[str, str], float] = {}
     long_progs = [p for p in active_progs if not is_hedge_direction(p.direction)]
     hedge_progs = [p for p in active_progs if is_hedge_direction(p.direction)]
     link_catalog = link_catalog_for_programmes(active_progs, all_programmes)
@@ -2829,6 +2850,7 @@ def evaluate_portfolio_rollup(
                 include_1x=False,
                 consume_maps=True,
             )
+            fx_converted.update(convert_rollup_entries(local, ccy_by_pid, portfolio_currency))
             for e in local:
                 if len(e.rip_vec):
                     if e.is_hedge:
@@ -2935,6 +2957,7 @@ def evaluate_portfolio_rollup(
             include_1x=False,
             consume_maps=True,
         )
+        fx_converted.update(convert_rollup_entries(deferred_entries, ccy_by_pid, portfolio_currency))
         for e in deferred_entries:
             src_pid = getattr(e, "source_programme_id", "") or e.programme_id
             if src_pid in ev_by_prog:
@@ -3004,13 +3027,16 @@ def evaluate_portfolio_rollup(
                 prog_vendor_by_id.get(getattr(entry, "source_programme_id", "") or "")
                 or prog_vendor_by_id.get(entry.programme_id)
             )
+            # The saved experience mix is an amount in the programme's own currency. Blend
+            # there, then restate in book currency. The rate is 1.0 for an unconverted layer.
+            entry_fx = fx_converted.get((entry.programme_id, entry.layer_id), 1.0)
             blended = economics_from_candidates(
                 rollup_mix_keys(entry, entry.programme_id),
-                model_el,
+                model_el / entry_fx,
                 share,
                 fits_by_programme,
                 active_vendor=entry_vendor,
-            )
+            ) * entry_fx
             blend_delta = float(blended) - model_el
             max_rip_1x = getattr(entry, "max_rip_1x", None)
             max_rip_line = None if max_rip_1x is None else float(max_rip_1x) * share
@@ -3199,6 +3225,19 @@ def evaluate_portfolio_rollup(
     break_even_prob = float(np.mean(trial_profit >= 0.0)) * 100.0
     rotvar = (exp_profit / float(port_tvar_250)) * 100.0 if float(port_tvar_250) > 1e-9 else 0.0
 
+    if fx_converted:
+        # Programmes were converted: write the book currency, the rate table and each rate used.
+        fx_entries = book_fx_manifest_entries(active_progs, portfolio_currency)
+        input_hashes.update(fx_entries)
+        for fx_key, fx_value in sorted(fx_entries.items()):
+            if fx_key.startswith("fx_conversion:"):
+                breadcrumbs.append(
+                    BreadcrumbStep(
+                        entity_type="FX_CONVERSION",
+                        entity_id=fx_value,
+                        label=f"FX Conversion to book currency ({fx_value}, {fx_entries['fx_profile']})",
+                    )
+                )
     manifest = lineage.record_manifest(
         run_type="PORTFOLIO_ROLLUP",
         input_hashes=input_hashes,

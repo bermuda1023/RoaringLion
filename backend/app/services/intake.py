@@ -1747,6 +1747,7 @@ class SubmissionIntakeService:
                 event_rate_filename=event_rate_filename,
                 folder_bucket=folder_bucket,
                 contract_stage=contract_stage,
+                loss_currency=loss_currency,
             )
         with ingest_lock:
             return self._ingest_file_holding_gate(
@@ -1776,6 +1777,7 @@ class SubmissionIntakeService:
                 event_rate_filename=event_rate_filename,
                 folder_bucket=folder_bucket,
                 contract_stage=contract_stage,
+                loss_currency=loss_currency,
             )
 
     def _ingest_file_holding_gate(
@@ -1807,6 +1809,7 @@ class SubmissionIntakeService:
         event_rate_filename: str | None = None,
         folder_bucket: str | None = None,
         contract_stage: str | None = None,
+        loss_currency: str | None = None,
     ) -> SubmissionDraftOut:
         """Ingest one file. Caller holds the one-at-a-time slot.
 
