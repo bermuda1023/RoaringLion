@@ -19,8 +19,8 @@ Rules the rest of the code follows:
 - A currency that is not in the plan rate table cannot be converted. Callers get a
   `ValueError` (the API turns it into a 422). Nothing is added one-for-one.
 
-The rate table itself stays in `app.engine.pricing_periods_fx`. It is imported
-inside the functions because that module imports the DAG runner.
+This module imports nothing from the engine, so models, services and the engine can
+all use it. `app.engine.pricing_periods_fx` re-exports the table and the lookup.
 """
 
 from __future__ import annotations
@@ -28,15 +28,67 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+from app.models.common import CamelModel
+
 # The one reporting currency for book-level totals of a mixed-currency book.
 REPORTING_CURRENCY = "USD"
 
 # The one plan rate table. Client-set rates are a product decision that is not made yet.
 FX_PLAN_PROFILE_ID = "FX-2027-PLAN"
 
-# How a loss table came by its currency label.
-CURRENCY_STATED = "STATED"    # read from the file, or typed in by the user
-CURRENCY_ASSUMED = "ASSUMED"  # nothing said what it was, so a default was written
+# In-memory and stored label of a loss table whose currency nobody stated. It is the
+# ISO 4217 code for "no currency". A table with this label is read as the programme's
+# currency, is never converted, and puts a warning on the result.
+CURRENCY_NOT_STATED = "XXX"
+
+
+class CurrencyError(ValueError):
+    """A currency problem the user can fix: an unknown code, a missing rate, mixed currencies.
+
+    It is a `ValueError`, so every existing `except ValueError` still catches it. The API
+    also turns any that escapes into a 422 with the message, so it is never a 500.
+    """
+
+
+class FxRateTable(CamelModel):
+    profile_id: str
+    as_of_date: str
+    base_currency: str = "USD"
+    rates_to_base: dict[str, float]  # e.g. EUR: 1.09, GBP: 1.27, JPY: 0.0067
+
+
+DEFAULT_FX_TABLES: dict[str, FxRateTable] = {
+    "FX-2027-PLAN": FxRateTable(
+        profile_id="FX-2027-PLAN",
+        as_of_date="2027-01-01",
+        base_currency="USD",
+        rates_to_base={
+            "USD": 1.0,
+            "EUR": 1.09,
+            "GBP": 1.27,
+            "JPY": 0.0067,
+            "AUD": 0.66,
+            "CAD": 0.73,
+            "CHF": 1.13,
+            "NZD": 0.60,
+            "BMD": 1.0,
+        },
+    ),
+}
+
+
+def fx_rate_between(from_ccy: str, to_ccy: str, profile_id: str = "FX-2027-PLAN") -> float:
+    """Return exact conversion multiplier from `from_ccy` into `to_ccy` using the named FX profile."""
+    src = (from_ccy or "USD").strip().upper()
+    dst = (to_ccy or "USD").strip().upper()
+    if src == dst:
+        return 1.0
+    tbl = DEFAULT_FX_TABLES.get(profile_id)
+    if not tbl:
+        raise CurrencyError(f"Unknown FX profile: {profile_id}")
+    if src not in tbl.rates_to_base or dst not in tbl.rates_to_base:
+        raise CurrencyError(f"Currency pair {src}/{dst} missing from FX profile {profile_id}")
+    return float(tbl.rates_to_base[src]) / float(tbl.rates_to_base[dst])
 
 
 def normalise_currency(raw: Any) -> str:
@@ -46,8 +98,6 @@ def normalise_currency(raw: Any) -> str:
 
 def known_currencies(profile_id: str = FX_PLAN_PROFILE_ID) -> list[str]:
     """Currency codes the plan rate table can convert, in a stable order."""
-    from app.engine.pricing_periods_fx import DEFAULT_FX_TABLES
-
     table = DEFAULT_FX_TABLES.get(profile_id)
     return sorted(table.rates_to_base) if table else []
 
@@ -66,9 +116,9 @@ def require_known_currency(raw: Any, *, what: str = "Currency") -> str:
     code = normalise_currency(raw)
     allowed = known_currencies()
     if not code:
-        raise ValueError(f"{what} is blank. Use one of: {', '.join(allowed)}.")
+        raise CurrencyError(f"{what} is blank. Use one of: {', '.join(allowed)}.")
     if code not in allowed:
-        raise ValueError(
+        raise CurrencyError(
             f"{what} '{code}' is not in the FX rate table {FX_PLAN_PROFILE_ID}. "
             f"Use one of: {', '.join(allowed)}."
         )
@@ -80,8 +130,6 @@ def fx_rate(from_ccy: Any, to_ccy: Any, profile_id: str = FX_PLAN_PROFILE_ID) ->
 
     Raises `ValueError` when either currency is not in the table.
     """
-    from app.engine.pricing_periods_fx import fx_rate_between
-
     return fx_rate_between(normalise_currency(from_ccy) or "USD", normalise_currency(to_ccy) or "USD", profile_id=profile_id)
 
 
@@ -127,7 +175,7 @@ def book_fx_rates(programmes: Iterable[Any], target: Any) -> dict[str, float]:
             out[prog.programme_id] = fx_rate(src, dst)
         except ValueError as exc:
             name = getattr(prog, "programme_name", "") or prog.programme_id
-            raise ValueError(
+            raise CurrencyError(
                 f"Programme '{name}' ({prog.programme_id}) is in {src}, which cannot be converted to the "
                 f"book currency {dst}: {exc}"
             ) from exc
@@ -167,3 +215,104 @@ def money_prefix(currency: Any) -> str:
     """Text printed in front of an amount. USD keeps the dollar sign. Unknown codes print the code."""
     code = normalise_currency(currency) or "USD"
     return _SYMBOLS.get(code, f"{code} ")
+
+
+# ---------------------------------------------------------------------------
+# Currency of an uploaded loss file
+# ---------------------------------------------------------------------------
+
+# Column names that hold a currency code, compared lower-case with spaces, dashes and underscores removed.
+_CURRENCY_COLUMN_NAMES = frozenset({"currency", "ccy", "curr", "currencycode", "losscurrency", "lossccy", "cur"})
+
+
+def _clean_header(name: Any) -> str:
+    return "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+
+
+def find_currency_column(header: Iterable[Any]) -> str | None:
+    """Name of the column that holds a currency code, or None."""
+    for name in header:
+        if _clean_header(name) in _CURRENCY_COLUMN_NAMES:
+            return str(name)
+    return None
+
+
+def currency_from_values(values: Iterable[Any], *, what: str = "The loss file") -> str | None:
+    """The one currency a currency column holds. None when the column is empty.
+
+    More than one currency is refused: rows in different currencies cannot be added.
+    An unknown code is refused too.
+    """
+    seen = {normalise_currency(v) for v in values}
+    seen.discard("")
+    seen.discard("NONE")
+    seen.discard("NULL")
+    seen.discard("NAN")
+    if not seen:
+        return None
+    if len(seen) > 1:
+        raise CurrencyError(
+            f"{what} holds more than one currency ({', '.join(sorted(seen))}). "
+            "Split it by currency and upload each part on its own."
+        )
+    return require_known_currency(next(iter(seen)), what=f"{what} currency")
+
+
+def currency_from_header(column_name: Any) -> str | None:
+    """Currency named in a loss column header, e.g. `loss_eur` or `Loss (GBP m)`. None when there is none."""
+    token = ""
+    tokens: list[str] = []
+    for ch in str(column_name or ""):
+        if ch.isalpha():
+            token += ch
+        else:
+            if token:
+                tokens.append(token)
+            token = ""
+    if token:
+        tokens.append(token)
+    allowed = set(known_currencies())
+    found = {t.upper() for t in tokens if len(t) == 3 and t.upper() in allowed}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def resolve_loss_file_currency(
+    stated: Any,
+    file_currency: str | None,
+    *,
+    what: str = "The loss file",
+) -> tuple[str, list[str]]:
+    """Decide the currency label of an uploaded loss file. Returns `(label, warnings)`.
+
+    Order: the currency the user typed on the upload, then the currency the file
+    itself carries. When neither exists the label is `CURRENCY_NOT_STATED` and a
+    warning says so. Nothing is stamped USD by default, because the label drives
+    automatic conversion.
+    """
+    typed = normalise_currency(stated)
+    if typed == CURRENCY_NOT_STATED:
+        typed = ""
+    if typed:
+        typed = require_known_currency(typed, what="The currency typed on the upload")
+        if file_currency and file_currency != typed:
+            raise CurrencyError(
+                f"{what} says its currency is {file_currency}, but {typed} was typed on the upload. "
+                "Correct one of them."
+            )
+        return typed, []
+    if file_currency:
+        return file_currency, []
+    return CURRENCY_NOT_STATED, [
+        f"{what} does not state a currency. It will be read as the currency of each programme "
+        "that uses it, with no conversion. State the currency on the upload if it is different."
+    ]
+
+
+def is_stated_currency(raw: Any) -> bool:
+    code = normalise_currency(raw)
+    return bool(code) and code != CURRENCY_NOT_STATED
+
+
+def shown_currency(raw: Any, default: Any = "USD") -> str:
+    """Currency to show for a loss table: its own, or `default` when it was never stated."""
+    return normalise_currency(raw) if is_stated_currency(raw) else normalise_currency(default) or "USD"

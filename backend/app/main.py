@@ -678,6 +678,19 @@ async def _license_entitlement_exceeded(request: Request, exc: LicenseEntitlemen
     )
 
 
+from app.services.currency import CurrencyError
+
+
+@app.exception_handler(CurrencyError)
+async def _currency_problem(request: Request, exc: CurrencyError) -> JSONResponse:
+    """A currency the rate table cannot convert is the user's to fix: 422 with the reason, never a 500."""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": str(exc)},
+        headers=_cors_headers_for_origin(request.headers.get("origin")),
+    )
+
+
 @app.exception_handler(FundAssumptionsReadError)
 async def _fund_assumptions_unread(_request: Request, exc: FundAssumptionsReadError) -> JSONResponse:
     return JSONResponse(status_code=503, content={"detail": str(exc)})
@@ -981,7 +994,8 @@ async def ingest_yelt_upload(
     name: str = Form(...),
     event_catalog_id: str = Form("SYNTH_CAT_V1"),
     num_trials: int | None = Form(None),
-    currency: str = Form("USD"),
+    # Left out, the currency is read from the file. It is never stamped USD on a guess.
+    currency: str | None = Form(None),
     trial_col: str = Form("trial_id"),
     event_col: str = Form("event_id"),
     loss_col: str = Form("loss_amount"),
@@ -1076,7 +1090,8 @@ async def ingest_loss_file(
     name: str = Form(...),
     event_catalog_id: str = Form("SYNTH_CAT_V1"),
     num_trials: int | None = Form(None),
-    currency: str = Form("USD"),
+    # Left out, the currency is read from the file. It is never stamped USD on a guess.
+    currency: str | None = Form(None),
     trial_col: str = Form(""),
     event_col: str = Form(""),
     loss_col: str = Form(""),

@@ -267,8 +267,7 @@ def apply_deal_view(
 # - Every conversion that was really done is written on the manifest with its rate.
 # ---------------------------------------------------------------------------
 
-# In-memory label of a loss table whose currency nobody stated. See app.services.currency.
-CURRENCY_NOT_STATED = "XXX"
+from app.services.currency import CURRENCY_NOT_STATED, CurrencyError  # noqa: E402
 
 # Nodes that pass amounts on without looking at their size.
 _FX_PASS_THROUGH_TYPES = frozenset({
@@ -306,12 +305,12 @@ def _resolve_fx_node_rate(node: Any, yelt_currency: str | None, programme_curren
             if not np.isfinite(val) or val <= 0.0:
                 raise ValueError(f"Node {node.node_id} FX rate must be positive")
             return val
-    from app.engine.pricing_periods_fx import fx_rate_between
+    from app.services.currency import fx_rate_between
 
     from_ccy = str(params.get("fromCurrency") or yelt_currency or "USD").strip().upper()
     to_ccy = str(params.get("toCurrency") or programme_currency or "USD").strip().upper()
     if from_ccy == CURRENCY_NOT_STATED:
-        raise ValueError(
+        raise CurrencyError(
             f"FX node {node.node_id} cannot look up a rate: the loss table does not state its currency. "
             "Set the node's from-currency or its rate, or state the currency on the loss file."
         )
@@ -369,7 +368,7 @@ def _programme_fx_rate(programme: ProgrammeDeal, yelt: YeltTable) -> tuple[float
         return 1.0, None
     if _fx_explicit_only(programme.graph):
         return 1.0, None
-    from app.engine.pricing_periods_fx import fx_rate_between
+    from app.services.currency import fx_rate_between
 
     rate = fx_rate_between(src_ccy, deal_ccy)
     return rate, f"{src_ccy}->{deal_ccy}@{rate:.6f}"
@@ -452,22 +451,22 @@ def _walk_fx_streams(
         prior_term = next((s["term"] for s in ins if s["term"]), "")
         if t == NodeType.FX_CONVERSION:
             if "INDEX" in kinds:
-                raise ValueError(
+                raise CurrencyError(
                     f"FX node '{name(nid)}' sits on an industry index. The index trigger is tested in the "
                     "index's own currency, so the index is never converted. Remove the FX node."
                 )
             if prior_fx:
-                raise ValueError(
+                raise CurrencyError(
                     f"Two FX nodes on one path ('{prior_fx}' then '{name(nid)}'). A stream is converted once. "
                     "Remove one of them."
                 )
             if prior_term:
-                raise ValueError(
+                raise CurrencyError(
                     f"FX node '{name(nid)}' sits after '{prior_term}'. Put the FX node between the loss source "
                     "and the first term, so the terms are applied to amounts in programme currency."
                 )
             if applied is None:
-                raise ValueError(
+                raise CurrencyError(
                     f"FX node '{name(nid)}' is fed by streams that were converted at different rates. "
                     "Give each stream its own FX node."
                 )

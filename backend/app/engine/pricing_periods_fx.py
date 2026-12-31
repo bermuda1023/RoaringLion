@@ -173,45 +173,10 @@ def compute_seasonal_earning(yelt: YeltTable, region_peril_key: str, as_of_day: 
     )
 
 
-class FxRateTable(CamelModel):
-    profile_id: str
-    as_of_date: str
-    base_currency: str = "USD"
-    rates_to_base: dict[str, float]  # e.g. EUR: 1.09, GBP: 1.27, JPY: 0.0067
-
-
-DEFAULT_FX_TABLES: dict[str, FxRateTable] = {
-    "FX-2027-PLAN": FxRateTable(
-        profile_id="FX-2027-PLAN",
-        as_of_date="2027-01-01",
-        base_currency="USD",
-        rates_to_base={
-            "USD": 1.0,
-            "EUR": 1.09,
-            "GBP": 1.27,
-            "JPY": 0.0067,
-            "AUD": 0.66,
-            "CAD": 0.73,
-            "CHF": 1.13,
-            "NZD": 0.60,
-            "BMD": 1.0,
-        },
-    ),
-}
-
-
-def fx_rate_between(from_ccy: str, to_ccy: str, profile_id: str = "FX-2027-PLAN") -> float:
-    """Return exact conversion multiplier from `from_ccy` into `to_ccy` using the named FX profile."""
-    src = (from_ccy or "USD").strip().upper()
-    dst = (to_ccy or "USD").strip().upper()
-    if src == dst:
-        return 1.0
-    tbl = DEFAULT_FX_TABLES.get(profile_id)
-    if not tbl:
-        raise ValueError(f"Unknown FX profile: {profile_id}")
-    if src not in tbl.rates_to_base or dst not in tbl.rates_to_base:
-        raise ValueError(f"Currency pair {src}/{dst} missing from FX profile {profile_id}")
-    return float(tbl.rates_to_base[src]) / float(tbl.rates_to_base[dst])
+# The plan rate table and the rate lookup live in app.services.currency, which has no
+# engine imports, so models and services can use them. They are re-exported here under
+# the same names.
+from app.services.currency import DEFAULT_FX_TABLES, FxRateTable, fx_rate_between  # noqa: E402,F401
 
 
 def convert_currency(amount: float, from_ccy: str, to_ccy: str, profile_id: str = "FX-2027-PLAN") -> dict:

@@ -195,7 +195,8 @@ class RdmPullRequest(CamelModel):
     table_kind: Literal["ELT", "PLT"] = "ELT"
     granularity: Literal["AREA", "STATE", "CRESTA", "PORTFOLIO"] = "STATE"
     loss_unit: Literal["USD", "USD_K", "USD_M", "USD_B"] = "USD"
-    currency: str = "USD"
+    # Currency of the RDM losses. Left out, the table is recorded as "currency not stated".
+    currency: str | None = None
     num_trials: int = VENDOR_ELT_TRIALS
     assign_non_seasonal_days: bool | None = None
     reconcile_area_to_all: bool = False
@@ -323,7 +324,7 @@ def ingest_rdm_elt_table(
     event_catalog_id: str,
     peril: str,
     loss_unit: str = "USD",
-    currency: str = "USD",
+    currency: str | None = None,
     vendor: str = "RMS",
     rate_table: pa.Table | None = None,
     all_elt_table: pa.Table | None = None,
@@ -341,6 +342,13 @@ def ingest_rdm_elt_table(
     """
     if elt_table.num_rows == 0:
         raise CatalogueError("RDM ELT result set is empty.")
+    # The RDM currency as typed on the pull. Left out, it is recorded as not stated. Never a silent USD.
+    from app.services.currency import resolve_loss_file_currency
+
+    try:
+        currency, _ccy_notes = resolve_loss_file_currency(currency, None, what=f"'{name}'")
+    except ValueError as exc:
+        raise CatalogueError(str(exc)) from exc
 
     unit = resolve_loss_unit(declared=loss_unit, header_unit=None, column_unit=None)
     scale = convert_to_stored(1.0, unit, industry=False)
@@ -547,13 +555,20 @@ def ingest_rdm_plt_table(
     peril: str,
     num_trials: int,
     loss_unit: str = "USD",
-    currency: str = "USD",
+    currency: str | None = None,
     vendor: str = "RMS",
     default_country: str = "US",
 ) -> SimSetDetail:
     """Ingest a columnar PyArrow PLT/YLT (e.g. RMS HD model or Touchstone YLT) preserving Area/State keys."""
     if plt_table.num_rows == 0:
         raise CatalogueError("RDM PLT result set is empty.")
+    # The RDM currency as typed on the pull. Left out, it is recorded as not stated. Never a silent USD.
+    from app.services.currency import resolve_loss_file_currency
+
+    try:
+        currency, _ccy_notes = resolve_loss_file_currency(currency, None, what=f"'{name}'")
+    except ValueError as exc:
+        raise CatalogueError(str(exc)) from exc
 
     unit = resolve_loss_unit(declared=loss_unit, header_unit=None, column_unit=None)
     scale = convert_to_stored(1.0, unit, industry=False)

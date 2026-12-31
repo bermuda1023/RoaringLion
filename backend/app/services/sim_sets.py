@@ -214,6 +214,42 @@ def read_yelt_parquet(rec: SimSetRecord) -> YeltTable:
     return out
 
 
+def _upload_currency(
+    stated: str | None,
+    df: Any,
+    header: list[str],
+    loss_col: str | None,
+    *,
+    what: str,
+) -> tuple[str, list[str]]:
+    """Currency label for an uploaded loss file, and the warnings that go with it.
+
+    Order: the currency typed on the upload, a currency column in the file (one value
+    only; mixed values are refused), a currency named in the loss column header. When
+    none of these exists the label is "not stated". Nothing is stamped USD by default,
+    because the label drives automatic conversion.
+    """
+    from app.services.currency import (
+        currency_from_header,
+        currency_from_values,
+        find_currency_column,
+        resolve_loss_file_currency,
+    )
+
+    try:
+        file_currency = None
+        col = find_currency_column(header)
+        if col and col in getattr(df, "columns", []):
+            file_currency = currency_from_values(df[col].unique().to_list(), what=what)
+        if file_currency is None:
+            file_currency = currency_from_header(loss_col)
+        return resolve_loss_file_currency(stated, file_currency, what=what)
+    except CatalogueError:
+        raise
+    except ValueError as exc:
+        raise CatalogueError(str(exc)) from exc
+
+
 def build_aligned_industry_catalog(base_yelt: YeltTable, seed: int = 20269999) -> YeltTable:
     """Build an event-aligned Industry Loss YELT ($B) sharing the exact (trial_id, event_id) space.
 
@@ -617,7 +653,7 @@ class SimSetStore:
         name: str,
         event_catalog_id: str,
         num_trials: int | None,
-        currency: str,
+        currency: str | None,
         trial_col: str,
         event_col: str,
         loss_col: str,
@@ -694,6 +730,8 @@ class SimSetStore:
             df = df.with_columns(pl.arange(1, df.height + 1).alias("_synth_event_id"))
             event_col = "_synth_event_id"
         header_unit = unit_from_header(loss_col)
+        # Currency: typed on the upload, else read from the file, else recorded as not stated.
+        currency, currency_warnings = _upload_currency(currency, df, header, loss_col, what=f"'{filename}'")
 
         if filename.lower().endswith(".parquet") or len(raw_bytes) > 2 * 1024 * 1024:
             count_col = find_named_col(header, TRIAL_COUNT_COLS)
@@ -844,6 +882,7 @@ class SimSetStore:
             "total_events": int(len(losses)),
             "sum_loss": round(float(losses.sum()), 4),
         })
+        check.warnings.extend(currency_warnings)
         table = YeltTable(
             sim_set_id=sim_id,
             name=name,
@@ -872,7 +911,7 @@ class SimSetStore:
                     run_type="SIM_SET_INGEST_YELT",
                     summary=f"Loss data uploaded: {filename}",
                     input_hashes={"upload": chash},
-                    parameters={"filename": filename, "num_trials": num_trials, "event_catalog_id": event_catalog_id, "loss_unit": check.loss_unit},
+                    parameters={"filename": filename, "num_trials": num_trials, "event_catalog_id": event_catalog_id, "loss_unit": check.loss_unit, "currency": currency},
                     output_payload={"sim_set_id": sim_id, "aal": aal, "total_events": int(len(losses)), "warnings": check.warnings},
                     breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=chash)],
                 )
@@ -907,7 +946,7 @@ class SimSetStore:
         filename: str,
         name: str,
         event_catalog_id: str,
-        currency: str,
+        currency: str | None,
         lineage: LineageRegistry,
         loss_unit: str | None = None,
         region: str | None = None,
@@ -998,6 +1037,8 @@ class SimSetStore:
 
         if not ev_name or not val_name:
             raise CatalogueError("ELT requires EventID and Loss (or mean_loss) columns.")
+        # Currency: typed on the upload, else read from the file, else recorded as not stated.
+        currency, currency_warnings = _upload_currency(currency, df, header, val_name, what=f"'{filename}'")
 
         header_unit = unit_from_header(val_name)
         column_unit = None
@@ -1160,7 +1201,7 @@ class SimSetStore:
                 dy_arr = np.ascontiguousarray(dy_arr[active_mask], dtype=np.uint16)
                 rp_ids = np.ascontiguousarray(rp_ids[active_mask], dtype=np.int32)
 
-        warnings: list[str] = []
+        warnings: list[str] = list(currency_warnings)
         w = size_warning(mean_raw, unit, industry=is_industry_catalog)
         if w:
             warnings.append(w)
@@ -1232,6 +1273,7 @@ class SimSetStore:
                         "seed": seed,
                         "event_catalog_id": event_catalog_id,
                         "loss_unit": unit,
+                        "currency": currency,
                         "elt_rows": int(len(ev_arr)),
                         "allow_non_seasonal_days": allow_non_seasonal_days,
                     },
@@ -1284,6 +1326,13 @@ class SimSetStore:
             industry=req.is_industry_catalog,
             declared_region_peril=declared_key,
         )
+        from app.services.currency import resolve_loss_file_currency
+
+        try:
+            req_currency, currency_warnings = resolve_loss_file_currency(req.currency, None, what=f"'{req.name}'")
+        except ValueError as exc:
+            raise CatalogueError(str(exc)) from exc
+        warnings = [*warnings, *currency_warnings]
         converted = [row.model_copy() for row in req.rows]
         for row in converted:
             convert_elt_row_units(row, unit, industry=req.is_industry_catalog)
@@ -1305,7 +1354,7 @@ class SimSetStore:
             event_catalog_id=req.event_catalog_id,
             rows=converted,
             num_trials=VENDOR_ELT_TRIALS,
-            currency=req.currency,
+            currency=req_currency,
             seed=req.seed,
             deal_seed=deal_seed,
             allow_non_seasonal_days=allow_non_seasonal_days,
@@ -1330,7 +1379,7 @@ class SimSetStore:
                     run_type="SIM_SET_INGEST_ELT",
                     summary=f"Loss data uploaded: {req.name}",
                     input_hashes={"elt_rows": canonical_hash([r.model_dump() for r in req.rows])},
-                    parameters={"num_trials": VENDOR_ELT_TRIALS, "seed": req.seed, "event_catalog_id": req.event_catalog_id, "loss_unit": unit},
+                    parameters={"num_trials": VENDOR_ELT_TRIALS, "seed": req.seed, "event_catalog_id": req.event_catalog_id, "loss_unit": unit, "currency": req_currency},
                     output_payload={"sim_set_id": sim_id, "simulated_aal": sim_aal, "theoretical_aal": round(theoretical_aal, 4), "warnings": warnings},
                     breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=req.name, content_hash=table.content_hash)],
                 )

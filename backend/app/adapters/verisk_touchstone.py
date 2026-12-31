@@ -1704,9 +1704,16 @@ def air_event_rows_to_yelt_table(
     loss_scale_to_m: float = 1e-6,
     default_region_peril: str = "US-SE-WS",
     event_catalog_id: str = "AIR_TOUCHSTONE_V13",
-    currency: str = "USD",
+    currency: str | None = None,
 ) -> YeltTable:
-    """Convert Touchstone (`tRRRR_LOSS_ByEvent`) or Touchstone Re (`ByReProgram`) rows to Kraken `YeltTable`."""
+    """Convert Touchstone (`tRRRR_LOSS_ByEvent`) or Touchstone Re (`ByReProgram`) rows to Kraken `YeltTable`.
+
+    `currency` is the currency of the Touchstone result. Left out, the table is recorded as
+    "currency not stated" and is never converted on a guess. An unknown code is refused.
+    """
+    from app.services.currency import resolve_loss_file_currency
+
+    currency, _ = resolve_loss_file_currency(currency, None, what="The Touchstone result")
     t_ids: list[int] = []
     e_ids: list[int] = []
     days: list[int] = []

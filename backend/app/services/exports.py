@@ -5,11 +5,27 @@ from __future__ import annotations
 import html
 import io
 
+from contextvars import ContextVar
 from typing import Any
 
 from app.models.deal_analytics import DealAnalyticsResponse
 from app.models.domain import DagEvalResponse, PortfolioRollupResponse, ProgrammeDeal
 from app.services.spreadsheet_safety import SafeCsvWriter
+from app.services.currency import money_prefix, normalise_currency
+
+# Text printed in front of every amount on the sheet being built. It follows the
+# programme's or the book's currency, so a GBP deal is not printed with a dollar sign.
+_MONEY_PREFIX: ContextVar[str] = ContextVar("export_money_prefix", default="$")
+
+
+def _cur() -> str:
+    return _MONEY_PREFIX.get()
+
+
+def _unit_label(currency: str | None) -> str:
+    """Column unit for amounts in millions: `$M` for USD, else e.g. `GBP M`."""
+    code = normalise_currency(currency) or "USD"
+    return "$M" if code == "USD" else f"{code} M"
 
 
 def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
@@ -17,11 +33,16 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
     buf = io.StringIO()
     # Names typed by users must not run as formulas when the CSV is opened in Excel.
     w = SafeCsvWriter(buf)
+    unit = _unit_label(rollup.currency)
 
     w.writerow(["RoaringLion Portfolio Rollup Export"])
     w.writerow(["Portfolio", rollup.portfolio_name])
     w.writerow(["View", rollup.view.value])
     w.writerow(["Currency", rollup.currency])
+    # Say which rate table and which rates turned each programme into the book currency.
+    fx_rows = sorted((k, v) for k, v in rollup.manifest.input_hashes.items() if k.startswith("fx_"))
+    for key, value in fx_rows:
+        w.writerow(["FX" if key == "fx_profile" else f"FX {key.split(':', 1)[-1]}", value])
     w.writerow(["Trials", rollup.num_trials])
     w.writerow(["Manifest ID", rollup.manifest.manifest_id])
     w.writerow(["Output Hash", rollup.manifest.output_hash])
@@ -29,35 +50,35 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
     w.writerow([])
 
     w.writerow(["Metric", "Value"])
-    w.writerow(["Fund Capital ($M)", rollup.total_capital])
-    w.writerow(["Deployed Capital ($M)", rollup.deployed_collateral])
+    w.writerow([f"Fund Capital ({unit})", rollup.total_capital])
+    w.writerow([f"Deployed Capital ({unit})", rollup.deployed_collateral])
     w.writerow(["Capital Utilization (%)", rollup.capital_utilization_pct])
-    w.writerow(["Capital Headroom ($M)", rollup.capital_headroom_m])
+    w.writerow([f"Capital Headroom ({unit})", rollup.capital_headroom_m])
     w.writerow(["Include Hedges", rollup.include_hedges])
-    w.writerow(["Gross Premium ($M)", rollup.gross_premium])
-    w.writerow(["Hedge Premium ($M)", rollup.hedge_premium])
-    w.writerow(["Net Premium ($M)", rollup.net_premium])
-    w.writerow(["Expected RIP ($M)", rollup.expected_rip])
-    w.writerow(["Expected Loss ($M)", "unknown" if rollup.loss_data_incomplete and rollup.expected_loss == 0 else rollup.expected_loss])
+    w.writerow([f"Gross Premium ({unit})", rollup.gross_premium])
+    w.writerow([f"Hedge Premium ({unit})", rollup.hedge_premium])
+    w.writerow([f"Net Premium ({unit})", rollup.net_premium])
+    w.writerow([f"Expected RIP ({unit})", rollup.expected_rip])
+    w.writerow([f"Expected Loss ({unit})", "unknown" if rollup.loss_data_incomplete and rollup.expected_loss == 0 else rollup.expected_loss])
     if rollup.loss_data_incomplete:
         w.writerow([
             "Expected Loss note",
             "A deal in this book has no loss file. Its expected loss is unknown, not zero.",
         ])
-    w.writerow(["Expected Hedge Recovery ($M)", rollup.expected_hedge_recovery])
-    w.writerow(["Expected Profit ($M)", rollup.expected_profit])
+    w.writerow([f"Expected Hedge Recovery ({unit})", rollup.expected_hedge_recovery])
+    w.writerow([f"Expected Profit ({unit})", rollup.expected_profit])
     w.writerow(["Mean ROC (%)", rollup.mean_roc_pct])
     w.writerow(["No-Event ROC (%)", rollup.no_event_roc_pct])
     w.writerow(["Break-Even Prob (%)", rollup.break_even_prob_pct])
     w.writerow(["Return on 1-in-250 TVaR (%)", rollup.return_on_tvar_pct])
-    w.writerow(["1-in-250 VaR ($M)", rollup.portfolio_var_250])
-    w.writerow(["1-in-250 TVaR ($M)", rollup.portfolio_tvar_250])
+    w.writerow([f"1-in-250 VaR ({unit})", rollup.portfolio_var_250])
+    w.writerow([f"1-in-250 TVaR ({unit})", rollup.portfolio_tvar_250])
     w.writerow(["Euler Co-TVaR Conservation Diff", rollup.cotvar_sum_check_diff])
     w.writerow([])
 
     if rollup.ep_curve:
-        w.writerow(["Exceedance Probability Curve (OEP / AEP / TVaR, $M)"])
-        w.writerow(["Return Period (yr)", "Exceedance Prob (%)", "OEP ($M)", "OEP TVaR ($M)", "AEP ($M)", "AEP TVaR ($M)"])
+        w.writerow([f"Exceedance Probability Curve (OEP / AEP / TVaR, {unit})"])
+        w.writerow(["Return Period (yr)", "Exceedance Prob (%)", f"OEP ({unit})", f"OEP TVaR ({unit})", f"AEP ({unit})", f"AEP TVaR ({unit})"])
         for pt in rollup.ep_curve:
             w.writerow([int(pt.return_period), round(pt.probability * 100.0, 2), pt.oep, pt.oep_tvar, pt.aep, pt.aep_tvar])
         w.writerow([])
@@ -74,13 +95,13 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
         "Cedent",
         "Layer",
         "Direction",
-        "Limit ($M)",
-        "Premium ($M)",
+        f"Limit ({unit})",
+        f"Premium ({unit})",
         "Signed Line",
-        "EL ($M)",
-        "Expected RIP ($M)",
-        "Standalone TVaR 250 ($M)",
-        "Euler Co-TVaR 250 ($M)",
+        f"EL ({unit})",
+        f"Expected RIP ({unit})",
+        f"Standalone TVaR 250 ({unit})",
+        f"Euler Co-TVaR 250 ({unit})",
         "Div Credit (%)",
         "Marginal ROC (%)",
     ])
@@ -110,18 +131,27 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
 
 
 def build_portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
+    """Render the portfolio tear-sheet. Amounts are printed in the book's currency."""
+    token = _MONEY_PREFIX.set(money_prefix(rollup.currency))
+    try:
+        return _portfolio_tearsheet_html(rollup)
+    finally:
+        _MONEY_PREFIX.reset(token)
+
+
+def _portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
     """Render a self-contained, print-to-PDF institutional portfolio tear-sheet."""
     esc = html.escape
     ep_rows = "".join(
         f"<tr><td>1-in-{int(pt.return_period)}</td><td class='num'>{pt.probability * 100.0:.2f}%</td>"
-        f"<td class='num'>${pt.oep:.2f}m</td><td class='num'>${pt.oep_tvar:.2f}m</td>"
-        f"<td class='num'><b>${pt.aep:.2f}m</b></td><td class='num'><b>${pt.aep_tvar:.2f}m</b></td></tr>"
+        f"<td class='num'>{_cur()}{pt.oep:.2f}m</td><td class='num'>{_cur()}{pt.oep_tvar:.2f}m</td>"
+        f"<td class='num'><b>{_cur()}{pt.aep:.2f}m</b></td><td class='num'><b>{_cur()}{pt.aep_tvar:.2f}m</b></td></tr>"
         for pt in rollup.ep_curve
     )
     def _alloc_el(amount: float | None, missing: bool) -> str:
         if missing or amount is None:
             return "unknown"
-        return f"${amount:.2f}m"
+        return f"{_cur()}{amount:.2f}m"
 
     def _alloc_roc(pct: float | None, note: str | None) -> str:
         # A return past six digits is stored as None with note "n/m".
@@ -132,9 +162,9 @@ def build_portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
     alloc_rows = "".join(
         f"<tr><td>{esc(r.cedent_name)}</td><td>{esc(r.layer_name)}</td>"
         f"<td>{'Hedge' if r.is_hedge else 'Long'}</td>"
-        f"<td class='num'>${r.limit:.1f}m</td><td class='num'>${r.premium:.2f}m</td>"
-        f"<td class='num'>{_alloc_el(r.el, r.no_loss_data)}</td><td class='num'>${r.standalone_tvar_250:.2f}m</td>"
-        f"<td class='num'><b>${r.euler_cotvar_250:.2f}m</b></td>"
+        f"<td class='num'>{_cur()}{r.limit:.1f}m</td><td class='num'>{_cur()}{r.premium:.2f}m</td>"
+        f"<td class='num'>{_alloc_el(r.el, r.no_loss_data)}</td><td class='num'>{_cur()}{r.standalone_tvar_250:.2f}m</td>"
+        f"<td class='num'><b>{_cur()}{r.euler_cotvar_250:.2f}m</b></td>"
         f"<td class='num'>{r.diversification_credit_pct:.1f}%</td>"
         f"<td class='num'>{_alloc_roc(r.marginal_roc_pct, r.marginal_roc_note)}</td></tr>"
         for r in rollup.layer_allocations
@@ -174,10 +204,10 @@ def build_portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
 <div class="kpis">
   <div class="kpi"><div class="lbl">Mean ROC</div><div class="val">{rollup.mean_roc_pct:.2f}%</div></div>
   <div class="kpi"><div class="lbl">Return on 1-in-250 TVaR</div><div class="val">{rollup.return_on_tvar_pct:.2f}%</div></div>
-  <div class="kpi"><div class="lbl">Net / Hedge Prem</div><div class="val">${rollup.net_premium:.2f}m / ${rollup.hedge_premium:.2f}m</div></div>
-  <div class="kpi"><div class="lbl">Expected Profit</div><div class="val">${rollup.expected_profit:.2f}m</div></div>
-  <div class="kpi"><div class="lbl">1-in-250 TVaR</div><div class="val">${rollup.portfolio_tvar_250:.2f}m</div></div>
-  <div class="kpi"><div class="lbl">Fund / Deployed Cap</div><div class="val">${rollup.total_capital:.0f}m / ${rollup.deployed_collateral:.1f}m</div></div>
+  <div class="kpi"><div class="lbl">Net / Hedge Prem</div><div class="val">{_cur()}{rollup.net_premium:.2f}m / {_cur()}{rollup.hedge_premium:.2f}m</div></div>
+  <div class="kpi"><div class="lbl">Expected Profit</div><div class="val">{_cur()}{rollup.expected_profit:.2f}m</div></div>
+  <div class="kpi"><div class="lbl">1-in-250 TVaR</div><div class="val">{_cur()}{rollup.portfolio_tvar_250:.2f}m</div></div>
+  <div class="kpi"><div class="lbl">Fund / Deployed Cap</div><div class="val">{_cur()}{rollup.total_capital:.0f}m / {_cur()}{rollup.deployed_collateral:.1f}m</div></div>
 </div>
 <h2>Computed Return Period Losses (OEP / AEP / TVaR)</h2>
 <table><thead><tr><th>Return Period</th><th class="num">Exceedance Prob</th><th class="num">OEP</th><th class="num">OEP TVaR</th><th class="num">AEP</th><th class="num">AEP TVaR</th></tr></thead><tbody>{ep_rows}</tbody></table>
@@ -224,7 +254,7 @@ def _programme_nodes_missing_loss(programme: ProgrammeDeal) -> set[str]:
 def _money_or_unknown(amount: float, missing: bool, digits: int) -> str:
     if missing:
         return "unknown"
-    return f"${amount:.{digits}f}m"
+    return f"{_cur()}{amount:.{digits}f}m"
 
 
 def programme_rate_change_line(
@@ -255,14 +285,14 @@ def programme_rate_change_line(
 def _fmt_opt_money(val: float | None, decimals: int = 2) -> str:
     if val is None:
         return "—"
-    return f"${val:,.{decimals}f}m"
+    return f"{_cur()}{val:,.{decimals}f}m"
 
 
 def _fmt_signed_money(val: float | None, decimals: int = 2) -> str:
     if val is None:
         return "—"
     sign = "+" if val > 0 else ("-" if val < 0 else "")
-    return f"{sign}${abs(val):,.{decimals}f}m"
+    return f"{sign}{_cur()}{abs(val):,.{decimals}f}m"
 
 
 def _fmt_opt_pct(val: float | None, decimals: int = 1) -> str:
@@ -422,7 +452,16 @@ def _render_model_yoy_ep_html(model_yoy_ep: Any | None) -> str:
     return "".join(parts)
 
 
-def build_programme_tearsheet_html(
+def build_programme_tearsheet_html(programme: ProgrammeDeal, dag_eval: DagEvalResponse, **kwargs: Any) -> str:
+    """Render the programme tear-sheet. Amounts are printed in the programme's currency."""
+    token = _MONEY_PREFIX.set(money_prefix(programme.currency))
+    try:
+        return _programme_tearsheet_html(programme, dag_eval, **kwargs)
+    finally:
+        _MONEY_PREFIX.reset(token)
+
+
+def _programme_tearsheet_html(
     programme: ProgrammeDeal,
     dag_eval: DagEvalResponse,
     *,
@@ -468,15 +507,15 @@ def build_programme_tearsheet_html(
         if pricing is not None and pricing.technical_price is not None:
             note = " (not a full technical price)" if pricing.technical_assumptions_unset else ""
             adeq = f"{pricing.rate_adequacy_pct:.1f}%" if pricing.rate_adequacy_pct is not None else "—"
-            tech_cells = f"<td class='num'>${pricing.technical_price:.3f}m{esc(note)}</td><td class='num'>{adeq}</td>"
+            tech_cells = f"<td class='num'>{_cur()}{pricing.technical_price:.3f}m{esc(note)}</td><td class='num'>{adeq}</td>"
         else:
             tech_cells = "<td class='num'>—</td><td class='num'>—</td>"
         rows.append(
             f"<tr><td><b>{esc(a.node_label)}</b></td><td><span class='pill'>{esc(a.node_type.value)}</span></td>"
             f"<td><span class='pill'>{esc(st_lbl)}</span></td><td class='num'>{share_str}</td>"
             f"<td class='num'>{_money_or_unknown(u_el, missing, 3)}</td><td class='num'><b>{_money_or_unknown(a.el, missing, 3)}</b></td>"
-            f"<td class='num'>{delta}</td><td class='num'>${a.sd:.3f}m</td>"
-            f"<td class='num'>${a.expected_rip:.3f}m</td><td class='num'>${tvar250:.2f}m</td>"
+            f"<td class='num'>{delta}</td><td class='num'>{_cur()}{a.sd:.3f}m</td>"
+            f"<td class='num'>{_cur()}{a.expected_rip:.3f}m</td><td class='num'>{_cur()}{tvar250:.2f}m</td>"
             f"<td class='num'>{elr_str}</td>{tech_cells}</tr>"
         )
     loss_note = (
@@ -690,7 +729,7 @@ def build_programme_tearsheet_html(
                     f"<tr><td><b>{esc(c.layer_name)}</b></td><td>{esc(c.programme_name)}</td>"
                     f"<td class='num'>{_fmt_opt_money(c.cost_line, 2)}</td>"
                     f"<td class='num'>{_fmt_opt_money(c.added_el_line, 2)}</td>"
-                    f"<td class='num'>{'—' if c.cost_per_el is None else f'${c.cost_per_el:.2f} / $1 EL'}</td></tr>"
+                    f"<td class='num'>{'—' if c.cost_per_el is None else f'{_cur()}{c.cost_per_el:.2f} / {_cur()}1 EL'}</td></tr>"
                     for c in cur.covers
                 )
                 layer_drag_rows = "".join(

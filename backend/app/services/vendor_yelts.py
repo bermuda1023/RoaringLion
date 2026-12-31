@@ -570,7 +570,19 @@ def ensure_merged_yelt_id(
             }
         part_groups.append((int(idx_nz.size), list(r.groupings), inherited_gl))
 
-    currency = loaded[0][1].currency or "USD"
+    # One currency for the merged table. Parts in different stated currencies are refused,
+    # because their losses would be added one-for-one. If any part does not state its
+    # currency, the merged table does not either, so it is never converted on a guess.
+    from app.services.currency import CURRENCY_NOT_STATED, is_stated_currency, normalise_currency
+
+    stated_ccys = sorted({normalise_currency(t.currency) for _r, t in loaded if is_stated_currency(t.currency)})
+    if len(stated_ccys) > 1:
+        raise ValueError(
+            "The selected runs are in different currencies (" + ", ".join(stated_ccys) + "). "
+            "Losses in different currencies cannot be added. Select runs in one currency."
+        )
+    all_stated = all(is_stated_currency(t.currency) for _r, t in loaded)
+    currency = stated_ccys[0] if (stated_ccys and all_stated) else CURRENCY_NOT_STATED
     cat_id = f"{label_vendor.upper()}_COMPOSITE"
     name = f"{label_vendor.upper()} Selected Runs ({len(loaded)})"
 

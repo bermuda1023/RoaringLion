@@ -551,6 +551,49 @@ def _populate_model_ep_sheet(
     _auto_fit_columns(ws)
 
 
+def _currency_number_format(fmt: str, prefix: str) -> str:
+    """Swap the dollar sign in an Excel number format for another currency prefix.
+
+    A dollar sign outside quotes becomes a quoted literal. Inside quotes it is plain text.
+    """
+    out: list[str] = []
+    in_quotes = False
+    for ch in fmt:
+        if ch == '"':
+            in_quotes = not in_quotes
+            out.append(ch)
+        elif ch == "$":
+            out.append(prefix if in_quotes else f'"{prefix}"')
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _print_in_currency(wb: Any, currency: str | None) -> None:
+    """Print amounts in the programme's currency. A USD workbook is left exactly as built."""
+    from app.services.currency import money_prefix, normalise_currency
+
+    code = normalise_currency(currency) or "USD"
+    if code == "USD":
+        return
+    prefix = money_prefix(code)
+    labels = {
+        "$M": f"{code} M",
+        "YoY $ Δ": f"YoY {code} Δ",
+        "$ Δ": f"{code} Δ",
+        "Cost / $1 EL": f"Cost / {prefix}1 EL",
+    }
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for cell in row:
+                fmt = cell.number_format
+                if isinstance(fmt, str) and "$" in fmt:
+                    cell.number_format = _currency_number_format(fmt, prefix)
+                value = cell.value
+                if isinstance(value, str) and value in labels:
+                    cell.value = labels[value]
+
+
 def build_programme_tearsheet_excel(
     programme: ProgrammeDeal,
     dag_eval: DagEvalResponse,
@@ -1410,5 +1453,6 @@ def build_programme_tearsheet_excel(
     _auto_fit_columns(ws_exec)
 
     buf = io.BytesIO()
+    _print_in_currency(wb, programme.currency)
     wb.save(buf)
     return buf.getvalue()

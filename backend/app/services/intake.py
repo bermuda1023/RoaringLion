@@ -99,6 +99,7 @@ from app.services.intake_parsers import (
     preserve_edited_fields,
     _line_is_portfolio_summary,
 )
+from app.services.currency import is_stated_currency, resolve_loss_file_currency, shown_currency
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.loss_catalogue import resolve_loss_unit
 from app.services.pcs_catalog import PcsEventMatch, PcsMatchInputRow, match_pcs_events
@@ -1704,8 +1705,13 @@ class SubmissionIntakeService:
         event_rate_filename: str | None = None,
         folder_bucket: str | None = None,
         contract_stage: str | None = None,
+        loss_currency: str | None = None,
     ) -> SubmissionDraftOut:
         """Process one submission file through the unified pipeline and save a PENDING_REVIEW draft.
+
+        `loss_currency` is the currency typed on the upload for a YELT or ELT. Left out, the
+        currency is read from the file. When the file does not say either, the loss table is
+        recorded as "currency not stated" and is never converted on a guess.
 
         One file is ingested at a time. ``gate_held`` means the caller already took that
         slot, which is how the drop-in route returns the draft and refreshes notes after.
@@ -1913,7 +1919,7 @@ class SubmissionIntakeService:
                 name=f"Submission YELT — {Path(filename).stem}",
                 event_catalog_id=(event_catalog_id or "").strip() or "SUBMISSION_YELT",
                 num_trials=declared_trials,
-                currency=spec.currency,
+                currency=loss_currency,
                 trial_col=spec.trial_col or "trial_id",
                 event_col=spec.event_col or "event_id",
                 loss_col=spec.loss_col,
@@ -1933,7 +1939,7 @@ class SubmissionIntakeService:
             extracted = IntakeExtractedData(
                 cedent_name="",
                 programme_name=f"Loss Source Upload — {Path(filename).stem}",
-                currency=sim_detail.currency,
+                currency=shown_currency(sim_detail.currency),
                 region_perils=list(sim_detail.region_perils),
                 perils=[p.value for p in _valid_peril_codes([], sim_detail.region_perils)],
                 field_confidence={"lossSource": 0.99, "regionPerils": 0.98},
@@ -1975,12 +1981,14 @@ class SubmissionIntakeService:
             if not catalog_id:
                 # Unrelated drop-in ELTs must not share one occurrence set.
                 catalog_id = f"SUBMISSION_ELT_{uuid.uuid4().hex[:10]}"
+            # Typed on the upload first, then what the file carries. A clash is refused.
+            elt_currency, _ = resolve_loss_file_currency(loss_currency, spec.currency, what=f"'{filename}'")
             sim_detail = self.sim_store.ingest_elt(
                 EltIngestRequest(
                     name=f"Submission ELT — {Path(filename).stem}",
                     event_catalog_id=catalog_id,
                     num_trials=spec.num_trials,
-                    currency=spec.currency,
+                    currency=elt_currency if is_stated_currency(elt_currency) else None,
                     rows=spec.rows,
                     loss_unit=resolved_unit,
                     region=region,
@@ -1995,7 +2003,7 @@ class SubmissionIntakeService:
             extracted = IntakeExtractedData(
                 cedent_name="",
                 programme_name=f"ELT Loss Source — {Path(filename).stem}",
-                currency=sim_detail.currency,
+                currency=shown_currency(sim_detail.currency),
                 region_perils=list(sim_detail.region_perils),
                 perils=[p.value for p in _valid_peril_codes([], sim_detail.region_perils)],
                 field_confidence={"lossSource": 0.97, "regionPerils": 0.96},
