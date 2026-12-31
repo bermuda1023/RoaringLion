@@ -4672,7 +4672,7 @@ tr.el-mix-off > td { background: rgba(254, 243, 199, 0.45); }
   border-radius: 6px;
 }
 .password-gate__input[aria-invalid='true'] {
-  border-color: #b91c1c;
+  border-color: var(--negative);
 }
 .password-gate__button {
   padding: 10px 12px;
@@ -4690,7 +4690,7 @@ tr.el-mix-off > td { background: rgba(254, 243, 199, 0.45); }
 .password-gate__error {
   margin: 0;
   font-size: 13px;
-  color: #b91c1c;
+  color: var(--negative);
 }
 .password-gate__hint {
   margin: 0;

@@ -40,6 +40,7 @@ export function PasswordGate({ children }: { children: ReactNode }) {
       setUnlocked(true);
     } else {
       setWrong(true);
+      setValue('');
     }
   };
 
@@ -61,7 +62,7 @@ export function PasswordGate({ children }: { children: ReactNode }) {
           aria-describedby="password-gate-hint"
           onChange={(event) => {
             setValue(event.target.value);
-            setWrong(false);
+            if (event.target.value) setWrong(false);
           }}
         />
         <button className="password-gate__button" type="submit">

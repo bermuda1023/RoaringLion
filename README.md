@@ -113,6 +113,8 @@ npm run dev
 ```
 Open `http://localhost:5173` (proxies `/api` to `http://localhost:8000`). Visit `http://localhost:5173/manual` for the complete in-app Underwriter & Operator Manual.
 
+The site opens on a simple password box (`frontend/src/components/PasswordGate.tsx`). It is a courtesy gate for the demo, not access control: the password is in the source, and the browser remembers it after the first entry. Real access control is the API sign-in (`KRAKEN_AUTH_MODE`).
+
 ---
 
 ## Environment Variables
