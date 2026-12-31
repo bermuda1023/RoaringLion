@@ -17,7 +17,7 @@ import pytest
 
 from app.engine import deal_analytics as da
 from app.engine.ilw import UnknownRegionPerilError, evaluate_ilw_trial_payouts
-from app.engine.sim_generator import REGION_PERILS, YeltTable, generate_synthetic_sim_set
+from app.engine.sim_generator import REGION_PERILS, YeltTable, blank_yelt, generate_synthetic_sim_set
 from app.engine.slice_runner import (
     _allowed_rp_keys_for_filter,
     evaluate_programme_dag,
@@ -355,6 +355,41 @@ def test_deal_on_state_table_keeps_its_keys_against_a_house_book():
     assert _brute_retro_recovery(state, ["US-AL-WS", "US-MS-WS"], 20.0, 30.0, 1.0) > 1.0
 
 
+def test_retro_scoped_by_a_firm_region_sees_the_member_state_rows():
+    n_trials = 2000
+    book = generate_synthetic_sim_set(num_trials=n_trials)
+    state = _state_table(n_trials, 13, every_split=True)
+    subject = _deal(
+        "subject", ProgrammeStatus.BOUND, ContractDirection.ASSUMED, "state", _occ_node("lyr", 1_000_000.0, 0.0, 80.0), []
+    )
+    retro = _deal(
+        "retro", ProgrammeStatus.QUOTED, ContractDirection.EXTERNAL_RETRO, book.sim_set_id,
+        _occ_node("r", 30.0, 20.0, 5.0), ["GULF-WS"],
+    )
+    reference = _brute_retro_recovery(state, GULF_MEMBERS, 20.0, 30.0, 1.0)
+    assert reference > 1.0
+
+    def added_el() -> float:
+        body = da.build_deal_analytics(
+            subject=subject,
+            book=[subject, retro],
+            yelt=book,
+            industry_yelt=None,
+            all_programmes={"subject": subject, "retro": retro},
+            portfolio_unl_resolver=None,
+            yelt_by_sim_id={"state": state},
+        )
+        return body.views["UNADJUSTED"].current.covers[0].added_el_full
+
+    token = bind_region_taxonomy(_gulf_map())
+    try:
+        assert added_el() == pytest.approx(reference, abs=1e-4)
+    finally:
+        reset_region_taxonomy_binding(token)
+    # Map off: GULF-WS is on no row, so the cover sees nothing (and not everything).
+    assert added_el() == 0.0
+
+
 def test_deal_rows_keep_one_id_per_key_in_the_shared_key_list():
     from types import SimpleNamespace
 
@@ -460,6 +495,10 @@ def test_explicit_filter_keys_ignore_case_and_a_filter_that_matches_nothing_is_a
     # An explicit empty selection is still allowed and still keeps nothing.
     for metrics in (False, True):
         assert _run_filter(table, {"matchNone": True}, metrics=metrics) == (0.0, 0.0)
+    # A loss table with no rows has nothing to price, so the same filter is a plain zero there.
+    empty = blank_yelt(num_trials=source.num_trials, sim_set_id=detail.sim_set_id)
+    for metrics in (False, True):
+        assert _run_filter(empty, {"regionPerils": ["US-AL-WS"]}, metrics=metrics) == (0.0, 0.0)
     # No selection passes everything.
     aal, el = _run_filter(table, {"regionPerils": ["ALL"]}, metrics=False)
     assert aal == pytest.approx(_brute_aal(source), rel=1e-9)

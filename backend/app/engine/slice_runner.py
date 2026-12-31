@@ -484,14 +484,16 @@ def _filter_allowed_rp_ids(
     node: Any,
     universe: set[str] | None,
     table_keys: list[str],
+    n_rows: int,
 ) -> list[int] | None:
     """Row ids (positions in the table's own key list) a region-peril filter keeps.
 
     None means the filter passes every row. Keys are matched ignoring case. A filter
     that names a zone, peril or pair and keeps none of the table's keys stops the run
-    with a clear message: it would otherwise price to zero without saying why. Two
-    cases still return an empty list: ``matchNone`` (an explicit empty selection) and a
-    loss source that lists no loss files at all (nothing has been uploaded).
+    with a clear message: it would otherwise price to zero without saying why. Three
+    cases still return an empty list: ``matchNone`` (an explicit empty selection), a
+    loss source that lists no loss files at all (nothing has been uploaded), and a
+    loss table with no rows (there is nothing to price).
     """
     # With no upstream loss source the table's own keys stand in for the source list.
     pairs = universe if universe is not None else set(table_keys)
@@ -502,7 +504,7 @@ def _filter_allowed_rp_ids(
     for idx, key in enumerate(table_keys):
         ids_by_upper.setdefault(str(key).strip().upper(), []).append(idx)
     ids = sorted({idx for key in allowed for idx in ids_by_upper.get(str(key).strip().upper(), ())})
-    if ids or not universe:
+    if ids or not universe or n_rows <= 0:
         return ids
     params = node.params
     named = [
@@ -946,7 +948,7 @@ def _compile_rust_dag_plan(
                         yelt.losses > 1e-12, np.clip(sub_raw / denom_raw, 0.0, 1.0), 0.0
                     )
                     ext_idx = _push_ext(ratio)
-            allowed_ids = _filter_allowed_rp_ids(node, filter_universe.get(nid), yelt_rp_keys)
+            allowed_ids = _filter_allowed_rp_ids(node, filter_universe.get(nid), yelt_rp_keys, n_rows)
             op = {
                 "kind": "RegionPerilFilter",
                 "allowed_rp_ids": allowed_ids,
@@ -1651,7 +1653,9 @@ def evaluate_programme_dag(
                             denom_raw = np.where(yelt.losses > 1e-12, yelt.losses, 1.0)
                             ratio = np.where(yelt.losses > 1e-12, np.clip(sub_raw / denom_raw, 0.0, 1.0), 0.0)
                             subj_stream = combined * ratio
-                    allowed_ids = _filter_allowed_rp_ids(node, filter_universe.get(nid), rp_keys_for(yelt))
+                    allowed_ids = _filter_allowed_rp_ids(
+                        node, filter_universe.get(nid), rp_keys_for(yelt), len(yelt.losses)
+                    )
                     if allowed_ids is None:
                         ev_out = subj_stream
                     else:

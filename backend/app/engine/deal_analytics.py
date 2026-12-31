@@ -828,6 +828,42 @@ class _RetroCover:
     params_json: str
     region_ids: np.ndarray | None
     cost_per_el: float | None
+    # Region names the programme covers. When set, the ids are looked up again each
+    # time the cover is priced, so a key that a later deal's table adds is still found.
+    region_names: tuple[str, ...] | None = None
+    resolved: tuple[int, np.ndarray] | None = None
+
+
+def _region_names(prog: ProgrammeDeal) -> tuple[str, ...] | None:
+    """Region-perils the programme names. None when it names none, or names ALL."""
+    names = tuple(str(key).strip() for key in prog.region_perils if str(key).strip())
+    if not names or any(name.upper() == "ALL" for name in names):
+        return None
+    return names
+
+
+def _ids_for_region_names(names: tuple[str, ...], yelt: YeltTable | None) -> np.ndarray:
+    """Ids, in the shared key list, of the named region-perils.
+
+    A name gets an id even when no table has it yet, so the answer is never "no filter".
+    With the firm region map on, a firm-region pair (GULF-WS) also takes every key the
+    map places in that region (US-TX-WS, US-AL-WS, US-MS-WS).
+    """
+    ids = set(_union_ids(yelt, list(names)).tolist())
+    from app.services.region_taxonomy import build_area_lookup, load_region_taxonomy, resolve_region_peril
+
+    tax = load_region_taxonomy()
+    if tax.active:
+        wanted = {name.upper() for name in names}
+        keys, _ = _union_space(yelt)
+        with _UNION_LOCK:
+            snapshot = list(keys)
+        lookup = build_area_lookup(tax.regions)
+        for idx, key in enumerate(snapshot):
+            resolved = resolve_region_peril(key, tax.regions, lookup=lookup)
+            if resolved.matched_rule and str(resolved.mapped_region_peril or "").strip().upper() in wanted:
+                ids.add(idx)
+    return np.asarray(sorted(ids), dtype=np.int32)
 
 
 def _region_ids(prog: ProgrammeDeal, yelt: YeltTable | None = None) -> np.ndarray | None:
@@ -838,10 +874,22 @@ def _region_ids(prog: ProgrammeDeal, yelt: YeltTable | None = None) -> np.ndarra
     with that key match it, and when no row has it the cover sees nothing. It never
     falls back to covering everything.
     """
-    names = [str(key).strip() for key in prog.region_perils if str(key).strip()]
-    if not names or any(name.upper() == "ALL" for name in names):
+    names = _region_names(prog)
+    if names is None:
         return None
-    return np.unique(_union_ids(yelt, names)).astype(np.int32)
+    return _ids_for_region_names(names, yelt)
+
+
+def _cover_region_ids(cover: _RetroCover, yelt: YeltTable) -> np.ndarray | None:
+    """Region ids of a retro cover, against the shared key list as it stands now."""
+    if cover.region_names is None:
+        return cover.region_ids
+    keys, _ = _union_space(yelt)
+    n_keys = len(keys)
+    if cover.resolved is None or cover.resolved[0] != n_keys:
+        ids = _ids_for_region_names(cover.region_names, yelt)
+        cover.resolved = (len(keys), ids)
+    return cover.resolved[1]
 
 
 def _cover_params(node, placed: float) -> tuple[str, str] | None:
@@ -912,6 +960,7 @@ def _retro_cover(
         params_json=params_json,
         region_ids=_region_ids(prog, yelt),
         cost_per_el=rate,
+        region_names=_region_names(prog),
     )
 
 
@@ -979,7 +1028,7 @@ def _recovery_mean(
     yelt: YeltTable,
     extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None = None,
 ) -> float:
-    subject, trial_ids, event_ids = _subject_rows(events, extra_chunks, yelt, cover.region_ids)
+    subject, trial_ids, event_ids = _subject_rows(events, extra_chunks, yelt, _cover_region_ids(cover, yelt))
     subject = np.ascontiguousarray(subject, dtype=np.float64)
     trial_ids = np.ascontiguousarray(trial_ids, dtype=np.uint32)
     event_ids = np.ascontiguousarray(event_ids, dtype=np.uint64)

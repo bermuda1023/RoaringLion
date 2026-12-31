@@ -328,13 +328,17 @@ def _place_clones(
     new_trials = new_trials.copy()
     new_days = clone_days.astype(np.uint16).copy()
     n_clones = int(new_trials.size)
-    taken = np.unique(_occurrence_tag(t_ids, e_ids, days))
+    taken = np.sort(_occurrence_tag(t_ids, e_ids, days))
+    last = max(int(taken.size) - 1, 0)
     tags = _occurrence_tag(new_trials, clone_events, new_days)
     settled = np.zeros(n_clones, dtype=bool)
     pending = np.arange(n_clones)
     for _ in range(40):
         p_tags = tags[pending]
-        clash = np.isin(p_tags, taken)
+        if taken.size:
+            clash = taken[np.minimum(np.searchsorted(taken, p_tags), last)] == p_tags
+        else:
+            clash = np.zeros(pending.size, dtype=bool)
         if settled.any():
             clash |= np.isin(p_tags, tags[settled])
         # Among the clones still looking for a year, the first to claim a slot keeps it.
