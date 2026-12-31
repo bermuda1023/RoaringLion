@@ -8,11 +8,12 @@ from typing import Literal
 import numpy as np
 from pydantic import Field, model_validator
 
-from app.engine.sim_generator import RP_TO_ID, YeltTable
+from app.engine.sim_generator import YeltTable
 from app.models.common import CamelModel
 from app.models.enums import SimSetFormat
 from app.models.phase1 import SimSetDetail
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.loss_catalogue import require_known_region_peril
 from app.services.sim_sets import SimSetStore
 
 
@@ -40,6 +41,9 @@ class SyntheticLossRequest(CamelModel):
             raise ValueError("maxLoss must be >= minLoss")
         if len(self.monthly_shares) != 12:
             raise ValueError("monthlyShares must contain exactly 12 values")
+        # Reject a blank or unusable key here, so the request fails with a clear
+        # message before any table is written.
+        self.region_peril_key = require_known_region_peril(self.region_peril_key, row_label="regionPerilKey")
         return self
 
 
@@ -48,6 +52,9 @@ def generate_synthetic_freq_sev(
     sim_store: SimSetStore,
     lineage: LineageRegistry,
 ) -> SimSetDetail:
+    # The table carries its own key list with the requested key in it. A key that is
+    # not in the house list is stored under its own name, never as US-FL-WS.
+    rp_key = require_known_region_peril(req.region_peril_key, row_label="regionPerilKey")
     rng = np.random.default_rng(req.seed)
     n = req.num_trials
 
@@ -83,7 +90,7 @@ def generate_synthetic_freq_sev(
         months = rng.choice(12, size=total, p=weights)
         days = np.clip(months * 30 + rng.integers(1, 30, size=total), 1, 365).astype(np.uint16)
         ev_ids = np.arange(80_000_000, 80_000_000 + total, dtype=np.uint64)
-        rp_ids = np.full(total, RP_TO_ID.get(req.region_peril_key, 0), dtype=np.int32)
+        rp_ids = np.zeros(total, dtype=np.int32)
 
         order = np.lexsort((ev_ids, days, trial_ids))
         trial_ids = np.ascontiguousarray(trial_ids[order], dtype=np.uint32)
@@ -111,6 +118,7 @@ def generate_synthetic_freq_sev(
         rp_ids=rp_ids,
         losses=sev,
         content_hash=chash,
+        region_peril_keys=[rp_key],
     )
 
     from app.db.database import get_session
@@ -136,7 +144,7 @@ def generate_synthetic_freq_sev(
         num_trials=rec.num_trials,
         total_events=rec.total_events,
         currency=rec.currency,
-        region_perils=[req.region_peril_key],
+        region_perils=[rp_key],
         content_hash=rec.content_hash,
         parquet_path=rec.parquet_path,
         is_industry_catalog=False,

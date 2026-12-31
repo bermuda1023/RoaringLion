@@ -426,11 +426,9 @@ def _allowed_rp_keys_for_filter(
     matched: set[str] = set()
 
     if explicit and "ALL" not in explicit:
-        known = set(universe) if universe is not None else set(RP_TO_ID)
-        explicit_keys = [k for k in explicit if k in known or k in RP_TO_ID]
-        if universe is not None:
-            explicit_keys = [k for k in explicit_keys if k in universe]
-        matched.update(explicit_keys)
+        # An explicit pair keeps the source keys it names. Case and outer spaces are
+        # ignored, and the keys returned are spelled the way the source spells them.
+        matched.update(_explicit_filter_keys(explicit, all_keys))
 
     if zones or perils:
         zp_set = set(all_keys)
@@ -447,11 +445,80 @@ def _allowed_rp_keys_for_filter(
                 or k.split("-")[0].upper() in full_z
             }
         if perils and "ALL" not in perils:
-            p_set = set(perils)
-            zp_set = {k for k in zp_set if k.rsplit("-", 1)[-1] in p_set}
+            p_set = {str(p).strip().upper() for p in perils}
+            zp_set = {k for k in zp_set if k.rsplit("-", 1)[-1].strip().upper() in p_set}
         matched.update(zp_set)
 
     return matched
+
+
+def _explicit_filter_keys(explicit: list[Any], source_keys: list[str]) -> set[str]:
+    """Source keys that the explicit ``regionPerils`` of a filter name.
+
+    A name keeps the source key with the same spelling, ignoring case. When the firm
+    region map is on, a firm-region pair (GULF-WS) also keeps every source key the map
+    places in that region (US-TX-WS, US-AL-WS, US-MS-WS), the same way a zone pick does.
+    A name that matches nothing adds nothing here; the caller decides if that is an error.
+    """
+    by_upper: dict[str, list[str]] = {}
+    for key in source_keys:
+        by_upper.setdefault(str(key).strip().upper(), []).append(key)
+    wanted = {str(k).strip().upper() for k in explicit if str(k).strip()}
+    kept: set[str] = set()
+    for name in wanted:
+        kept.update(by_upper.get(name, ()))
+
+    from app.services.region_taxonomy import build_area_lookup, load_region_taxonomy, resolve_region_peril
+
+    tax = load_region_taxonomy()
+    if tax.active and source_keys:
+        lookup = build_area_lookup(tax.regions)
+        for key in source_keys:
+            resolved = resolve_region_peril(str(key), tax.regions, lookup=lookup)
+            if resolved.matched_rule and str(resolved.mapped_region_peril or "").strip().upper() in wanted:
+                kept.add(key)
+    return kept
+
+
+def _filter_allowed_rp_ids(
+    node: Any,
+    universe: set[str] | None,
+    table_keys: list[str],
+) -> list[int] | None:
+    """Row ids (positions in the table's own key list) a region-peril filter keeps.
+
+    None means the filter passes every row. Keys are matched ignoring case. A filter
+    that names a zone, peril or pair and keeps none of the table's keys stops the run
+    with a clear message: it would otherwise price to zero without saying why. Two
+    cases still return an empty list: ``matchNone`` (an explicit empty selection) and a
+    loss source that lists no loss files at all (nothing has been uploaded).
+    """
+    # With no upstream loss source the table's own keys stand in for the source list.
+    pairs = universe if universe is not None else set(table_keys)
+    allowed = _allowed_rp_keys_for_filter(node.params, pairs)
+    if allowed is None:
+        return None
+    ids_by_upper: dict[str, list[int]] = {}
+    for idx, key in enumerate(table_keys):
+        ids_by_upper.setdefault(str(key).strip().upper(), []).append(idx)
+    ids = sorted({idx for key in allowed for idx in ids_by_upper.get(str(key).strip().upper(), ())})
+    if ids or not universe:
+        return ids
+    params = node.params
+    named = [
+        str(v).strip()
+        for field in ("regionPerils", "zones", "perils")
+        for v in (params.get(field) or [])
+        if v and str(v).strip() and str(v).strip().upper() != "ALL"
+    ]
+    if not named:
+        return ids
+    label = str(getattr(node, "label", "") or getattr(node, "node_id", "") or "filter")
+    raise ValueError(
+        f"Zone/peril filter '{label}' matches nothing on the loss table: {', '.join(named[:8])}. "
+        f"The table has: {', '.join(sorted(str(k) for k in table_keys)[:12])}. "
+        "Pick a region and peril the loss table holds."
+    )
 
 
 def region_peril_reaches_layer(
@@ -483,7 +550,9 @@ def region_peril_reaches_layer(
             if src is None or src.node_type != NodeType.REGION_PERIL_FILTER:
                 continue
             allowed = _allowed_rp_keys_for_filter(src.params, filter_universes.get(src.node_id))
-            if allowed is not None and region_peril_key not in allowed:
+            if allowed is not None and str(region_peril_key).strip().upper() not in {
+                str(k).strip().upper() for k in allowed
+            }:
                 blocked = True
                 break
         if not blocked:
@@ -877,8 +946,7 @@ def _compile_rust_dag_plan(
                         yelt.losses > 1e-12, np.clip(sub_raw / denom_raw, 0.0, 1.0), 0.0
                     )
                     ext_idx = _push_ext(ratio)
-            allowed = _allowed_rp_keys_for_filter(node.params, filter_universe.get(nid))
-            allowed_ids = [key_index[k] for k in allowed if k in key_index] if allowed is not None else None
+            allowed_ids = _filter_allowed_rp_ids(node, filter_universe.get(nid), yelt_rp_keys)
             op = {
                 "kind": "RegionPerilFilter",
                 "allowed_rp_ids": allowed_ids,
@@ -1583,12 +1651,10 @@ def evaluate_programme_dag(
                             denom_raw = np.where(yelt.losses > 1e-12, yelt.losses, 1.0)
                             ratio = np.where(yelt.losses > 1e-12, np.clip(sub_raw / denom_raw, 0.0, 1.0), 0.0)
                             subj_stream = combined * ratio
-                    allowed = _allowed_rp_keys_for_filter(node.params, filter_universe.get(nid))
-                    if allowed is None:
+                    allowed_ids = _filter_allowed_rp_ids(node, filter_universe.get(nid), rp_keys_for(yelt))
+                    if allowed_ids is None:
                         ev_out = subj_stream
                     else:
-                        key_index = {k: i for i, k in enumerate(rp_keys_for(yelt))}
-                        allowed_ids = [key_index[k] for k in allowed if k in key_index]
                         mask = np.isin(yelt.rp_ids, allowed_ids)
                         ev_out = np.where(mask, subj_stream, 0.0)
                     ann, mx = _ann_and_mx(ev_out)

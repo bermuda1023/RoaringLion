@@ -252,15 +252,20 @@ def validate_filters_match_loss_files(
             continue
         # A zone and a peril selected together are the pair zone-peril. That pair
         # has to be on the loss source; the two codes existing on different rows is not enough.
+        # Codes are compared ignoring case and outer spaces, the same way the engine
+        # matches them, so a selection the engine can price is not turned away here.
+        regions_u = {str(r).strip().upper() for r in regions}
+        perils_u = {str(p).strip().upper() for p in perils}
+        pairs_u = {str(p).strip().upper() for p in pairs}
         crossed = [
             f"{zone}-{peril}"
             for zone in zones
             for peril in peril_sel
-            if f"{zone}-{peril}" not in pairs
+            if f"{zone.strip()}-{peril.strip()}".upper() not in pairs_u
         ]
-        missing = [z for z in zones if z not in regions] + [p for p in peril_sel if p not in perils] + [
-            k for k in explicit if k not in pairs
-        ] + crossed
+        missing = [z for z in zones if z.strip().upper() not in regions_u] + [
+            p for p in peril_sel if p.strip().upper() not in perils_u
+        ] + [k for k in explicit if k.strip().upper() not in pairs_u] + crossed
         if not missing:
             continue
         available = ", ".join(sorted(pairs)) or "none"

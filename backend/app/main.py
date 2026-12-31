@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.db.database import init_engine
 from app.exposure.stored_exposure import purge_synthetic_exposure_databases
-from app.engine.ilw import evaluate_ilw_trial_payouts, price_ilw_with_portfolio_hedge
+from app.engine.ilw import UnknownRegionPerilError, evaluate_ilw_trial_payouts, price_ilw_with_portfolio_hedge
 from app.engine.slice_runner import (
     evaluate_deterministic_run,
     validate_dag_acyclic,
@@ -1921,12 +1921,16 @@ def price_ilw(req: IlwPriceRequest) -> IlwPriceResponse:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     gross_vec = _compute_bound_gross_loss_vector(req.portfolio_view)
-    return price_ilw_with_portfolio_hedge(
-        req=req,
-        ind_yelt=ind_yelt,
-        portfolio_gross_loss_by_trial=gross_vec,
-        lineage=LINEAGE,
-    )
+    try:
+        return price_ilw_with_portfolio_hedge(
+            req=req,
+            ind_yelt=ind_yelt,
+            portfolio_gross_loss_by_trial=gross_vec,
+            lineage=LINEAGE,
+        )
+    except UnknownRegionPerilError as exc:
+        # A region-peril the industry table does not have is a bad request, not a server fault.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post("/api/ilw/promote", response_model=ContractFull)

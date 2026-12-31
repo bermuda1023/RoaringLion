@@ -13,6 +13,7 @@ optimizer runs. These views do not add a second loss model on either host.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -204,6 +205,65 @@ def _empty_bucket(n_events: int) -> _Bucket:
     return _Bucket(events=np.zeros(n_events, dtype=np.float64))
 
 
+# One shared key list for each book key list: the book's keys first, then every key a
+# deal's own loss table (or a retro programme's region list) adds, in the order first
+# seen. An id from this list names the same region-peril in every bucket, event chunk
+# and retro cover, so a deal priced on a state-level table keeps its own keys next to a
+# house-keyed book. The list only grows, so an id never changes its meaning.
+_UNION_LOCK = threading.Lock()
+_UNION_SPACES: dict[tuple[str, ...], tuple[list[str], dict[str, int]]] = {}
+
+
+def _union_space(base_yelt: YeltTable | None) -> tuple[list[str], dict[str, int]]:
+    base = rp_keys_for(base_yelt)
+    sig = tuple(base)
+    with _UNION_LOCK:
+        space = _UNION_SPACES.get(sig)
+        if space is None:
+            index: dict[str, int] = {}
+            for idx, key in enumerate(base):
+                index.setdefault(str(key).strip().upper(), idx)
+            space = (list(base), index)
+            _UNION_SPACES[sig] = space
+    return space
+
+
+def _union_ids(base_yelt: YeltTable | None, names: list[str]) -> np.ndarray:
+    """Id of each name in the shared key list. A name not seen before gets a new id."""
+    keys, index = _union_space(base_yelt)
+    out = np.empty(len(names), dtype=np.int32)
+    with _UNION_LOCK:
+        for pos, name in enumerate(names):
+            norm = str(name).strip().upper()
+            idx = index.get(norm)
+            if idx is None:
+                idx = len(keys)
+                keys.append(str(name).strip())
+                index[norm] = idx
+            out[pos] = idx
+    return out
+
+
+def _union_keys(base_yelt: YeltTable | None) -> list[str] | None:
+    """The shared key list, or None when no deal has added a key to the book's own list."""
+    keys, _ = _union_space(base_yelt)
+    with _UNION_LOCK:
+        if len(keys) == len(rp_keys_for(base_yelt)):
+            return None
+        return list(keys)
+
+
+def _rows_in_union(prog_yelt: YeltTable, base_yelt: YeltTable | None, rows: np.ndarray) -> np.ndarray:
+    """Region-peril id of the chosen rows of a deal's own table, in the shared key list."""
+    raw = prog_yelt.rp_ids[rows]
+    prog_keys = rp_keys_for(prog_yelt)
+    if prog_keys == rp_keys_for(base_yelt):
+        return raw
+    lut = _union_ids(base_yelt, prog_keys)
+    safe = np.clip(raw, 0, max(len(lut) - 1, 0))
+    return np.where((raw >= 0) & (raw < len(lut)), lut[safe], -1).astype(np.int32)
+
+
 def _accumulate_entry(
     bucket: _Bucket,
     entry,
@@ -227,18 +287,12 @@ def _accumulate_entry(
             elif prog_yelt is not None and len(ev) == len(prog_yelt.trial_ids):
                 nz = np.flatnonzero(np.abs(ev) > 1e-12)
                 if nz.size > 0:
-                    chunk_rps = prog_yelt.rp_ids[nz]
+                    # A key the book does not have keeps its own id in the shared key
+                    # list. It is not dropped and not filed under a book key.
                     if base_yelt is not None:
-                        prog_keys = rp_keys_for(prog_yelt)
-                        base_keys = rp_keys_for(base_yelt)
-                        if prog_keys != base_keys:
-                            base_idx = {k.strip().upper(): i for i, k in enumerate(base_keys)}
-                            lut = np.array(
-                                [base_idx.get(k.strip().upper(), -1) for k in prog_keys],
-                                dtype=np.int32,
-                            )
-                            safe = np.clip(chunk_rps, 0, max(len(lut) - 1, 0))
-                            chunk_rps = np.where((chunk_rps >= 0) & (chunk_rps < len(lut)), lut[safe], -1).astype(np.int32)
+                        chunk_rps = _rows_in_union(prog_yelt, base_yelt, nz)
+                    else:
+                        chunk_rps = prog_yelt.rp_ids[nz]
                     bucket.extra_chunks.append(
                         (
                             np.ascontiguousarray(ev[nz] * mult, dtype=np.float64),
@@ -308,6 +362,8 @@ def _pack_from_bucket(bucket: _Bucket, yelt: YeltTable) -> EpPack:
         bucket.events,
         yelt,
         extra_event_chunks=bucket.extra_chunks or None,
+        # Chunk ids can point past the book's own keys, at keys a deal's table added.
+        rp_keys=_union_keys(yelt) if bucket.extra_chunks else None,
     )
     return EpPack(
         ep_curve=curve,
@@ -775,12 +831,17 @@ class _RetroCover:
 
 
 def _region_ids(prog: ProgrammeDeal, yelt: YeltTable | None = None) -> np.ndarray | None:
-    keys = rp_keys_for(yelt) if yelt is not None else rp_keys_for(None)
-    lookup = {str(k).strip().upper(): idx for idx, k in enumerate(keys)}
-    ids = [lookup[str(key).strip().upper()] for key in prog.region_perils if str(key).strip().upper() in lookup]
-    if not ids:
+    """Ids, in the shared key list, of the region-perils this programme covers.
+
+    None means the programme names no region (or names ALL), so it covers everything.
+    A named region the book does not have still gets an id: rows of a deal's own table
+    with that key match it, and when no row has it the cover sees nothing. It never
+    falls back to covering everything.
+    """
+    names = [str(key).strip() for key in prog.region_perils if str(key).strip()]
+    if not names or any(name.upper() == "ALL" for name in names):
         return None
-    return np.asarray(ids, dtype=np.int32)
+    return np.unique(_union_ids(yelt, names)).astype(np.int32)
 
 
 def _cover_params(node, placed: float) -> tuple[str, str] | None:
@@ -1392,7 +1453,7 @@ def build_deal_analytics(
                         np.ascontiguousarray(port_full[nz_f], dtype=np.float64),
                         port_yelt.trial_ids[nz_f],
                         port_yelt.event_ids[nz_f],
-                        port_yelt.rp_ids[nz_f],
+                        _rows_in_union(port_yelt, yelt, nz_f),
                     )
                 )
             nz_l = np.flatnonzero(np.abs(port_line) > 1e-12)
@@ -1402,7 +1463,7 @@ def build_deal_analytics(
                         np.ascontiguousarray(port_line[nz_l], dtype=np.float64),
                         port_yelt.trial_ids[nz_l],
                         port_yelt.event_ids[nz_l],
-                        port_yelt.rp_ids[nz_l],
+                        _rows_in_union(port_yelt, yelt, nz_l),
                     )
                 )
         if subject_hedge:
