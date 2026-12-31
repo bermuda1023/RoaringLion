@@ -21,6 +21,7 @@ except Exception:
     rle = None  # type: ignore[assignment]
 
 from app.engine.ilw import IlwPriceRequest, evaluate_ilw_trial_payouts
+from app.engine.occurrence_groups import occurrence_totals
 from app.engine.occurrences import occurrence_index
 from app.engine.pricing_link import deployed_capital_m
 from app.engine.sim_generator import YeltTable, rp_keys_for
@@ -692,6 +693,9 @@ def rank_unl_hedge_ideas(
     num_trials: int,
     req: Any,
     in_force_recovery: np.ndarray | None = None,
+    *,
+    event_ids: np.ndarray | None = None,
+    day_of_year: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Score single-cover hedge ideas against a fixed UNL snapshot, net of in-force hedges.
 
@@ -699,9 +703,15 @@ def rank_unl_hedge_ideas(
     A cover is a tail hedge when it costs more than it recovers on average, but removes
     more 1-in-250 loss than that premium. Anything else is left off the list. Each idea is
     scored on its own; the ideas overlap and are not meant to be bought together.
+
+    `events` is one value per loss-table row. Pass `event_ids` and `day_of_year` for the same
+    rows so that the rows of one occurrence (one storm in several regions) are added up before
+    a Cat XL attaches. Without event ids every row is priced as its own occurrence.
     """
-    trials = trial_ids.astype(np.int64) - 1
-    _gross, annual, event_loss = net_of_in_force(events, trial_ids, int(num_trials), in_force_recovery)
+    # A Cat XL pays on the occurrence total, so collapse the rows of each occurrence first.
+    occ_trial_ids, occ_events = occurrence_totals(events, trial_ids, event_ids, day_of_year)
+    trials = occ_trial_ids.astype(np.int64) - 1
+    _gross, annual, event_loss = net_of_in_force(occ_events, occ_trial_ids, int(num_trials), in_force_recovery)
     subject_tv = _tvar(annual, 250.0)
     curves = _curve_points(req)
     reinstatements, rip_rate = cat_xl_terms(req)
@@ -824,6 +834,9 @@ def build_hedge_package(
     num_trials: int,
     req: Any,
     in_force_recovery: np.ndarray | None = None,
+    *,
+    event_ids: np.ndarray | None = None,
+    day_of_year: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """One retro purchase to consider, built a layer at a time on the book net of in-force hedges.
 
@@ -833,10 +846,16 @@ def build_hedge_package(
     Covers of one structure never overlap, so they stack into a tower; a cover can attach where the
     previous one exhausts. Cat XL covers inure to the benefit of Agg XL covers, which are priced on the
     annual loss left after the Cat XL recoveries.
+
+    `events` is one value per loss-table row. Pass `event_ids` and `day_of_year` for the same
+    rows so that the rows of one occurrence are added up before the largest event is taken
+    and before a Cat XL attaches. Without event ids every row is its own occurrence.
     """
-    trials = trial_ids.astype(np.int64) - 1
     n = int(num_trials)
-    gross, net, ev_net = net_of_in_force(events, trial_ids, n, in_force_recovery)
+    # Cat XL attachments and recoveries are set on occurrence totals, not on single rows.
+    occ_trial_ids, occ_events = occurrence_totals(events, trial_ids, event_ids, day_of_year)
+    trials = occ_trial_ids.astype(np.int64) - 1
+    gross, net, ev_net = net_of_in_force(occ_events, occ_trial_ids, n, in_force_recovery)
     curves = _curve_points(req)
     reinstatements, rip_rate = cat_xl_terms(req)
     structures: list[str] = []

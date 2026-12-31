@@ -88,7 +88,8 @@ export const CONSTRAINT_REGIONS = bookRegions();
 export const CONSTRAINT_PERILS = bookPerils();
 
 export function basisPhrase(basis: TailBasis | undefined): string {
-  return basis === 'OEP' ? 'OEP largest event' : 'AEP full-year total';
+  // The solver's OEP adds up each layer's own largest event. It is not the book's largest event.
+  return basis === 'OEP' ? 'OEP sum of layer largest events' : 'AEP full-year total';
 }
 
 export function measureWord(measure: TailMeasure | undefined): string {

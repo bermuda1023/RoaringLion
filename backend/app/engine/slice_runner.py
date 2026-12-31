@@ -1377,7 +1377,14 @@ def evaluate_programme_dag(
 
         def _ann_and_mx(ev: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             if not compute_metrics:
-                return _ZERO_TRIALS, _ZERO_TRIALS
+                if not need_events:
+                    # Nobody reads these nodes' totals on this path. A pass-through output
+                    # that needs the sum computes it itself.
+                    return _ZERO_TRIALS, _ZERO_TRIALS
+                # Source, filter and uplift nodes return their real annual totals, the same as
+                # the Rust DAG path. The largest event is filled in below when it is asked for.
+                ann_v = np.bincount(yelt.trial_ids - 1, weights=ev, minlength=yelt.num_trials)
+                return ann_v, _ZERO_TRIALS
             ann_v = np.bincount(yelt.trial_ids - 1, weights=ev, minlength=yelt.num_trials)
             mx_v = _max_occ_by_trial(yelt.trial_ids, ev_ids_u64, ev, yelt.num_trials, yelt.day_of_year)
             return ann_v, mx_v
@@ -3686,19 +3693,139 @@ def _loss_day_of_year(occurrence_datetime: str) -> int:
     return yday
 
 
+def _loss_calendar_date(occurrence_datetime: str) -> str:
+    """Calendar date of a loss, year included, as written on the row."""
+    text = occurrence_datetime.strip().replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(text).date().isoformat()
+    except ValueError as exc:
+        raise ValueError(f"Loss datetime '{occurrence_datetime}' is not a date.") from exc
+
+
+def _deterministic_occurrences(
+    chronological: list[DeterministicLossRow],
+) -> tuple[list[DeterministicLossRow], np.ndarray]:
+    """Put the rows of each occurrence next to each other and number the occurrences.
+
+    Rows are one occurrence when they carry the same event name on the same calendar date
+    (one storm entered once per region). A row with a blank event name is matched on its
+    loss id instead. Occurrences keep the time order of their first row.
+    Returns the reordered rows and, for each of them, its occurrence number starting at 1.
+    """
+    first_seen: dict[tuple[str, str], int] = {}
+    slot: list[int] = []
+    for row in chronological:
+        name = (row.event_name or "").strip().casefold()
+        ident = f"name:{name}" if name else f"id:{row.loss_id}"
+        key = (ident, _loss_calendar_date(row.occurrence_datetime))
+        if key not in first_seen:
+            first_seen[key] = len(first_seen)
+        slot.append(first_seen[key])
+    # Stable: rows of one occurrence keep their own time order.
+    order = sorted(range(len(chronological)), key=lambda i: slot[i])
+    rows = [chronological[i] for i in order]
+    numbers = np.array([slot[i] + 1 for i in order], dtype=np.uint64)
+    return rows, numbers
+
+
+def programme_own_rp_keys(
+    programme: ProgrammeDeal,
+    sim_files: dict[str, list[dict[str, Any]]] | None = None,
+) -> set[str]:
+    """Region-peril keys of the programme's own loss tables (an uploaded state-level table, say).
+
+    These are the keys each table stored for itself (what `rp_keys_for` returns for it) plus the
+    region-peril pairs on its loss files. Nothing here depends on the house list.
+    """
+    from app.services.loss_files import choices_from_files, load_sim_loss_files, programme_source_pairs
+
+    keys: set[str] = set()
+    sim_ids = {str(programme.sim_set_id or "").strip()}
+    for node in programme.graph.nodes:
+        if node.node_type != NodeType.LOSS_SOURCE:
+            continue
+        sim_ids.add(str(node.params.get("simSetId") or "").strip())
+        picked = node.params.get("selectedSimSetIds")
+        if isinstance(picked, list):
+            sim_ids.update(str(sid).strip() for sid in picked)
+    sim_ids.discard("")
+    try:
+        catalog = sim_files if sim_files is not None else load_sim_loss_files()
+        keys.update(programme_source_pairs(programme.graph, catalog, programme.sim_set_id))
+        for sid in sim_ids:
+            _, _, pairs = choices_from_files(list(catalog.get(sid) or []))
+            keys.update(pairs)
+    except Exception:  # noqa: BLE001 - no catalogue to read adds no keys; an unknown key is still refused
+        pass
+    try:
+        from app.db.database import get_session
+        from app.db.models import SimSetRecord
+
+        with get_session() as db:
+            for rec in db.query(SimSetRecord).filter(SimSetRecord.sim_set_id.in_(sorted(sim_ids))).all():
+                stored = json.loads(getattr(rec, "rp_keys_json", None) or "[]")
+                if isinstance(stored, list):
+                    keys.update(str(k) for k in stored if str(k).strip())
+    except Exception:  # noqa: BLE001 - a worker without the sim-set rows falls back to the loss-file pairs
+        pass
+    return keys
+
+
+def _spread_occurrence_steps(
+    occ_steps: list[dict[str, Any]],
+    row_subject: np.ndarray,
+    occ_subject: np.ndarray,
+    row_occ: np.ndarray,
+) -> list[dict[str, Any]]:
+    """Turn one statement step per occurrence into one step per loss row.
+
+    The layer's terms were applied to the occurrence total. Each row takes its share of the
+    occurrence's loss to the layer, ceded loss and reinstatement premium, in proportion to the
+    row's subject loss. Every row of an occurrence shows the layer state before and after
+    that whole occurrence.
+    """
+    rows_in_occ = np.bincount(row_occ, minlength=len(occ_steps))
+    out: list[dict[str, Any]] = []
+    for i in range(len(row_subject)):
+        g = int(row_occ[i])
+        step = occ_steps[g]
+        total = float(occ_subject[g])
+        share = float(row_subject[i]) / total if total > 1e-12 else 1.0 / float(rows_in_occ[g])
+        out.append({
+            "subject_loss": float(row_subject[i]),
+            "loss_to_layer": float(step["loss_to_layer"]) * share,
+            "ceded_loss": float(step["ceded_loss"]) * share,
+            "rip_due": float(step["rip_due"]) * share,
+            "state_before": step["state_before"],
+            "state_after": step["state_after"],
+        })
+    return out
+
+
 def evaluate_deterministic_run(
     req: DeterministicRunRequest,
     programme: ProgrammeDeal,
     lineage: LineageRegistry,
     sim_files: dict[str, list[dict[str, Any]]] | None = None,
 ) -> DeterministicRunResponse:
-    """Push any ordered loss list chronologically through a programme's layer structure via Rust."""
+    """Push any ordered loss list chronologically through a programme's layer structure via Rust.
+
+    Rows with the same event name on the same date are one occurrence: occurrence terms see
+    their total, and the statement still shows one line per row.
+    """
     validate_dag_acyclic(programme.graph)
-    ordered_losses = sorted(req.losses, key=lambda r: r.occurrence_datetime)
+    chronological = sorted(req.losses, key=lambda r: r.occurrence_datetime)
+    ordered_losses, occ_numbers = _deterministic_occurrences(chronological)
     raw_amounts = np.array([r.ground_up_loss for r in ordered_losses], dtype=np.float64)
-    unknown_keys = sorted({r.region_peril_key for r in ordered_losses if r.region_peril_key not in RP_TO_ID})
-    if unknown_keys:
-        raise ValueError(f"Unknown region-peril code(s): {', '.join(unknown_keys[:8])}.")
+    # A key is known when it is a house key or a key of the programme's own loss table.
+    table_keys: list[str] | None = None
+    non_house_keys = sorted({r.region_peril_key for r in ordered_losses if r.region_peril_key not in RP_TO_ID})
+    if non_house_keys:
+        own_keys = programme_own_rp_keys(programme, sim_files)
+        unknown_keys = [k for k in non_house_keys if k not in own_keys]
+        if unknown_keys:
+            raise ValueError(f"Unknown region-peril code(s): {', '.join(unknown_keys[:8])}.")
+        table_keys = list(REGION_PERILS) + non_house_keys
 
     layer_statements: list[DeterministicLayerStatement] = []
     total_ceded_all = 0.0
@@ -3717,12 +3844,18 @@ def evaluate_deterministic_run(
             num_trials=1,
             currency=programme.currency,
             trial_ids=np.ones(n, dtype=np.uint32),
-            event_ids=np.arange(1, n + 1, dtype=np.uint64),
+            # Rows of one occurrence share an event id, so the kernel adds them up before
+            # an occurrence term attaches.
+            event_ids=occ_numbers,
             day_of_year=np.array([_loss_day_of_year(r.occurrence_datetime) for r in ordered_losses], dtype=np.uint16),
-            rp_ids=np.array([RP_TO_ID[r.region_peril_key] for r in ordered_losses], dtype=np.int32),
+            rp_ids=np.zeros(n, dtype=np.int32),
             losses=raw_amounts,
             content_hash="deterministic",
+            region_peril_keys=table_keys,
         )
+        # The table's own key list decides each row's id (house list when no other key is used).
+        key_index = {key: idx for idx, key in enumerate(rp_keys_for(mini))}
+        mini.rp_ids = np.array([key_index[r.region_peril_key] for r in ordered_losses], dtype=np.int32)
         _, vecs = evaluate_programme_dag(
             programme,
             mini,
@@ -3762,10 +3895,16 @@ def evaluate_deterministic_run(
                 acc += float(edge.sign) * float(edge.weight) * parent_arr
             return np.maximum(acc, 0.0)
 
+        # Occurrence number of each row, from 0, and the number of occurrences.
+        row_occ = occ_numbers.astype(np.int64) - 1
+        n_occ = int(row_occ.max()) + 1
+
         for node in programme.graph.nodes:
             if node.node_type not in LAYER_NODE_TYPES:
                 continue
             subject = subject_for(node.node_id)
+            # The layer's terms act on the occurrence total, not on each row.
+            occ_subject = np.bincount(row_occ, weights=subject, minlength=n_occ).astype(np.float64)
             if node.node_type == NodeType.OCC_XL:
                 p_json = json.dumps({
                     "occ_limit": float(node.params["occLimit"]),
@@ -3776,7 +3915,9 @@ def evaluate_deterministic_run(
                     "deposit_premium": _opt_float(node.params.get("depositPremium"), 0.0),
                     "placed_share": _priced_placed_share(node, programme=programme),
                 })
-                raw_steps = json.loads(rle.trace_occ_xl(subject.tolist(), p_json))
+                raw_steps = _spread_occurrence_steps(
+                    json.loads(rle.trace_occ_xl(occ_subject.tolist(), p_json)), subject, occ_subject, row_occ
+                )
             elif node.node_type == NodeType.AGG_XL:
                 p_json = json.dumps({
                     "agg_limit": float(node.params["aggLimit"]),
@@ -3785,7 +3926,9 @@ def evaluate_deterministic_run(
                     "per_event_cap": _opt_nullable_float(node, "perEventCap"),
                     "placed_share": _priced_placed_share(node, programme=programme),
                 })
-                raw_steps = json.loads(rle.trace_agg_xl(subject.tolist(), p_json))
+                raw_steps = _spread_occurrence_steps(
+                    json.loads(rle.trace_agg_xl(occ_subject.tolist(), p_json)), subject, occ_subject, row_occ
+                )
             else:
                 ceded_vec = np.asarray(events.get(node.node_id, np.zeros(n)), dtype=np.float64)
                 if len(ceded_vec) != n:
@@ -3804,14 +3947,15 @@ def evaluate_deterministic_run(
                 # A quota share with no aggregate cap, and a surplus share, do not run out.
                 # An ILW pays `limit * placedShare`, so the line is exhausted when `limit` is used.
                 # A cascading tower keeps its caps on the sub-layers, not on the node.
-                limit_states = _burn_limit_states(node, subject)
+                # Limit use is walked one occurrence at a time. Each row shows its occurrence's state.
+                limit_states = _burn_limit_states(node, occ_subject)
                 raw_steps = []
                 placed = _priced_placed_share(node, programme=programme)
                 for i in range(n):
                     ceded = float(ceded_vec[i])
                     # ceded is the placed amount. loss_to_layer is that amount before the line.
                     pre_share = ceded / placed if abs(placed) > 1e-12 else 0.0
-                    before_state, after_state = limit_states[i]
+                    before_state, after_state = limit_states[int(row_occ[i])]
                     raw_steps.append({
                         "subject_loss": float(subject[i]),
                         "loss_to_layer": pre_share,
@@ -3862,7 +4006,7 @@ def evaluate_deterministic_run(
             )
 
     total_gu = float(raw_amounts.sum())
-    loss_list_hash = canonical_hash([r.model_dump() for r in ordered_losses])
+    loss_list_hash = canonical_hash([r.model_dump() for r in chronological])
     breadcrumb = [
         BreadcrumbStep(entity_type="LOSS_LIST", entity_id=f"ll-{loss_list_hash[:8]}", label=f"Deterministic Loss List ({len(ordered_losses)} events)", content_hash=loss_list_hash),
         BreadcrumbStep(entity_type="PROGRAMME", entity_id=programme.programme_id, label=f"{programme.cedent_name} — {programme.programme_name}"),

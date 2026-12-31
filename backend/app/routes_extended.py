@@ -977,7 +977,8 @@ def create_extended_router(
         resolved = None
         if req.events is not None:
             try:
-                resolved = resolve_as_if_events(req.events)
+                # The programme's own loss-table keys are accepted as well as the house keys.
+                resolved = resolve_as_if_events(req.events, prog)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         prior = load_as_if_burn_events(c.prior_contract_id) if c.prior_contract_id else []
@@ -1534,7 +1535,6 @@ def create_extended_router(
 
         Nothing is bought, and the assumed lines are not re-optimized.
         """
-        yelt = sim_store.get_yelt(base_sim_id)
         clean = (req.as_of_date or "").strip()
         statuses = (
             [ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.EXPIRED]
@@ -1551,8 +1551,32 @@ def create_extended_router(
                 if req.include_in_force_hedges
                 else (None, [])
             )
-            package = build_hedge_package(events, yelt.trial_ids, yelt.num_trials, req, in_force_rec)
-            ranked = rank_unl_hedge_ideas(events, yelt.trial_ids, yelt.num_trials, req, in_force_rec)
+            # The snapshot is one value per row of the master loss table. Use that table's own
+            # trial, event and day columns so rows of one occurrence are priced as one event.
+            subject_yelt = _master_yelt()
+            if len(subject_yelt.trial_ids) != len(events):
+                raise ValueError(
+                    "The portfolio snapshot does not line up with the master loss table "
+                    f"({len(events):,} values vs {len(subject_yelt.trial_ids):,} rows)."
+                )
+            package = build_hedge_package(
+                events,
+                subject_yelt.trial_ids,
+                subject_yelt.num_trials,
+                req,
+                in_force_rec,
+                event_ids=subject_yelt.event_ids,
+                day_of_year=subject_yelt.day_of_year,
+            )
+            ranked = rank_unl_hedge_ideas(
+                events,
+                subject_yelt.trial_ids,
+                subject_yelt.num_trials,
+                req,
+                in_force_rec,
+                event_ids=subject_yelt.event_ids,
+                day_of_year=subject_yelt.day_of_year,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return RetroHedgeIdeasResponse(
