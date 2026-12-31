@@ -71,6 +71,7 @@ import '../styles/exposure-eclipse.css';
 import type { ProgrammeDeal } from '../types/contracts';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
+import { csvTextCell } from '../utils/csvCell';
 
 interface ExposureGeoRow extends ExposureMapPoint {
   buildingM: number;
@@ -2359,9 +2360,9 @@ export function ExposureEclipseWorkbench({
       ...pricedCounties.map((c) => {
         const pct = (cat: number) => String(Math.round((c.windBands.find((b) => b.category === cat)?.areaFraction ?? 0) * 1000) / 10);
         return [
-          c.geoid,
-          `"${c.name.replace(/"/g, '""')}"`,
-          c.state,
+          csvTextCell(c.geoid),
+          csvTextCell(c.name),
+          csvTextCell(c.state),
           String(c.maxWindKt),
           pct(0), pct(1), pct(2), pct(3), pct(4), pct(5),
           String(c.tivM),
@@ -2386,20 +2387,20 @@ export function ExposureEclipseWorkbench({
     const rows = [
       ['Programme ID', 'Cedent', 'Programme', 'Office', 'Status', 'Direction', 'Structure', 'Demo data', 'Exposed TIV ($M)', 'Peak Wind (mph)', 'Ground-Up Loss ($M)', 'Ceded Loss ($M)', 'Impact Status', 'Top County'],
       ...stressResult.programmes.map((p) => [
-        p.programmeId,
-        `"${p.cedentName.replace(/"/g, '""')}"`,
-        `"${p.programmeName.replace(/"/g, '""')}"`,
-        p.office,
-        p.status,
-        p.direction,
-        p.structure,
+        csvTextCell(p.programmeId),
+        csvTextCell(p.cedentName),
+        csvTextCell(p.programmeName),
+        csvTextCell(p.office),
+        csvTextCell(p.status),
+        csvTextCell(p.direction),
+        csvTextCell(p.structure),
         p.demoData ? 'Demo data' : '',
         String(p.exposedTivM),
         String(p.peakWindMph),
         String(p.groundUpLossM),
         String(p.cededLossM),
-        p.impactStatus,
-        `"${(p.topCounty ?? '').replace(/"/g, '""')}"`,
+        csvTextCell(p.impactStatus),
+        csvTextCell(p.topCounty ?? ''),
       ]),
     ];
     const csv = rows.map((r) => r.join(',')).join('\n');
@@ -2419,8 +2420,8 @@ export function ExposureEclipseWorkbench({
             'Geography ID',
             'Name',
             'Region',
-            `${activeMapDiff.baselineLabel} ($M)`,
-            `${activeMapDiff.currentLabel} ($M)`,
+            csvTextCell(`${activeMapDiff.baselineLabel} ($M)`),
+            csvTextCell(`${activeMapDiff.currentLabel} ($M)`),
             'Delta TIV ($M)',
             'Delta (%)',
             'Locations',
@@ -2431,29 +2432,29 @@ export function ExposureEclipseWorkbench({
             const delta = p.deltaTivM ?? p.tivM - base;
             const pct = p.yoyPct ?? (base > 1e-9 ? ((p.tivM - base) / base) * 100 : p.tivM > 1e-9 ? 100 : 0);
             return [
-              p.geographyId,
-              `"${p.name.replace(/"/g, '""')}"`,
-              p.region,
+              csvTextCell(p.geographyId),
+              csvTextCell(p.name),
+              csvTextCell(p.region),
               base.toFixed(4),
               p.tivM.toFixed(4),
               delta.toFixed(4),
               pct.toFixed(2),
               String(p.locationCount ?? 0),
-              (p.perils ?? (p.peril ? [p.peril] : [])).join('|'),
+              csvTextCell((p.perils ?? (p.peril ? [p.peril] : [])).join('|')),
             ];
           }),
         ]
       : [
           ['Geography ID', 'Name', 'Region', 'TIV ($M)', 'Locations', 'Perils'],
           ...mapPoints.map((p) => [
-            p.geographyId,
-            `"${p.name.replace(/"/g, '""')}"`,
-            p.region,
+            csvTextCell(p.geographyId),
+            csvTextCell(p.name),
+            csvTextCell(p.region),
             String(p.tivM),
             p.locationCount == null || (p as { locationCountProvided?: boolean }).locationCountProvided === false
               ? 'Not provided'
               : String(p.locationCount),
-            (p.perils ?? (p.peril ? [p.peril] : [])).join('|'),
+            csvTextCell((p.perils ?? (p.peril ? [p.peril] : [])).join('|')),
           ]),
         ];
     const csv = rows.map((r) => r.join(',')).join('\n');

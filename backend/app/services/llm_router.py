@@ -210,13 +210,15 @@ AI_ALLOWED_HOSTS_ENV = "KRAKEN_AI_ALLOWED_HOSTS"
 AI_PROXY_DNS_ENV = "KRAKEN_AI_HOSTS_RESOLVED_BY_PROXY"
 AI_DISABLED_MESSAGE = "AI is disabled for this deployment."
 # Vendor hosts the built-in providers call. Modal gives each endpoint its own
-# name under modal.direct, so that entry is a suffix.
+# name under modal.direct (dashboard endpoints) or modal.run (self-hosted vLLM or
+# SGLang apps), so those entries are suffixes.
 _OFFICIAL_AI_HOSTS = (
     "api.openai.com",
     "api.anthropic.com",
     "generativelanguage.googleapis.com",
     "api.x.ai",
     ".modal.direct",
+    ".modal.run",
 )
 # Providers whose call goes to a URL taken from settings or the environment.
 _URL_PROVIDERS = frozenset({"OPENAI", "OPENAI_COMPATIBLE", "GROK", "MODAL"})
@@ -242,11 +244,21 @@ def _host_matches(host: str, entry: str) -> bool:
     return host == entry
 
 
+def _allowed_host_entry(item: str) -> str:
+    """One entry of the allowed list as a bare host. A URL or a host:port is cut down to its host."""
+    entry = item.strip().lower()
+    if "://" in entry:
+        return _url_host(entry)
+    entry = entry.split("/", 1)[0]
+    # host:port, but not a bare IPv6 address (more than one colon).
+    if entry.count(":") == 1:
+        entry = entry.split(":", 1)[0]
+    return entry.rstrip(".")
+
+
 def _operator_ai_hosts() -> tuple[str, ...]:
     """Hosts approved in deployment config: the allowed list and the endpoint URLs set in the environment."""
-    listed = [
-        item.strip().lower().rstrip(".") for item in (os.environ.get(AI_ALLOWED_HOSTS_ENV) or "").split(",")
-    ]
+    listed = [_allowed_host_entry(item) for item in (os.environ.get(AI_ALLOWED_HOSTS_ENV) or "").split(",")]
     from_urls = [_url_host(os.environ.get("ROARING_LION_AI_BASE_URL") or ""), _url_host(modal_env_base_url())]
     return tuple(item for item in (*listed, *from_urls) if item.strip("."))
 

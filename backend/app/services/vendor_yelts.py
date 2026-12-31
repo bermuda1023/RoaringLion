@@ -486,7 +486,10 @@ def ensure_merged_yelt_id(
         ],
     }
     sig = canonical_hash(sig_payload)[:12]
-    derived_id = f"{VMERGE_PREFIX}{label_vendor.lower()}-{sig}"
+    # The id names the stored file, so a free-text vendor label is cut down to a plain token.
+    # Built-in vendors (air, rms, kcc) are unchanged. The signature keeps ids apart.
+    vendor_token = re.sub(r"[^a-z0-9_-]+", "-", label_vendor.lower()).strip("-")[:24] or "vendor"
+    derived_id = f"{VMERGE_PREFIX}{vendor_token}-{sig}"
 
     cached = getattr(sim_store, "_cache", {}).get(derived_id)
     if (

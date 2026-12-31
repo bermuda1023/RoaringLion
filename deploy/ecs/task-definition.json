@@ -52,7 +52,7 @@
       "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/roaringlion-web:<IMAGE_TAG>",
       "essential": true,
       "portMappings": [
-        { "containerPort": 80, "protocol": "tcp" }
+        { "containerPort": 8080, "protocol": "tcp" }
       ],
       "dependsOn": [
         { "containerName": "roaringlion-api", "condition": "HEALTHY" }

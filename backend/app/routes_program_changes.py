@@ -76,7 +76,10 @@ def create_program_changes_router() -> APIRouter:
 
     @router.post("/notes/{note_id}/accept", response_model=ProgramChangeNoteOut)
     def accept_note(note_id: str, payload: AcceptChangeNoteRequest | None = None) -> ProgramChangeNoteOut:
-        author = payload.author if payload is not None else "Underwriter"
+        from app.services.actor_identity import verified_actor_name
+
+        # A signed-in name is the author. A typed one is used only when nobody is signed in.
+        author = (verified_actor_name() or (payload.author if payload is not None else "Underwriter"))[:100]
         try:
             return program_changes.accept_change_note(note_id, author=author)
         except KeyError as exc:

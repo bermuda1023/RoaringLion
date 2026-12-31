@@ -360,16 +360,20 @@ class LineageRegistry:
 
     def save_manifest(self, manifest: RunManifest) -> RunManifest:
         """Persist a pre-built RunManifest (e.g., returned by a remote worker)."""
+        from app.services.actor_identity import verified_actor_name
+
+        # The worker has no sign-in of its own. The run belongs to the signed-in caller who started it.
+        signed_in = verified_actor_name()
+        if signed_in:
+            stored_parameters = _stamp_verified_actor(manifest.parameters, signed_in, "")
+            manifest = manifest.model_copy(update={"actor": signed_in[:80], "parameters": stored_parameters})
+        else:
+            stored_parameters = _drop_verified_claim(manifest.parameters)
+            if stored_parameters != manifest.parameters:
+                manifest = manifest.model_copy(update={"parameters": stored_parameters})
+        # The copy kept in memory is the same record as the stored row, so it reads the same after a restart.
         self._mem_manifests[manifest.manifest_id] = manifest
         if self.persist:
-            from app.services.actor_identity import verified_actor_name
-
-            # The worker has no sign-in of its own. The run belongs to the signed-in caller who started it.
-            signed_in = verified_actor_name()
-            if signed_in:
-                stored_parameters = _stamp_verified_actor(manifest.parameters, signed_in, "")
-            else:
-                stored_parameters = _drop_verified_claim(manifest.parameters)
             with get_session() as db:
                 existing = db.get(LineageManifestRecord, manifest.manifest_id)
                 if existing is not None and (
@@ -381,7 +385,7 @@ class LineageRegistry:
                         manifest_id=manifest.manifest_id,
                         run_type=manifest.run_type,
                         created_at=manifest.created_at,
-                        actor=signed_in[:80] if signed_in else manifest.actor,
+                        actor=manifest.actor,
                         actor_name=signed_in[:120] if signed_in else None,
                         engine_version=manifest.engine_version,
                         input_hashes_json=json.dumps(manifest.input_hashes),

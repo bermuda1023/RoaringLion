@@ -705,6 +705,14 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
         detail = "Internal server error. Reference X-Request-ID in appliance logs."
     else:
         detail = scrub_text(f"Internal server error: {type(exc).__name__}: {exc}")
+    # This answer is built outside the response middleware, so it sets the same headers itself.
+    headers = {
+        **headers,
+        "Content-Security-Policy": _API_CSP,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+    }
     return JSONResponse(
         status_code=500,
         content={"detail": detail},

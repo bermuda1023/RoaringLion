@@ -2362,7 +2362,15 @@ def create_extended_router(
     def put_uw_memo(programme_id: str, payload: UwMemoSaveRequest) -> UwMemoResponse:
         if not contract_store.get_contract(programme_id):
             raise HTTPException(status_code=404, detail="Contract not found")
-        res = save_uw_memo(programme_id, payload.sections, provider="MANUAL", updated_by=payload.updated_by)
+        from app.services.actor_identity import verified_actor_name
+
+        # A signed-in name is the author. A typed one is used only when nobody is signed in.
+        res = save_uw_memo(
+            programme_id,
+            payload.sections,
+            provider="MANUAL",
+            updated_by=(verified_actor_name() or payload.updated_by)[:120],
+        )
         contract_store.advance_workflow_stage(programme_id, "NOTES_DONE")
         return res
 
@@ -3406,7 +3414,9 @@ def create_extended_router(
     @router.post("/api/ai/drafts/{draft_id}/accept", response_model=AiNoteDraftOut)
     def post_accept_kraken_draft(draft_id: str, req: AcceptDraftRequest | None = None) -> AiNoteDraftOut:
         try:
-            author = req.author if req is not None else "Underwriter"
+            from app.services.actor_identity import verified_actor_name
+
+            author = (verified_actor_name() or (req.author if req is not None else "Underwriter"))[:100]
             return accept_draft(draft_id, author, contract_store)
         except KrakenAskError as exc:
             _raise_kraken(exc)
