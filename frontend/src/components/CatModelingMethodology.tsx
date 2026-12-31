@@ -236,8 +236,10 @@ function BetaSecondaryUncertaintyChart() {
       </svg>
       <figcaption>
         For each simulated occurrence on a vendor catalogue, the platform draws one shared correlated shock (StdDevC) per
-        (trial, EventID) and blends each deal’s independent shock (StdDevI) so total CV equals hypot(StdDevI, StdDevC) /
-        mean while strictly respecting the [0, Exposure] Beta support. When both SDs are 0, severity equals the capped mean.
+        occurrence (trial, EventID, day) and blends each row’s independent shock (StdDevI) so the row’s total CV equals
+        (StdDevI + StdDevC) / mean while strictly respecting the [0, Exposure] Beta support. When one event is split over
+        several region rows, the SD of the event total is sqrt(sum StdDevI²) + sum StdDevC. When both SDs are 0, severity
+        equals the capped mean.
       </figcaption>
     </figure>
   );
@@ -551,7 +553,8 @@ export function CatModelingMethodology() {
           storm occurrences and replaces only the deal’s severity loss.
         </p>
         <p className="method-formula">
-          Loss ∈ [0, Exposure] · Total CV = hypot(StdDevI, StdDevC) / Mean · Z_corr shared across deals on (trial, EventID)
+          Loss ∈ [0, Exposure] · Row SD = StdDevI + StdDevC · Event SD = sqrt(sum StdDevI²) + sum StdDevC · Z_corr shared
+          across deals on (trial, EventID, day)
         </p>
         <p>
           Vendor ELT severity uses a bounded <strong>Beta distribution</strong> on <code>[0, Exposure]</code>.{' '}

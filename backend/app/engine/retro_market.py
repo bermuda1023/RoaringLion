@@ -21,6 +21,7 @@ except Exception:
     rle = None  # type: ignore[assignment]
 
 from app.engine.ilw import IlwPriceRequest, evaluate_ilw_trial_payouts
+from app.engine.occurrences import occurrence_index
 from app.engine.pricing_link import deployed_capital_m
 from app.engine.sim_generator import YeltTable, rp_keys_for
 from app.models.enums import IlwTriggerType, is_hedge_direction
@@ -146,28 +147,41 @@ def occurrence_year_recovery(
     return cap_occurrence_year(annual, limit, reinstatements)
 
 
+def _occurrence_keys(yelt: Any) -> dict[str, np.ndarray | None]:
+    """Event id and day columns of a loss table, as keyword arguments for `_event_subject`.
+
+    A `YeltTable` always has both. A table-like object with no event ids (a hand-built one in
+    a test) has one row per event already, so it is split per row.
+    """
+    return {
+        "event_ids": getattr(yelt, "event_ids", None),
+        "day_of_year": getattr(yelt, "day_of_year", None),
+    }
+
+
 def _event_subject(
     annual: np.ndarray,
     trial_ids: np.ndarray,
     event_losses: np.ndarray,
     event_ids: np.ndarray | None = None,
+    day_of_year: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Split each year's subject across unique catalogue events in proportion to event size."""
+    """Split each year's subject across catalogue occurrences in proportion to occurrence size.
+
+    Rows sharing `(trial_id, event_id, day_of_year)` are one occurrence. The grouping is
+    worked out once per table and reused (`app.engine.occurrences`).
+    """
     if event_losses.size == 0 or trial_ids.size == 0:
         return None
     trials = trial_ids.astype(np.int64) - 1
     weights = np.maximum(event_losses.astype(np.float64, copy=False), 0.0)
     if event_ids is not None and event_ids.size == trial_ids.size and trial_ids.size > 1:
-        order = np.lexsort((event_ids, trials))
-        ts = trials[order]
-        es = event_ids[order]
-        is_new = np.empty(ts.size, dtype=bool)
-        is_new[0] = True
-        is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
-        if not bool(np.all(is_new)):
-            starts = np.flatnonzero(is_new)
-            trials = ts[starts]
-            weights = np.add.reduceat(weights[order], starts)
+        if day_of_year is not None and day_of_year.size != trial_ids.size:
+            day_of_year = None
+        index = occurrence_index(trial_ids, event_ids, day_of_year)
+        if not index.is_plain:
+            trials = index.occ_trial
+            weights = index.totals(weights)
     trial_total = np.bincount(trials, weights=weights, minlength=int(annual.shape[0]))
     denom = trial_total[trials]
     share = np.divide(weights, denom, out=np.zeros(weights.shape, dtype=np.float64), where=denom > 1e-12)
@@ -220,6 +234,7 @@ def occurrence_basis_recovery(
     limit: float,
     structure: str,
     event_ids: np.ndarray | None = None,
+    day_of_year: np.ndarray | None = None,
 ) -> np.ndarray:
     """Recovery that offsets the largest event in the year, not the year's total.
 
@@ -230,7 +245,7 @@ def occurrence_basis_recovery(
     annual_recovery = np.asarray(annual_recovery, dtype=np.float64)
     subject_f = np.asarray(subject, dtype=np.float64)
     n = int(subject_f.shape[0])
-    split = _event_subject(subject_f, trial_ids, event_losses, event_ids=event_ids)
+    split = _event_subject(subject_f, trial_ids, event_losses, event_ids=event_ids, day_of_year=day_of_year)
     if split is None or float(limit) <= 1e-12:
         return annual_recovery.copy()
     trials, event_subject = split
@@ -255,6 +270,7 @@ def occurrence_recovery(
     limit: float,
     reinstatements: float | None = None,
     event_ids: np.ndarray | None = None,
+    day_of_year: np.ndarray | None = None,
 ) -> np.ndarray:
     """Occurrence XL on a year whose events share the annual subject in proportion to event size.
 
@@ -262,7 +278,7 @@ def occurrence_recovery(
     (1 + reinstatements) limits. Omitted reinstatements means one, so two limits.
     """
     count = DEFAULT_CAT_XL_REINSTATEMENTS if reinstatements is None else max(0.0, float(reinstatements))
-    split = _event_subject(annual, trial_ids, event_losses, event_ids=event_ids)
+    split = _event_subject(annual, trial_ids, event_losses, event_ids=event_ids, day_of_year=day_of_year)
     if split is None:
         # One event for the year cannot use a reinstatement. The annual cap is at least one limit.
         return aggregate_recovery(annual, attachment, limit)
@@ -553,7 +569,7 @@ def _priced_candidates(
     if only is not None:
         menu = only
         split = (
-            _event_subject(subject, yelt.trial_ids, weights, event_ids=yelt.event_ids)
+            _event_subject(subject, yelt.trial_ids, weights, **_occurrence_keys(yelt))
             if any(s == "OCCURRENCE" for s, _, _ in menu)
             else None
         )
@@ -564,7 +580,7 @@ def _priced_candidates(
         if getattr(req, "include_retro_cat_xl", True):
             structures.append("OCCURRENCE")
         split = (
-            _event_subject(subject, yelt.trial_ids, weights, event_ids=yelt.event_ids)
+            _event_subject(subject, yelt.trial_ids, weights, **_occurrence_keys(yelt))
             if "OCCURRENCE" in structures
             else None
         )
@@ -611,7 +627,9 @@ def _priced_candidates(
         if occ_specs_args:
             t_u32 = np.ascontiguousarray(trials + 1, dtype=np.uint32)
             ev_f64 = np.ascontiguousarray(event_subject, dtype=np.float64)
-            batch_out = rle.eval_retro_cat_xl_batch(t_u32, ev_f64, n, occ_specs_args)
+            # `split` already holds one row per occurrence (see `_event_subject`), so the
+            # kernel is asked for per-row terms on purpose: no event ids, no day.
+            batch_out = rle.eval_retro_cat_xl_batch(t_u32, ev_f64, n, occ_specs_args, None, None)
             for k, arr in zip(occ_specs_keys, batch_out):
                 occ_recoveries[k] = np.asarray(arr, dtype=np.float64)
 
@@ -1549,6 +1567,7 @@ def reprice_market_retro(
                 float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0),
                 structure,
                 event_ids=yelt.event_ids,
+                day_of_year=yelt.day_of_year,
             ).astype(np.float32)
             previous_occ = np.asarray(occ_mat[i], dtype=np.float64)
             # A flat annual cap can hide a different largest event. That is still a new subject.
@@ -1589,7 +1608,7 @@ def summarize_point_retro_stack(
             current,
             yelt.trial_ids,
             active_book_event_losses(yelt, items),
-            event_ids=yelt.event_ids,
+            **_occurrence_keys(yelt),
         )
         if split is not None:
             trials_s, ev_s = split

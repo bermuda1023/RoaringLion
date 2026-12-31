@@ -10,6 +10,16 @@
 //!   all area/state rows sharing the same `event_id` on a catalogue.
 //! - Draws per-row bounded Beta secondary uncertainty on `[0, cap]` with correlated
 //!   shock `z_corr` (from `StdDevC`) and independent shock `z_i` (from `StdDevI`).
+//!
+//! Rules this file keeps (also written in docs/CONTRACTS.md):
+//! - One occurrence is one `(trial_id, event_id, day_of_year)`. When the same event
+//!   lands in one trial more than once, the first keeps the catalogue day and each
+//!   repeat moves to its own day, so two occurrences are never merged.
+//! - An event has one annual rate and one day. Rows that share an EventID are its
+//!   regions and must carry the same rate and day.
+//! - An event split over several rows: each row keeps its own Beta (mean, SD =
+//!   StdDevI + StdDevC, inside `[0, exposure]`), and the rows are tied so that the
+//!   SD of the event total is `sqrt(sum StdDevI^2) + sum StdDevC`.
 
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -302,9 +312,38 @@ pub fn beta_ppf(u: f64, a: f64, b: f64, ln_beta: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
+/// A loss between 0 and `cap` with a given mean cannot have a variance above
+/// `mean * (cap - mean)`. The Beta fit uses at most this share of that limit.
+const MAX_VAR_SHARE: f64 = 0.999;
+
+/// Upper bound used for one ELT row.
+///
+/// With an exposure on the row, that is the bound. With none, the bound is
+/// `mean + 8 SD`, raised when needed so the asked SD fits under it. So a row
+/// with no exposure is never cut.
+#[inline]
+fn row_cap(mean_raw: f64, total_sd: f64, cap_in: f64) -> f64 {
+    if cap_in > 0.0 && cap_in.is_finite() {
+        return cap_in;
+    }
+    let base = (mean_raw + 8.0 * total_sd).max(mean_raw * 1.01);
+    if mean_raw > 0.0 {
+        base.max(mean_raw + total_sd * total_sd / (MAX_VAR_SHARE * mean_raw))
+    } else {
+        base
+    }
+}
+
+/// Largest SD the Beta fit will really use for a loss on `[0, cap]` with this mean.
+#[inline]
+fn largest_sd(mean: f64, cap: f64) -> f64 {
+    (MAX_VAR_SHARE * mean * (cap - mean)).max(0.0).sqrt()
+}
+
 #[inline]
 fn beta_params(mean: f64, sd: f64, cap: f64) -> Option<(f64, f64, f64)> {
-    if cap <= 0.0 || mean <= 0.0 {
+    // Exposure at or below the mean leaves no room to vary: the loss is the exposure itself.
+    if cap <= 0.0 || mean <= 0.0 || mean >= cap {
         return None;
     }
     let mu = (mean / cap).clamp(1e-12, 1.0 - 1e-12);
@@ -313,7 +352,7 @@ fn beta_params(mean: f64, sd: f64, cap: f64) -> Option<(f64, f64, f64)> {
     if var <= 1e-22 || max_var <= 1e-22 {
         return None;
     }
-    let var_clamped = var.min(max_var * 0.999);
+    let var_clamped = var.min(max_var * MAX_VAR_SHARE);
     let common = mu * (1.0 - mu) / var_clamped - 1.0;
     if common <= 1e-9 {
         return None;
@@ -341,7 +380,206 @@ struct EventOccSlice {
     z_corr: Vec<f64>,
 }
 
+/// What the simulator will do with rows it cannot honour as written.
+///
+/// Nothing is rejected here; the caller shows this to the user.
+pub struct EltInputReport {
+    /// Rows whose StdDevI + StdDevC is larger than a loss on `[0, exposure]` with
+    /// that mean can have. They are simulated at the largest SD that fits.
+    pub sd_cut_rows: usize,
+    pub first_sd_cut_row: Option<usize>,
+    /// Rows whose exposure is below their mean. Their loss is pinned at the exposure.
+    pub exposure_below_mean_rows: usize,
+    pub first_exposure_below_mean_row: Option<usize>,
+    /// Sum of rate x mean as written in the ELT.
+    pub stated_aal: f64,
+    /// Sum of rate x min(mean, exposure): the AAL the simulation aims at.
+    pub simulated_aal: f64,
+}
+
+/// Count the rows the simulator has to cut, and work out the AAL it will aim at.
+pub fn elt_input_report_core(
+    annual_rates: &[f64],
+    mean_losses: &[f64],
+    sd_indep: &[f64],
+    sd_corr: &[f64],
+    max_losses: &[f64],
+) -> Result<EltInputReport, String> {
+    let m = annual_rates.len();
+    if mean_losses.len() != m || sd_indep.len() != m || sd_corr.len() != m || max_losses.len() != m
+    {
+        return Err("All ELT input arrays must have identical length.".to_string());
+    }
+    let mut rep = EltInputReport {
+        sd_cut_rows: 0,
+        first_sd_cut_row: None,
+        exposure_below_mean_rows: 0,
+        first_exposure_below_mean_row: None,
+        stated_aal: 0.0,
+        simulated_aal: 0.0,
+    };
+    for i in 0..m {
+        let rate = annual_rates[i];
+        let mean = mean_losses[i];
+        if !(rate > 0.0) || !(mean > 0.0) || !rate.is_finite() || !mean.is_finite() {
+            continue;
+        }
+        rep.stated_aal += rate * mean;
+        let cap_in = max_losses[i];
+        if !(cap_in > 0.0 && cap_in.is_finite()) {
+            // No exposure on the row: the simulator picks a bound that fits.
+            rep.simulated_aal += rate * mean;
+            continue;
+        }
+        if mean > cap_in {
+            rep.exposure_below_mean_rows += 1;
+            if rep.first_exposure_below_mean_row.is_none() {
+                rep.first_exposure_below_mean_row = Some(i);
+            }
+            rep.simulated_aal += rate * cap_in;
+            continue;
+        }
+        rep.simulated_aal += rate * mean;
+        let total_sd = sd_indep[i].max(0.0) + sd_corr[i].max(0.0);
+        if total_sd > largest_sd(mean, cap_in) * (1.0 + 1e-12) {
+            rep.sd_cut_rows += 1;
+            if rep.first_sd_cut_row.is_none() {
+                rep.first_sd_cut_row = Some(i);
+            }
+        }
+    }
+    Ok(rep)
+}
+
+/// Day for the `rep`-th repeat of an event inside one trial (`rep` 0 is the first hit).
+///
+/// The first hit keeps the catalogue day. Repeats walk forward one day at a time
+/// to day 365, then backward from the day before the catalogue day. `None` means
+/// the year has run out of free days.
+#[inline]
+fn repeat_day(day: u16, rep: usize) -> Option<u16> {
+    if rep == 0 {
+        return Some(day);
+    }
+    let fwd = if day < 365 { (365 - day) as usize } else { 0 };
+    if rep <= fwd {
+        return Some(day + rep as u16);
+    }
+    let back = rep - fwd;
+    let base = day.min(366) as usize;
+    if back < base {
+        Some((base - back) as u16)
+    } else {
+        None
+    }
+}
+
+/// How often each row of a multi-row event follows the event-wide shock.
+///
+/// A row that follows the shock moves in step with every other row that follows
+/// it; a row that does not is drawn on its own. With probabilities `q`, the cross
+/// part of the variance of the event total is `(sum q s)^2 - sum (q s)^2`, where
+/// `s = StdDevI + StdDevC`. This picks `q` so that the SD of the total is
+/// `sqrt(sum StdDevI^2) + sum StdDevC`.
+///
+/// One number is solved for, along a path that never lowers any row:
+/// - first half: `q = w^theta` with `w = StdDevC / s`, from "only fully
+///   correlated rows follow" (`theta` large) to "every row with some StdDevC
+///   follows" (`theta` 0). Rows with more correlated SD follow more often.
+/// - second half: rows with no StdDevC start to follow too, up to "all follow".
+///   This is only reached when the rule asks for more than the first half gives.
+fn tie_probabilities(sdi: &[f64], sdc: &[f64], out: &mut [f64]) {
+    let k = sdi.len();
+    let mut sum_s = 0.0_f64;
+    let mut sum_s2 = 0.0_f64;
+    let mut sum_i2 = 0.0_f64;
+    let mut sum_c = 0.0_f64;
+    for j in 0..k {
+        let s = sdi[j] + sdc[j];
+        sum_s += s;
+        sum_s2 += s * s;
+        sum_i2 += sdi[j] * sdi[j];
+        sum_c += sdc[j];
+        out[j] = 0.0;
+    }
+    let target_sd = sum_i2.sqrt() + sum_c;
+    let want = target_sd * target_sd - sum_s2;
+    let most = sum_s * sum_s - sum_s2;
+    if !(most > 0.0) || !(want > 1e-12 * sum_s2) {
+        return;
+    }
+    if want >= most * (1.0 - 1e-12) {
+        for j in 0..k {
+            if sdi[j] + sdc[j] > 0.0 {
+                out[j] = 1.0;
+            }
+        }
+        return;
+    }
+    // ln(w) per row; rows with no SD never follow and add nothing.
+    let lnw: Vec<f64> = (0..k)
+        .map(|j| {
+            let s = sdi[j] + sdc[j];
+            if s > 0.0 && sdc[j] > 0.0 {
+                (sdc[j] / s).min(1.0).ln()
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
+        .collect();
+    let q_at = |x: f64, j: usize| -> f64 {
+        let s = sdi[j] + sdc[j];
+        if !(s > 0.0) {
+            return 0.0;
+        }
+        let l = lnw[j];
+        if x <= 1.0 {
+            if l == f64::NEG_INFINITY {
+                0.0
+            } else if l >= 0.0 {
+                1.0
+            } else if x <= 0.0 {
+                0.0
+            } else {
+                (l * (1.0 - x) / x).exp()
+            }
+        } else if l == f64::NEG_INFINITY {
+            x - 1.0
+        } else {
+            1.0
+        }
+    };
+    let cross_at = |x: f64| -> f64 {
+        let mut a = 0.0_f64;
+        let mut b = 0.0_f64;
+        for j in 0..k {
+            let qs = q_at(x, j) * (sdi[j] + sdc[j]);
+            a += qs;
+            b += qs * qs;
+        }
+        a * a - b
+    };
+    let mut lo = 0.0_f64;
+    let mut hi = 2.0_f64;
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        if cross_at(mid) < want {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let x = 0.5 * (lo + hi);
+    for j in 0..k {
+        out[j] = q_at(x, j).clamp(0.0, 1.0);
+    }
+}
+
 /// Parallel Rayon ELT -> YELT Beta simulator with shared catalogue occurrence caching.
+///
+/// Same as `simulate_elt_beta_keyed_core` with no row keys: the independent draw of
+/// a row is then seeded by its position in the input, so reordering the rows
+/// changes the losses. Product code passes row keys.
 #[allow(clippy::too_many_arguments)]
 pub fn simulate_elt_beta_parallel_core(
     event_ids: &[u64],
@@ -362,6 +600,55 @@ pub fn simulate_elt_beta_parallel_core(
     max_rate: f64,
     max_expected_events: f64,
 ) -> Result<SimulatedYelt, String> {
+    simulate_elt_beta_keyed_core(
+        event_ids,
+        annual_rates,
+        mean_losses,
+        sd_indep,
+        sd_corr,
+        max_losses,
+        days,
+        rp_ids,
+        existing_occ_events,
+        existing_occ_trials,
+        existing_occ_days,
+        existing_occ_z_corr,
+        num_trials,
+        catalog_seed,
+        deal_seed,
+        max_rate,
+        max_expected_events,
+        None,
+    )
+}
+
+/// Parallel Rayon ELT -> YELT Beta simulator.
+///
+/// `row_keys`: one stable number per row (product code passes a hash of the row's
+/// region-peril key). With it, the independent draw of a row is seeded by
+/// `(deal_seed, event_id, row key)`, so the same rows in another order give the
+/// same losses. Without it the seed uses the row position.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_elt_beta_keyed_core(
+    event_ids: &[u64],
+    annual_rates: &[f64],
+    mean_losses: &[f64],
+    sd_indep: &[f64],
+    sd_corr: &[f64],
+    max_losses: &[f64],
+    days: &[u16],
+    rp_ids: &[i32],
+    existing_occ_events: &[u64],
+    existing_occ_trials: &[u32],
+    existing_occ_days: &[u16],
+    existing_occ_z_corr: &[f64],
+    num_trials: usize,
+    catalog_seed: u64,
+    deal_seed: u64,
+    max_rate: f64,
+    max_expected_events: f64,
+    row_keys: Option<&[u64]>,
+) -> Result<SimulatedYelt, String> {
     let m = event_ids.len();
     if annual_rates.len() != m
         || mean_losses.len() != m
@@ -372,6 +659,11 @@ pub fn simulate_elt_beta_parallel_core(
         || rp_ids.len() != m
     {
         return Err("All ELT input arrays must have identical length.".to_string());
+    }
+    if let Some(keys) = row_keys {
+        if keys.len() != m {
+            return Err("ELT row_keys must have one entry per ELT row.".to_string());
+        }
     }
     let e_len = existing_occ_events.len();
     if existing_occ_trials.len() != e_len
@@ -406,6 +698,13 @@ pub fn simulate_elt_beta_parallel_core(
         if day < 1 || day > 366 {
             return Err(format!(
                 "ELT EventID {} has no day of year. Vendor days are not defaulted to 240.",
+                event_ids[i]
+            ));
+        }
+        let (sdi, sdc) = (sd_indep[i], sd_corr[i]);
+        if !sdi.is_finite() || sdi < 0.0 || !sdc.is_finite() || sdc < 0.0 {
+            return Err(format!(
+                "ELT EventID {} has an invalid or negative standard deviation (StdDevI {sdi}, StdDevC {sdc}).",
                 event_ids[i]
             ));
         }
@@ -452,7 +751,8 @@ pub fn simulate_elt_beta_parallel_core(
             )
         } else {
             let mut order: Vec<usize> = (0..e_len).collect();
-            order.par_sort_unstable_by_key(|&i| (existing_occ_events[i], existing_occ_trials[i]));
+            // The row position is the last key, so the order never depends on the thread count.
+            order.par_sort_unstable_by_key(|&i| (existing_occ_events[i], existing_occ_trials[i], i));
             let ev: Vec<u64> = order.iter().map(|&i| existing_occ_events[i]).collect();
             let tr: Vec<u32> = order.iter().map(|&i| existing_occ_trials[i]).collect();
             let dy: Vec<u16> = order.iter().map(|&i| existing_occ_days[i]).collect();
@@ -476,34 +776,71 @@ pub fn simulate_elt_beta_parallel_core(
         }
     }
 
-    // 3. Collect unique unseen event_ids that need new shared occurrences generated
-    let mut unseen_events: Vec<(u64, f64, u16)> = Vec::new();
-    let mut unseen_seen: HashMap<u64, usize> = HashMap::new();
-    for &i in &active_indices {
-        let eid = event_ids[i];
-        if existing_ranges.contains_key(&eid) || unseen_seen.contains_key(&eid) {
-            continue;
+    // 3. Group the active rows by event. Rows that share an EventID are the regions of
+    //    one event: they share its occurrences, so they must share its rate and day.
+    let mut by_event: Vec<usize> = active_indices.clone();
+    by_event.par_sort_unstable_by_key(|&i| (event_ids[i], i));
+    let mut group_bounds: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut start = 0usize;
+        while start < by_event.len() {
+            let first = by_event[start];
+            let eid = event_ids[first];
+            let mut end = start + 1;
+            while end < by_event.len() && event_ids[by_event[end]] == eid {
+                let other = by_event[end];
+                let (r0, r1) = (annual_rates[first], annual_rates[other]);
+                if (r0 - r1).abs() > 1e-9 * r0.abs().max(r1.abs()) {
+                    return Err(format!(
+                        "ELT EventID {eid} has two different annual rates ({r0} on row {} and {r1} on row {}). \
+                         One event has one rate; rows that share an EventID are its regions. \
+                         Give different events different EventIDs.",
+                        first + 1,
+                        other + 1
+                    ));
+                }
+                if days[first] != days[other] {
+                    return Err(format!(
+                        "ELT EventID {eid} has two different days of year ({} on row {} and {} on row {}). \
+                         One event has one day; rows that share an EventID are its regions.",
+                        days[first],
+                        first + 1,
+                        days[other],
+                        other + 1
+                    ));
+                }
+                end += 1;
+            }
+            group_bounds.push((start, end));
+            start = end;
         }
-        let idx = unseen_events.len();
-        unseen_seen.insert(eid, idx);
-        unseen_events.push((eid, annual_rates[i], days[i]));
     }
 
-    // 4. Generate shared occurrences in parallel across all unseen unique events
+    // 4. Generate shared occurrences in parallel for every event not already stored.
+    //    The trial and shock draws are the same as before; only the day of a repeat
+    //    hit in the same trial is new, so each occurrence has its own
+    //    (trial, event, day).
     let n_trials_u32 = num_trials as u32;
     let n_trials_f64 = num_trials as f64;
-    let generated_slices: Vec<EventOccSlice> = unseen_events
+    let generated: Result<Vec<Option<EventOccSlice>>, String> = group_bounds
         .par_iter()
-        .map(|&(eid, rate, day)| {
+        .map(|&(gs, _)| {
+            let first = by_event[gs];
+            let eid = event_ids[first];
+            if existing_ranges.contains_key(&eid) {
+                return Ok(None);
+            }
+            let rate = annual_rates[first];
+            let day = days[first];
             let mut rng = Rng::from_seed(mix_seed2(catalog_seed, eid));
             let total = rng.next_poisson(rate * n_trials_f64);
             if total == 0 {
-                return EventOccSlice {
+                return Ok(Some(EventOccSlice {
                     event_id: eid,
                     trials: Vec::new(),
                     days: Vec::new(),
                     z_corr: Vec::new(),
-                };
+                }));
             }
             let mut trials = Vec::with_capacity(total);
             for _ in 0..total {
@@ -514,28 +851,131 @@ pub fn simulate_elt_beta_parallel_core(
             for _ in 0..total {
                 z_corr.push(rng.next_normal());
             }
-            let days_v = vec![day; total];
-            EventOccSlice {
+            let mut days_v = Vec::with_capacity(total);
+            let mut rep = 0usize;
+            for k in 0..total {
+                rep = if k > 0 && trials[k] == trials[k - 1] { rep + 1 } else { 0 };
+                match repeat_day(day, rep) {
+                    Some(d) => days_v.push(d),
+                    None => {
+                        return Err(format!(
+                            "ELT EventID {eid} (annual rate {rate}) lands more than 365 times in one \
+                             simulated year. Each occurrence needs its own day of year, so one event \
+                             can occur at most 365 times a year. Lower the rate or split the event."
+                        ));
+                    }
+                }
+            }
+            Ok(Some(EventOccSlice {
                 event_id: eid,
                 trials,
                 days: days_v,
                 z_corr,
+            }))
+        })
+        .collect();
+    let generated = generated?;
+
+    // 5. Per-row plan: which stream the independent draw uses, and, for an event split
+    //    over several rows, how often the row follows the event-wide shock.
+    //    `row_tie < 0` means the single-row rule (unchanged): one normal score mixed
+    //    from the shared shock and the row's own draw.
+    struct RowPlan {
+        row: usize,
+        group: u32,
+        tie: f64,
+        stream: u64,
+    }
+    let plans: Vec<RowPlan> = group_bounds
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(g, &(gs, ge))| {
+            let rows = &by_event[gs..ge];
+            let k = rows.len();
+            let eid = event_ids[rows[0]];
+            let mut tie = vec![-1.0_f64; k];
+            let mut stream: Vec<u64> = rows
+                .iter()
+                .map(|&i| match row_keys {
+                    Some(keys) => mix_seed3(deal_seed, eid, keys[i]),
+                    None => mix_seed3(deal_seed, eid, i as u64),
+                })
+                .collect();
+            if k > 1 {
+                // SD each row will really have (zero for a row that is a fixed amount).
+                let mut eff_i = vec![0.0_f64; k];
+                let mut eff_c = vec![0.0_f64; k];
+                let mut random_rows = 0usize;
+                for (j, &i) in rows.iter().enumerate() {
+                    let sdi = sd_indep[i];
+                    let sdc = sd_corr[i];
+                    let total_sd = sdi + sdc;
+                    let cap = row_cap(mean_losses[i], total_sd, max_losses[i]);
+                    let mean = mean_losses[i].min(cap);
+                    if beta_params(mean, total_sd, cap).is_some() {
+                        let used = total_sd.min(largest_sd(mean, cap));
+                        let share = used / total_sd;
+                        eff_i[j] = sdi * share;
+                        eff_c[j] = sdc * share;
+                        random_rows += 1;
+                    }
+                }
+                if random_rows > 1 {
+                    let mut q = vec![0.0_f64; k];
+                    tie_probabilities(&eff_i, &eff_c, &mut q);
+                    for j in 0..k {
+                        if eff_i[j] + eff_c[j] > 0.0 {
+                            tie[j] = q[j];
+                        }
+                    }
+                }
+                if let Some(keys) = row_keys {
+                    // Two rows of one event with the same key (the same region listed
+                    // twice) must not share a stream. Number them by their content, so
+                    // the numbering does not depend on the row order either.
+                    let mut ord: Vec<usize> = (0..k).collect();
+                    ord.sort_unstable_by_key(|&j| {
+                        let i = rows[j];
+                        (
+                            keys[i],
+                            mean_losses[i].to_bits(),
+                            sd_indep[i].to_bits(),
+                            sd_corr[i].to_bits(),
+                            max_losses[i].to_bits(),
+                            rp_ids[i],
+                        )
+                    });
+                    let mut twin = 0u64;
+                    for p in 1..k {
+                        twin = if keys[rows[ord[p]]] == keys[rows[ord[p - 1]]] { twin + 1 } else { 0 };
+                        if twin > 0 {
+                            stream[ord[p]] = mix_seed2(stream[ord[p]], twin);
+                        }
+                    }
+                }
             }
+            (0..k)
+                .map(|j| RowPlan {
+                    row: rows[j],
+                    group: g as u32,
+                    tie: tie[j],
+                    stream: stream[j],
+                })
+                .collect::<Vec<RowPlan>>()
         })
         .collect();
 
-    // 5. Evaluate Beta secondary uncertainty in parallel across every active ELT row
-    // Multiple area/state rows for the SAME event_id automatically share the exact same
-    // (trials, days, z_corr) slice while drawing independent z_i from `(deal_seed, eid, row_idx)`.
-    let row_outputs: Vec<(Vec<u32>, Vec<u64>, Vec<u16>, Vec<i32>, Vec<f64>)> = active_indices
+    // 6. Evaluate Beta secondary uncertainty in parallel across every active ELT row.
+    //    All rows of one event use the same (trials, days, z_corr) slice.
+    let row_outputs: Vec<(Vec<u32>, Vec<u64>, Vec<u16>, Vec<i32>, Vec<f64>)> = plans
         .par_iter()
-        .map(|&i| {
+        .map(|plan| {
+            let i = plan.row;
             let eid = event_ids[i];
             let (tr_slice, dy_slice, zc_slice): (&[u32], &[u16], &[f64]) =
                 if let Some(&(s, e)) = existing_ranges.get(&eid) {
                     (&ex_tr[s..e], &ex_dy[s..e], &ex_zc[s..e])
-                } else if let Some(&u_idx) = unseen_seen.get(&eid) {
-                    let g = &generated_slices[u_idx];
+                } else if let Some(g) = &generated[plan.group as usize] {
                     (&g.trials, &g.days, &g.z_corr)
                 } else {
                     (&[], &[], &[])
@@ -551,31 +991,42 @@ pub fn simulate_elt_beta_parallel_core(
             // Moody's RMS RiskLink/RDM convention: Total StdDev = StdDevI + StdDevC (linear sum, NOT RSS).
             let total_sd = sdi + sdc;
             let mean_raw = mean_losses[i];
-            let cap_in = max_losses[i];
-            let cap = if cap_in > 0.0 && cap_in.is_finite() {
-                cap_in
-            } else {
-                (mean_raw + 8.0 * total_sd).max(mean_raw * 1.01)
-            };
+            let cap = row_cap(mean_raw, total_sd, max_losses[i]);
             let mean = mean_raw.min(cap);
 
             let mut losses_out = Vec::with_capacity(total);
             if let Some((a, b, cap_used)) = beta_params(mean, total_sd, cap) {
                 let ln_beta = ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b);
-                let rho = if total_sd <= 1e-12 {
-                    0.0
+                let mut rng = Rng::from_seed(plan.stream);
+                if plan.tie < 0.0 {
+                    // Event with one row: unchanged rule.
+                    let rho = if total_sd <= 1e-12 {
+                        0.0
+                    } else {
+                        (sdc / total_sd).clamp(0.0, 1.0)
+                    };
+                    let sqrt_rho = rho.sqrt();
+                    let sqrt_1m_rho = (1.0 - rho).max(0.0).sqrt();
+                    for &zc in zc_slice {
+                        let zi = rng.next_normal();
+                        let z = sqrt_rho * zc + sqrt_1m_rho * zi;
+                        let u = norm_cdf(z);
+                        let sev = (cap_used * beta_ppf(u, a, b, ln_beta)).min(cap_used);
+                        losses_out.push(sev);
+                    }
                 } else {
-                    (sdc / total_sd).clamp(0.0, 1.0)
-                };
-                let sqrt_rho = rho.sqrt();
-                let sqrt_1m_rho = (1.0 - rho).max(0.0).sqrt();
-                let mut rng = Rng::from_seed(mix_seed3(deal_seed, eid, i as u64));
-                for &zc in zc_slice {
-                    let zi = rng.next_normal();
-                    let z = sqrt_rho * zc + sqrt_1m_rho * zi;
-                    let u = norm_cdf(z);
-                    let sev = (cap_used * beta_ppf(u, a, b, ln_beta)).min(cap_used);
-                    losses_out.push(sev);
+                    // Event split over several rows: on each occurrence the row either
+                    // follows the event-wide shock or takes its own draw. Either way the
+                    // score is a standard normal, so the row keeps its own Beta.
+                    let q = plan.tie;
+                    for &zc in zc_slice {
+                        let zi = rng.next_normal();
+                        let pick = rng.next_f64_open();
+                        let z = if pick < q { zc } else { zi };
+                        let u = norm_cdf(z);
+                        let sev = (cap_used * beta_ppf(u, a, b, ln_beta)).min(cap_used);
+                        losses_out.push(sev);
+                    }
                 }
             } else {
                 losses_out.resize(total, mean);
@@ -593,7 +1044,9 @@ pub fn simulate_elt_beta_parallel_core(
         })
         .collect();
 
-    // 6. Flatten simulated YELT rows and parallel-sort canonically by (trial, day, event, rp)
+    // 7. Flatten simulated YELT rows and parallel-sort canonically by (trial, day, event, rp).
+    //    The loss is the last key so two rows with the same four keys always come out
+    //    in the same order, whatever order the ELT rows were given in.
     let total_rows: usize = row_outputs.iter().map(|r| r.0.len()).sum();
     let mut flat_trials = Vec::with_capacity(total_rows);
     let mut flat_events = Vec::with_capacity(total_rows);
@@ -615,6 +1068,7 @@ pub fn simulate_elt_beta_parallel_core(
             flat_days[idx],
             flat_events[idx],
             flat_rps[idx],
+            flat_losses[idx].to_bits(),
         )
     });
 
@@ -624,13 +1078,13 @@ pub fn simulate_elt_beta_parallel_core(
     let out_rps: Vec<i32> = order.par_iter().map(|&i| flat_rps[i]).collect();
     let losses: Vec<f64> = order.par_iter().map(|&i| flat_losses[i]).collect();
 
-    // 7. Flatten newly generated occurrences for persistence
-    let new_occ_total: usize = generated_slices.iter().map(|g| g.trials.len()).sum();
+    // 8. Flatten newly generated occurrences for persistence (in EventID order)
+    let new_occ_total: usize = generated.iter().flatten().map(|g| g.trials.len()).sum();
     let mut new_occ_trials = Vec::with_capacity(new_occ_total);
     let mut new_occ_events = Vec::with_capacity(new_occ_total);
     let mut new_occ_days = Vec::with_capacity(new_occ_total);
     let mut new_occ_z_corr = Vec::with_capacity(new_occ_total);
-    for g in generated_slices {
+    for g in generated.into_iter().flatten() {
         if g.trials.is_empty() {
             continue;
         }
@@ -655,35 +1109,41 @@ pub fn simulate_elt_beta_parallel_core(
     })
 }
 
-/// Group `(trial_id, event_id)` pairs into a sorted vector of `((trial_id, event_id), summed_loss)`.
-fn sum_by_trial_event_sorted(
+/// Sum losses per occurrence `(trial_id, event_id, day)`, sorted by that key.
+/// With no day column the day part of the key is 0 for every row.
+fn sum_by_occurrence_sorted(
     trials: &[u32],
     events: &[u64],
+    days: Option<&[u16]>,
     losses: &[f64],
-) -> Vec<((u32, u64), f64)> {
+) -> Vec<((u32, u64, u16), f64)> {
     let n = losses.len();
     if n == 0 {
         return Vec::new();
     }
+    let key = |i: usize| (trials[i], events[i], days.map_or(0u16, |d| d[i]));
     let mut order: Vec<usize> = (0..n).collect();
-    order.par_sort_unstable_by_key(|&i| (trials[i], events[i]));
+    order.par_sort_unstable_by_key(|&i| key(i));
 
-    let mut out: Vec<((u32, u64), f64)> = Vec::new();
+    let mut out: Vec<((u32, u64, u16), f64)> = Vec::new();
     let mut i = 0usize;
     while i < n {
-        let key = (trials[order[i]], events[order[i]]);
+        let k = key(order[i]);
         let mut sum = 0.0_f64;
-        while i < n && (trials[order[i]], events[order[i]]) == key {
+        while i < n && key(order[i]) == k {
             sum += losses[order[i]];
             i += 1;
         }
-        out.push((key, sum));
+        out.push((k, sum));
     }
     out
 }
 
 /// Parallel Rust reconciliation: scales area-level losses so `sum(areas) == portfolio ALL`
 /// on every matching `(trial_id, event_id)` pair. Zero Python dict overhead at 20M+ rows.
+///
+/// This form has no day column, so two occurrences of one event in one trial are
+/// scaled together. Product code calls `reconcile_area_yelt_to_all_occurrences_core`.
 pub fn reconcile_area_yelt_to_all_core(
     area_trials: &[u32],
     area_events: &[u64],
@@ -692,25 +1152,59 @@ pub fn reconcile_area_yelt_to_all_core(
     all_events: &[u64],
     all_losses: &[f64],
 ) -> Result<Vec<f64>, String> {
+    reconcile_area_yelt_to_all_occurrences_core(
+        area_trials,
+        area_events,
+        None,
+        area_losses,
+        all_trials,
+        all_events,
+        None,
+        all_losses,
+    )
+}
+
+/// Scale area-level losses so the areas add up to the portfolio ALL loss on every
+/// matching occurrence `(trial_id, event_id, day_of_year)`. Give the day columns for
+/// both tables or for neither.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_area_yelt_to_all_occurrences_core(
+    area_trials: &[u32],
+    area_events: &[u64],
+    area_days: Option<&[u16]>,
+    area_losses: &[f64],
+    all_trials: &[u32],
+    all_events: &[u64],
+    all_days: Option<&[u16]>,
+    all_losses: &[f64],
+) -> Result<Vec<f64>, String> {
     if area_trials.len() != area_events.len() || area_trials.len() != area_losses.len() {
         return Err("Area arrays must have identical length.".to_string());
     }
     if all_trials.len() != all_events.len() || all_trials.len() != all_losses.len() {
         return Err("Portfolio ALL arrays must have identical length.".to_string());
     }
+    if area_days.is_some() != all_days.is_some() {
+        return Err("Give day_of_year for both the area table and the ALL table, or for neither.".to_string());
+    }
+    if area_days.map_or(false, |d| d.len() != area_losses.len())
+        || all_days.map_or(false, |d| d.len() != all_losses.len())
+    {
+        return Err("day_of_year must have one entry per row.".to_string());
+    }
     if area_losses.is_empty() || all_losses.is_empty() {
         return Ok(area_losses.to_vec());
     }
 
     let (all_totals, area_totals) = rayon::join(
-        || sum_by_trial_event_sorted(all_trials, all_events, all_losses),
-        || sum_by_trial_event_sorted(area_trials, area_events, area_losses),
+        || sum_by_occurrence_sorted(all_trials, all_events, all_days, all_losses),
+        || sum_by_occurrence_sorted(area_trials, area_events, area_days, area_losses),
     );
 
     let out: Vec<f64> = (0..area_losses.len())
         .into_par_iter()
         .map(|i| {
-            let key = (area_trials[i], area_events[i]);
+            let key = (area_trials[i], area_events[i], area_days.map_or(0u16, |d| d[i]));
             let base = area_losses[i];
             if let Ok(all_pos) = all_totals.binary_search_by_key(&key, |&(k, _)| k) {
                 let target = all_totals[all_pos].1;
@@ -979,5 +1473,280 @@ mod tests {
             (sample_sd - 12.0).abs() < 0.5,
             "Expected sample SD near RMS linear sum 12.0 (not RSS 8.485), got {sample_sd}"
         );
+    }
+
+    // ── Math-gap tests (F-026, k3) ──────────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    fn sim_keyed(
+        ev: &[u64],
+        rate: &[f64],
+        mean: &[f64],
+        sdi: &[f64],
+        sdc: &[f64],
+        cap: &[f64],
+        day: &[u16],
+        rp: &[i32],
+        trials: usize,
+        keys: Option<&[u64]>,
+    ) -> Result<SimulatedYelt, String> {
+        simulate_elt_beta_keyed_core(
+            ev, rate, mean, sdi, sdc, cap, day, rp, &[], &[], &[], &[], trials, 42, 99, 1_000.0,
+            10_000_000.0, keys,
+        )
+    }
+
+    #[test]
+    fn test_repeat_day_walks_forward_then_backward() {
+        assert_eq!(repeat_day(200, 0), Some(200));
+        assert_eq!(repeat_day(200, 1), Some(201));
+        assert_eq!(repeat_day(200, 165), Some(365));
+        assert_eq!(repeat_day(200, 166), Some(199));
+        assert_eq!(repeat_day(200, 364), Some(1));
+        assert_eq!(repeat_day(200, 365), None);
+        assert_eq!(repeat_day(365, 1), Some(364));
+        assert_eq!(repeat_day(366, 1), Some(365));
+        assert_eq!(repeat_day(366, 365), Some(1));
+        assert_eq!(repeat_day(366, 366), None);
+        assert_eq!(repeat_day(1, 364), Some(365));
+        assert_eq!(repeat_day(1, 365), None);
+        // Every day handed out for one catalogue day is different.
+        for day in [1u16, 2, 200, 364, 365, 366] {
+            let mut seen = std::collections::HashSet::new();
+            let mut rep = 0usize;
+            while let Some(d) = repeat_day(day, rep) {
+                assert!((1..=366).contains(&d));
+                assert!(seen.insert(d), "day {d} handed out twice for catalogue day {day}");
+                rep += 1;
+            }
+            assert!(rep >= 365);
+        }
+    }
+
+    #[test]
+    fn test_repeat_hits_of_one_event_each_get_their_own_day() {
+        // One event at rate 1.0: about a quarter of the trials see it twice or more.
+        let sim = sim_keyed(
+            &[7u64], &[1.0], &[20.0], &[3.0], &[3.0], &[50.0], &[200u16], &[0i32], 4_000, None,
+        )
+        .unwrap();
+        let n = sim.trial_ids.len();
+        assert_eq!(n, sim.new_occ_trials.len(), "one row per occurrence");
+        let mut keys = std::collections::HashSet::new();
+        let mut repeats = 0usize;
+        for k in 0..n {
+            assert!(keys.insert((sim.trial_ids[k], sim.event_ids[k], sim.day_of_year[k])));
+            if k > 0 && sim.trial_ids[k] == sim.trial_ids[k - 1] {
+                // Rows are sorted by (trial, day): a repeat is on the next day.
+                assert_eq!(sim.day_of_year[k], sim.day_of_year[k - 1] + 1);
+                repeats += 1;
+            } else {
+                assert_eq!(sim.day_of_year[k], 200, "the first hit keeps the catalogue day");
+            }
+        }
+        // Poisson(1): repeats per trial average e^-1 = 0.368.
+        let per_trial = repeats as f64 / 4_000.0;
+        assert!((per_trial - 0.368).abs() < 0.04, "repeats per trial {per_trial}");
+    }
+
+    #[test]
+    fn test_tie_probabilities_meet_the_rms_rule_in_closed_form() {
+        // The cross part of the variance is (sum q s)^2 - sum (q s)^2. It must equal
+        // (sqrt(sum sdi^2) + sum sdc)^2 - sum s^2 for any mix of rows.
+        let cases: Vec<(Vec<f64>, Vec<f64>)> = vec![
+            (vec![6.0; 2], vec![6.0; 2]),
+            (vec![6.0; 10], vec![6.0; 10]),
+            (vec![10.0; 50], vec![2.0; 50]),
+            (vec![12.0, 12.0, 0.0, 0.0, 6.0, 3.0], vec![0.0, 0.0, 12.0, 12.0, 6.0, 9.0]),
+            (vec![1.0, 7.0, 0.5, 30.0, 2.0], vec![4.0, 0.2, 9.0, 1.0, 0.0]),
+            (vec![0.0, 100.0], vec![1.0, 0.0]),
+            (vec![3.0, 0.0, 5.0], vec![2.0, 0.0, 1.0]),
+        ];
+        for (sdi, sdc) in cases {
+            let k = sdi.len();
+            let mut q = vec![0.0; k];
+            tie_probabilities(&sdi, &sdc, &mut q);
+            let (mut a, mut b, mut s2, mut i2, mut c) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for j in 0..k {
+                let s = sdi[j] + sdc[j];
+                assert!((0.0..=1.0).contains(&q[j]));
+                a += q[j] * s;
+                b += q[j] * q[j] * s * s;
+                s2 += s * s;
+                i2 += sdi[j] * sdi[j];
+                c += sdc[j];
+            }
+            let rule_sd = i2.sqrt() + c;
+            let got_sd = (s2 + a * a - b).sqrt();
+            assert!(
+                (got_sd - rule_sd).abs() < 1e-8 * rule_sd,
+                "sdi {sdi:?} sdc {sdc:?}: total SD {got_sd} vs rule {rule_sd}"
+            );
+        }
+        // Only independent SD: nobody follows. Only correlated SD: everybody follows.
+        let mut q = vec![9.0; 3];
+        tie_probabilities(&[5.0, 6.0, 7.0], &[0.0, 0.0, 0.0], &mut q);
+        assert_eq!(q, vec![0.0, 0.0, 0.0]);
+        tie_probabilities(&[0.0, 0.0, 0.0], &[5.0, 6.0, 7.0], &mut q);
+        assert_eq!(q, vec![1.0, 1.0, 1.0]);
+        // A fully correlated row always follows, whatever the other rows are.
+        let mut q = vec![0.0; 4];
+        tie_probabilities(&[0.0, 0.0, 4.0, 4.0], &[10.0, 10.0, 4.0, 4.0], &mut q);
+        assert_eq!(q[0], 1.0);
+        assert_eq!(q[1], 1.0);
+        assert!(q[2] > 0.0 && q[2] < 1.0);
+    }
+
+    #[test]
+    fn test_event_split_over_rows_has_the_rms_total_sd() {
+        // 60 events, each split over 5 equal rows: mean 50, StdDevI 6, StdDevC 6, exposure 200.
+        let k = 5usize;
+        let n_ev = 60usize;
+        let m = k * n_ev;
+        let ev: Vec<u64> = (0..m).map(|i| 1 + (i / k) as u64).collect();
+        let rp: Vec<i32> = (0..m).map(|i| (i % k) as i32).collect();
+        let sim = sim_keyed(
+            &ev, &vec![0.05; m], &vec![50.0; m], &vec![6.0; m], &vec![6.0; m], &vec![200.0; m],
+            &vec![200u16; m], &rp, 4_000, None,
+        )
+        .unwrap();
+        // Brute force: add up the rows of each (trial, event, day).
+        let mut totals: HashMap<(u32, u64, u16), (f64, usize)> = HashMap::new();
+        for i in 0..sim.losses.len() {
+            assert!(sim.losses[i] >= 0.0 && sim.losses[i] <= 200.0);
+            let e = totals
+                .entry((sim.trial_ids[i], sim.event_ids[i], sim.day_of_year[i]))
+                .or_insert((0.0, 0));
+            e.0 += sim.losses[i];
+            e.1 += 1;
+        }
+        assert!(totals.values().all(|v| v.1 == k), "every occurrence has all its rows");
+        let n = totals.len() as f64;
+        assert!(n > 10_000.0);
+        let mean = totals.values().map(|v| v.0).sum::<f64>() / n;
+        let sd = (totals.values().map(|v| (v.0 - mean).powi(2)).sum::<f64>() / n).sqrt();
+        let rule = (5.0_f64 * 36.0).sqrt() + 30.0; // 43.42
+        assert!((mean - 250.0).abs() < 1.5, "mean of the event total {mean}");
+        assert!((sd - rule).abs() < 0.03 * rule, "SD of the event total {sd} vs rule {rule}");
+        let row_mean = sim.losses.iter().sum::<f64>() / sim.losses.len() as f64;
+        let row_sd = (sim.losses.iter().map(|x| (x - row_mean).powi(2)).sum::<f64>()
+            / sim.losses.len() as f64)
+            .sqrt();
+        assert!((row_sd - 12.0).abs() < 0.25, "each row keeps StdDevI + StdDevC, got {row_sd}");
+    }
+
+    #[test]
+    fn test_one_event_cannot_carry_two_rates_or_two_days() {
+        let err = sim_keyed(
+            &[5u64, 5], &[0.01, 0.05], &[10.0, 10.0], &[1.0, 1.0], &[1.0, 1.0], &[50.0, 50.0],
+            &[200u16, 200], &[0i32, 1], 1_000, None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("EventID 5") && err.contains("annual rates"), "{err}");
+        let err = sim_keyed(
+            &[5u64, 5], &[0.01, 0.01], &[10.0, 10.0], &[1.0, 1.0], &[1.0, 1.0], &[50.0, 50.0],
+            &[200u16, 100], &[0i32, 1], 1_000, None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("EventID 5") && err.contains("days of year"), "{err}");
+        let err = sim_keyed(
+            &[5u64], &[0.01], &[10.0], &[f64::NAN], &[1.0], &[50.0], &[200u16], &[0i32], 1_000, None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("standard deviation"), "{err}");
+    }
+
+    #[test]
+    fn test_row_keys_make_the_table_independent_of_row_order() {
+        // 30 events over 3 regions, plus one region listed twice on event 1.
+        let mut ev: Vec<u64> = Vec::new();
+        let mut rp: Vec<i32> = Vec::new();
+        let mut mean: Vec<f64> = Vec::new();
+        for e in 1..=30u64 {
+            for r in 0..3i32 {
+                ev.push(e);
+                rp.push(r);
+                mean.push(10.0 + e as f64 + 3.0 * r as f64);
+            }
+        }
+        ev.push(1);
+        rp.push(0);
+        mean.push(77.0);
+        let m = ev.len();
+        let key_of = |r: i32| 1_000 + r as u64 * 17;
+        let keys: Vec<u64> = rp.iter().map(|&r| key_of(r)).collect();
+        let run = |order: &[usize]| {
+            let pick_u = |v: &[u64]| order.iter().map(|&i| v[i]).collect::<Vec<u64>>();
+            let pick_f = |v: &[f64]| order.iter().map(|&i| v[i]).collect::<Vec<f64>>();
+            let rp_o: Vec<i32> = order.iter().map(|&i| rp[i]).collect();
+            sim_keyed(
+                &pick_u(&ev), &vec![0.2; m], &pick_f(&mean), &vec![2.0; m], &vec![3.0; m],
+                &vec![400.0; m], &vec![150u16; m], &rp_o, 2_000, Some(&pick_u(&keys)),
+            )
+            .unwrap()
+        };
+        let straight: Vec<usize> = (0..m).collect();
+        let reversed: Vec<usize> = (0..m).rev().collect();
+        let a = run(&straight);
+        let b = run(&reversed);
+        assert!(!a.losses.is_empty());
+        assert_eq!(a.trial_ids, b.trial_ids);
+        assert_eq!(a.event_ids, b.event_ids);
+        assert_eq!(a.day_of_year, b.day_of_year);
+        assert_eq!(a.rp_ids, b.rp_ids);
+        assert_eq!(a.losses, b.losses);
+    }
+
+    #[test]
+    fn test_input_report_counts_cut_rows_and_gives_the_simulated_aal() {
+        // row 0 fine; row 1 SD too large for [0, 200]; row 2 exposure below mean;
+        // row 3 no exposure (never cut); row 4 has no rate (ignored).
+        let rep = elt_input_report_core(
+            &[1.0, 1.0, 2.0, 1.0, 0.0],
+            &[50.0, 50.0, 50.0, 5.0, 50.0],
+            &[6.0, 80.0, 1.0, 50.0, 500.0],
+            &[6.0, 80.0, 1.0, 0.0, 500.0],
+            &[200.0, 200.0, 30.0, 0.0, 60.0],
+        )
+        .unwrap();
+        assert_eq!(rep.sd_cut_rows, 1);
+        assert_eq!(rep.first_sd_cut_row, Some(1));
+        assert_eq!(rep.exposure_below_mean_rows, 1);
+        assert_eq!(rep.first_exposure_below_mean_row, Some(2));
+        assert!((rep.stated_aal - 205.0).abs() < 1e-12);
+        assert!((rep.simulated_aal - 165.0).abs() < 1e-12);
+        // A row with no exposure gets a bound that fits its SD.
+        let cap = row_cap(5.0, 50.0, 0.0);
+        assert!(largest_sd(5.0, cap) >= 50.0 * (1.0 - 1e-12));
+        // Below a CV of about 8 the bound is still mean + 8 SD.
+        assert_eq!(row_cap(50.0, 12.0, 0.0), 50.0 + 96.0);
+    }
+
+    #[test]
+    fn test_reconcile_scales_each_occurrence_on_its_own_when_days_are_given() {
+        // Trial 1, event 9 hits twice: day 200 (areas 6 + 4, ALL 20) and day 201 (areas 3 + 1, ALL 2).
+        let a_tr = [1u32, 1, 1, 1];
+        let a_ev = [9u64, 9, 9, 9];
+        let a_dy = [200u16, 200, 201, 201];
+        let a_ls = [6.0, 4.0, 3.0, 1.0];
+        let p_tr = [1u32, 1];
+        let p_ev = [9u64, 9];
+        let p_dy = [200u16, 201];
+        let p_ls = [20.0, 2.0];
+        let out = reconcile_area_yelt_to_all_occurrences_core(
+            &a_tr, &a_ev, Some(&a_dy), &a_ls, &p_tr, &p_ev, Some(&p_dy), &p_ls,
+        )
+        .unwrap();
+        let want = [12.0, 8.0, 1.5, 0.5];
+        for (g, w) in out.iter().zip(want.iter()) {
+            assert!((g - w).abs() < 1e-12, "{out:?}");
+        }
+        assert!(reconcile_area_yelt_to_all_occurrences_core(
+            &a_tr, &a_ev, Some(&a_dy), &a_ls, &p_tr, &p_ev, None, &p_ls
+        )
+        .is_err());
     }
 }

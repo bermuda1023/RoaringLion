@@ -2,6 +2,7 @@ pub mod copula;
 pub mod dag;
 pub mod elt;
 pub mod metrics;
+pub mod occurrence;
 pub mod terms;
 
 #[cfg(feature = "python")]
@@ -11,24 +12,24 @@ mod py_bindings {
 
     use crate::copula::{
         emit_mapped_years_core, iman_conover_sources_core, map_cross_vendor_groups_core,
-        map_cross_vendor_perils_core, oep_aep_and_rps_with_events_core, sort_yelt_parallel_core,
+        map_cross_vendor_perils_core, oep_aep_and_rps_occurrences_core, sort_yelt_parallel_core,
         GroupCopulaSpec, PerilCopulaSpec,
     };
     use crate::dag::{eval_dag_core, eval_dags_batch_core, BatchDagInput, DagEvalOutput, DagPlan};
     use crate::elt::{
-        aggregate_yelt_rows_parallel_core, reconcile_area_yelt_to_all_core,
-        simulate_elt_beta_parallel_core,
+        aggregate_yelt_rows_parallel_core, elt_input_report_core,
+        reconcile_area_yelt_to_all_occurrences_core, simulate_elt_beta_keyed_core,
     };
     use crate::metrics::{
         compute_ep_stats, compute_euler_cotvar, compute_euler_cotvar_multi,
-        compute_loss_covariance_f32, compute_portfolio_ep_splits_with_regions,
-        compute_portfolio_tvar_weighted_f32, eval_retro_cat_xl_batch_parallel_with_events,
+        compute_loss_covariance_f32, compute_portfolio_ep_splits_occurrences,
+        compute_portfolio_tvar_weighted_f32, eval_retro_cat_xl_batch_occurrences,
     };
     use crate::terms::{
-        apply_uplifts_and_thin_parallel, apply_uplifts_parallel, eval_agg_xl_parallel_with_events,
-        eval_cascading_parallel_with_events, eval_event_order_filter_parallel_with_events,
-        eval_occ_xl_parallel_with_events, eval_quota_share_parallel_with_events,
-        eval_surplus_share_parallel_with_events, trace_agg_xl_deterministic,
+        apply_uplifts_and_thin_occurrences, apply_uplifts_and_thin_parallel,
+        apply_uplifts_parallel, eval_agg_xl_occurrences,
+        eval_cascading_occurrences, eval_event_order_filter_occurrences, eval_occ_xl_occurrences,
+        eval_quota_share_occurrences, eval_surplus_share_occurrences, trace_agg_xl_deterministic,
         trace_occ_xl_deterministic, AggXlParams, EventOrderParams, OccXlParams, QuotaShareParams,
         SurplusShareParams, UpliftRule,
     };
@@ -107,8 +108,40 @@ mod py_bindings {
         }
     }
 
+    /// The day column of the occurrence key `(trial_id, event_id, day_of_year)`.
+    /// It only makes sense together with `event_ids`.
+    fn validate_day_slice<'a>(
+        day_of_year: &'a Option<PyReadonlyArray1<'_, u16>>,
+        has_event_ids: bool,
+        expected_len: usize,
+    ) -> PyResult<Option<&'a [u16]>> {
+        match day_of_year {
+            Some(arr) => {
+                let s = arr.as_slice()?;
+                if !has_event_ids {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                        "day_of_year was given without event_ids; occurrences need both",
+                    ));
+                }
+                if s.len() != expected_len {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                        "day_of_year length ({}) does not match losses length ({})",
+                        s.len(),
+                        expected_len
+                    )));
+                }
+                Ok(Some(s))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn value_err(msg: String) -> PyErr {
+        PyErr::new::<pyo3::exceptions::PyValueError, _>(msg)
+    }
+
     #[pyfunction]
-    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None))]
+    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None, day_of_year=None))]
     fn eval_occ_xl_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
@@ -116,6 +149,7 @@ mod py_bindings {
         num_trials: usize,
         params_json: &str,
         event_ids: Option<PyReadonlyArray1<'py, u64>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -127,9 +161,12 @@ mod py_bindings {
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
         let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
-        let (ev, ann, mx, rip) = py.allow_threads(|| {
-            eval_occ_xl_parallel_with_events(t_slice, e_slice, l_slice, num_trials, &params)
-        });
+        let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
+        let (ev, ann, mx, rip) = py
+            .allow_threads(|| {
+                eval_occ_xl_occurrences(t_slice, e_slice, d_slice, l_slice, num_trials, &params)
+            })
+            .map_err(value_err)?;
         Ok((
             ev.into_pyarray_bound(py),
             ann.into_pyarray_bound(py),
@@ -139,7 +176,7 @@ mod py_bindings {
     }
 
     #[pyfunction]
-    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None))]
+    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None, day_of_year=None))]
     fn eval_agg_xl_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
@@ -147,6 +184,7 @@ mod py_bindings {
         num_trials: usize,
         params_json: &str,
         event_ids: Option<PyReadonlyArray1<'py, u64>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -157,9 +195,12 @@ mod py_bindings {
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
         let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
-        let (ev, ann, mx) = py.allow_threads(|| {
-            eval_agg_xl_parallel_with_events(t_slice, e_slice, l_slice, num_trials, &params)
-        });
+        let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
+        let (ev, ann, mx) = py
+            .allow_threads(|| {
+                eval_agg_xl_occurrences(t_slice, e_slice, d_slice, l_slice, num_trials, &params)
+            })
+            .map_err(value_err)?;
         Ok((
             ev.into_pyarray_bound(py),
             ann.into_pyarray_bound(py),
@@ -198,7 +239,8 @@ mod py_bindings {
     }
 
     #[pyfunction]
-    #[pyo3(signature = (events, trial_ids, event_ids, rp_ids, num_trials, return_periods, region_peril_keys, region_names=None))]
+    #[pyo3(signature = (events, trial_ids, event_ids, rp_ids, num_trials, return_periods, region_peril_keys, region_names=None, day_of_year=None))]
+    #[allow(clippy::too_many_arguments)]
     fn portfolio_ep_splits<'py>(
         py: Python<'py>,
         events: PyReadonlyArray1<'py, f64>,
@@ -209,17 +251,23 @@ mod py_bindings {
         return_periods: Vec<f64>,
         region_peril_keys: Vec<String>,
         region_names: Option<Vec<String>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<String> {
         let events_slice = events.as_slice()?;
         let trial_slice = trial_ids.as_slice()?;
         let event_slice = event_ids.as_slice()?;
         let rp_slice = rp_ids.as_slice()?;
+        let day_slice = match &day_of_year {
+            Some(arr) => Some(arr.as_slice()?),
+            None => None,
+        };
         let splits = py
             .allow_threads(|| {
-                compute_portfolio_ep_splits_with_regions(
+                compute_portfolio_ep_splits_occurrences(
                     events_slice,
                     trial_slice,
                     event_slice,
+                    day_slice,
                     rp_slice,
                     num_trials,
                     &return_periods,
@@ -267,7 +315,7 @@ mod py_bindings {
     }
 
     #[pyfunction]
-    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None))]
+    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None, day_of_year=None))]
     fn eval_quota_share_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
@@ -275,6 +323,7 @@ mod py_bindings {
         num_trials: usize,
         params_json: &str,
         event_ids: Option<PyReadonlyArray1<'py, u64>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -285,9 +334,12 @@ mod py_bindings {
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
         let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
-        let (ev, ann, mx) = py.allow_threads(|| {
-            eval_quota_share_parallel_with_events(t_slice, e_slice, l_slice, num_trials, &params)
-        });
+        let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
+        let (ev, ann, mx) = py
+            .allow_threads(|| {
+                eval_quota_share_occurrences(t_slice, e_slice, d_slice, l_slice, num_trials, &params)
+            })
+            .map_err(value_err)?;
         Ok((
             ev.into_pyarray_bound(py),
             ann.into_pyarray_bound(py),
@@ -296,7 +348,7 @@ mod py_bindings {
     }
 
     #[pyfunction]
-    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None))]
+    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None, day_of_year=None))]
     fn eval_surplus_share_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
@@ -304,6 +356,7 @@ mod py_bindings {
         num_trials: usize,
         params_json: &str,
         event_ids: Option<PyReadonlyArray1<'py, u64>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -314,9 +367,12 @@ mod py_bindings {
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
         let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
-        let (ev, ann, mx) = py.allow_threads(|| {
-            eval_surplus_share_parallel_with_events(t_slice, e_slice, l_slice, num_trials, &params)
-        });
+        let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
+        let (ev, ann, mx) = py
+            .allow_threads(|| {
+                eval_surplus_share_occurrences(t_slice, e_slice, d_slice, l_slice, num_trials, &params)
+            })
+            .map_err(value_err)?;
         Ok((
             ev.into_pyarray_bound(py),
             ann.into_pyarray_bound(py),
@@ -325,7 +381,7 @@ mod py_bindings {
     }
 
     #[pyfunction]
-    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None))]
+    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None, day_of_year=None))]
     fn eval_event_order_filter_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
@@ -333,22 +389,26 @@ mod py_bindings {
         num_trials: usize,
         params_json: &str,
         event_ids: Option<PyReadonlyArray1<'py, u64>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let params: EventOrderParams = serde_json::from_str(params_json)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
         let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
-        let out = py.allow_threads(|| {
-            eval_event_order_filter_parallel_with_events(
-                t_slice, e_slice, l_slice, num_trials, &params,
-            )
-        });
+        let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
+        let out = py
+            .allow_threads(|| {
+                eval_event_order_filter_occurrences(
+                    t_slice, e_slice, d_slice, l_slice, num_trials, &params,
+                )
+            })
+            .map_err(value_err)?;
         Ok(out.into_pyarray_bound(py))
     }
 
     #[pyfunction]
-    #[pyo3(signature = (trial_ids, losses, num_trials, layers_json, event_ids=None))]
+    #[pyo3(signature = (trial_ids, losses, num_trials, layers_json, event_ids=None, day_of_year=None))]
     fn eval_cascading_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
@@ -356,6 +416,7 @@ mod py_bindings {
         num_trials: usize,
         layers_json: &str,
         event_ids: Option<PyReadonlyArray1<'py, u64>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -367,9 +428,12 @@ mod py_bindings {
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
         let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
-        let (ev, ann, mx, rip) = py.allow_threads(|| {
-            eval_cascading_parallel_with_events(t_slice, e_slice, l_slice, num_trials, &layers)
-        });
+        let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
+        let (ev, ann, mx, rip) = py
+            .allow_threads(|| {
+                eval_cascading_occurrences(t_slice, e_slice, d_slice, l_slice, num_trials, &layers)
+            })
+            .map_err(value_err)?;
         Ok((
             ev.into_pyarray_bound(py),
             ann.into_pyarray_bound(py),
@@ -396,7 +460,7 @@ mod py_bindings {
     }
 
     #[pyfunction]
-    #[pyo3(signature = (trial_ids, event_subject, num_trials, specs, event_ids=None))]
+    #[pyo3(signature = (trial_ids, event_subject, num_trials, specs, event_ids=None, day_of_year=None))]
     fn eval_retro_cat_xl_batch<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
@@ -404,12 +468,16 @@ mod py_bindings {
         num_trials: usize,
         specs: Vec<(f64, f64, f64)>,
         event_ids: Option<PyReadonlyArray1<'py, u64>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<Vec<Bound<'py, PyArray1<f64>>>> {
         let t_slice = trial_ids.as_slice()?;
         let e_slice = event_subject.as_slice()?;
         let ev_ids = validate_event_ids_slice(&event_ids, e_slice.len())?;
+        let d_slice = validate_day_slice(&day_of_year, ev_ids.is_some(), e_slice.len())?;
         let batches = py.allow_threads(|| {
-            eval_retro_cat_xl_batch_parallel_with_events(t_slice, ev_ids, e_slice, num_trials, &specs)
+            eval_retro_cat_xl_batch_occurrences(
+                t_slice, ev_ids, d_slice, e_slice, num_trials, &specs,
+            )
         });
         Ok(batches.into_iter().map(|v| v.into_pyarray_bound(py)).collect())
     }
@@ -426,7 +494,11 @@ mod py_bindings {
         Ok(cov.into_pyarray_bound(py))
     }
 
+    /// `row_keys` (optional, one uint64 per ELT row): a stable key for the row, such as
+    /// a hash of its region-peril key. With it the same rows in another order give the
+    /// same losses. Without it the independent draw is seeded by the row position.
     #[pyfunction]
+    #[pyo3(signature = (event_ids, annual_rates, mean_losses, sd_indep, sd_corr, max_losses, days, rp_ids, existing_occ_events, existing_occ_trials, existing_occ_days, existing_occ_z_corr, num_trials, catalog_seed, deal_seed, max_rate, max_expected_events, row_keys=None))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn simulate_elt_beta_parallel<'py>(
         py: Python<'py>,
@@ -447,6 +519,7 @@ mod py_bindings {
         deal_seed: u64,
         max_rate: f64,
         max_expected_events: f64,
+        row_keys: Option<PyReadonlyArray1<'py, u64>>,
     ) -> PyResult<(
         (
             Bound<'py, PyArray1<u32>>,
@@ -463,6 +536,10 @@ mod py_bindings {
         ),
         f64,
     )> {
+        let keys_s = match &row_keys {
+            Some(arr) => Some(arr.as_slice()?),
+            None => None,
+        };
         let ev_s = event_ids.as_slice()?;
         let rt_s = annual_rates.as_slice()?;
         let mn_s = mean_losses.as_slice()?;
@@ -478,7 +555,7 @@ mod py_bindings {
 
         let sim = py
             .allow_threads(|| {
-                simulate_elt_beta_parallel_core(
+                simulate_elt_beta_keyed_core(
                     ev_s,
                     rt_s,
                     mn_s,
@@ -496,6 +573,7 @@ mod py_bindings {
                     deal_seed,
                     max_rate,
                     max_expected_events,
+                    keys_s,
                 )
             })
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
@@ -518,7 +596,42 @@ mod py_bindings {
         ))
     }
 
+    /// Counts the ELT rows the simulator has to cut and gives the AAL it aims at.
+    /// Returns (sd_cut_rows, first_sd_cut_row, exposure_below_mean_rows,
+    /// first_exposure_below_mean_row, stated_aal, simulated_aal). A "first row" is a
+    /// 0-based row position, or -1 when there is none.
     #[pyfunction]
+    fn elt_input_report<'py>(
+        py: Python<'py>,
+        annual_rates: PyReadonlyArray1<'py, f64>,
+        mean_losses: PyReadonlyArray1<'py, f64>,
+        sd_indep: PyReadonlyArray1<'py, f64>,
+        sd_corr: PyReadonlyArray1<'py, f64>,
+        max_losses: PyReadonlyArray1<'py, f64>,
+    ) -> PyResult<(usize, i64, usize, i64, f64, f64)> {
+        let rt_s = annual_rates.as_slice()?;
+        let mn_s = mean_losses.as_slice()?;
+        let si_s = sd_indep.as_slice()?;
+        let sc_s = sd_corr.as_slice()?;
+        let mx_s = max_losses.as_slice()?;
+        let rep = py
+            .allow_threads(|| elt_input_report_core(rt_s, mn_s, si_s, sc_s, mx_s))
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
+        Ok((
+            rep.sd_cut_rows,
+            rep.first_sd_cut_row.map_or(-1, |v| v as i64),
+            rep.exposure_below_mean_rows,
+            rep.first_exposure_below_mean_row.map_or(-1, |v| v as i64),
+            rep.stated_aal,
+            rep.simulated_aal,
+        ))
+    }
+
+    /// `area_days` / `all_days` (optional): the day of year of each row. Give both so
+    /// that two occurrences of one event in one trial are scaled one by one.
+    #[pyfunction]
+    #[pyo3(signature = (area_trials, area_events, area_losses, all_trials, all_events, all_losses, area_days=None, all_days=None))]
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_area_yelt_to_all<'py>(
         py: Python<'py>,
         area_trials: PyReadonlyArray1<'py, u32>,
@@ -527,6 +640,8 @@ mod py_bindings {
         all_trials: PyReadonlyArray1<'py, u32>,
         all_events: PyReadonlyArray1<'py, u64>,
         all_losses: PyReadonlyArray1<'py, f64>,
+        area_days: Option<PyReadonlyArray1<'py, u16>>,
+        all_days: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let a_tr = area_trials.as_slice()?;
         let a_ev = area_events.as_slice()?;
@@ -534,8 +649,20 @@ mod py_bindings {
         let p_tr = all_trials.as_slice()?;
         let p_ev = all_events.as_slice()?;
         let p_ls = all_losses.as_slice()?;
+        let a_dy = match &area_days {
+            Some(arr) => Some(arr.as_slice()?),
+            None => None,
+        };
+        let p_dy = match &all_days {
+            Some(arr) => Some(arr.as_slice()?),
+            None => None,
+        };
         let out = py
-            .allow_threads(|| reconcile_area_yelt_to_all_core(a_tr, a_ev, a_ls, p_tr, p_ev, p_ls))
+            .allow_threads(|| {
+                reconcile_area_yelt_to_all_occurrences_core(
+                    a_tr, a_ev, a_dy, a_ls, p_tr, p_ev, p_dy, p_ls,
+                )
+            })
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e))?;
         Ok(out.into_pyarray_bound(py))
     }
@@ -579,21 +706,58 @@ mod py_bindings {
         ))
     }
 
+    /// Uplift rules and frequency thinning.
+    ///
+    /// With `trial_ids` and `num_trials` the rules act per occurrence
+    /// `(trial_id, event_id, day_of_year)`: a severity curve, an additive load and a min/max
+    /// clamp read the occurrence, not a single row. Without them every row is treated as its
+    /// own occurrence (the caller asks for per-row maths on purpose).
     #[pyfunction]
+    #[pyo3(signature = (losses, event_ids, rp_ids, rules_json, trial_ids=None, day_of_year=None, num_trials=None))]
+    #[allow(clippy::too_many_arguments)]
     fn apply_uplifts_and_thin_yelt<'py>(
         py: Python<'py>,
         losses: PyReadonlyArray1<'py, f64>,
         event_ids: PyReadonlyArray1<'py, u64>,
         rp_ids: PyReadonlyArray1<'py, i32>,
         rules_json: &str,
+        trial_ids: Option<PyReadonlyArray1<'py, u32>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
+        num_trials: Option<usize>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let rules: Vec<UpliftRule> = serde_json::from_str(rules_json)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         let l_slice = losses.as_slice()?;
         let e_slice = event_ids.as_slice()?;
         let rp_slice = rp_ids.as_slice()?;
-        let out =
-            py.allow_threads(|| apply_uplifts_and_thin_parallel(l_slice, e_slice, rp_slice, &rules));
+        let out = match (&trial_ids, num_trials) {
+            (Some(t), Some(nt)) => {
+                let t_slice = t.as_slice()?;
+                let d_slice = validate_day_slice(&day_of_year, true, l_slice.len())?;
+                py.allow_threads(|| {
+                    apply_uplifts_and_thin_occurrences(
+                        l_slice, t_slice, e_slice, d_slice, rp_slice, &rules, nt,
+                    )
+                })
+                .map_err(value_err)?
+            }
+            (None, None) => {
+                if day_of_year.is_some() {
+                    return Err(value_err(
+                        "day_of_year was given without trial_ids and num_trials; occurrences need all three"
+                            .to_string(),
+                    ));
+                }
+                py.allow_threads(|| {
+                    apply_uplifts_and_thin_parallel(l_slice, e_slice, rp_slice, &rules)
+                })
+            }
+            _ => {
+                return Err(value_err(
+                    "trial_ids and num_trials must be given together".to_string(),
+                ));
+            }
+        };
         Ok(out.into_pyarray_bound(py))
     }
 
@@ -911,7 +1075,7 @@ mod py_bindings {
     }
 
     #[pyfunction]
-    #[pyo3(signature = (trial_ids, losses, num_trials, return_periods, event_ids=None))]
+    #[pyo3(signature = (trial_ids, losses, num_trials, return_periods, event_ids=None, day_of_year=None))]
     #[allow(clippy::type_complexity)]
     fn oep_aep_and_rps_rust<'py>(
         py: Python<'py>,
@@ -920,12 +1084,14 @@ mod py_bindings {
         num_trials: usize,
         return_periods: Vec<f64>,
         event_ids: Option<PyReadonlyArray1<'py, u64>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
     ) -> PyResult<(f64, f64, Vec<(f64, f64, f64)>)> {
         let tr_s = trial_ids.as_slice()?;
         let ls_s = losses.as_slice()?;
         let ev_s = validate_event_ids_slice(&event_ids, ls_s.len())?;
+        let dy_s = validate_day_slice(&day_of_year, ev_s.is_some(), ls_s.len())?;
         let out = py.allow_threads(|| {
-            oep_aep_and_rps_with_events_core(tr_s, ev_s, ls_s, num_trials, &return_periods)
+            oep_aep_and_rps_occurrences_core(tr_s, ev_s, dy_s, ls_s, num_trials, &return_periods)
         });
         Ok(out)
     }
@@ -959,6 +1125,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(loss_covariance_f32, m)?)?;
         m.add_function(wrap_pyfunction!(simulate_elt_beta_parallel, m)?)?;
         m.add_function(wrap_pyfunction!(reconcile_area_yelt_to_all, m)?)?;
+        m.add_function(wrap_pyfunction!(elt_input_report, m)?)?;
         m.add_function(wrap_pyfunction!(aggregate_yelt_rows_parallel, m)?)?;
         Ok(())
     }

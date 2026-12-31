@@ -13,6 +13,8 @@ use std::f64::consts::PI;
 
 use rayon::prelude::*;
 
+use crate::occurrence::{trial_occurrences, GroupScratch, OccScratch};
+
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E3779B97F4A7C15);
@@ -133,10 +135,16 @@ fn stable_argsort_f64(vals: &[f64]) -> Vec<u32> {
 
 /// Iman-Conover Gaussian copula rank mapping (`dest_year -> source_year`).
 ///
-/// - `rho >= 1.0`: exact comonotonic target rank match.
-/// - `0 < rho < 1`: Van der Waerden normal scores of target (with random tie-break on zero-loss
-///   years) mixed with independent Gaussian noise at correlation `rho`.
-/// - `rho <= 0`: independent deterministic random permutation.
+/// - `rho >= 1.0`: the source follows the target rank exactly. Target years that tie
+///   (above all the years with no loss) are put in a seeded random order, never in
+///   trial-number order, so two unrelated sets mapped onto the same target are not
+///   forced together inside the tie.
+/// - `0 < rho < 1`: Van der Waerden normal scores of target (with the same random
+///   tie-break) mixed with independent Gaussian noise at correlation `rho`.
+/// - `rho <= 0`, or no target of the right length: independent seeded random
+///   permutation. With nothing to follow there is nothing to be tied to.
+///
+/// The result depends only on the inputs and the seed.
 pub fn iman_conover_sources_core(
     source_annual: &[f64],
     target_annual: &[f64],
@@ -150,13 +158,7 @@ pub fn iman_conover_sources_core(
     let src_order = stable_argsort_f64(source_annual);
     let mix = rho.clamp(0.0, 1.0);
 
-    let score: Vec<f64> = if mix >= 1.0 - 1e-12 {
-        if target_annual.len() == n {
-            target_annual.to_vec()
-        } else {
-            (0..n).map(|i| i as f64).collect()
-        }
-    } else if mix <= 1e-12 || target_annual.len() != n {
+    let score: Vec<f64> = if mix <= 1e-12 || target_annual.len() != n {
         let mut rng = FastRng::from_seed(seed);
         let mut out = Vec::with_capacity(n);
         while out.len() + 1 < n {
@@ -187,26 +189,31 @@ pub fn iman_conover_sources_core(
             ranks[idx as usize] = r;
         }
 
-        let mut noise = Vec::with_capacity(n);
-        while noise.len() + 1 < n {
-            let (z0, z1) = rng.next_normal_pair();
-            noise.push(z0);
-            noise.push(z1);
-        }
-        if noise.len() < n {
-            noise.push(rng.next_normal_pair().0);
-        }
+        if mix >= 1.0 - 1e-12 {
+            // Exact rank match: the target rank itself is the score.
+            ranks.iter().map(|&r| r as f64).collect()
+        } else {
+            let mut noise = Vec::with_capacity(n);
+            while noise.len() + 1 < n {
+                let (z0, z1) = rng.next_normal_pair();
+                noise.push(z0);
+                noise.push(z1);
+            }
+            if noise.len() < n {
+                noise.push(rng.next_normal_pair().0);
+            }
 
-        let nf = n as f64;
-        let sqrt_comp = (1.0 - mix * mix).max(0.0).sqrt();
-        (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let u = (ranks[i] as f64 + 0.5) / nf;
-                let tz = acklam_norm_ppf(u);
-                mix * tz + sqrt_comp * noise[i]
-            })
-            .collect()
+            let nf = n as f64;
+            let sqrt_comp = (1.0 - mix * mix).max(0.0).sqrt();
+            (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let u = (ranks[i] as f64 + 0.5) / nf;
+                    let tz = acklam_norm_ppf(u);
+                    mix * tz + sqrt_comp * noise[i]
+                })
+                .collect()
+        }
     };
 
     let dest_order = stable_argsort_f64(&score);
@@ -259,6 +266,13 @@ fn expand_source_slots(rp_annual: &[f64], book_trials: usize) -> (Vec<i32>, f64)
 
 /// Emit whole native years onto `1..=source_year_for_dest.len()` destination trials in one pass.
 /// Input rows MUST be sorted ascending by `trial_ids`.
+///
+/// `scale`: 1.0 when every native year is used equally often (the native trial count
+/// divides the book). Any other value means the caller had to pick native years by
+/// quantile, which does not use them equally. Then each region-peril gets its own
+/// factor, so that its mapped AAL equals its native AAL; `scale` itself is only used
+/// for a region-peril with no mapped loss. One factor for the whole table would keep
+/// the total AAL but let each region drift by a few tenths of a percent.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn emit_mapped_years_core(
     trial_ids: &[u32],
@@ -349,6 +363,69 @@ pub fn emit_mapped_years_core(
     }
 
     let apply_scale = (scale - 1.0).abs() > 1e-12;
+    // One factor per region-peril (see the doc comment). `rp_factor[rp - rp_lo]`.
+    let mut rp_lo = 0i64;
+    let mut rp_factor: Vec<f64> = Vec::new();
+    let mut rp_factor_map: HashMap<i32, f64> = HashMap::new();
+    if apply_scale {
+        let mut uses = vec![0u32; num_native_trials];
+        for &src_yr in source_year_for_dest {
+            if src_yr >= 0 && (src_yr as usize) < num_native_trials {
+                uses[src_yr as usize] += 1;
+            }
+        }
+        // Per region-peril: (native loss sum, mapped loss sum before scaling).
+        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+        for &rp in rp_ids {
+            lo = lo.min(rp);
+            hi = hi.max(rp);
+        }
+        let nat = num_native_trials as f64;
+        let book = book_trials as f64;
+        let factor = |native_sum: f64, mapped_sum: f64| -> f64 {
+            if native_sum > 0.0 && mapped_sum > 0.0 {
+                (native_sum / nat) / (mapped_sum / book)
+            } else {
+                scale
+            }
+        };
+        if (hi as i64) - (lo as i64) < (1 << 20) {
+            // Usual case: region-peril ids are small numbers, so a plain table is enough.
+            rp_lo = lo as i64;
+            let width = ((hi as i64) - (lo as i64) + 1) as usize;
+            let mut native_sum = vec![0.0_f64; width];
+            let mut mapped_sum = vec![0.0_f64; width];
+            for yr in 0..num_native_trials {
+                let w = uses[yr] as f64;
+                for i in starts[yr]..ends[yr] {
+                    let k = (rp_ids[i] as i64 - rp_lo) as usize;
+                    native_sum[k] += losses[i];
+                    mapped_sum[k] += losses[i] * w;
+                }
+            }
+            rp_factor = (0..width).map(|k| factor(native_sum[k], mapped_sum[k])).collect();
+        } else {
+            let mut sums: HashMap<i32, (f64, f64)> = HashMap::new();
+            for yr in 0..num_native_trials {
+                let w = uses[yr] as f64;
+                for i in starts[yr]..ends[yr] {
+                    let e = sums.entry(rp_ids[i]).or_insert((0.0, 0.0));
+                    e.0 += losses[i];
+                    e.1 += losses[i] * w;
+                }
+            }
+            for (&rp, &(native_sum, mapped_sum)) in &sums {
+                rp_factor_map.insert(rp, factor(native_sum, mapped_sum));
+            }
+        }
+    }
+    let factor_of = |rp: i32| -> f64 {
+        if rp_factor.is_empty() {
+            rp_factor_map.get(&rp).copied().unwrap_or(scale)
+        } else {
+            rp_factor[(rp as i64 - rp_lo) as usize]
+        }
+    };
     let mut out_t = vec![0u32; total_out];
     let mut out_e = vec![0u64; total_out];
     let mut out_d = vec![0u16; total_out];
@@ -374,12 +451,11 @@ pub fn emit_mapped_years_core(
         out_d[dst..dst + len].copy_from_slice(&day_of_year[s..e]);
         out_r[dst..dst + len].copy_from_slice(&rp_ids[s..e]);
         if apply_scale {
-            for (dst_l, &src_l) in out_l[dst..dst + len].iter_mut().zip(&losses[s..e]) {
-                *dst_l = src_l * scale;
-            }
-            for (dst_col, &src_col) in out_g.iter_mut().zip(group_cols.iter()) {
-                for (dst_v, &src_v) in dst_col[dst..dst + len].iter_mut().zip(&src_col[s..e]) {
-                    *dst_v = src_v * scale;
+            for k in 0..len {
+                let f = factor_of(rp_ids[s + k]);
+                out_l[dst + k] = losses[s + k] * f;
+                for (dst_col, &src_col) in out_g.iter_mut().zip(group_cols.iter()) {
+                    dst_col[dst + k] = src_col[s + k] * f;
                 }
             }
         } else {
@@ -759,6 +835,79 @@ pub fn oep_aep_and_rps_with_events_core(
     num_trials: usize,
     return_periods: &[f64],
 ) -> (f64, f64, Vec<(f64, f64, f64)>) {
+    oep_aep_and_rps_occurrences_core(trial_ids, event_ids, None, losses, num_trials, return_periods)
+}
+
+/// One pass over a table sorted by trial: per trial, the largest occurrence total, the sum,
+/// and the number of occurrences. Returns the sum of all rows, or `None` (results unusable)
+/// when the trial ids are not sorted or one is outside `1..=oep.len()`.
+fn oep_aep_stream(
+    trial_ids: &[u32],
+    event_ids: &[u64],
+    days: Option<&[u16]>,
+    losses: &[f64],
+    oep: &mut [f64],
+    aep: &mut [f64],
+    counts: &mut [u32],
+) -> Option<f64> {
+    let n = trial_ids.len();
+    let num_trials = oep.len();
+    let mut sc = OccScratch::default();
+    let mut gs = GroupScratch::default();
+    let mut sum_loss = 0.0_f64;
+    let mut prev = 0u32;
+    let mut s = 0usize;
+    while s < n {
+        let t = trial_ids[s];
+        if t <= prev || (t as usize) > num_trials {
+            return None;
+        }
+        prev = t;
+        let mut e = s + 1;
+        while e < n && trial_ids[e] == t {
+            e += 1;
+        }
+        let ls = &losses[s..e];
+        let (nocc, ro) = trial_occurrences(event_ids, days, s, e, &mut gs);
+        let vals: &[f64] = if nocc == 0 {
+            ls
+        } else {
+            sc.sum_totals(ls, ro, nocc);
+            &sc.totals
+        };
+        for &l in ls {
+            sum_loss += l;
+        }
+        let mut m = 0.0_f64;
+        let mut a = 0.0_f64;
+        for &l in vals {
+            if l > m {
+                m = l;
+            }
+            a += l;
+        }
+        let ti = (t - 1) as usize;
+        oep[ti] = m;
+        aep[ti] = a;
+        counts[ti] = vals.len().min(u32::MAX as usize) as u32;
+        s = e;
+    }
+    Some(sum_loss)
+}
+
+/// OEP/AEP per occurrence. An occurrence is the set of rows sharing
+/// `(trial_id, event_id, day_of_year)`; OEP is the largest occurrence total in the trial and a
+/// multi-event year has two or more occurrences. `event_ids = None` means per-row.
+/// `day_of_year = None` groups on `(trial_id, event_id)` only.
+#[allow(clippy::type_complexity)]
+pub fn oep_aep_and_rps_occurrences_core(
+    trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
+    day_of_year: Option<&[u16]>,
+    losses: &[f64],
+    num_trials: usize,
+    return_periods: &[f64],
+) -> (f64, f64, Vec<(f64, f64, f64)>) {
     if num_trials == 0 {
         return (
             0.0,
@@ -772,82 +921,30 @@ pub fn oep_aep_and_rps_with_events_core(
     let mut sum_loss = 0.0_f64;
 
     if let Some(eids) = event_ids.filter(|e| e.len() == trial_ids.len() && e.len() == losses.len()) {
-        let sorted = trial_ids.windows(2).all(|w| w[0] <= w[1]);
-        if sorted {
-            // O(N) single-pass per-trial run scan: zero global HashSet/HashMap allocation on
-            // single-region 5M-10M row YELTs, and tiny reusable per-trial buffers when duplicates occur.
-            let mut trial_groups: Vec<(u64, f64)> = Vec::new();
-            let mut trial_map: HashMap<u64, f64> = HashMap::new();
-            let n = trial_ids.len();
-            let mut s = 0usize;
-            while s < n {
-                let t = trial_ids[s];
-                let mut e = s + 1;
-                while e < n && trial_ids[e] == t {
-                    e += 1;
-                }
-                for &l in &losses[s..e] {
-                    sum_loss += l;
-                }
-                if t >= 1 && (t as usize) <= num_trials {
-                    let ti = (t - 1) as usize;
-                    let run_eids = &eids[s..e];
-                    let run_losses = &losses[s..e];
-                    if !crate::terms::has_duplicate_events(run_eids) {
-                        for &l in run_losses {
-                            if l > oep[ti] {
-                                oep[ti] = l;
-                            }
-                            aep[ti] += l;
-                            counts[ti] = counts[ti].saturating_add(1);
-                        }
-                    } else if run_eids.len() <= 32 {
-                        trial_groups.clear();
-                        for (&eid, &l) in run_eids.iter().zip(run_losses.iter()) {
-                            if let Some(g) = trial_groups.iter_mut().find(|g| g.0 == eid) {
-                                g.1 += l;
-                            } else {
-                                trial_groups.push((eid, l));
-                            }
-                        }
-                        for &(_, ev_l) in &trial_groups {
-                            if ev_l > oep[ti] {
-                                oep[ti] = ev_l;
-                            }
-                            aep[ti] += ev_l;
-                            counts[ti] = counts[ti].saturating_add(1);
-                        }
-                    } else {
-                        trial_map.clear();
-                        for (&eid, &l) in run_eids.iter().zip(run_losses.iter()) {
-                            *trial_map.entry(eid).or_insert(0.0) += l;
-                        }
-                        for &ev_l in trial_map.values() {
-                            if ev_l > oep[ti] {
-                                oep[ti] = ev_l;
-                            }
-                            aep[ti] += ev_l;
-                            counts[ti] = counts[ti].saturating_add(1);
-                        }
-                    }
-                }
-                s = e;
-            }
-        } else {
-            let mut ev_totals: HashMap<(u32, u64), f64> = HashMap::with_capacity(losses.len());
-            for ((&t, &e), &l) in trial_ids.iter().zip(eids.iter()).zip(losses.iter()) {
-                sum_loss += l;
-                if t >= 1 && (t as usize) <= num_trials {
-                    *ev_totals.entry((t, e)).or_insert(0.0) += l;
-                }
-            }
-            for ((t, _), ev_l) in ev_totals {
-                let ti = (t - 1) as usize;
-                if ev_l > oep[ti] {
-                    oep[ti] = ev_l;
-                }
-                aep[ti] += ev_l;
-                counts[ti] = counts[ti].saturating_add(1);
+        let days = day_of_year.filter(|d| d.len() == eids.len());
+        match oep_aep_stream(trial_ids, eids, days, losses, &mut oep, &mut aep, &mut counts) {
+            Some(total) => sum_loss = total,
+            None => {
+                // Trial ids are not sorted, or some are outside 1..=num_trials. Rows with a
+                // trial id outside the range are left out of the trial figures (as before);
+                // the rest are put in trial order once, keeping their order inside a trial.
+                oep.fill(0.0);
+                aep.fill(0.0);
+                counts.fill(0);
+                let mut idx: Vec<u32> = (0..trial_ids.len() as u32)
+                    .filter(|&i| {
+                        let t = trial_ids[i as usize];
+                        t >= 1 && (t as usize) <= num_trials
+                    })
+                    .collect();
+                idx.sort_by_key(|&i| trial_ids[i as usize]);
+                let t_s: Vec<u32> = idx.iter().map(|&i| trial_ids[i as usize]).collect();
+                let e_s: Vec<u64> = idx.iter().map(|&i| eids[i as usize]).collect();
+                let d_s: Option<Vec<u16>> =
+                    days.map(|d| idx.iter().map(|&i| d[i as usize]).collect());
+                let l_s: Vec<f64> = idx.iter().map(|&i| losses[i as usize]).collect();
+                let _ = oep_aep_stream(&t_s, &e_s, d_s.as_deref(), &l_s, &mut oep, &mut aep, &mut counts);
+                sum_loss = losses.iter().sum();
             }
         }
     } else {
@@ -1028,5 +1125,122 @@ mod tests {
             oep_aep_and_rps_with_events_core(&ot, Some(&oe), &ol, 8, &[4.0]);
         assert!((rps[0].1 - 120.0).abs() < 1e-9, "OEP should be 120, got {}", rps[0].1);
         assert!((multi_pct - 0.0).abs() < 1e-9, "single multi-region event is 1 event/yr, got {multi_pct}%");
+    }
+
+    // ── Math-gap tests (F-026, k3) ──────────────────────────────────────────
+
+    /// Spearman rank correlation of two equal-length vectors (ties broken by position).
+    fn spearman(a: &[f64], b: &[f64]) -> f64 {
+        let rank = |v: &[f64]| {
+            let mut idx: Vec<usize> = (0..v.len()).collect();
+            idx.sort_by(|&x, &y| v[x].total_cmp(&v[y]).then(x.cmp(&y)));
+            let mut r = vec![0.0; v.len()];
+            for (k, &i) in idx.iter().enumerate() {
+                r[i] = k as f64;
+            }
+            r
+        };
+        let (ra, rb) = (rank(a), rank(b));
+        let n = a.len() as f64;
+        let m = (n - 1.0) / 2.0;
+        let cov: f64 = ra.iter().zip(&rb).map(|(x, y)| (x - m) * (y - m)).sum();
+        let var: f64 = ra.iter().map(|x| (x - m) * (x - m)).sum();
+        cov / var
+    }
+
+    #[test]
+    fn test_rho_one_breaks_target_ties_at_random_not_by_trial_number() {
+        // Master: 80% of the years have no loss. Two unrelated sets, both mapped at rho = 1.
+        let n = 5_000usize;
+        let mut rng = FastRng::from_seed(2024);
+        let master: Vec<f64> = (0..n)
+            .map(|_| if rng.next_f64_open() < 0.8 { 0.0 } else { rng.next_f64_open() * 100.0 })
+            .collect();
+        let a: Vec<f64> = (0..n).map(|_| rng.next_f64_open()).collect();
+        let b: Vec<f64> = (0..n).map(|_| rng.next_f64_open()).collect();
+        let map_a = iman_conover_sources_core(&a, &master, 1.0, 11);
+        let map_b = iman_conover_sources_core(&b, &master, 1.0, 22);
+        // Same seed, same answer.
+        assert_eq!(map_a, iman_conover_sources_core(&a, &master, 1.0, 11));
+        let placed_a: Vec<f64> = map_a.iter().map(|&i| a[i as usize]).collect();
+        let placed_b: Vec<f64> = map_b.iter().map(|&i| b[i as usize]).collect();
+        // Each source year is used exactly once.
+        let mut used = map_a.clone();
+        used.sort_unstable();
+        assert!(used.iter().enumerate().all(|(i, &v)| v as usize == i));
+        // Where the master is strictly larger, the placed source is never smaller.
+        let mut by_master: Vec<usize> = (0..n).collect();
+        by_master.sort_by(|&x, &y| master[x].total_cmp(&master[y]));
+        for w in by_master.windows(2) {
+            if master[w[0]] < master[w[1]] {
+                assert!(placed_a[w[0]] <= placed_a[w[1]]);
+            }
+        }
+        // Inside the master's no-loss years the two sets are unrelated, and neither
+        // follows the trial number.
+        let zero: Vec<usize> = (0..n).filter(|&i| master[i] == 0.0).collect();
+        let za: Vec<f64> = zero.iter().map(|&i| placed_a[i]).collect();
+        let zb: Vec<f64> = zero.iter().map(|&i| placed_b[i]).collect();
+        let zt: Vec<f64> = zero.iter().map(|&i| i as f64).collect();
+        assert!(spearman(&za, &zb).abs() < 0.06, "A vs B in tied years {}", spearman(&za, &zb));
+        assert!(spearman(&za, &zt).abs() < 0.06, "A vs trial number {}", spearman(&za, &zt));
+        // With no target there is nothing to follow: not sorted by trial number either.
+        let free = iman_conover_sources_core(&a, &[], 1.0, 5);
+        let placed: Vec<f64> = free.iter().map(|&i| a[i as usize]).collect();
+        let trial: Vec<f64> = (0..n).map(|i| i as f64).collect();
+        assert!(spearman(&placed, &trial).abs() < 0.06);
+    }
+
+    #[test]
+    fn test_trial_count_that_does_not_divide_the_book_keeps_each_region_aal() {
+        // 300 native trials onto 1,000 book trials. Three regions tied by shared events.
+        let native = 300usize;
+        let book = 1_000usize;
+        let mut rng = FastRng::from_seed(77);
+        let (mut t, mut e, mut d, mut r, mut l) = (vec![], vec![], vec![], vec![], vec![]);
+        let mut next_event = 1u64;
+        for yr in 1..=native as u32 {
+            let n_ev = (rng.next_f64_open() * 4.0) as usize;
+            for _ in 0..n_ev {
+                for rp in 0..3i32 {
+                    if rng.next_f64_open() < 0.7 {
+                        t.push(yr);
+                        e.push(next_event);
+                        d.push(200u16);
+                        r.push(rp);
+                        l.push(rng.next_f64_open() * (10.0 + 40.0 * rp as f64));
+                    }
+                }
+                next_event += 1;
+            }
+        }
+        let target: Vec<f64> = (0..book).map(|_| rng.next_f64_open()).collect();
+        let (ot, oe, _od, or, ol, _og) = map_cross_vendor_groups_core(
+            &t, &e, &d, &r, &l, &[], native, book,
+            &[GroupCopulaSpec { rp_ids: vec![0, 1, 2], rho: 0.7, seed: 3, target_annual: &target }],
+        )
+        .unwrap();
+        for rp in 0..3i32 {
+            let nat: f64 = l.iter().zip(&r).filter(|(_, &x)| x == rp).map(|(v, _)| v).sum::<f64>()
+                / native as f64;
+            let map: f64 = ol.iter().zip(&or).filter(|(_, &x)| x == rp).map(|(v, _)| v).sum::<f64>()
+                / book as f64;
+            assert!((map - nat).abs() < 1e-9 * nat, "region {rp}: book AAL {map} vs native {nat}");
+        }
+        // Events stay whole: a book (trial, event) has the same region set as its native event.
+        let mut native_regions: HashMap<u64, Vec<i32>> = HashMap::new();
+        for i in 0..e.len() {
+            native_regions.entry(e[i]).or_default().push(r[i]);
+        }
+        let mut book_regions: HashMap<(u32, u64), Vec<i32>> = HashMap::new();
+        for i in 0..oe.len() {
+            book_regions.entry((ot[i], oe[i])).or_default().push(or[i]);
+        }
+        for ((_, ev), mut regs) in book_regions {
+            regs.sort_unstable();
+            let mut want = native_regions[&ev].clone();
+            want.sort_unstable();
+            assert_eq!(regs, want);
+        }
     }
 }

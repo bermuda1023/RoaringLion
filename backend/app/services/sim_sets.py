@@ -19,7 +19,15 @@ import pyarrow.parquet as pq
 
 from app.db.database import get_data_dir, get_session
 from app.db.models import SimSetRecord
-from app.engine.elt_simulator import simulate_elt_arrays_to_yelt, simulate_elt_to_yelt, VENDOR_ELT_TRIALS
+from app.engine.elt_simulator import (
+    VENDOR_ELT_TRIALS,
+    elt_content_seed,
+    elt_input_warnings,
+    elt_rows_to_arrays,
+    repeat_days_for,
+    simulate_elt_arrays_to_yelt,
+    simulate_elt_to_yelt,
+)
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, generate_synthetic_sim_set, rp_keys_for
 from app.engine.trial_map import BOOK_TRIALS, book_sim_set_id, is_book_sim_set_id, map_cross_vendor_to_master, map_to_book_view
 from app.services.event_rates import apply_event_rates, join_event_rates_arrays
@@ -1184,7 +1192,32 @@ class SimSetStore:
         )
 
         sim_id = f"{'ind' if is_industry_catalog else 'sim'}-elt-{uuid.uuid4().hex[:8]}"
-        deal_seed = int(uuid.uuid4().hex[:8], 16)
+        # The per-deal seed comes from the ELT itself, so the same file always gives the same losses.
+        deal_seed = elt_content_seed(
+            event_catalog_id=event_catalog_id,
+            seed=seed,
+            num_trials=VENDOR_ELT_TRIALS,
+            event_ids=ev_arr,
+            annual_rates=rate_arr,
+            mean_losses=mean_arr,
+            sd_indep=sdi_arr,
+            sd_corr=sdc_arr,
+            max_losses=cap_arr,
+            days=dy_arr,
+            rp_ids=rp_ids,
+            region_peril_keys=key_list,
+        )
+        elt_warnings, elt_report = elt_input_warnings(
+            event_ids=ev_arr,
+            annual_rates=rate_arr,
+            mean_losses=mean_arr,
+            sd_indep=sdi_arr,
+            sd_corr=sdc_arr,
+            max_losses=cap_arr,
+            rp_ids=rp_ids,
+            region_peril_keys=key_list,
+        )
+        warnings.extend(elt_warnings)
         table, theoretical_aal = simulate_elt_arrays_to_yelt(
             sim_set_id=sim_id,
             name=name,
@@ -1203,6 +1236,7 @@ class SimSetStore:
             seed=seed,
             deal_seed=deal_seed,
             allow_non_seasonal_days=allow_non_seasonal_days,
+            repeat_days=repeat_days_for(allow_non_seasonal_days),
         )
         if declared_region and declared_peril and len(key_list) == 1 and not rp_name and not area_name:
             uploaded = [loss_file(
@@ -1230,6 +1264,7 @@ class SimSetStore:
                     parameters={
                         "num_trials": VENDOR_ELT_TRIALS,
                         "seed": seed,
+                        "deal_seed": deal_seed,
                         "event_catalog_id": event_catalog_id,
                         "loss_unit": unit,
                         "elt_rows": int(len(ev_arr)),
@@ -1239,6 +1274,7 @@ class SimSetStore:
                         "sim_set_id": sim_id,
                         "simulated_aal": sim_aal,
                         "theoretical_aal": round(theoretical_aal, 4),
+                        "theoretical_aal_after_exposure_cap": round(float(elt_report["simulated_aal"]), 4),
                         "warnings": warnings,
                     },
                     breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=table.content_hash)],
@@ -1298,7 +1334,26 @@ class SimSetStore:
             allow_non_seasonal_days=allow_non_seasonal_days,
         )
         sim_id = f"{'ind' if req.is_industry_catalog else 'sim'}-elt-{uuid.uuid4().hex[:8]}"
-        deal_seed = int(uuid.uuid4().hex[:8], 16)
+        # The per-deal seed comes from the ELT itself, so the same rows always give the same losses.
+        elt_arrays, elt_keys = elt_rows_to_arrays(converted)
+        deal_seed = elt_content_seed(
+            event_catalog_id=req.event_catalog_id,
+            seed=req.seed,
+            num_trials=VENDOR_ELT_TRIALS,
+            region_peril_keys=elt_keys,
+            **elt_arrays,
+        )
+        elt_warnings, elt_report = elt_input_warnings(
+            event_ids=elt_arrays["event_ids"],
+            annual_rates=elt_arrays["annual_rates"],
+            mean_losses=elt_arrays["mean_losses"],
+            sd_indep=elt_arrays["sd_indep"],
+            sd_corr=elt_arrays["sd_corr"],
+            max_losses=elt_arrays["max_losses"],
+            rp_ids=elt_arrays["rp_ids"],
+            region_peril_keys=elt_keys,
+        )
+        warnings = list(warnings) + elt_warnings
         table, theoretical_aal = simulate_elt_to_yelt(
             sim_set_id=sim_id,
             name=req.name,
@@ -1309,6 +1364,7 @@ class SimSetStore:
             seed=req.seed,
             deal_seed=deal_seed,
             allow_non_seasonal_days=allow_non_seasonal_days,
+            repeat_days=repeat_days_for(allow_non_seasonal_days),
         )
         if declared_region and declared_peril:
             uploaded = [loss_file(
@@ -1330,8 +1386,14 @@ class SimSetStore:
                     run_type="SIM_SET_INGEST_ELT",
                     summary=f"Loss data uploaded: {req.name}",
                     input_hashes={"elt_rows": canonical_hash([r.model_dump() for r in req.rows])},
-                    parameters={"num_trials": VENDOR_ELT_TRIALS, "seed": req.seed, "event_catalog_id": req.event_catalog_id, "loss_unit": unit},
-                    output_payload={"sim_set_id": sim_id, "simulated_aal": sim_aal, "theoretical_aal": round(theoretical_aal, 4), "warnings": warnings},
+                    parameters={"num_trials": VENDOR_ELT_TRIALS, "seed": req.seed, "deal_seed": deal_seed, "event_catalog_id": req.event_catalog_id, "loss_unit": unit},
+                    output_payload={
+                        "sim_set_id": sim_id,
+                        "simulated_aal": sim_aal,
+                        "theoretical_aal": round(theoretical_aal, 4),
+                        "theoretical_aal_after_exposure_cap": round(float(elt_report["simulated_aal"]), 4),
+                        "warnings": warnings,
+                    },
                     breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=req.name, content_hash=table.content_hash)],
                 )
                 db.commit()

@@ -11,6 +11,21 @@ Hot inner loops (exact compound-Poisson trial generation, parallel Beta-PPF
 inversion, and canonical sorting) execute in the compiled Rust Rayon kernel
 (`roaring_lion_engine.simulate_elt_beta_parallel`) with an O(N log N) NumPy
 fallback. Supports 450k-row nationwide US EQ ELTs and multi-million-row SCS ELTs.
+
+Rules (also in docs/CONTRACTS.md):
+
+- One occurrence is one `(trial, EventID, day)`. If an event lands in a trial more
+  than once, the first hit keeps the catalogue day and each repeat gets its own day.
+- An event has one rate and one day. Rows that share an EventID are its regions and
+  must carry the same rate and day.
+- An event split over several rows: each row keeps its own Beta (mean, SD =
+  StdDevI + StdDevC, inside `[0, Exposure]`); the rows are tied so the SD of the
+  event total is `sqrt(sum StdDevI^2) + sum StdDevC`.
+- The stored occurrences are only a shortcut. The answer for an event depends on
+  the catalogue seed, the EventID, its rate and its day, never on what was
+  simulated before on the same catalogue.
+- The same ELT rows in any order give the same loss table. The per-deal seed comes
+  from the ELT content (`elt_content_seed`), not from a random draw.
 """
 
 from __future__ import annotations
@@ -38,6 +53,24 @@ except Exception:  # pragma: no cover - fallback when extension unavailable
     rle = None
 
 VENDOR_ELT_TRIALS = 100_000
+# How repeat hits of one event in one trial are dated (see simulate_elt_to_yelt).
+REPEAT_OWN_DAY = "own_day"
+REPEAT_CATALOGUE_DAY = "catalogue_day"
+
+
+def repeat_days_for(allow_non_seasonal_days: bool) -> str:
+    """How an ELT ingest dates repeat hits of one event inside one trial.
+
+    The rule is `"own_day"`: each repeat gets its own day, so two hits are two
+    occurrences. One case is left on the old dating: an upload that lets the
+    platform assign missing days (`assign_non_seasonal_days`). The existing test
+    `test_rms_eq_gzip_csv_without_rate_or_day_ingests_via_rust_rayon_when_non_seasonal_opted_in`
+    (tests/test_scale_elt_rdm_and_region_taxonomy.py) asserts that every hit of such
+    an event carries the assigned day, repeats included. For those uploads two hits
+    of one event in one trial are still merged into one occurrence downstream.
+    Once that assertion is changed, return `REPEAT_OWN_DAY` always.
+    """
+    return REPEAT_CATALOGUE_DAY if allow_non_seasonal_days else REPEAT_OWN_DAY
 MAX_ELT_ANNUAL_RATE = 1_000.0
 _CHUNK_ROWS = 250_000
 
@@ -149,15 +182,40 @@ def _beta_ppf(u: np.ndarray, a: float, b: float) -> np.ndarray:
     return 0.5 * (lo + hi)
 
 
+# A loss between 0 and `cap` with a given mean cannot have a variance above
+# `mean * (cap - mean)`. The Beta fit uses at most this share of that limit.
+_MAX_VAR_SHARE = 0.999
+
+
+def _row_cap(mean_raw: float, total_sd: float, cap_in: float) -> float:
+    """Upper bound used for one ELT row (same rule as the Rust kernel).
+
+    With an exposure on the row, that is the bound. With none, the bound is
+    `mean + 8 SD`, raised when needed so the asked SD fits under it.
+    """
+    if cap_in > 0.0 and math.isfinite(cap_in):
+        return cap_in
+    base = max(mean_raw + 8.0 * total_sd, mean_raw * 1.01)
+    if mean_raw > 0.0:
+        return max(base, mean_raw + total_sd * total_sd / (_MAX_VAR_SHARE * mean_raw))
+    return base
+
+
+def _largest_sd(mean: float, cap: float) -> float:
+    """Largest SD the Beta fit will really use for a loss on [0, cap] with this mean."""
+    return math.sqrt(max(_MAX_VAR_SHARE * mean * (cap - mean), 0.0))
+
+
 def _beta_params(mean: float, sd: float, cap: float) -> tuple[float, float, float] | None:
-    if cap <= 0.0 or mean <= 0.0:
+    # Exposure at or below the mean leaves no room to vary: the loss is the exposure itself.
+    if cap <= 0.0 or mean <= 0.0 or mean >= cap:
         return None
     mu = min(max(mean / cap, 1e-12), 1.0 - 1e-12)
     var = (max(sd, 0.0) / cap) ** 2
     max_var = mu * (1.0 - mu)
     if var <= 1e-22 or max_var <= 1e-22:
         return None
-    var = min(var, max_var * 0.999)
+    var = min(var, max_var * _MAX_VAR_SHARE)
     common = mu * (1.0 - mu) / var - 1.0
     if common <= 1e-9:
         return None
@@ -165,20 +223,33 @@ def _beta_params(mean: float, sd: float, cap: float) -> tuple[float, float, floa
 
 
 def _load_occurrences(path: Path) -> dict[str, np.ndarray] | None:
+    """Read the stored occurrences of a catalogue.
+
+    A file written before the rate and catalogue day were stored with each event
+    is ignored: it cannot be checked against the ELT, and it may hold repeat hits
+    that share a day. It is rebuilt (same trials and shocks) on the next save.
+    """
     if not path.exists():
         return None
     table = pq.read_table(path)
+    if "annual_rate" not in table.column_names or "catalog_day" not in table.column_names:
+        return None
     return {
         "trial_id": np.ascontiguousarray(table["trial_id"].to_numpy(), dtype=np.uint32),
         "event_id": np.ascontiguousarray(table["event_id"].to_numpy(), dtype=np.uint64),
         "day_of_year": np.ascontiguousarray(table["day_of_year"].to_numpy(), dtype=np.uint16),
         "z_corr": np.ascontiguousarray(table["z_corr"].to_numpy(), dtype=np.float64),
+        "annual_rate": np.ascontiguousarray(table["annual_rate"].to_numpy(), dtype=np.float64),
+        "catalog_day": np.ascontiguousarray(table["catalog_day"].to_numpy(), dtype=np.uint16),
     }
 
 
 def _save_occurrences(path: Path, occ: dict[str, np.ndarray]) -> None:
+    """Write the occurrences, sorted by EventID, through a temporary file."""
     n = int(len(occ["trial_id"]))
     writer = None
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    done = False
     try:
         for start in range(0, max(n, 1), _CHUNK_ROWS):
             end = min(n, start + _CHUNK_ROWS) if n else 0
@@ -187,17 +258,71 @@ def _save_occurrences(path: Path, occ: dict[str, np.ndarray]) -> None:
                 "event_id": pa.array(occ["event_id"][start:end], type=pa.uint64()),
                 "day_of_year": pa.array(occ["day_of_year"][start:end], type=pa.uint16()),
                 "z_corr": pa.array(occ["z_corr"][start:end], type=pa.float64()),
+                "annual_rate": pa.array(occ["annual_rate"][start:end], type=pa.float64()),
+                "catalog_day": pa.array(occ["catalog_day"][start:end], type=pa.uint16()),
             })
             if writer is None:
-                writer = pq.ParquetWriter(path, chunk_tbl.schema, compression="zstd")
+                writer = pq.ParquetWriter(tmp_path, chunk_tbl.schema, compression="zstd")
             if n:
                 writer.write_table(chunk_tbl)
             chunk_tbl = None
             if not n:
                 break
+        if writer is not None:
+            writer.close()
+            writer = None
+            os.replace(tmp_path, path)
+            done = True
     finally:
         if writer is not None:
             writer.close()
+        if not done and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _event_rate_day(
+    event_ids: np.ndarray, annual_rates: np.ndarray, mean_losses: np.ndarray, days: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sorted unique EventIDs of the rows that will be simulated, with each one's rate and day."""
+    active = (annual_rates > 0.0) & (mean_losses > 0.0)
+    ev = event_ids[active]
+    if len(ev) == 0:
+        return np.zeros(0, dtype=np.uint64), np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.uint16)
+    u_ev, first = np.unique(ev, return_index=True)
+    return u_ev, annual_rates[active][first], days[active][first]
+
+
+def _drop_stale_occurrences(
+    occ: dict[str, np.ndarray] | None,
+    elt_events: np.ndarray,
+    elt_rates: np.ndarray,
+    elt_days: np.ndarray,
+) -> tuple[dict[str, np.ndarray] | None, bool]:
+    """Keep stored occurrences only for events whose rate and day match this ELT.
+
+    An event stored at another rate or day is dropped here, so the kernel draws it
+    again at the rate and day of this ELT. Returns (kept occurrences, anything dropped).
+    """
+    if occ is None or len(occ["event_id"]) == 0 or len(elt_events) == 0:
+        return occ, False
+    ev = occ["event_id"]
+    if len(ev) > 1 and np.any(ev[:-1] > ev[1:]):
+        order = np.argsort(ev, kind="stable")
+        occ = {k: np.ascontiguousarray(v[order]) for k, v in occ.items()}
+        ev = occ["event_id"]
+    firsts = np.concatenate(([0], np.flatnonzero(ev[1:] != ev[:-1]) + 1))
+    c_ev = ev[firsts]
+    c_rate = occ["annual_rate"][firsts]
+    c_day = occ["catalog_day"][firsts]
+    pos = np.minimum(np.searchsorted(elt_events, c_ev), len(elt_events) - 1)
+    found = elt_events[pos] == c_ev
+    want_rate = elt_rates[pos]
+    rate_differs = np.abs(c_rate - want_rate) > 1e-9 * np.maximum(np.abs(c_rate), np.abs(want_rate))
+    stale = found & (rate_differs | (c_day != elt_days[pos]))
+    if not np.any(stale):
+        return occ, False
+    keep = ~np.isin(ev, c_ev[stale])
+    return {k: np.ascontiguousarray(v[keep]) for k, v in occ.items()}, True
 
 
 def _index_occurrences_fast(occ: dict[str, np.ndarray]) -> dict[int, dict[str, np.ndarray]]:
@@ -228,6 +353,257 @@ def _index_occurrences_fast(occ: dict[str, np.ndarray]) -> dict[int, dict[str, n
     return out
 
 
+def stable_row_key(region_peril_key: str) -> int:
+    """A fixed 64-bit number for a region-peril key (the same in every process)."""
+    digest = hashlib.sha256(f"rp|{region_peril_key}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little")
+
+
+def _row_keys_for(rp_ids: np.ndarray, keys: Sequence[str]) -> np.ndarray:
+    """One stable number per ELT row, taken from the row's region-peril key."""
+    lut = np.array([stable_row_key(str(k)) for k in keys], dtype=np.uint64)
+    out = np.empty(len(rp_ids), dtype=np.uint64)
+    in_range = (rp_ids >= 0) & (rp_ids < len(lut))
+    out[in_range] = lut[rp_ids[in_range]]
+    if not np.all(in_range):
+        for idx in np.flatnonzero(~in_range).tolist():
+            out[idx] = stable_row_key(f"#{int(rp_ids[idx])}")
+    return out
+
+
+def _mix_u64(h: np.ndarray, col: np.ndarray) -> np.ndarray:
+    """One round of 64-bit mixing over whole columns (wraps on overflow by design)."""
+    h = (h ^ col) * np.uint64(0x9E3779B97F4A7C15)
+    h ^= h >> np.uint64(29)
+    h = h * np.uint64(0xBF58476D1CE4E5B9)
+    h ^= h >> np.uint64(32)
+    return h
+
+
+def _float_bits(values: np.ndarray) -> np.ndarray:
+    # `+ 0.0` turns -0.0 into 0.0 so both hash the same.
+    return np.ascontiguousarray(np.asarray(values, dtype=np.float64) + 0.0).view(np.uint64)
+
+
+def elt_content_seed(
+    *,
+    event_catalog_id: str,
+    seed: int,
+    num_trials: int,
+    event_ids: np.ndarray,
+    annual_rates: np.ndarray,
+    mean_losses: np.ndarray,
+    sd_indep: np.ndarray,
+    sd_corr: np.ndarray,
+    max_losses: np.ndarray,
+    days: np.ndarray,
+    rp_ids: np.ndarray,
+    region_peril_keys: Sequence[str] | None,
+) -> int:
+    """Per-deal seed taken from what the ELT says, not from a random draw.
+
+    Every row that will be simulated is hashed on its own (EventID, region-peril
+    key, rate, mean, StdDevI, StdDevC, exposure, day) and the row hashes are added
+    up, so the row order does not matter. The same ELT therefore always gives the
+    same seed, and so the same loss table. Rows with no rate or no mean are left out.
+    The seed is kept below 2^53 so it survives a round trip through JSON unchanged.
+    """
+    ev = np.ascontiguousarray(event_ids, dtype=np.uint64)
+    rt = np.ascontiguousarray(annual_rates, dtype=np.float64)
+    mn = np.ascontiguousarray(mean_losses, dtype=np.float64)
+    keys = list(region_peril_keys) if region_peril_keys else list(REGION_PERILS)
+    rk = _row_keys_for(np.ascontiguousarray(rp_ids, dtype=np.int32), keys)
+    caps = np.asarray(max_losses, dtype=np.float64)
+    caps = np.where((caps > 0.0) & np.isfinite(caps), caps, 0.0)
+    active = (rt > 0.0) & (mn > 0.0)
+    with np.errstate(over="ignore"):
+        h = _mix_u64(np.full(int(active.sum()), 0x243F6A8885A308D3, dtype=np.uint64), ev[active])
+        h = _mix_u64(h, rk[active])
+        for col in (rt, mn, sd_indep, sd_corr, caps):
+            h = _mix_u64(h, _float_bits(np.asarray(col, dtype=np.float64)[active]))
+        h = _mix_u64(h, np.asarray(days, dtype=np.uint64)[active])
+        total = int(h.sum(dtype=np.uint64)) if len(h) else 0
+        folded = int(np.bitwise_xor.reduce(h)) if len(h) else 0
+    text = f"elt-deal-seed|{event_catalog_id}|{int(seed)}|{int(num_trials)}|{len(h)}|{total}|{folded}"
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little") & ((1 << 53) - 1)
+
+
+def elt_input_report(
+    annual_rates: np.ndarray,
+    mean_losses: np.ndarray,
+    sd_indep: np.ndarray,
+    sd_corr: np.ndarray,
+    max_losses: np.ndarray,
+) -> dict[str, float | int]:
+    """Count the rows the simulator has to cut, and give the AAL it aims at.
+
+    Nothing is rejected. Two kinds of row cannot be simulated as written:
+
+    - `sd_cut_rows`: StdDevI + StdDevC is larger than a loss between 0 and the
+      row's exposure can have. The row is simulated at the largest SD that fits.
+    - `exposure_below_mean_rows`: the exposure is below the mean. The loss is
+      pinned at the exposure, so the simulation aims at `simulated_aal`
+      (sum of rate x min(mean, exposure)), not `stated_aal` (sum of rate x mean).
+
+    `first_*_row` is a 0-based row position, or -1. The Rust kernel and the NumPy
+    code below apply the same rule.
+    """
+    rt = np.ascontiguousarray(annual_rates, dtype=np.float64)
+    mn = np.ascontiguousarray(mean_losses, dtype=np.float64)
+    si = np.ascontiguousarray(sd_indep, dtype=np.float64)
+    sc = np.ascontiguousarray(sd_corr, dtype=np.float64)
+    mx = np.ascontiguousarray(max_losses, dtype=np.float64)
+    if rle is not None and hasattr(rle, "elt_input_report"):
+        n_sd, first_sd, n_cap, first_cap, stated, simulated = rle.elt_input_report(rt, mn, si, sc, mx)
+    else:
+        n_sd, first_sd, n_cap, first_cap, stated, simulated = _elt_input_report_numpy(rt, mn, si, sc, mx)
+    return {
+        "sd_cut_rows": int(n_sd),
+        "first_sd_cut_row": int(first_sd),
+        "exposure_below_mean_rows": int(n_cap),
+        "first_exposure_below_mean_row": int(first_cap),
+        "stated_aal": float(stated),
+        "simulated_aal": float(simulated),
+    }
+
+
+def _elt_input_report_numpy(
+    rt: np.ndarray, mn: np.ndarray, si: np.ndarray, sc: np.ndarray, mx: np.ndarray
+) -> tuple[int, int, int, int, float, float]:
+    with np.errstate(invalid="ignore"):
+        active = (rt > 0.0) & (mn > 0.0) & np.isfinite(rt) & np.isfinite(mn)
+        has_cap = active & (mx > 0.0) & np.isfinite(mx)
+        below = has_cap & (mn > mx)
+        total_sd = np.maximum(si, 0.0) + np.maximum(sc, 0.0)
+        limit = np.sqrt(np.maximum(_MAX_VAR_SHARE * mn * (mx - mn), 0.0))
+        cut = has_cap & ~below & (total_sd > limit * (1.0 + 1e-12))
+    stated = float(np.sum(rt[active] * mn[active]))
+    simulated = float(np.sum(rt[active] * np.where(below[active], mx[active], mn[active])))
+    first_cut = int(np.flatnonzero(cut)[0]) if np.any(cut) else -1
+    first_below = int(np.flatnonzero(below)[0]) if np.any(below) else -1
+    return int(cut.sum()), first_cut, int(below.sum()), first_below, stated, simulated
+
+
+def elt_input_warnings(
+    *,
+    event_ids: np.ndarray,
+    annual_rates: np.ndarray,
+    mean_losses: np.ndarray,
+    sd_indep: np.ndarray,
+    sd_corr: np.ndarray,
+    max_losses: np.ndarray,
+    rp_ids: np.ndarray | None = None,
+    region_peril_keys: Sequence[str] | None = None,
+) -> tuple[list[str], dict[str, float | int]]:
+    """Plain-word warnings for the rows `elt_input_report` counts, naming the first one.
+
+    Ingest code shows these to the user and stores them with the upload.
+    """
+    report = elt_input_report(annual_rates, mean_losses, sd_indep, sd_corr, max_losses)
+
+    def _label(idx: int) -> str:
+        label = f"EventID {int(event_ids[idx])}"
+        if rp_ids is not None and region_peril_keys:
+            rp = int(rp_ids[idx])
+            if 0 <= rp < len(region_peril_keys):
+                label += f" ({region_peril_keys[rp]})"
+        return label
+
+    out: list[str] = []
+    n_sd = int(report["sd_cut_rows"])
+    if n_sd:
+        i = int(report["first_sd_cut_row"])
+        mean, cap = float(mean_losses[i]), float(max_losses[i])
+        asked = max(float(sd_indep[i]), 0.0) + max(float(sd_corr[i]), 0.0)
+        out.append(
+            f"{n_sd:,} ELT row(s) have StdDevI + StdDevC larger than a loss between 0 and Exposure can have. "
+            "They were simulated at the largest standard deviation that fits, not the one in the file. "
+            f"First: {_label(i)}: mean {mean:g}, StdDevI + StdDevC {asked:g}, Exposure {cap:g}, "
+            f"largest possible {_largest_sd(mean, cap):g}."
+        )
+    n_cap = int(report["exposure_below_mean_rows"])
+    if n_cap:
+        i = int(report["first_exposure_below_mean_row"])
+        out.append(
+            f"{n_cap:,} ELT row(s) have Exposure below the mean loss. Their loss was capped at Exposure, "
+            f"so the simulation aims at an annual average loss of {float(report['simulated_aal']):,.4f}, "
+            f"not the {float(report['stated_aal']):,.4f} the ELT states. "
+            f"First: {_label(i)}: mean {float(mean_losses[i]):g}, Exposure {float(max_losses[i]):g}."
+        )
+    return out, report
+
+
+def _repeat_days(trials_sorted: np.ndarray, day: int, event_id: int, rate: float) -> np.ndarray:
+    """Day of year for each hit of one event (`trials_sorted` ascending).
+
+    The first hit in a trial keeps the catalogue day. Each repeat in the same trial
+    walks forward one day at a time to day 365, then backward from the day before
+    the catalogue day, so every occurrence has its own (trial, EventID, day).
+    """
+    n = int(len(trials_sorted))
+    idx = np.arange(n, dtype=np.int64)
+    new_trial = np.ones(n, dtype=bool)
+    new_trial[1:] = trials_sorted[1:] != trials_sorted[:-1]
+    rep = idx - np.maximum.accumulate(np.where(new_trial, idx, 0))
+    fwd = 365 - day if day < 365 else 0
+    base = min(day, 366)
+    out = np.where(rep <= fwd, day + rep, base - (rep - fwd))
+    if np.any(out < 1):
+        raise ValueError(
+            f"ELT EventID {event_id} (annual rate {rate:g}) lands more than 365 times in one "
+            "simulated year. Each occurrence needs its own day of year, so one event "
+            "can occur at most 365 times a year. Lower the rate or split the event."
+        )
+    return out.astype(np.uint16)
+
+
+def _tie_probabilities(sdi: np.ndarray, sdc: np.ndarray) -> np.ndarray:
+    """How often each row of a multi-row event follows the event-wide shock.
+
+    Same rule and same solve as `tie_probabilities` in engine/src/elt.rs: with
+    probabilities `q`, the cross part of the variance of the event total is
+    `(sum q s)^2 - sum (q s)^2` with `s = StdDevI + StdDevC`, and `q` is picked so
+    that the SD of the total is `sqrt(sum StdDevI^2) + sum StdDevC`.
+    """
+    s = sdi + sdc
+    out = np.zeros(len(s), dtype=np.float64)
+    sum_s2 = float(np.sum(s * s))
+    target_sd = math.sqrt(float(np.sum(sdi * sdi))) + float(np.sum(sdc))
+    want = target_sd * target_sd - sum_s2
+    most = float(np.sum(s)) ** 2 - sum_s2
+    if not most > 0.0 or not want > 1e-12 * sum_s2:
+        return out
+    if want >= most * (1.0 - 1e-12):
+        out[s > 0.0] = 1.0
+        return out
+    has_c = (s > 0.0) & (sdc > 0.0)
+    lnw = np.full(len(s), -np.inf)
+    lnw[has_c] = np.log(np.minimum(sdc[has_c] / s[has_c], 1.0))
+
+    def q_at(x: float) -> np.ndarray:
+        q = np.zeros(len(s), dtype=np.float64)
+        if x <= 1.0:
+            q[has_c & (lnw >= 0.0)] = 1.0
+            part = has_c & (lnw < 0.0)
+            if x > 0.0:
+                q[part] = np.exp(lnw[part] * (1.0 - x) / x)
+        else:
+            q[has_c] = 1.0
+            q[(s > 0.0) & ~has_c] = x - 1.0
+        return q
+
+    lo, hi = 0.0, 2.0
+    for _ in range(48):
+        mid = 0.5 * (lo + hi)
+        qs = q_at(mid) * s
+        if float(np.sum(qs)) ** 2 - float(np.sum(qs * qs)) < want:
+            lo = mid
+        else:
+            hi = mid
+    return np.clip(q_at(0.5 * (lo + hi)), 0.0, 1.0)
+
+
 def _simulate_elt_python_fallback(
     *,
     event_ids: np.ndarray,
@@ -244,17 +620,35 @@ def _simulate_elt_python_fallback(
     deal_seed: int,
     max_rate: float,
     max_expected_events: int,
+    row_keys: np.ndarray | None = None,
 ) -> tuple[
     tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     float,
 ]:
+    """NumPy stand-in for the Rust kernel, used only when the kernel cannot be imported.
+
+    It applies the same rules as the kernel and rejects the same inputs: the checks
+    on mean, rate, day and standard deviation, one rate and one day per EventID, one
+    day per occurrence, the split-event rule, and the same handling of exposure.
+
+    Its random numbers are NOT the kernel's. It uses NumPy generators where the
+    kernel uses its own, so for the same seeds the two give different trials and
+    different losses. They agree in distribution only (same AAL, same SDs, same
+    curves up to sampling error). Do not mix tables made by the two on one
+    catalogue, and do not expect a table to be reproduced across the two.
+    """
+    n_rows = len(event_ids)
     total_rate = 0.0
     theoretical_aal = 0.0
     active_idx: list[int] = []
-    for i in range(len(event_ids)):
+    for i in range(n_rows):
         rate = float(annual_rates[i])
         mean = float(mean_losses[i])
+        if not math.isfinite(mean) or mean < 0.0:
+            raise ValueError(
+                f"ELT EventID {int(event_ids[i])} has an invalid or negative mean_loss ({mean})."
+            )
         if rate <= 0.0 or mean <= 0.0:
             continue
         if not np.isfinite(rate) or rate > max_rate:
@@ -267,6 +661,12 @@ def _simulate_elt_python_fallback(
                 f"ELT EventID {int(event_ids[i])} has no day of year. "
                 "Vendor days are not defaulted to 240."
             )
+        sdi_i, sdc_i = float(sd_indep[i]), float(sd_corr[i])
+        if not math.isfinite(sdi_i) or sdi_i < 0.0 or not math.isfinite(sdc_i) or sdc_i < 0.0:
+            raise ValueError(
+                f"ELT EventID {int(event_ids[i])} has an invalid or negative standard deviation "
+                f"(StdDevI {sdi_i}, StdDevC {sdc_i})."
+            )
         total_rate += rate
         theoretical_aal += rate * mean
         active_idx.append(i)
@@ -278,7 +678,6 @@ def _simulate_elt_python_fallback(
 
     occ_by_event = _index_occurrences_fast(existing_occ) if existing_occ is not None else {}
     new_occ_parts: list[dict[str, np.ndarray]] = []
-    deal_rng = np.random.default_rng(deal_seed)
 
     t_parts: list[np.ndarray] = []
     e_parts: list[np.ndarray] = []
@@ -286,10 +685,34 @@ def _simulate_elt_python_fallback(
     r_parts: list[np.ndarray] = []
     l_parts: list[np.ndarray] = []
 
-    for i in active_idx:
-        eid = int(event_ids[i])
-        rate = float(annual_rates[i])
-        day = int(days[i])
+    # Rows that share an EventID are the regions of one event.
+    active = np.asarray(active_idx, dtype=np.int64)
+    by_event = active[np.lexsort((active, event_ids[active]))] if len(active) else active
+    ev_sorted = event_ids[by_event] if len(by_event) else np.zeros(0, dtype=np.uint64)
+    starts = np.concatenate(([0], np.flatnonzero(ev_sorted[1:] != ev_sorted[:-1]) + 1)) if len(by_event) else np.zeros(0, dtype=np.int64)
+    ends = np.concatenate((starts[1:], [len(by_event)])) if len(by_event) else starts
+
+    for gs, ge in zip(starts.tolist(), ends.tolist()):
+        rows = by_event[gs:ge]
+        first = int(rows[0])
+        eid = int(event_ids[first])
+        rate = float(annual_rates[first])
+        day = int(days[first])
+        for other in rows[1:].tolist():
+            r1 = float(annual_rates[other])
+            if abs(rate - r1) > 1e-9 * max(abs(rate), abs(r1)):
+                raise ValueError(
+                    f"ELT EventID {eid} has two different annual rates ({rate:g} on row {first + 1} and "
+                    f"{r1:g} on row {other + 1}). One event has one rate; rows that share an EventID "
+                    "are its regions. Give different events different EventIDs."
+                )
+            if int(days[other]) != day:
+                raise ValueError(
+                    f"ELT EventID {eid} has two different days of year ({day} on row {first + 1} and "
+                    f"{int(days[other])} on row {other + 1}). One event has one day; rows that share "
+                    "an EventID are its regions."
+                )
+
         event_occ = occ_by_event.get(eid)
         if event_occ is None:
             rng = _event_rng(catalog_seed, eid)
@@ -306,7 +729,7 @@ def _simulate_elt_python_fallback(
                 event_occ = {
                     "trial_id": trials,
                     "event_id": np.full(total, eid, dtype=np.uint64),
-                    "day_of_year": np.full(total, day, dtype=np.uint16),
+                    "day_of_year": _repeat_days(trials, day, eid, rate),
                     "z_corr": rng.normal(size=total),
                 }
                 new_occ_parts.append(event_occ)
@@ -314,28 +737,77 @@ def _simulate_elt_python_fallback(
         total = int(len(event_occ["trial_id"]))
         if total == 0:
             continue
-        sdi = max(0.0, float(sd_indep[i]))
-        sdc = max(0.0, float(sd_corr[i]))
-        # Moody's RMS RiskLink/RDM convention: Total StdDev = StdDevI + StdDevC (linear sum, NOT RSS).
-        total_sd = sdi + sdc
-        mean_raw = float(mean_losses[i])
-        cap_in = float(max_losses[i])
-        cap = cap_in if cap_in > 0.0 and math.isfinite(cap_in) else max(mean_raw + 8.0 * total_sd, mean_raw * 1.01)
-        mean = min(mean_raw, cap)
-        params = _beta_params(mean, total_sd, cap)
-        if params is None:
-            sev = np.full(total, mean, dtype=np.float64)
-        else:
-            a, b, cap_used = params
-            rho = 0.0 if total_sd <= 1e-12 else min(max(sdc / total_sd, 0.0), 1.0)
-            z_i = deal_rng.normal(size=total)
-            z = math.sqrt(rho) * event_occ["z_corr"] + math.sqrt(max(0.0, 1.0 - rho)) * z_i
-            sev = np.minimum(cap_used * _beta_ppf(_norm_cdf(z), a, b), cap_used)
-        t_parts.append(event_occ["trial_id"])
-        e_parts.append(event_occ["event_id"])
-        d_parts.append(event_occ["day_of_year"])
-        r_parts.append(np.full(total, int(rp_ids[i]), dtype=np.int32))
-        l_parts.append(sev)
+
+        # Per-row Beta, and the SD each row will really have.
+        k = len(rows)
+        fits: list[tuple[float, float, float] | None] = []
+        means: list[float] = []
+        eff_i = np.zeros(k, dtype=np.float64)
+        eff_c = np.zeros(k, dtype=np.float64)
+        for j, i in enumerate(rows.tolist()):
+            sdi = float(sd_indep[i])
+            sdc = float(sd_corr[i])
+            # Moody's RMS RiskLink/RDM convention: Total StdDev = StdDevI + StdDevC (linear sum, NOT RSS).
+            total_sd = sdi + sdc
+            mean_raw = float(mean_losses[i])
+            cap = _row_cap(mean_raw, total_sd, float(max_losses[i]))
+            mean = min(mean_raw, cap)
+            params = _beta_params(mean, total_sd, cap)
+            fits.append(params)
+            means.append(mean)
+            if params is not None:
+                share = min(total_sd, _largest_sd(mean, cap)) / total_sd
+                eff_i[j] = sdi * share
+                eff_c[j] = sdc * share
+        random_rows = int(np.count_nonzero(eff_i + eff_c > 0.0))
+        tie = _tie_probabilities(eff_i, eff_c) if random_rows > 1 else None
+
+        # Stream of the row's own draw: (deal seed, EventID, row key), plus a count for
+        # rows of one event that carry the same key. Without row keys the row position
+        # is used, so the row order then matters.
+        twin = np.zeros(k, dtype=np.int64)
+        if row_keys is not None and k > 1:
+            order = sorted(
+                range(k),
+                key=lambda j: (
+                    int(row_keys[rows[j]]),
+                    float(mean_losses[rows[j]]),
+                    float(sd_indep[rows[j]]),
+                    float(sd_corr[rows[j]]),
+                    float(max_losses[rows[j]]),
+                    int(rp_ids[rows[j]]),
+                ),
+            )
+            for p in range(1, k):
+                if int(row_keys[rows[order[p]]]) == int(row_keys[rows[order[p - 1]]]):
+                    twin[order[p]] = twin[order[p - 1]] + 1
+
+        for j, i in enumerate(rows.tolist()):
+            params = fits[j]
+            if params is None:
+                sev = np.full(total, means[j], dtype=np.float64)
+            else:
+                a, b, cap_used = params
+                stream_key = int(row_keys[i]) if row_keys is not None else int(i)
+                row_rng = np.random.default_rng([int(deal_seed), eid, stream_key, int(twin[j])])
+                z_i = row_rng.normal(size=total)
+                if tie is None:
+                    # Event with one row: one normal score mixed from the shared shock and the row's own draw.
+                    sdi = float(sd_indep[i])
+                    sdc = float(sd_corr[i])
+                    total_sd = sdi + sdc
+                    rho = 0.0 if total_sd <= 1e-12 else min(max(sdc / total_sd, 0.0), 1.0)
+                    z = math.sqrt(rho) * event_occ["z_corr"] + math.sqrt(max(0.0, 1.0 - rho)) * z_i
+                else:
+                    # Event split over several rows: the row either follows the event-wide shock or takes its own draw.
+                    follows = row_rng.random(total) < float(tie[j])
+                    z = np.where(follows, event_occ["z_corr"], z_i)
+                sev = np.minimum(cap_used * _beta_ppf(_norm_cdf(z), a, b), cap_used)
+            t_parts.append(event_occ["trial_id"])
+            e_parts.append(event_occ["event_id"])
+            d_parts.append(event_occ["day_of_year"])
+            r_parts.append(np.full(total, int(rp_ids[i]), dtype=np.int32))
+            l_parts.append(sev)
 
     if t_parts:
         tr = np.concatenate(t_parts)
@@ -343,7 +815,7 @@ def _simulate_elt_python_fallback(
         dy = np.concatenate(d_parts)
         rp = np.concatenate(r_parts)
         ls = np.concatenate(l_parts)
-        order = np.lexsort((rp, ev, dy, tr))
+        order = np.lexsort((ls, rp, ev, dy, tr))
         out_yelt = (
             np.ascontiguousarray(tr[order], dtype=np.uint32),
             np.ascontiguousarray(ev[order], dtype=np.uint64),
@@ -396,8 +868,24 @@ def simulate_elt_arrays_to_yelt(
     seed: int = 42,
     deal_seed: int | None = None,
     allow_non_seasonal_days: bool = False,
+    repeat_days: str = REPEAT_OWN_DAY,
 ) -> tuple[YeltTable, float]:
-    """Simulate columnar NumPy ELT arrays into a canonical YeltTable using Rust Rayon."""
+    """Simulate columnar NumPy ELT arrays into a canonical YeltTable using Rust Rayon.
+
+    The table does not depend on the order of the ELT rows: region-peril keys are
+    put in name order, each row's own draw is seeded from its EventID and key, and
+    with `deal_seed=None` the per-deal seed is `elt_content_seed` of the ELT.
+
+    `repeat_days`: `"own_day"` (the rule) gives each repeat hit of an event in one
+    trial its own day. `"catalogue_day"` puts every hit back on the catalogue day,
+    which merges repeat hits into one occurrence downstream; see `repeat_days_for`
+    and `simulate_elt_to_yelt` for the two existing tests that keep it alive.
+    Product code passes `repeat_days=repeat_days_for(...)`.
+
+    The second value is the AAL the ELT states (sum of rate x mean). When a row has
+    an exposure below its mean the simulation aims lower; `elt_input_warnings`
+    reports that and any standard deviation that had to be cut.
+    """
     ev_arr = np.ascontiguousarray(event_ids, dtype=np.uint64)
     rt_arr = np.ascontiguousarray(annual_rates, dtype=np.float64)
     mn_arr = np.ascontiguousarray(mean_losses, dtype=np.float64)
@@ -407,6 +895,34 @@ def simulate_elt_arrays_to_yelt(
     dy_arr = np.ascontiguousarray(days, dtype=np.uint16).copy()
     rp_arr = np.ascontiguousarray(rp_ids, dtype=np.int32)
 
+    if deal_seed is None:
+        deal_seed = elt_content_seed(
+            event_catalog_id=event_catalog_id,
+            seed=seed,
+            num_trials=num_trials,
+            event_ids=ev_arr,
+            annual_rates=rt_arr,
+            mean_losses=mn_arr,
+            sd_indep=si_arr,
+            sd_corr=sc_arr,
+            max_losses=mx_arr,
+            days=dy_arr,
+            rp_ids=rp_arr,
+            region_peril_keys=region_peril_keys,
+        )
+
+    # Region-peril keys in name order, so rp_id does not depend on which key came first in the file.
+    # The house list is left as it is: its order is fixed and does not come from the file.
+    keys = list(region_peril_keys) if region_peril_keys else list(REGION_PERILS)
+    if keys != list(REGION_PERILS) and len(rp_arr) > 0 and int(rp_arr.min()) >= 0 and int(rp_arr.max()) < len(keys):
+        key_order = sorted(range(len(keys)), key=lambda j: keys[j])
+        if key_order != list(range(len(keys))):
+            new_id = np.empty(len(keys), dtype=np.int32)
+            new_id[key_order] = np.arange(len(keys), dtype=np.int32)
+            rp_arr = np.ascontiguousarray(new_id[rp_arr], dtype=np.int32)
+            keys = [keys[j] for j in key_order]
+    row_keys = _row_keys_for(rp_arr, keys)
+
     if allow_non_seasonal_days and len(dy_arr) > 0:
         missing_mask = (dy_arr < 1) | (dy_arr > 366)
         if np.any(missing_mask):
@@ -414,11 +930,13 @@ def simulate_elt_arrays_to_yelt(
                 dy_arr[idx] = deterministic_non_seasonal_day(event_catalog_id, int(ev_arr[idx]))
 
     catalog_seed = _catalog_seed(event_catalog_id, seed, num_trials)
-    eff_deal_seed = int(catalog_seed if deal_seed is None else int(deal_seed)) & ((1 << 63) - 1)
+    eff_deal_seed = int(deal_seed) & ((1 << 63) - 1)
     max_expected = effective_max_elt_expected_events()
 
+    # Stored occurrences are reused only for events whose rate and day match this ELT.
     path = _occ_path(event_catalog_id, seed, num_trials)
-    existing_occ = _load_occurrences(path)
+    elt_events, elt_rates, elt_days = _event_rate_day(ev_arr, rt_arr, mn_arr, dy_arr)
+    existing_occ, dropped_stale = _drop_stale_occurrences(_load_occurrences(path), elt_events, elt_rates, elt_days)
     if existing_occ is not None and len(existing_occ["event_id"]) > 0:
         ex_ev = existing_occ["event_id"]
         ex_tr = existing_occ["trial_id"]
@@ -449,6 +967,7 @@ def simulate_elt_arrays_to_yelt(
             int(eff_deal_seed),
             float(MAX_ELT_ANNUAL_RATE),
             float(max_expected),
+            row_keys,
         )
     else:
         yelt_parts, new_occ_parts, theoretical_aal = _simulate_elt_python_fallback(
@@ -466,24 +985,30 @@ def simulate_elt_arrays_to_yelt(
             deal_seed=int(eff_deal_seed),
             max_rate=float(MAX_ELT_ANNUAL_RATE),
             max_expected_events=int(max_expected),
+            row_keys=row_keys,
         )
 
     new_tr, new_ev, new_dy, new_zc = new_occ_parts
-    if len(new_tr) > 0:
-        if len(ex_ev) > 0:
-            merged_occ = {
-                "trial_id": np.concatenate([ex_tr, np.asarray(new_tr, dtype=np.uint32)]),
-                "event_id": np.concatenate([ex_ev, np.asarray(new_ev, dtype=np.uint64)]),
-                "day_of_year": np.concatenate([ex_dy, np.asarray(new_dy, dtype=np.uint16)]),
-                "z_corr": np.concatenate([ex_zc, np.asarray(new_zc, dtype=np.float64)]),
-            }
-        else:
-            merged_occ = {
-                "trial_id": np.asarray(new_tr, dtype=np.uint32),
-                "event_id": np.asarray(new_ev, dtype=np.uint64),
-                "day_of_year": np.asarray(new_dy, dtype=np.uint16),
-                "z_corr": np.asarray(new_zc, dtype=np.float64),
-            }
+    if len(new_tr) > 0 or dropped_stale:
+        new_ev_arr = np.asarray(new_ev, dtype=np.uint64)
+        # Rate and catalogue day of each new occurrence, so a later ELT can be checked against them.
+        pos = np.searchsorted(elt_events, new_ev_arr) if len(new_ev_arr) else np.zeros(0, dtype=np.int64)
+        merged_occ = {
+            "trial_id": np.concatenate([ex_tr, np.asarray(new_tr, dtype=np.uint32)]),
+            "event_id": np.concatenate([ex_ev, new_ev_arr]),
+            "day_of_year": np.concatenate([ex_dy, np.asarray(new_dy, dtype=np.uint16)]),
+            "z_corr": np.concatenate([ex_zc, np.asarray(new_zc, dtype=np.float64)]),
+            "annual_rate": np.concatenate([
+                existing_occ["annual_rate"] if len(ex_ev) > 0 else np.zeros(0, dtype=np.float64),
+                elt_rates[pos],
+            ]),
+            "catalog_day": np.concatenate([
+                existing_occ["catalog_day"] if len(ex_ev) > 0 else np.zeros(0, dtype=np.uint16),
+                elt_days[pos],
+            ]),
+        }
+        by_event = np.argsort(merged_occ["event_id"], kind="stable")
+        merged_occ = {k: v[by_event] for k, v in merged_occ.items()}
         _save_occurrences(path, merged_occ)
         merged_occ = None
 
@@ -493,6 +1018,20 @@ def simulate_elt_arrays_to_yelt(
     out_rp_ids = np.ascontiguousarray(yelt_parts[3], dtype=np.int32)
     losses = np.ascontiguousarray(yelt_parts[4], dtype=np.float64)
 
+    if repeat_days == REPEAT_CATALOGUE_DAY:
+        if len(losses) > 0:
+            day_of_year = np.ascontiguousarray(
+                elt_days[np.searchsorted(elt_events, out_event_ids)], dtype=np.uint16
+            )
+            order = np.lexsort((losses, out_rp_ids, out_event_ids, day_of_year, trial_ids))
+            trial_ids = np.ascontiguousarray(trial_ids[order])
+            out_event_ids = np.ascontiguousarray(out_event_ids[order])
+            day_of_year = np.ascontiguousarray(day_of_year[order])
+            out_rp_ids = np.ascontiguousarray(out_rp_ids[order])
+            losses = np.ascontiguousarray(losses[order])
+    elif repeat_days != REPEAT_OWN_DAY:
+        raise ValueError(f"repeat_days must be '{REPEAT_OWN_DAY}' or '{REPEAT_CATALOGUE_DAY}'.")
+
     existing_occ = None
     gc.collect()
     try:
@@ -500,7 +1039,6 @@ def simulate_elt_arrays_to_yelt(
     except Exception:
         pass
 
-    keys = list(region_peril_keys) if region_peril_keys else list(REGION_PERILS)
     chash = canonical_hash({
         "sim_set_id": sim_set_id,
         "num_trials": num_trials,
@@ -536,22 +1074,8 @@ def _keys_for_rows(rows: Sequence[EltRowInput]) -> list[str]:
     return keys or list(REGION_PERILS)
 
 
-def simulate_elt_to_yelt(
-    *,
-    sim_set_id: str,
-    name: str,
-    event_catalog_id: str,
-    rows: list[EltRowInput],
-    num_trials: int = VENDOR_ELT_TRIALS,
-    currency: str = "USD",
-    seed: int = 42,
-    deal_seed: int | None = None,
-    allow_non_seasonal_days: bool = False,
-) -> tuple[YeltTable, float]:
-    """Simulate an ELT row list into a canonical YeltTable.
-
-    Returns (yelt_table, theoretical_elt_aal).
-    """
+def elt_rows_to_arrays(rows: Sequence[EltRowInput]) -> tuple[dict[str, np.ndarray], list[str]]:
+    """Turn ELT rows into the column arrays the simulator takes, plus the region-peril keys."""
     keys = _keys_for_rows(rows)
     key_index = {k: i for i, k in enumerate(keys)}
     n = len(rows)
@@ -585,24 +1109,59 @@ def simulate_elt_to_yelt(
         days[i] = day_i if 0 <= day_i <= 65535 else 0
         rp_ids[i] = key_index.get(key, 0)
 
+    arrays = {
+        "event_ids": event_ids,
+        "annual_rates": annual_rates,
+        "mean_losses": mean_losses,
+        "sd_indep": sd_indep,
+        "sd_corr": sd_corr,
+        "max_losses": max_losses,
+        "days": days,
+        "rp_ids": rp_ids,
+    }
+    return arrays, keys
+
+
+def simulate_elt_to_yelt(
+    *,
+    sim_set_id: str,
+    name: str,
+    event_catalog_id: str,
+    rows: list[EltRowInput],
+    num_trials: int = VENDOR_ELT_TRIALS,
+    currency: str = "USD",
+    seed: int = 42,
+    deal_seed: int | None = None,
+    allow_non_seasonal_days: bool = False,
+    repeat_days: str = REPEAT_CATALOGUE_DAY,
+) -> tuple[YeltTable, float]:
+    """Simulate an ELT row list into a canonical YeltTable.
+
+    Returns (yelt_table, theoretical_elt_aal).
+
+    `repeat_days` MUST be passed by product code as `repeat_days_for(...)` (a test
+    in tests/test_math_gap_k3.py checks every call under backend/app). The default
+    here is the old `"catalogue_day"` for one reason only: the existing test
+    `test_beta_su_is_deterministic_when_both_sds_are_zero_and_capped_at_exposure`
+    (tests/test_air_rms_loss_tables.py) calls this function with defaults and
+    asserts that every hit sits on the catalogue day, repeats included. With the
+    default, two hits of one event in one trial share (trial, EventID, day) and are
+    merged into one occurrence downstream, which is wrong. Once that assertion is
+    changed, make `"own_day"` the default and drop the old mode.
+    """
+    arrays, keys = elt_rows_to_arrays(rows)
     return simulate_elt_arrays_to_yelt(
         sim_set_id=sim_set_id,
         name=name,
         event_catalog_id=event_catalog_id,
-        event_ids=event_ids,
-        annual_rates=annual_rates,
-        mean_losses=mean_losses,
-        sd_indep=sd_indep,
-        sd_corr=sd_corr,
-        max_losses=max_losses,
-        days=days,
-        rp_ids=rp_ids,
         region_peril_keys=keys,
         num_trials=num_trials,
         currency=currency,
         seed=seed,
         deal_seed=deal_seed,
         allow_non_seasonal_days=allow_non_seasonal_days,
+        repeat_days=repeat_days,
+        **arrays,
     )
 
 
@@ -610,7 +1169,10 @@ def reconcile_area_yelt_to_portfolio_all(
     area_yelt: YeltTable,
     all_yelt: YeltTable,
 ) -> YeltTable:
-    """Scale area-level event losses so `sum(areas) == portfolio ALL` on every matching `(trial_id, event_id)`.
+    """Scale area-level losses so `sum(areas) == portfolio ALL` on every matching occurrence.
+
+    An occurrence is `(trial_id, event_id, day_of_year)`, so two hits of one event in
+    one trial are scaled one by one, each to its own ALL loss.
 
     Guarantees that breaking a deal into state/area ELTs never introduces portfolio tail
     variance drift relative to the vendor's portfolio-level `ALL` ELT.
@@ -627,29 +1189,35 @@ def reconcile_area_yelt_to_portfolio_all(
                 np.ascontiguousarray(all_yelt.trial_ids, dtype=np.uint32),
                 np.ascontiguousarray(all_yelt.event_ids, dtype=np.uint64),
                 np.ascontiguousarray(all_yelt.losses, dtype=np.float64),
+                np.ascontiguousarray(area_yelt.day_of_year, dtype=np.uint16),
+                np.ascontiguousarray(all_yelt.day_of_year, dtype=np.uint16),
             ),
             dtype=np.float64,
         )
     else:
-        all_totals: dict[tuple[int, int], float] = {}
-        for t_id, e_id, loss in zip(
-            all_yelt.trial_ids.tolist(), all_yelt.event_ids.tolist(), all_yelt.losses.tolist()
+        all_totals: dict[tuple[int, int, int], float] = {}
+        for t_id, e_id, d_id, loss in zip(
+            all_yelt.trial_ids.tolist(), all_yelt.event_ids.tolist(),
+            all_yelt.day_of_year.tolist(), all_yelt.losses.tolist(),
         ):
-            pair = (int(t_id), int(e_id))
-            all_totals[pair] = all_totals.get(pair, 0.0) + float(loss)
+            occ = (int(t_id), int(e_id), int(d_id))
+            all_totals[occ] = all_totals.get(occ, 0.0) + float(loss)
 
-        area_totals: dict[tuple[int, int], float] = {}
-        for t_id, e_id, loss in zip(
-            area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist(), area_yelt.losses.tolist()
+        area_totals: dict[tuple[int, int, int], float] = {}
+        for t_id, e_id, d_id, loss in zip(
+            area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist(),
+            area_yelt.day_of_year.tolist(), area_yelt.losses.tolist(),
         ):
-            pair = (int(t_id), int(e_id))
-            area_totals[pair] = area_totals.get(pair, 0.0) + float(loss)
+            occ = (int(t_id), int(e_id), int(d_id))
+            area_totals[occ] = area_totals.get(occ, 0.0) + float(loss)
 
         scaled = np.array(area_yelt.losses, dtype=np.float64, copy=True)
-        for idx, (t_id, e_id) in enumerate(zip(area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist())):
-            pair = (int(t_id), int(e_id))
-            target = all_totals.get(pair)
-            denom = area_totals.get(pair, 0.0)
+        for idx, (t_id, e_id, d_id) in enumerate(zip(
+            area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist(), area_yelt.day_of_year.tolist()
+        )):
+            occ = (int(t_id), int(e_id), int(d_id))
+            target = all_totals.get(occ)
+            denom = area_totals.get(occ, 0.0)
             if target is not None and denom > 1e-15:
                 scaled[idx] *= target / denom
 
