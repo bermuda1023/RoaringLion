@@ -1188,7 +1188,7 @@ class SimSetStore:
             deal_seed=deal_seed,
             allow_non_seasonal_days=allow_non_seasonal_days,
         )
-        if declared_region and declared_peril and len(key_list) == 1:
+        if declared_region and declared_peril and len(key_list) == 1 and not rp_name and not area_name:
             uploaded = [loss_file(
                 sim_set_id=sim_id, name=name, region=declared_region, peril=declared_peril, vendor=vendor,
             )]
