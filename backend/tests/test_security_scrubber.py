@@ -449,7 +449,7 @@ def test_a_400_kb_body_is_scrubbed_quickly(stored_secrets):
 def test_masks_show_nothing_under_12_characters_and_only_the_last_4_under_24(length):
     secret = "".join("abcdefghijklmnopqrstuvwxyz"[i] for i in range(length))
     masked = mask_secret(secret)
-    if length < 12:
+    if length <= 12:
         assert masked == "••••"
     else:
         assert masked == "••••" + secret[-4:]

@@ -215,13 +215,13 @@ def _credential_shapes(text: str) -> list[str]:
 
 
 def mask_secret(value: str) -> str:
-    """Mask for display. Shows nothing under 12 characters and the last 4 from there."""
+    """Mask for display. Shows nothing up to 12 characters and the last 4 from 13."""
     text = (value or "").strip()
     if not text:
         return ""
     if looks_masked(text):
         return text
-    if len(text) < 12:
+    if len(text) <= 12:
         return _FULL_MASK
     if len(text) < 24:
         return f"{_FULL_MASK}{text[-4:]}"
