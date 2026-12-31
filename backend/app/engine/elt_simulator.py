@@ -314,9 +314,10 @@ def _simulate_elt_python_fallback(
         total = int(len(event_occ["trial_id"]))
         if total == 0:
             continue
-        sdi = float(sd_indep[i])
-        sdc = float(sd_corr[i])
-        total_sd = float(np.hypot(sdi, sdc))
+        sdi = max(0.0, float(sd_indep[i]))
+        sdc = max(0.0, float(sd_corr[i]))
+        # Moody's RMS RiskLink/RDM convention: Total StdDev = StdDevI + StdDevC (linear sum, NOT RSS).
+        total_sd = sdi + sdc
         mean_raw = float(mean_losses[i])
         cap_in = float(max_losses[i])
         cap = cap_in if cap_in > 0.0 and math.isfinite(cap_in) else max(mean_raw + 8.0 * total_sd, mean_raw * 1.01)
@@ -326,9 +327,7 @@ def _simulate_elt_python_fallback(
             sev = np.full(total, mean, dtype=np.float64)
         else:
             a, b, cap_used = params
-            var_i = sdi * sdi
-            var_c = sdc * sdc
-            rho = 0.0 if (var_i + var_c) <= 1e-22 else var_c / (var_i + var_c)
+            rho = 0.0 if total_sd <= 1e-12 else min(max(sdc / total_sd, 0.0), 1.0)
             z_i = deal_rng.normal(size=total)
             z = math.sqrt(rho) * event_occ["z_corr"] + math.sqrt(max(0.0, 1.0 - rho)) * z_i
             sev = np.minimum(cap_used * _beta_ppf(_norm_cdf(z), a, b), cap_used)

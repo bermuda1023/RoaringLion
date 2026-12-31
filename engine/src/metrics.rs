@@ -756,9 +756,10 @@ pub fn compute_portfolio_tvar_weighted_f32(
 }
 
 /// Evaluate a batch of Cat XL occurrence retro covers `(attachment, limit, annual_cap)` in parallel
-/// across all trials using Rayon.
-pub fn eval_retro_cat_xl_batch_parallel(
+/// across all trials using Rayon, optionally collapsing multi-row events sharing `(trial_id, event_id)`.
+pub fn eval_retro_cat_xl_batch_parallel_with_events(
     trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
     event_subject: &[f64],
     num_trials: usize,
     specs: &[(f64, f64, f64)],
@@ -766,6 +767,117 @@ pub fn eval_retro_cat_xl_batch_parallel(
     if num_trials == 0 || specs.is_empty() {
         return vec![vec![0.0; num_trials]; specs.len()];
     }
+    let collapsed: Option<(Vec<u32>, Vec<f64>)> = match event_ids {
+        Some(eids) if eids.len() == trial_ids.len() && eids.len() == event_subject.len() => {
+            let sorted = trial_ids.windows(2).all(|w| w[0] <= w[1]);
+            if sorted {
+                let n = trial_ids.len();
+                let mut has_dup = false;
+                let mut s = 0usize;
+                while s < n {
+                    let t = trial_ids[s];
+                    let mut e = s + 1;
+                    while e < n && trial_ids[e] == t {
+                        e += 1;
+                    }
+                    if crate::terms::has_duplicate_events(&eids[s..e]) {
+                        has_dup = true;
+                        break;
+                    }
+                    s = e;
+                }
+                if has_dup {
+                    let mut c_trials: Vec<u32> = Vec::with_capacity(n);
+                    let mut c_losses: Vec<f64> = Vec::with_capacity(n);
+                    let mut trial_groups: Vec<(u64, f64)> = Vec::new();
+                    let mut trial_map: std::collections::HashMap<u64, usize> =
+                        std::collections::HashMap::new();
+                    let mut s = 0usize;
+                    while s < n {
+                        let t = trial_ids[s];
+                        let mut e = s + 1;
+                        while e < n && trial_ids[e] == t {
+                            e += 1;
+                        }
+                        let run_eids = &eids[s..e];
+                        let run_losses = &event_subject[s..e];
+                        if !crate::terms::has_duplicate_events(run_eids) {
+                            c_trials.resize(c_trials.len() + run_losses.len(), t);
+                            c_losses.extend_from_slice(run_losses);
+                        } else if run_eids.len() <= 32 {
+                            trial_groups.clear();
+                            for (&eid, &l) in run_eids.iter().zip(run_losses.iter()) {
+                                if let Some(g) = trial_groups.iter_mut().find(|g| g.0 == eid) {
+                                    g.1 += l;
+                                } else {
+                                    trial_groups.push((eid, l));
+                                }
+                            }
+                            for &(_, ev_l) in &trial_groups {
+                                c_trials.push(t);
+                                c_losses.push(ev_l);
+                            }
+                        } else {
+                            trial_map.clear();
+                            for (&eid, &l) in run_eids.iter().zip(run_losses.iter()) {
+                                if let Some(&pos) = trial_map.get(&eid) {
+                                    c_losses[pos] += l;
+                                } else {
+                                    let pos = c_losses.len();
+                                    trial_map.insert(eid, pos);
+                                    c_trials.push(t);
+                                    c_losses.push(l);
+                                }
+                            }
+                        }
+                        s = e;
+                    }
+                    Some((c_trials, c_losses))
+                } else {
+                    None
+                }
+            } else {
+                let mut has_dup = false;
+                let mut seen: std::collections::HashSet<(u32, u64)> =
+                    std::collections::HashSet::with_capacity(trial_ids.len());
+                for (&t, &e) in trial_ids.iter().zip(eids.iter()) {
+                    if !seen.insert((t, e)) {
+                        has_dup = true;
+                        break;
+                    }
+                }
+                if has_dup {
+                    let mut index_map: std::collections::HashMap<(u32, u64), usize> =
+                        std::collections::HashMap::with_capacity(trial_ids.len());
+                    let mut c_trials: Vec<u32> = Vec::with_capacity(trial_ids.len());
+                    let mut c_losses: Vec<f64> = Vec::with_capacity(trial_ids.len());
+                    for ((&t, &e), &l) in trial_ids
+                        .iter()
+                        .zip(eids.iter())
+                        .zip(event_subject.iter())
+                    {
+                        if let Some(&pos) = index_map.get(&(t, e)) {
+                            c_losses[pos] += l;
+                        } else {
+                            index_map.insert((t, e), c_trials.len());
+                            c_trials.push(t);
+                            c_losses.push(l);
+                        }
+                    }
+                    Some((c_trials, c_losses))
+                } else {
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let (eff_trials, eff_losses): (&[u32], &[f64]) = match &collapsed {
+        Some((ct, cl)) => (ct.as_slice(), cl.as_slice()),
+        None => (trial_ids, event_subject),
+    };
+
     specs
         .par_iter()
         .map(|&(attachment, limit, annual_cap)| {
@@ -773,7 +885,7 @@ pub fn eval_retro_cat_xl_batch_parallel(
             if limit <= 0.0 || annual_cap <= 0.0 {
                 return ann;
             }
-            for (&tid, &ev) in trial_ids.iter().zip(event_subject.iter()) {
+            for (&tid, &ev) in eff_trials.iter().zip(eff_losses.iter()) {
                 if ev > attachment && tid >= 1 {
                     let idx = (tid - 1) as usize;
                     if idx < num_trials {
@@ -786,6 +898,17 @@ pub fn eval_retro_cat_xl_batch_parallel(
             ann
         })
         .collect()
+}
+
+/// Evaluate a batch of Cat XL occurrence retro covers `(attachment, limit, annual_cap)` in parallel
+/// across all trials using Rayon.
+pub fn eval_retro_cat_xl_batch_parallel(
+    trial_ids: &[u32],
+    event_subject: &[f64],
+    num_trials: usize,
+    specs: &[(f64, f64, f64)],
+) -> Vec<Vec<f64>> {
+    eval_retro_cat_xl_batch_parallel_with_events(trial_ids, None, event_subject, num_trials, specs)
 }
 
 /// Exact symmetric sample covariance matrix of row-major `f32` layer losses `[num_layers][num_trials]`,
@@ -1012,5 +1135,22 @@ mod tests {
         assert!((gulf.aal - 5.0).abs() < 1e-9);
         let ca = splits.by_region.iter().find(|s| s.key == "US-CA").unwrap();
         assert!((ca.max_occ - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_retro_cat_xl_batch_aggregates_multi_row_same_event() {
+        // Multi-row event (trial 1, event 777: 60 + 60 = 120) through 50 xs 100 must pay 20.
+        let trials = [1_u32, 1, 2];
+        let eids = [777_u64, 777, 888];
+        let subject = [60.0_f64, 60.0, 80.0];
+        let out = eval_retro_cat_xl_batch_parallel_with_events(
+            &trials,
+            Some(&eids),
+            &subject,
+            2,
+            &[(100.0, 50.0, 100.0)],
+        );
+        assert!((out[0][0] - 20.0).abs() < 1e-9);
+        assert!((out[0][1] - 0.0).abs() < 1e-9);
     }
 }

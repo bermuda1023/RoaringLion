@@ -67,6 +67,74 @@ def _peril_suffix(rp_key: str) -> str:
     return parts[-1] if parts else ""
 
 
+def _country_peril_key(rp_key: str) -> tuple[str, str]:
+    parts = [p for p in (rp_key or "").strip().upper().split("-") if p]
+    if len(parts) >= 2:
+        return parts[0], parts[-1]
+    if len(parts) == 1:
+        return "", parts[0]
+    return "", ""
+
+
+def _event_connected_rp_groups(
+    trial_ids: np.ndarray,
+    event_ids: np.ndarray,
+    rp_ids: np.ndarray,
+    unique_rp_ids: list[int],
+) -> list[list[int]]:
+    """Group `rp_ids` that ever share a `(trial_id, event_id)` into atomic components.
+
+    Mapping each connected component with a single destination-year permutation guarantees
+    multi-region events (e.g. a hurricane hitting FL + SE under one `event_id`) are never
+    torn apart across different book years, while unrelated perils remain separate.
+    """
+    if len(unique_rp_ids) <= 1 or trial_ids.size <= 1:
+        return [[rp] for rp in unique_rp_ids]
+
+    parent = {rp: rp for rp in unique_rp_ids}
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    te_sorted = bool(
+        np.all(
+            (trial_ids[1:] > trial_ids[:-1])
+            | ((trial_ids[1:] == trial_ids[:-1]) & (event_ids[1:] >= event_ids[:-1]))
+        )
+    )
+    if te_sorted:
+        t_s, e_s, r_s = trial_ids, event_ids, rp_ids
+    else:
+        order = np.lexsort((event_ids, trial_ids))
+        t_s = trial_ids[order]
+        e_s = event_ids[order]
+        r_s = rp_ids[order]
+
+    cross_pos = np.flatnonzero(
+        (t_s[1:] == t_s[:-1]) & (e_s[1:] == e_s[:-1]) & (r_s[1:] != r_s[:-1])
+    )
+    if cross_pos.size > 0:
+        for a, b in zip(r_s[cross_pos].tolist(), r_s[cross_pos + 1].tolist()):
+            if a in parent and b in parent:
+                _union(int(a), int(b))
+
+    groups: dict[int, list[int]] = {}
+    for rp in unique_rp_ids:
+        groups.setdefault(_find(rp), []).append(rp)
+    return [sorted(members) for _, members in sorted(groups.items())]
+
+
 def _seed_for(*parts: str) -> int:
     digest = hashlib.sha256("|".join(parts).encode("utf-8")).digest()
     return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
@@ -332,9 +400,14 @@ def map_to_book_view(
     *,
     book_trials: int = BOOK_TRIALS,
     sim_set_id: str | None = None,
-    rho: float = 1.0,
+    rho: float | None = None,
 ) -> YeltTable:
-    """Build the 100k book view. Native tables already at book length are returned as-is."""
+    """Build the 100k book view. Native tables already at book length are returned as-is.
+
+    When `target` is absent (or does not match `book_trials`), native years are expanded and
+    reordered with an independent per-deal permutation (`rho=0.0`, deal-specific seed) so
+    unrelated short tables are never sorted into artificial comonotonicity.
+    """
     book_trials = int(book_trials)
     n = int(native.num_trials)
     out_id = sim_set_id or book_sim_set_id(native.sim_set_id)
@@ -364,13 +437,17 @@ def map_to_book_view(
         raise ValueError("Trial counts must be positive to map a YELT onto the book.")
 
     native_annual = annual_losses(native)
-    target_annual = (
-        annual_losses(target)
-        if target is not None and int(target.num_trials) == book_trials
-        else np.arange(book_trials, dtype=np.float64)
-    )
+    has_target = target is not None and int(target.num_trials) == book_trials
+    if has_target and target is not None:
+        target_annual = annual_losses(target)
+        eff_rho = DEFAULT_OVERLAP_RHO if rho is None else float(np.clip(rho, 0.0, 1.0))
+        seed = _seed_for(native.sim_set_id, out_id, target.sim_set_id, str(book_trials))
+    else:
+        target_annual = np.zeros(book_trials, dtype=np.float64)
+        eff_rho = 0.0
+        seed = _seed_for(native.sim_set_id, out_id, str(book_trials))
     source_slots, scale = _expand_source_slots(native_annual, book_trials)
-    dest_to_slot = iman_conover_sources(native_annual[source_slots], target_annual, rho=rho, seed=17)
+    dest_to_slot = iman_conover_sources(native_annual[source_slots], target_annual, rho=eff_rho, seed=seed)
     source_year_for_dest = source_slots[dest_to_slot]
     return _emit_years(native, source_year_for_dest, sim_set_id=out_id, name=out_name, scale=scale)
 
@@ -385,13 +462,14 @@ def map_cross_vendor_to_master(
     peril_region_rho: dict[str, float] | None = None,
     same_vendor: bool = False,
 ) -> YeltTable:
-    """Map a deal YELT onto the active master catalogue per peril-region.
+    """Map a deal YELT onto the active master catalogue while preserving multi-region events.
 
-    Overlapping peril-regions (exact region-peril on master, or same peril
-    proxy on master) reorder whole year blocks onto the master target vector
-    via Iman-Conover at the configured rho (default 0.70; 1.0 for same-vendor
-    short tables). Non-overlapping perils map independently at rho = 0.0 so
-    they enter UNL without inheriting another peril's tail.
+    Region-perils sharing any `(trial_id, event_id)` in `native` are grouped into one atomic
+    component so multi-region storms are never split across different book years. Overlapping
+    components (exact region-peril on master, else same country+peril proxy) map whole year
+    blocks via Iman-Conover at the configured `rho` (default 0.70, never forcing comonotonic
+    `rho=1.0` across unrelated short tables). Non-overlapping components map independently
+    (`rho=0.0`) with a per-deal deterministic seed.
     """
     book_trials = int(book_trials)
     n = int(native.num_trials)
@@ -425,7 +503,7 @@ def map_cross_vendor_to_master(
     rho_map = {str(k).strip().upper(): float(v) for k, v in (peril_region_rho or {}).items()}
 
     master_by_key: dict[str, int] = {}
-    master_by_peril: dict[str, set[int]] = {}
+    master_by_country_peril: dict[tuple[str, str], set[int]] = {}
     master_valid = master is not None and int(master.num_trials) == book_trials and master.losses.size > 0
     if master_valid and master is not None:
         m_keys = rp_keys_for(master)
@@ -434,9 +512,9 @@ def map_cross_vendor_to_master(
             if 0 <= idx < len(m_keys):
                 key = m_keys[idx].strip().upper()
                 master_by_key[key] = idx
-                peril = _peril_suffix(key)
-                if peril:
-                    master_by_peril.setdefault(peril, set()).add(idx)
+                cp = _country_peril_key(key)
+                if cp[0] and cp[1]:
+                    master_by_country_peril.setdefault(cp, set()).add(idx)
 
     native_gl_raw = getattr(native, "group_losses", None)
     valid_native_gl: dict[str, np.ndarray] = (
@@ -446,53 +524,93 @@ def map_cross_vendor_to_master(
     )
     meta_map: dict[str, float] = {}
     unique_rp_ids = sorted(int(x) for x in np.unique(native.rp_ids))
+    rp_groups = _event_connected_rp_groups(native.trial_ids, native.event_ids, native.rp_ids, unique_rp_ids)
     native_sorted = bool(native.trial_ids.size <= 1 or np.all(native.trial_ids[:-1] <= native.trial_ids[1:]))
+    if native_sorted:
+        src_trials = native.trial_ids
+        src_events = native.event_ids
+        src_days = native.day_of_year
+        src_rps = native.rp_ids
+        src_losses = native.losses
+        src_gl = valid_native_gl
+    else:
+        s_ord = np.lexsort((native.event_ids, native.day_of_year, native.trial_ids))
+        src_trials = np.ascontiguousarray(native.trial_ids[s_ord], dtype=np.uint32)
+        src_events = np.ascontiguousarray(native.event_ids[s_ord], dtype=np.uint64)
+        src_days = np.ascontiguousarray(native.day_of_year[s_ord], dtype=np.uint16)
+        src_rps = np.ascontiguousarray(native.rp_ids[s_ord], dtype=np.int32)
+        src_losses = np.ascontiguousarray(native.losses[s_ord], dtype=np.float64)
+        src_gl = {gk: np.ascontiguousarray(gv[s_ord], dtype=np.float64) for gk, gv in valid_native_gl.items()}
 
-    if native_sorted and hasattr(rle, "map_cross_vendor_perils_rust"):
-        master_target_cache: dict[tuple[int, ...], np.ndarray] = {}
-        zero_target = np.zeros(0, dtype=np.float64)
-        rust_specs: list[tuple[int, float, int, np.ndarray]] = []
-        for rp_idx in unique_rp_ids:
+    # Precompute loss weight per native rp_idx so multi-RP groups compute an AAL-weighted rho.
+    rp_total_loss: dict[int, float] = {}
+    for rp_idx in unique_rp_ids:
+        rp_total_loss[rp_idx] = float(src_losses[src_rps == rp_idx].sum())
+
+    def _resolve_group_target(rp_group: list[int]) -> tuple[float, np.ndarray | None, list[str]]:
+        group_keys: list[str] = []
+        matched_master_indices: set[int] = set()
+        weighted_rho_num = 0.0
+        weighted_rho_den = 0.0
+        for rp_idx in rp_group:
             rp_key = (
                 native_keys[rp_idx].strip().upper()
                 if 0 <= rp_idx < len(native_keys)
                 else f"RP-{rp_idx}"
             )
-            target_annual: np.ndarray | None = None
-            overlaps = False
-            if master_valid and master is not None:
-                if rp_key in master_by_key:
-                    tkey = (master_by_key[rp_key],)
-                    if tkey not in master_target_cache:
-                        master_target_cache[tkey] = _annual_losses_for_rp_indices(master, set(tkey))
-                    target_annual = master_target_cache[tkey]
-                    overlaps = bool(np.any(target_annual > 0.0))
-                else:
-                    peril = _peril_suffix(rp_key)
-                    if peril and peril in master_by_peril:
-                        tkey = tuple(sorted(master_by_peril[peril]))
-                        if tkey not in master_target_cache:
-                            master_target_cache[tkey] = _annual_losses_for_rp_indices(master, set(tkey))
-                        target_annual = master_target_cache[tkey]
-                        overlaps = bool(np.any(target_annual > 0.0))
-            if overlaps and target_annual is not None:
-                eff_rho = 1.0 if same_vendor else float(np.clip(rho_map.get(rp_key, default_overlap_rho), 0.0, 1.0))
-                tgt_vec = np.ascontiguousarray(target_annual, dtype=np.float64)
+            group_keys.append(rp_key)
+            if not master_valid or master is None:
+                continue
+            hit: set[int] = set()
+            if rp_key in master_by_key:
+                hit.add(master_by_key[rp_key])
             else:
-                eff_rho = 0.0
-                tgt_vec = zero_target
-            meta_map[rp_key] = round(eff_rho, 4)
-            seed_u64 = _seed_for(native.sim_set_id, rp_key, master.sim_set_id if master is not None else "")
-            rust_specs.append((rp_idx, eff_rho, int(seed_u64), tgt_vec))
+                cp = _country_peril_key(rp_key)
+                if cp[0] and cp[1] and cp in master_by_country_peril:
+                    hit.update(master_by_country_peril[cp])
+            if hit:
+                matched_master_indices.update(hit)
+                w = max(rp_total_loss.get(rp_idx, 0.0), 1e-9)
+                r = float(np.clip(rho_map.get(rp_key, default_overlap_rho), 0.0, 1.0))
+                weighted_rho_num += w * r
+                weighted_rho_den += w
+        if matched_master_indices and master is not None:
+            tkey = tuple(sorted(matched_master_indices))
+            if tkey not in master_target_cache:
+                master_target_cache[tkey] = _annual_losses_for_rp_indices(master, matched_master_indices)
+            target_annual = master_target_cache[tkey]
+            if bool(np.any(target_annual > 0.0)):
+                eff_rho = (weighted_rho_num / weighted_rho_den) if weighted_rho_den > 0.0 else float(np.clip(default_overlap_rho, 0.0, 1.0))
+                return eff_rho, target_annual, group_keys
+        return 0.0, None, group_keys
 
-        gl_keys = sorted(valid_native_gl.keys())
-        gl_cols = [np.ascontiguousarray(valid_native_gl[gk], dtype=np.float64) for gk in gl_keys] if gl_keys else None
-        trial_ids, event_ids, days, rp_ids, losses, out_groups = rle.map_cross_vendor_perils_rust(
-            np.ascontiguousarray(native.trial_ids, dtype=np.uint32),
-            np.ascontiguousarray(native.event_ids, dtype=np.uint64),
-            np.ascontiguousarray(native.day_of_year, dtype=np.uint16),
-            np.ascontiguousarray(native.rp_ids, dtype=np.int32),
-            np.ascontiguousarray(native.losses, dtype=np.float64),
+    master_target_cache: dict[tuple[int, ...], np.ndarray] = {}
+    master_id_str = master.sim_set_id if master is not None else ""
+
+    if hasattr(rle, "map_cross_vendor_groups_rust"):
+        zero_target = np.zeros(0, dtype=np.float64)
+        rust_specs: list[tuple[list[int], float, int, np.ndarray]] = []
+        for rp_group in rp_groups:
+            eff_rho, target_annual, group_keys = _resolve_group_target(rp_group)
+            tgt_vec = (
+                np.ascontiguousarray(target_annual, dtype=np.float64)
+                if target_annual is not None and eff_rho > 0.0
+                else zero_target
+            )
+            for rk in group_keys:
+                meta_map[rk] = round(eff_rho, 4)
+            comp_label = ",".join(sorted(group_keys))
+            seed_u64 = _seed_for(native.sim_set_id, comp_label, master_id_str)
+            rust_specs.append((list(rp_group), eff_rho, int(seed_u64), tgt_vec))
+
+        gl_keys = sorted(src_gl.keys())
+        gl_cols = [np.ascontiguousarray(src_gl[gk], dtype=np.float64) for gk in gl_keys] if gl_keys else None
+        trial_ids, event_ids, days, rp_ids, losses, out_groups = rle.map_cross_vendor_groups_rust(
+            np.ascontiguousarray(src_trials, dtype=np.uint32),
+            np.ascontiguousarray(src_events, dtype=np.uint64),
+            np.ascontiguousarray(src_days, dtype=np.uint16),
+            np.ascontiguousarray(src_rps, dtype=np.int32),
+            np.ascontiguousarray(src_losses, dtype=np.float64),
             n,
             book_trials,
             rust_specs,
@@ -509,49 +627,33 @@ def map_cross_vendor_to_master(
         day_parts: list[np.ndarray] = []
         rp_parts: list[np.ndarray] = []
         loss_parts: list[np.ndarray] = []
-        gl_parts: dict[str, list[np.ndarray]] = {gk: [] for gk in valid_native_gl}
+        gl_parts: dict[str, list[np.ndarray]] = {gk: [] for gk in src_gl}
 
-        for rp_idx in unique_rp_ids:
-            rp_key = (
-                native_keys[rp_idx].strip().upper()
-                if 0 <= rp_idx < len(native_keys)
-                else f"RP-{rp_idx}"
+        for rp_group in rp_groups:
+            eff_rho, target_annual_fb, group_keys = _resolve_group_target(rp_group)
+            for rk in group_keys:
+                meta_map[rk] = round(eff_rho, 4)
+            mask = (
+                src_rps == rp_group[0]
+                if len(rp_group) == 1
+                else np.isin(src_rps, rp_group)
             )
-            mask = native.rp_ids == rp_idx
-            sub_trials = native.trial_ids[mask]
-            sub_events = native.event_ids[mask]
-            sub_days = native.day_of_year[mask]
-            sub_rps = native.rp_ids[mask]
-            sub_losses = native.losses[mask]
+            sub_trials = src_trials[mask]
+            sub_events = src_events[mask]
+            sub_days = src_days[mask]
+            sub_rps = src_rps[mask]
+            sub_losses = src_losses[mask]
 
             rp_annual = np.zeros(n, dtype=np.float64)
             np.add.at(rp_annual, sub_trials.astype(np.int64) - 1, sub_losses)
 
-            target_annual_fb: np.ndarray | None = None
-            overlaps_fb = False
-            if master_valid and master is not None:
-                if rp_key in master_by_key:
-                    target_annual_fb = _annual_losses_for_rp_indices(master, {master_by_key[rp_key]})
-                    overlaps_fb = bool(np.any(target_annual_fb > 0.0))
-                else:
-                    peril = _peril_suffix(rp_key)
-                    if peril and peril in master_by_peril:
-                        target_annual_fb = _annual_losses_for_rp_indices(master, master_by_peril[peril])
-                        overlaps_fb = bool(np.any(target_annual_fb > 0.0))
-
-            if overlaps_fb:
-                eff_rho = 1.0 if same_vendor else float(np.clip(rho_map.get(rp_key, default_overlap_rho), 0.0, 1.0))
-            else:
-                eff_rho = 0.0
-                target_annual_fb = np.zeros(book_trials, dtype=np.float64)
-
-            meta_map[rp_key] = round(eff_rho, 4)
+            comp_label = ",".join(sorted(group_keys))
             source_slots, scale = _expand_source_slots(rp_annual, book_trials)
             dest_to_slot = iman_conover_sources(
                 rp_annual[source_slots],
                 target_annual_fb if target_annual_fb is not None else np.zeros(book_trials, dtype=np.float64),
                 rho=eff_rho,
-                seed=_seed_for(native.sim_set_id, rp_key, master.sim_set_id if master is not None else ""),
+                seed=_seed_for(native.sim_set_id, comp_label, master_id_str),
             )
             source_year_for_dest = source_slots[dest_to_slot]
             t_out, row_idx = _compute_emit_row_idx(sub_trials, sub_losses, n, source_year_for_dest)
@@ -562,7 +664,7 @@ def map_cross_vendor_to_master(
                 day_parts.append(sub_days[row_idx].copy())
                 rp_parts.append(sub_rps[row_idx].copy())
                 loss_parts.append(l_out)
-                for gk, gv in valid_native_gl.items():
+                for gk, gv in src_gl.items():
                     sub_g = gv[mask]
                     g_out = sub_g[row_idx] * scale if abs(scale - 1.0) > 1e-12 else sub_g[row_idx].copy()
                     gl_parts[gk].append(g_out)

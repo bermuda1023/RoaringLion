@@ -321,6 +321,7 @@ class ProgrammeDeal(CamelModel):
     deposit_premium: float
     limit: float
     rol: float
+    brokerage_pct: float = 0.0
     collateral_required: float
     region_perils: list[str]
     perils: list[PerilCode]

@@ -17,6 +17,7 @@ class EpPack(CamelModel):
     ep_by_region_peril: list[PortfolioEpSlice] = []
     expected_loss: float = 0.0
     premium: float = 0.0
+    brokerage: float = 0.0
     expected_rip: float = 0.0
     expected_profit: float = 0.0
 

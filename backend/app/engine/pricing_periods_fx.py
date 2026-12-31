@@ -8,7 +8,7 @@ import numpy as np
 
 from pydantic import Field
 
-from app.engine.sim_generator import RP_TO_ID, YeltTable
+from app.engine.sim_generator import YeltTable, rp_keys_for
 from app.engine.slice_runner import evaluate_programme_dag
 from app.models.common import CamelModel
 from app.models.domain import ProgrammeDeal
@@ -134,12 +134,15 @@ class SeasonalEarningResponse(CamelModel):
 
 def compute_seasonal_earning(yelt: YeltTable, region_peril_key: str, as_of_day: int) -> SeasonalEarningResponse:
     """Compute seasonal risk-earned % directly from simulation-set day_of_year loss distribution."""
-    if region_peril_key == "ALL":
+    key_u = (region_peril_key or "ALL").strip().upper()
+    if key_u == "ALL":
         mask = np.ones(len(yelt.losses), dtype=bool)
-    elif region_peril_key not in RP_TO_ID:
-        raise ValueError(f"Unknown region-peril: {region_peril_key}")
     else:
-        mask = yelt.rp_ids == RP_TO_ID[region_peril_key]
+        yelt_keys = rp_keys_for(yelt)
+        key_to_id = {str(k).strip().upper(): idx for idx, k in enumerate(yelt_keys)}
+        if key_u not in key_to_id:
+            raise ValueError(f"Unknown region-peril: {region_peril_key}")
+        mask = yelt.rp_ids == key_to_id[key_u]
 
     days = yelt.day_of_year[mask]
     losses = yelt.losses[mask]
@@ -182,20 +185,41 @@ DEFAULT_FX_TABLES: dict[str, FxRateTable] = {
         profile_id="FX-2027-PLAN",
         as_of_date="2027-01-01",
         base_currency="USD",
-        rates_to_base={"USD": 1.0, "EUR": 1.09, "GBP": 1.27, "JPY": 0.0067, "AUD": 0.66, "CAD": 0.73},
+        rates_to_base={
+            "USD": 1.0,
+            "EUR": 1.09,
+            "GBP": 1.27,
+            "JPY": 0.0067,
+            "AUD": 0.66,
+            "CAD": 0.73,
+            "CHF": 1.13,
+            "NZD": 0.60,
+            "BMD": 1.0,
+        },
     ),
 }
+
+
+def fx_rate_between(from_ccy: str, to_ccy: str, profile_id: str = "FX-2027-PLAN") -> float:
+    """Return exact conversion multiplier from `from_ccy` into `to_ccy` using the named FX profile."""
+    src = (from_ccy or "USD").strip().upper()
+    dst = (to_ccy or "USD").strip().upper()
+    if src == dst:
+        return 1.0
+    tbl = DEFAULT_FX_TABLES.get(profile_id)
+    if not tbl:
+        raise ValueError(f"Unknown FX profile: {profile_id}")
+    if src not in tbl.rates_to_base or dst not in tbl.rates_to_base:
+        raise ValueError(f"Currency pair {src}/{dst} missing from FX profile {profile_id}")
+    return float(tbl.rates_to_base[src]) / float(tbl.rates_to_base[dst])
 
 
 def convert_currency(amount: float, from_ccy: str, to_ccy: str, profile_id: str = "FX-2027-PLAN") -> dict:
     tbl = DEFAULT_FX_TABLES.get(profile_id)
     if not tbl:
         raise ValueError(f"Unknown FX profile: {profile_id}")
-    if from_ccy not in tbl.rates_to_base or to_ccy not in tbl.rates_to_base:
-        raise ValueError(f"Currency pair {from_ccy}/{to_ccy} missing from FX profile {profile_id}")
-    in_base = amount * tbl.rates_to_base[from_ccy]
-    converted = in_base / tbl.rates_to_base[to_ccy]
-    effective_rate = tbl.rates_to_base[from_ccy] / tbl.rates_to_base[to_ccy]
+    effective_rate = fx_rate_between(from_ccy, to_ccy, profile_id=profile_id)
+    converted = amount * effective_rate
     return {
         "amount": round(converted, 4),
         "fromCurrency": from_ccy,

@@ -104,22 +104,26 @@ def node_yelt_table(
     sim_set_id: str,
     name: str,
     lineage_key: dict,
+    currency: str | None = None,
 ) -> YeltTable:
     """Event-level losses of a node as a canonical YELT (zero-loss rows dropped)."""
     mask = events > 0.0
     losses = np.ascontiguousarray(events[mask], dtype=np.float64)
+    out_ccy = (currency or yelt.currency or "USD").strip().upper()
     return YeltTable(
         sim_set_id=sim_set_id,
         name=name,
         event_catalog_id=yelt.event_catalog_id,
         num_trials=yelt.num_trials,
-        currency=yelt.currency,
+        currency=out_ccy,
         trial_ids=np.ascontiguousarray(yelt.trial_ids[mask]),
         event_ids=np.ascontiguousarray(yelt.event_ids[mask]),
         day_of_year=np.ascontiguousarray(yelt.day_of_year[mask]),
         rp_ids=np.ascontiguousarray(yelt.rp_ids[mask]),
         losses=losses,
-        content_hash=canonical_hash({**lineage_key, "events": int(len(losses)), "sum": round(float(losses.sum()), 6)}),
+        content_hash=canonical_hash({**lineage_key, "currency": out_ccy, "events": int(len(losses)), "sum": round(float(losses.sum()), 6)}),
+        region_peril_keys=list(yelt.region_peril_keys) if yelt.region_peril_keys is not None else None,
+        peril_vendor_map=dict(yelt.peril_vendor_map) if yelt.peril_vendor_map is not None else None,
     )
 
 

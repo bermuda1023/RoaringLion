@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -405,22 +407,298 @@ pub fn build_trial_offsets(trial_ids: &[u32], num_trials: usize) -> Vec<usize> {
     offsets
 }
 
-/// Parallel OccXL evaluation across all trials using Rayon.
+/// Fast check: true iff any two rows inside a single trial slice share the same `event_id`.
+#[inline]
+pub fn has_duplicate_events(event_ids: &[u64]) -> bool {
+    let n = event_ids.len();
+    if n <= 1 {
+        return false;
+    }
+    if n <= 16 {
+        for i in 1..n {
+            let ei = event_ids[i];
+            for &ej in &event_ids[..i] {
+                if ej == ei {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    for w in event_ids.windows(2) {
+        if w[0] == w[1] {
+            return true;
+        }
+    }
+    let mut seen = HashSet::with_capacity(n);
+    for &e in event_ids {
+        if !seen.insert(e) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collapse rows within a single trial sharing the same `event_id` (preserving first-appearance
+/// chronological order), evaluate `eval_fn` on the collapsed per-event losses, and attribute each
+/// event's ceded output proportionally back to its constituent rows.
+///
+/// Fast path: when `event_ids` is `None` or all `event_ids` in the trial are distinct, invokes
+/// `eval_fn` directly with zero allocations.
+#[inline]
+pub fn eval_period_by_event<F>(
+    losses: &[f64],
+    event_ids: Option<&[u64]>,
+    out_ceded: &mut [f64],
+    eval_fn: F,
+) -> (f64, f64, f64)
+where
+    F: FnOnce(&[f64], &mut [f64]) -> (f64, f64, f64),
+{
+    let Some(eids) = event_ids else {
+        return eval_fn(losses, out_ceded);
+    };
+    if eids.len() != losses.len() || !has_duplicate_events(eids) {
+        return eval_fn(losses, out_ceded);
+    }
+
+    let n = losses.len();
+    let mut uniq_eids: Vec<u64> = Vec::with_capacity(n);
+    let mut ev_totals: Vec<f64> = Vec::with_capacity(n);
+    let mut ev_pos_sums: Vec<f64> = Vec::with_capacity(n);
+    let mut row_counts: Vec<usize> = Vec::with_capacity(n);
+    let mut row_to_ev: Vec<usize> = Vec::with_capacity(n);
+
+    if n <= 32 {
+        for i in 0..n {
+            let eid = eids[i];
+            let l = losses[i];
+            let pos = l.max(0.0);
+            if let Some(g) = uniq_eids.iter().position(|&x| x == eid) {
+                ev_totals[g] += l;
+                ev_pos_sums[g] += pos;
+                row_counts[g] += 1;
+                row_to_ev.push(g);
+            } else {
+                let g = uniq_eids.len();
+                uniq_eids.push(eid);
+                ev_totals.push(l);
+                ev_pos_sums.push(pos);
+                row_counts.push(1);
+                row_to_ev.push(g);
+            }
+        }
+    } else {
+        let mut index_map: HashMap<u64, usize> = HashMap::with_capacity(n);
+        for i in 0..n {
+            let eid = eids[i];
+            let l = losses[i];
+            let pos = l.max(0.0);
+            if let Some(&g) = index_map.get(&eid) {
+                ev_totals[g] += l;
+                ev_pos_sums[g] += pos;
+                row_counts[g] += 1;
+                row_to_ev.push(g);
+            } else {
+                let g = uniq_eids.len();
+                index_map.insert(eid, g);
+                uniq_eids.push(eid);
+                ev_totals.push(l);
+                ev_pos_sums.push(pos);
+                row_counts.push(1);
+                row_to_ev.push(g);
+            }
+        }
+    }
+
+    let k = ev_totals.len();
+    let mut ev_ceded = vec![0.0_f64; k];
+    let (ann, mx, rip) = eval_fn(&ev_totals, &mut ev_ceded);
+
+    for i in 0..n {
+        let g = row_to_ev[i];
+        let c = ev_ceded[g];
+        if c == 0.0 {
+            out_ceded[i] = 0.0;
+        } else {
+            let pos_sum = ev_pos_sums[g];
+            if pos_sum > 1e-12 {
+                out_ceded[i] = c * (losses[i].max(0.0) / pos_sum);
+            } else {
+                out_ceded[i] = c / (row_counts[g] as f64);
+            }
+        }
+    }
+
+    (ann, mx, rip)
+}
+
+/// Core single-period Event-Order Filter respecting multi-row events sharing the same `event_id`.
+pub fn eval_event_order_period(
+    losses: &[f64],
+    event_ids: Option<&[u64]>,
+    params: &EventOrderParams,
+    out: &mut [f64],
+) {
+    let Some(eids) = event_ids.filter(|e| e.len() == losses.len() && has_duplicate_events(e))
+    else {
+        let mut rank = 0usize;
+        for (i, &g) in losses.iter().enumerate() {
+            if g > 0.0 && g >= params.min_loss_threshold {
+                rank += 1;
+                let in_max = params.max_order.map(|m| rank <= m).unwrap_or(true);
+                out[i] = if rank >= params.min_order && in_max {
+                    g
+                } else {
+                    0.0
+                };
+            } else {
+                out[i] = 0.0;
+            }
+        }
+        return;
+    };
+
+    let n = losses.len();
+    let mut uniq_eids: Vec<u64> = Vec::with_capacity(n);
+    let mut ev_totals: Vec<f64> = Vec::with_capacity(n);
+    let mut row_to_ev: Vec<usize> = Vec::with_capacity(n);
+    if n <= 32 {
+        for i in 0..n {
+            let eid = eids[i];
+            if let Some(g) = uniq_eids.iter().position(|&x| x == eid) {
+                ev_totals[g] += losses[i];
+                row_to_ev.push(g);
+            } else {
+                let g = uniq_eids.len();
+                uniq_eids.push(eid);
+                ev_totals.push(losses[i]);
+                row_to_ev.push(g);
+            }
+        }
+    } else {
+        let mut index_map: HashMap<u64, usize> = HashMap::with_capacity(n);
+        for i in 0..n {
+            let eid = eids[i];
+            if let Some(&g) = index_map.get(&eid) {
+                ev_totals[g] += losses[i];
+                row_to_ev.push(g);
+            } else {
+                let g = uniq_eids.len();
+                index_map.insert(eid, g);
+                uniq_eids.push(eid);
+                ev_totals.push(losses[i]);
+                row_to_ev.push(g);
+            }
+        }
+    }
+
+    let mut ev_keep = vec![false; ev_totals.len()];
+    let mut rank = 0usize;
+    for (g, &tot) in ev_totals.iter().enumerate() {
+        if tot > 0.0 && tot >= params.min_loss_threshold {
+            rank += 1;
+            let in_max = params.max_order.map(|m| rank <= m).unwrap_or(true);
+            if rank >= params.min_order && in_max {
+                ev_keep[g] = true;
+            }
+        }
+    }
+    for i in 0..n {
+        out[i] = if ev_keep[row_to_ev[i]] {
+            losses[i]
+        } else {
+            0.0
+        };
+    }
+}
+
+/// Core single-period Loss-Size Filter respecting multi-row events sharing the same `event_id`.
+pub fn eval_loss_size_period(
+    losses: &[f64],
+    event_ids: Option<&[u64]>,
+    min_loss: f64,
+    max_loss: Option<f64>,
+    out: &mut [f64],
+) {
+    let Some(eids) = event_ids.filter(|e| e.len() == losses.len() && has_duplicate_events(e))
+    else {
+        for (i, &v) in losses.iter().enumerate() {
+            let ok = match max_loss {
+                Some(mx) => (min_loss..=mx).contains(&v),
+                None => v >= min_loss,
+            };
+            out[i] = if ok { v } else { 0.0 };
+        }
+        return;
+    };
+
+    let n = losses.len();
+    let mut uniq_eids: Vec<u64> = Vec::with_capacity(n);
+    let mut ev_totals: Vec<f64> = Vec::with_capacity(n);
+    let mut row_to_ev: Vec<usize> = Vec::with_capacity(n);
+    if n <= 32 {
+        for i in 0..n {
+            let eid = eids[i];
+            if let Some(g) = uniq_eids.iter().position(|&x| x == eid) {
+                ev_totals[g] += losses[i];
+                row_to_ev.push(g);
+            } else {
+                let g = uniq_eids.len();
+                uniq_eids.push(eid);
+                ev_totals.push(losses[i]);
+                row_to_ev.push(g);
+            }
+        }
+    } else {
+        let mut index_map: HashMap<u64, usize> = HashMap::with_capacity(n);
+        for i in 0..n {
+            let eid = eids[i];
+            if let Some(&g) = index_map.get(&eid) {
+                ev_totals[g] += losses[i];
+                row_to_ev.push(g);
+            } else {
+                let g = uniq_eids.len();
+                index_map.insert(eid, g);
+                uniq_eids.push(eid);
+                ev_totals.push(losses[i]);
+                row_to_ev.push(g);
+            }
+        }
+    }
+
+    let ev_keep: Vec<bool> = ev_totals
+        .iter()
+        .map(|&tot| match max_loss {
+            Some(mx) => (min_loss..=mx).contains(&tot),
+            None => tot >= min_loss,
+        })
+        .collect();
+    for i in 0..n {
+        out[i] = if ev_keep[row_to_ev[i]] {
+            losses[i]
+        } else {
+            0.0
+        };
+    }
+}
+
+/// Parallel OccXL evaluation across all trials using Rayon (with optional per-event aggregation).
 /// Input `trial_ids` MUST be sorted ascending (1..=num_trials) and chronologically within each trial.
-pub fn eval_occ_xl_parallel(
+pub fn eval_occ_xl_parallel_with_events(
     trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
     losses: &[f64],
     num_trials: usize,
     params: &OccXlParams,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let event_ids = event_ids.filter(|arr| arr.len() == losses.len());
     let offsets = build_trial_offsets(trial_ids, num_trials);
     let mut event_ceded = vec![0.0_f64; losses.len()];
     let mut annual_ceded = vec![0.0_f64; num_trials];
     let mut max_occ = vec![0.0_f64; num_trials];
     let mut annual_rip = vec![0.0_f64; num_trials];
 
-    // Partition event_ceded mutably per trial via chunked parallel processing
-    // To avoid overlapping mutable slices cleanly, we parallelize over trial chunks
     let chunk_size = (num_trials / (rayon::current_num_threads() * 4).max(1)).max(256);
 
     let results: Vec<(usize, usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> = (0..num_trials)
@@ -440,10 +718,12 @@ pub fn eval_occ_xl_parallel(
                 let s = offsets[t];
                 let e = offsets[t + 1];
                 if s < e {
-                    let (ann, mx, rip) = eval_occ_xl_period(
+                    let eids = event_ids.map(|arr| &arr[s..e]);
+                    let (ann, mx, rip) = eval_period_by_event(
                         &losses[s..e],
-                        params,
+                        eids,
                         &mut local_ev[(s - ev_start)..(e - ev_start)],
+                        |ls, out| eval_occ_xl_period(ls, params, out),
                     );
                     local_ann[t - t_start] = ann;
                     local_max[t - t_start] = mx;
@@ -468,13 +748,26 @@ pub fn eval_occ_xl_parallel(
     (event_ceded, annual_ceded, max_occ, annual_rip)
 }
 
-/// Parallel AggXL evaluation across all trials using Rayon.
-pub fn eval_agg_xl_parallel(
+/// Parallel OccXL evaluation across all trials using Rayon.
+/// Input `trial_ids` MUST be sorted ascending (1..=num_trials) and chronologically within each trial.
+pub fn eval_occ_xl_parallel(
     trial_ids: &[u32],
+    losses: &[f64],
+    num_trials: usize,
+    params: &OccXlParams,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    eval_occ_xl_parallel_with_events(trial_ids, None, losses, num_trials, params)
+}
+
+/// Parallel AggXL evaluation across all trials using Rayon (with optional per-event aggregation).
+pub fn eval_agg_xl_parallel_with_events(
+    trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
     losses: &[f64],
     num_trials: usize,
     params: &AggXlParams,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let event_ids = event_ids.filter(|arr| arr.len() == losses.len());
     let offsets = build_trial_offsets(trial_ids, num_trials);
     let mut event_ceded = vec![0.0_f64; losses.len()];
     let mut annual_ceded = vec![0.0_f64; num_trials];
@@ -498,10 +791,15 @@ pub fn eval_agg_xl_parallel(
                 let s = offsets[t];
                 let e = offsets[t + 1];
                 if s < e {
-                    let (ann, mx) = eval_agg_xl_period(
+                    let eids = event_ids.map(|arr| &arr[s..e]);
+                    let (ann, mx, _) = eval_period_by_event(
                         &losses[s..e],
-                        params,
+                        eids,
                         &mut local_ev[(s - ev_start)..(e - ev_start)],
+                        |ls, out| {
+                            let (a, m) = eval_agg_xl_period(ls, params, out);
+                            (a, m, 0.0)
+                        },
                     );
                     local_ann[t - t_start] = ann;
                     local_max[t - t_start] = mx;
@@ -522,6 +820,16 @@ pub fn eval_agg_xl_parallel(
     }
 
     (event_ceded, annual_ceded, max_occ)
+}
+
+/// Parallel AggXL evaluation across all trials using Rayon.
+pub fn eval_agg_xl_parallel(
+    trial_ids: &[u32],
+    losses: &[f64],
+    num_trials: usize,
+    params: &AggXlParams,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    eval_agg_xl_parallel_with_events(trial_ids, None, losses, num_trials, params)
 }
 
 /// Deterministic Knuth multiplicative hash keep-check matching `uplift_frequency.py`.
@@ -619,12 +927,14 @@ pub fn eval_quota_share_period(
     (cum_ceded * params.placed_share, max_occ)
 }
 
-pub fn eval_quota_share_parallel(
+pub fn eval_quota_share_parallel_with_events(
     trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
     losses: &[f64],
     num_trials: usize,
     params: &QuotaShareParams,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let event_ids = event_ids.filter(|arr| arr.len() == losses.len());
     let offsets = build_trial_offsets(trial_ids, num_trials);
     let mut event_ceded = vec![0.0_f64; losses.len()];
     let mut annual_ceded = vec![0.0_f64; num_trials];
@@ -646,10 +956,15 @@ pub fn eval_quota_share_parallel(
                 let s = offsets[t];
                 let e = offsets[t + 1];
                 if s < e {
-                    let (ann, mx) = eval_quota_share_period(
+                    let eids = event_ids.map(|arr| &arr[s..e]);
+                    let (ann, mx, _) = eval_period_by_event(
                         &losses[s..e],
-                        params,
+                        eids,
                         &mut local_ev[(s - ev_start)..(e - ev_start)],
+                        |ls, out| {
+                            let (a, m) = eval_quota_share_period(ls, params, out);
+                            (a, m, 0.0)
+                        },
                     );
                     local_ann[t - t_start] = ann;
                     local_max[t - t_start] = mx;
@@ -667,6 +982,15 @@ pub fn eval_quota_share_parallel(
         max_occ[t_start..(t_start + local_max.len())].copy_from_slice(&local_max);
     }
     (event_ceded, annual_ceded, max_occ)
+}
+
+pub fn eval_quota_share_parallel(
+    trial_ids: &[u32],
+    losses: &[f64],
+    num_trials: usize,
+    params: &QuotaShareParams,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    eval_quota_share_parallel_with_events(trial_ids, None, losses, num_trials, params)
 }
 
 /// Ceding share of a proportional surplus treaty.
@@ -722,14 +1046,15 @@ pub fn eval_surplus_share_period(
     (total, max_occ)
 }
 
-/// Parallel proportional Surplus Share. Each event cedes `theta` of the loss,
-/// capped at `num_lines * retention_line`, then multiplied by the placed share.
-pub fn eval_surplus_share_parallel(
+/// Parallel proportional Surplus Share (with optional per-event aggregation).
+pub fn eval_surplus_share_parallel_with_events(
     trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
     losses: &[f64],
     num_trials: usize,
     params: &SurplusShareParams,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let event_ids = event_ids.filter(|arr| arr.len() == losses.len());
     let offsets = build_trial_offsets(trial_ids, num_trials);
     let mut event_ceded = vec![0.0_f64; losses.len()];
     let mut annual_ceded = vec![0.0_f64; num_trials];
@@ -751,10 +1076,15 @@ pub fn eval_surplus_share_parallel(
                 let s = offsets[t];
                 let e = offsets[t + 1];
                 if s < e {
-                    let (ann, mx) = eval_surplus_share_period(
+                    let eids = event_ids.map(|arr| &arr[s..e]);
+                    let (ann, mx, _) = eval_period_by_event(
                         &losses[s..e],
-                        params,
+                        eids,
                         &mut local_ev[(s - ev_start)..(e - ev_start)],
+                        |ls, out| {
+                            let (a, m) = eval_surplus_share_period(ls, params, out);
+                            (a, m, 0.0)
+                        },
                     );
                     local_ann[t - t_start] = ann;
                     local_max[t - t_start] = mx;
@@ -774,14 +1104,27 @@ pub fn eval_surplus_share_parallel(
     (event_ceded, annual_ceded, max_occ)
 }
 
-/// Parallel Event-Order Filter: keeps only events whose chronological rank within the trial
-/// (among events >= min_loss_threshold) falls in [min_order, max_order].
-pub fn eval_event_order_filter_parallel(
+/// Parallel proportional Surplus Share. Each event cedes `theta` of the loss,
+/// capped at `num_lines * retention_line`, then multiplied by the placed share.
+pub fn eval_surplus_share_parallel(
     trial_ids: &[u32],
+    losses: &[f64],
+    num_trials: usize,
+    params: &SurplusShareParams,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    eval_surplus_share_parallel_with_events(trial_ids, None, losses, num_trials, params)
+}
+
+/// Parallel Event-Order Filter (with optional per-event aggregation): keeps only events whose
+/// chronological rank within the trial (among events >= min_loss_threshold) falls in [min_order, max_order].
+pub fn eval_event_order_filter_parallel_with_events(
+    trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
     losses: &[f64],
     num_trials: usize,
     params: &EventOrderParams,
 ) -> Vec<f64> {
+    let event_ids = event_ids.filter(|arr| arr.len() == losses.len());
     let offsets = build_trial_offsets(trial_ids, num_trials);
     let mut out = vec![0.0_f64; losses.len()];
     let chunk_size = (num_trials / (rayon::current_num_threads() * 4).max(1)).max(256);
@@ -798,16 +1141,14 @@ pub fn eval_event_order_filter_parallel(
             for t in t_start..t_end {
                 let s = offsets[t];
                 let e = offsets[t + 1];
-                let mut rank = 0usize;
-                for i in s..e {
-                    let g = losses[i];
-                    if g > 0.0 && g >= params.min_loss_threshold {
-                        rank += 1;
-                        let in_max = params.max_order.map(|m| rank <= m).unwrap_or(true);
-                        if rank >= params.min_order && in_max {
-                            local_ev[i - ev_start] = g;
-                        }
-                    }
+                if s < e {
+                    let eids = event_ids.map(|arr| &arr[s..e]);
+                    eval_event_order_period(
+                        &losses[s..e],
+                        eids,
+                        params,
+                        &mut local_ev[(s - ev_start)..(e - ev_start)],
+                    );
                 }
             }
             (ev_start, local_ev)
@@ -820,6 +1161,17 @@ pub fn eval_event_order_filter_parallel(
         }
     }
     out
+}
+
+/// Parallel Event-Order Filter: keeps only events whose chronological rank within the trial
+/// (among events >= min_loss_threshold) falls in [min_order, max_order].
+pub fn eval_event_order_filter_parallel(
+    trial_ids: &[u32],
+    losses: &[f64],
+    num_trials: usize,
+    params: &EventOrderParams,
+) -> Vec<f64> {
+    eval_event_order_filter_parallel_with_events(trial_ids, None, losses, num_trials, params)
 }
 
 /// Single-period Cascading / Drop-Down Tower.
@@ -904,12 +1256,14 @@ pub fn eval_cascading_period(
     (total_ceded, max_occ, total_rip)
 }
 
-pub fn eval_cascading_parallel(
+pub fn eval_cascading_parallel_with_events(
     trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
     losses: &[f64],
     num_trials: usize,
     layers: &[OccXlParams],
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let event_ids = event_ids.filter(|arr| arr.len() == losses.len());
     let offsets = build_trial_offsets(trial_ids, num_trials);
     let mut event_ceded = vec![0.0_f64; losses.len()];
     let mut annual_ceded = vec![0.0_f64; num_trials];
@@ -933,10 +1287,12 @@ pub fn eval_cascading_parallel(
                 let s = offsets[t];
                 let e = offsets[t + 1];
                 if s < e {
-                    let (ann, mx, rip) = eval_cascading_period(
+                    let eids = event_ids.map(|arr| &arr[s..e]);
+                    let (ann, mx, rip) = eval_period_by_event(
                         &losses[s..e],
-                        layers,
+                        eids,
                         &mut local_ev[(s - ev_start)..(e - ev_start)],
+                        |ls, out| eval_cascading_period(ls, layers, out),
                     );
                     local_ann[t - t_start] = ann;
                     local_max[t - t_start] = mx;
@@ -956,6 +1312,15 @@ pub fn eval_cascading_parallel(
         annual_rip[t_start..(t_start + local_rip.len())].copy_from_slice(&local_rip);
     }
     (event_ceded, annual_ceded, max_occ, annual_rip)
+}
+
+pub fn eval_cascading_parallel(
+    trial_ids: &[u32],
+    losses: &[f64],
+    num_trials: usize,
+    layers: &[OccXlParams],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    eval_cascading_parallel_with_events(trial_ids, None, losses, num_trials, layers)
 }
 
 #[cfg(test)]
@@ -1188,5 +1553,104 @@ mod tests {
         assert!((ann_a - ann_b).abs() < 1e-9);
         assert_eq!(rip_a, 0.0);
         assert_eq!(rip_b, 0.0);
+    }
+
+    #[test]
+    fn test_multi_row_same_event_aggregates_before_treaty_terms() {
+        // One event (event_id = 777) split across two regions (60 + 60 = 120) through 50 xs 100
+        // MUST pay 20 (10 + 10 attributed back to rows), NOT 0!
+        let occ = OccXlParams {
+            occ_limit: 50.0,
+            occ_attachment: 100.0,
+            occ_franchise: 0.0,
+            reinstatements: Some(1.0),
+            rip_rate: 1.0,
+            deposit_premium: 10.0,
+            placed_share: 1.0,
+        };
+        let (ev, ann, mx, rip) = eval_occ_xl_parallel_with_events(
+            &[1, 1],
+            Some(&[777, 777]),
+            &[60.0, 60.0],
+            1,
+            &occ,
+        );
+        assert!((ann[0] - 20.0).abs() < 1e-9);
+        assert!((mx[0] - 20.0).abs() < 1e-9);
+        assert!((ev[0] - 10.0).abs() < 1e-9);
+        assert!((ev[1] - 10.0).abs() < 1e-9);
+        assert!((rip[0] - 4.0).abs() < 1e-9);
+
+        // AggXL with per_event_franchise = 100 and per_event_cap = 110 on (60 + 60 = 120)
+        let agg = AggXlParams {
+            agg_limit: 50.0,
+            agg_attachment: 100.0,
+            per_event_franchise: 100.0,
+            per_event_cap: Some(110.0),
+            placed_share: 1.0,
+        };
+        let (a_ev, a_ann, a_mx) = eval_agg_xl_parallel_with_events(
+            &[1, 1],
+            Some(&[777, 777]),
+            &[60.0, 60.0],
+            1,
+            &agg,
+        );
+        assert!((a_ann[0] - 10.0).abs() < 1e-9);
+        assert!((a_mx[0] - 10.0).abs() < 1e-9);
+        assert!((a_ev[0] - 5.0).abs() < 1e-9);
+        assert!((a_ev[1] - 5.0).abs() < 1e-9);
+
+        // EventOrderFilter: 2nd+ event >= 50 -> (60+60) is ONE 1st event, next event (70) is 2nd!
+        let eo = EventOrderParams {
+            min_order: 2,
+            max_order: None,
+            min_loss_threshold: 50.0,
+        };
+        let eo_out = eval_event_order_filter_parallel_with_events(
+            &[1, 1, 1],
+            Some(&[777, 777, 888]),
+            &[60.0, 60.0, 70.0],
+            1,
+            &eo,
+        );
+        assert_eq!(eo_out, vec![0.0, 0.0, 70.0]);
+
+        // Non-adjacent duplicate event_ids [777, 888, 777] + zero-sum duplicates + >32 rows HashMap branch
+        let (na_ev, na_ann, _, _) = eval_occ_xl_parallel_with_events(
+            &[1, 1, 1],
+            Some(&[777, 888, 777]),
+            &[60.0, 50.0, 60.0],
+            1,
+            &occ,
+        );
+        assert!((na_ann[0] - 20.0).abs() < 1e-9);
+        assert!((na_ev[0] - 10.0).abs() < 1e-9);
+        assert!((na_ev[1] - 0.0).abs() < 1e-9);
+        assert!((na_ev[2] - 10.0).abs() < 1e-9);
+
+        let (z_ev, z_ann, _, _) = eval_occ_xl_parallel_with_events(
+            &[1, 1],
+            Some(&[999, 999]),
+            &[0.0, 0.0],
+            1,
+            &occ,
+        );
+        assert_eq!(z_ann[0], 0.0);
+        assert_eq!(z_ev, vec![0.0, 0.0]);
+
+        // >32 rows in one trial (HashMap branch): 40 rows of event 555 at 3.0 each = 120 -> cedes 20
+        let big_trials = vec![1_u32; 40];
+        let big_eids = vec![555_u64; 40];
+        let big_losses = vec![3.0_f64; 40];
+        let (big_ev, big_ann, _, _) = eval_occ_xl_parallel_with_events(
+            &big_trials,
+            Some(&big_eids),
+            &big_losses,
+            1,
+            &occ,
+        );
+        assert!((big_ann[0] - 20.0).abs() < 1e-9);
+        assert!((big_ev.iter().sum::<f64>() - 20.0).abs() < 1e-9);
     }
 }

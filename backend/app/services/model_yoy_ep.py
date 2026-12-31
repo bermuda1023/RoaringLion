@@ -57,6 +57,7 @@ _FILTER_TYPES = {
     NodeType.EVENT_ORDER_FILTER,
     NodeType.COMBINATION,
     NodeType.UPLIFT,
+    NodeType.FX_CONVERSION,
 }
 _SKIP_TYPES = {NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT}
 

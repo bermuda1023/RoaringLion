@@ -1196,6 +1196,7 @@ def contract_to_programme_deal(
         deposit_premium=c.deposit_premium,
         limit=c.limit,
         rol=c.rol,
+        brokerage_pct=c.brokerage_pct,
         collateral_required=c.collateral_required,
         region_perils=c.region_perils,
         perils=c.perils,

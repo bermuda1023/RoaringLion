@@ -101,6 +101,8 @@ def deal_stamp(deals: Any) -> list[list[str]]:
             str(getattr(deal, "retro_eligible", "")),
             str(getattr(deal, "limit", "") or ""),
             str(getattr(deal, "deposit_premium", "") or ""),
+            str(getattr(deal, "brokerage_pct", 0.0) or 0.0),
+            str(getattr(deal, "currency", "USD") or "USD"),
             "|".join(
                 f"{getattr(m, 'vendor', '')}:{getattr(m, 'native_sim_set_id', '')}:{getattr(m, 'book_sim_set_id', '')}"
                 for m in (getattr(deal, "model_views", None) or [])

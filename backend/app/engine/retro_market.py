@@ -22,7 +22,7 @@ except Exception:
 
 from app.engine.ilw import IlwPriceRequest, evaluate_ilw_trial_payouts
 from app.engine.pricing_link import deployed_capital_m
-from app.engine.sim_generator import RP_TO_ID, YeltTable
+from app.engine.sim_generator import YeltTable, rp_keys_for
 from app.models.enums import IlwTriggerType, is_hedge_direction
 
 # Quoted covers sit on a $5m grid. The limit is not a variable inside the linear programme:
@@ -150,12 +150,24 @@ def _event_subject(
     annual: np.ndarray,
     trial_ids: np.ndarray,
     event_losses: np.ndarray,
+    event_ids: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Split each year's subject across catalogue events, once, in proportion to event size."""
+    """Split each year's subject across unique catalogue events in proportion to event size."""
     if event_losses.size == 0 or trial_ids.size == 0:
         return None
     trials = trial_ids.astype(np.int64) - 1
     weights = np.maximum(event_losses.astype(np.float64, copy=False), 0.0)
+    if event_ids is not None and event_ids.size == trial_ids.size and trial_ids.size > 1:
+        order = np.lexsort((event_ids, trials))
+        ts = trials[order]
+        es = event_ids[order]
+        is_new = np.empty(ts.size, dtype=bool)
+        is_new[0] = True
+        is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
+        if not bool(np.all(is_new)):
+            starts = np.flatnonzero(is_new)
+            trials = ts[starts]
+            weights = np.add.reduceat(weights[order], starts)
     trial_total = np.bincount(trials, weights=weights, minlength=int(annual.shape[0]))
     denom = trial_total[trials]
     share = np.divide(weights, denom, out=np.zeros(weights.shape, dtype=np.float64), where=denom > 1e-12)
@@ -183,7 +195,8 @@ def active_book_event_losses(yelt: YeltTable, items: list[dict[str, Any]] | None
                 keys.add(text)
     if not keys:
         return losses
-    ids = {RP_TO_ID[key] for key in keys if key in RP_TO_ID}
+    key_to_id = {str(k).strip().upper(): idx for idx, k in enumerate(rp_keys_for(yelt))}
+    ids = {key_to_id[key.upper()] for key in keys if key.upper() in key_to_id}
     if not ids:
         return losses
     rp_ids = np.asarray(yelt.rp_ids)
@@ -206,6 +219,7 @@ def occurrence_basis_recovery(
     attachment: float,
     limit: float,
     structure: str,
+    event_ids: np.ndarray | None = None,
 ) -> np.ndarray:
     """Recovery that offsets the largest event in the year, not the year's total.
 
@@ -216,7 +230,7 @@ def occurrence_basis_recovery(
     annual_recovery = np.asarray(annual_recovery, dtype=np.float64)
     subject_f = np.asarray(subject, dtype=np.float64)
     n = int(subject_f.shape[0])
-    split = _event_subject(subject_f, trial_ids, event_losses)
+    split = _event_subject(subject_f, trial_ids, event_losses, event_ids=event_ids)
     if split is None or float(limit) <= 1e-12:
         return annual_recovery.copy()
     trials, event_subject = split
@@ -240,6 +254,7 @@ def occurrence_recovery(
     attachment: float,
     limit: float,
     reinstatements: float | None = None,
+    event_ids: np.ndarray | None = None,
 ) -> np.ndarray:
     """Occurrence XL on a year whose events share the annual subject in proportion to event size.
 
@@ -247,7 +262,7 @@ def occurrence_recovery(
     (1 + reinstatements) limits. Omitted reinstatements means one, so two limits.
     """
     count = DEFAULT_CAT_XL_REINSTATEMENTS if reinstatements is None else max(0.0, float(reinstatements))
-    split = _event_subject(annual, trial_ids, event_losses)
+    split = _event_subject(annual, trial_ids, event_losses, event_ids=event_ids)
     if split is None:
         # One event for the year cannot use a reinstatement. The annual cap is at least one limit.
         return aggregate_recovery(annual, attachment, limit)
@@ -537,14 +552,22 @@ def _priced_candidates(
     items: list[dict[str, Any]] = []
     if only is not None:
         menu = only
-        split = _event_subject(subject, yelt.trial_ids, weights) if any(s == "OCCURRENCE" for s, _, _ in menu) else None
+        split = (
+            _event_subject(subject, yelt.trial_ids, weights, event_ids=yelt.event_ids)
+            if any(s == "OCCURRENCE" for s, _, _ in menu)
+            else None
+        )
     else:
         structures: list[str] = []
         if getattr(req, "include_retro_agg_xl", True):
             structures.append("AGGREGATE")
         if getattr(req, "include_retro_cat_xl", True):
             structures.append("OCCURRENCE")
-        split = _event_subject(subject, yelt.trial_ids, weights) if "OCCURRENCE" in structures else None
+        split = (
+            _event_subject(subject, yelt.trial_ids, weights, event_ids=yelt.event_ids)
+            if "OCCURRENCE" in structures
+            else None
+        )
         occ_basis = subject
         if split is not None:
             trials_s, ev_s = split
@@ -1525,6 +1548,7 @@ def reprice_market_retro(
                 float(it.get("attachment_m") or 0.0),
                 float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0),
                 structure,
+                event_ids=yelt.event_ids,
             ).astype(np.float32)
             previous_occ = np.asarray(occ_mat[i], dtype=np.float64)
             # A flat annual cap can hide a different largest event. That is still a new subject.
@@ -1561,7 +1585,12 @@ def summarize_point_retro_stack(
     has_occ = any(str(items[i].get("retro_structure") or "AGGREGATE") == "OCCURRENCE" for i in bought_idxs)
     max_event = np.zeros(n, dtype=np.float64)
     if has_occ and n > 0:
-        split = _event_subject(current, yelt.trial_ids, active_book_event_losses(yelt, items))
+        split = _event_subject(
+            current,
+            yelt.trial_ids,
+            active_book_event_losses(yelt, items),
+            event_ids=yelt.event_ids,
+        )
         if split is not None:
             trials_s, ev_s = split
             if ev_s.size:

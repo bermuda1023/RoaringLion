@@ -7,6 +7,7 @@ export interface EpPack {
   epByRegionPeril: PortfolioEpSlice[];
   expectedLoss: number;
   premium: number;
+  brokerage?: number;
   expectedRip: number;
   expectedProfit: number;
 }

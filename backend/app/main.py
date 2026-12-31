@@ -1739,6 +1739,7 @@ def _node_yelt(programme_id: str, node_id: str, view: ViewOfRisk, *, sim_set_id:
         sim_set_id=sim_set_id or f"node-{node_id}",
         name=name or f"{c.cedent_name} — {node.label}",
         lineage_key={"graph": c.graph.content_hash, "node": node_id, "view": view.value, "sim_set": yelt.content_hash},
+        currency=c.currency,
     )
     return c, node, yelt, table
 

@@ -10,8 +10,9 @@ mod py_bindings {
     use pyo3::prelude::*;
 
     use crate::copula::{
-        emit_mapped_years_core, iman_conover_sources_core, map_cross_vendor_perils_core,
-        oep_aep_and_rps_core, sort_yelt_parallel_core, PerilCopulaSpec,
+        emit_mapped_years_core, iman_conover_sources_core, map_cross_vendor_groups_core,
+        map_cross_vendor_perils_core, oep_aep_and_rps_with_events_core, sort_yelt_parallel_core,
+        GroupCopulaSpec, PerilCopulaSpec,
     };
     use crate::dag::{eval_dag_core, eval_dags_batch_core, BatchDagInput, DagEvalOutput, DagPlan};
     use crate::elt::{
@@ -21,12 +22,13 @@ mod py_bindings {
     use crate::metrics::{
         compute_ep_stats, compute_euler_cotvar, compute_euler_cotvar_multi,
         compute_loss_covariance_f32, compute_portfolio_ep_splits_with_regions,
-        compute_portfolio_tvar_weighted_f32, eval_retro_cat_xl_batch_parallel,
+        compute_portfolio_tvar_weighted_f32, eval_retro_cat_xl_batch_parallel_with_events,
     };
     use crate::terms::{
-        apply_uplifts_and_thin_parallel, apply_uplifts_parallel, eval_agg_xl_parallel,
-        eval_cascading_parallel, eval_event_order_filter_parallel, eval_occ_xl_parallel,
-        eval_quota_share_parallel, eval_surplus_share_parallel, trace_agg_xl_deterministic,
+        apply_uplifts_and_thin_parallel, apply_uplifts_parallel, eval_agg_xl_parallel_with_events,
+        eval_cascading_parallel_with_events, eval_event_order_filter_parallel_with_events,
+        eval_occ_xl_parallel_with_events, eval_quota_share_parallel_with_events,
+        eval_surplus_share_parallel_with_events, trace_agg_xl_deterministic,
         trace_occ_xl_deterministic, AggXlParams, EventOrderParams, OccXlParams, QuotaShareParams,
         SurplusShareParams, UpliftRule,
     };
@@ -85,13 +87,35 @@ mod py_bindings {
         Ok(out.into_pyarray_bound(py))
     }
 
+    fn validate_event_ids_slice<'a>(
+        event_ids: &'a Option<PyReadonlyArray1<'_, u64>>,
+        expected_len: usize,
+    ) -> PyResult<Option<&'a [u64]>> {
+        match event_ids {
+            Some(arr) => {
+                let s = arr.as_slice()?;
+                if s.len() != expected_len {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                        "event_ids length ({}) does not match losses length ({})",
+                        s.len(),
+                        expected_len
+                    )));
+                }
+                Ok(Some(s))
+            }
+            None => Ok(None),
+        }
+    }
+
     #[pyfunction]
+    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None))]
     fn eval_occ_xl_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
         losses: PyReadonlyArray1<'py, f64>,
         num_trials: usize,
         params_json: &str,
+        event_ids: Option<PyReadonlyArray1<'py, u64>>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -102,8 +126,10 @@ mod py_bindings {
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
-        let (ev, ann, mx, rip) =
-            py.allow_threads(|| eval_occ_xl_parallel(t_slice, l_slice, num_trials, &params));
+        let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
+        let (ev, ann, mx, rip) = py.allow_threads(|| {
+            eval_occ_xl_parallel_with_events(t_slice, e_slice, l_slice, num_trials, &params)
+        });
         Ok((
             ev.into_pyarray_bound(py),
             ann.into_pyarray_bound(py),
@@ -113,12 +139,14 @@ mod py_bindings {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None))]
     fn eval_agg_xl_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
         losses: PyReadonlyArray1<'py, f64>,
         num_trials: usize,
         params_json: &str,
+        event_ids: Option<PyReadonlyArray1<'py, u64>>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -128,8 +156,10 @@ mod py_bindings {
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
-        let (ev, ann, mx) =
-            py.allow_threads(|| eval_agg_xl_parallel(t_slice, l_slice, num_trials, &params));
+        let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
+        let (ev, ann, mx) = py.allow_threads(|| {
+            eval_agg_xl_parallel_with_events(t_slice, e_slice, l_slice, num_trials, &params)
+        });
         Ok((
             ev.into_pyarray_bound(py),
             ann.into_pyarray_bound(py),
@@ -237,12 +267,14 @@ mod py_bindings {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None))]
     fn eval_quota_share_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
         losses: PyReadonlyArray1<'py, f64>,
         num_trials: usize,
         params_json: &str,
+        event_ids: Option<PyReadonlyArray1<'py, u64>>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -252,8 +284,10 @@ mod py_bindings {
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
-        let (ev, ann, mx) =
-            py.allow_threads(|| eval_quota_share_parallel(t_slice, l_slice, num_trials, &params));
+        let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
+        let (ev, ann, mx) = py.allow_threads(|| {
+            eval_quota_share_parallel_with_events(t_slice, e_slice, l_slice, num_trials, &params)
+        });
         Ok((
             ev.into_pyarray_bound(py),
             ann.into_pyarray_bound(py),
@@ -262,12 +296,14 @@ mod py_bindings {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None))]
     fn eval_surplus_share_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
         losses: PyReadonlyArray1<'py, f64>,
         num_trials: usize,
         params_json: &str,
+        event_ids: Option<PyReadonlyArray1<'py, u64>>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -277,8 +313,10 @@ mod py_bindings {
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
-        let (ev, ann, mx) =
-            py.allow_threads(|| eval_surplus_share_parallel(t_slice, l_slice, num_trials, &params));
+        let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
+        let (ev, ann, mx) = py.allow_threads(|| {
+            eval_surplus_share_parallel_with_events(t_slice, e_slice, l_slice, num_trials, &params)
+        });
         Ok((
             ev.into_pyarray_bound(py),
             ann.into_pyarray_bound(py),
@@ -287,30 +325,37 @@ mod py_bindings {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (trial_ids, losses, num_trials, params_json, event_ids=None))]
     fn eval_event_order_filter_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
         losses: PyReadonlyArray1<'py, f64>,
         num_trials: usize,
         params_json: &str,
+        event_ids: Option<PyReadonlyArray1<'py, u64>>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let params: EventOrderParams = serde_json::from_str(params_json)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
+        let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
         let out = py.allow_threads(|| {
-            eval_event_order_filter_parallel(t_slice, l_slice, num_trials, &params)
+            eval_event_order_filter_parallel_with_events(
+                t_slice, e_slice, l_slice, num_trials, &params,
+            )
         });
         Ok(out.into_pyarray_bound(py))
     }
 
     #[pyfunction]
+    #[pyo3(signature = (trial_ids, losses, num_trials, layers_json, event_ids=None))]
     fn eval_cascading_yelt<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
         losses: PyReadonlyArray1<'py, f64>,
         num_trials: usize,
         layers_json: &str,
+        event_ids: Option<PyReadonlyArray1<'py, u64>>,
     ) -> PyResult<(
         Bound<'py, PyArray1<f64>>,
         Bound<'py, PyArray1<f64>>,
@@ -321,8 +366,10 @@ mod py_bindings {
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         let t_slice = trial_ids.as_slice()?;
         let l_slice = losses.as_slice()?;
-        let (ev, ann, mx, rip) =
-            py.allow_threads(|| eval_cascading_parallel(t_slice, l_slice, num_trials, &layers));
+        let e_slice = validate_event_ids_slice(&event_ids, l_slice.len())?;
+        let (ev, ann, mx, rip) = py.allow_threads(|| {
+            eval_cascading_parallel_with_events(t_slice, e_slice, l_slice, num_trials, &layers)
+        });
         Ok((
             ev.into_pyarray_bound(py),
             ann.into_pyarray_bound(py),
@@ -349,17 +396,20 @@ mod py_bindings {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (trial_ids, event_subject, num_trials, specs, event_ids=None))]
     fn eval_retro_cat_xl_batch<'py>(
         py: Python<'py>,
         trial_ids: PyReadonlyArray1<'py, u32>,
         event_subject: PyReadonlyArray1<'py, f64>,
         num_trials: usize,
         specs: Vec<(f64, f64, f64)>,
+        event_ids: Option<PyReadonlyArray1<'py, u64>>,
     ) -> PyResult<Vec<Bound<'py, PyArray1<f64>>>> {
         let t_slice = trial_ids.as_slice()?;
         let e_slice = event_subject.as_slice()?;
+        let ev_ids = validate_event_ids_slice(&event_ids, e_slice.len())?;
         let batches = py.allow_threads(|| {
-            eval_retro_cat_xl_batch_parallel(t_slice, e_slice, num_trials, &specs)
+            eval_retro_cat_xl_batch_parallel_with_events(t_slice, ev_ids, e_slice, num_trials, &specs)
         });
         Ok(batches.into_iter().map(|v| v.into_pyarray_bound(py)).collect())
     }
@@ -764,6 +814,65 @@ mod py_bindings {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (trial_ids, event_ids, day_of_year, rp_ids, losses, num_native_trials, book_trials, specs, group_cols=None))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn map_cross_vendor_groups_rust<'py>(
+        py: Python<'py>,
+        trial_ids: PyReadonlyArray1<'py, u32>,
+        event_ids: PyReadonlyArray1<'py, u64>,
+        day_of_year: PyReadonlyArray1<'py, u16>,
+        rp_ids: PyReadonlyArray1<'py, i32>,
+        losses: PyReadonlyArray1<'py, f64>,
+        num_native_trials: usize,
+        book_trials: usize,
+        specs: Vec<(Vec<i32>, f64, u64, PyReadonlyArray1<'py, f64>)>,
+        group_cols: Option<Vec<PyReadonlyArray1<'py, f64>>>,
+    ) -> PyResult<PyYeltWithGroups<'py>> {
+        let tr_s = trial_ids.as_slice()?;
+        let ev_s = event_ids.as_slice()?;
+        let dy_s = day_of_year.as_slice()?;
+        let rp_s = rp_ids.as_slice()?;
+        let ls_s = losses.as_slice()?;
+        let grp_holder = group_cols.unwrap_or_default();
+        let mut grp_slices: Vec<&[f64]> = Vec::with_capacity(grp_holder.len());
+        for g in &grp_holder {
+            grp_slices.push(g.as_slice()?);
+        }
+        let mut rust_specs: Vec<GroupCopulaSpec<'_>> = Vec::with_capacity(specs.len());
+        for sp in &specs {
+            rust_specs.push(GroupCopulaSpec {
+                rp_ids: sp.0.clone(),
+                rho: sp.1,
+                seed: sp.2,
+                target_annual: sp.3.as_slice()?,
+            });
+        }
+        let (ot, oe, od, or, ol, og) = py
+            .allow_threads(|| {
+                map_cross_vendor_groups_core(
+                    tr_s,
+                    ev_s,
+                    dy_s,
+                    rp_s,
+                    ls_s,
+                    &grp_slices,
+                    num_native_trials,
+                    book_trials,
+                    &rust_specs,
+                )
+            })
+            .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)?;
+        Ok((
+            ot.into_pyarray_bound(py),
+            oe.into_pyarray_bound(py),
+            od.into_pyarray_bound(py),
+            or.into_pyarray_bound(py),
+            ol.into_pyarray_bound(py),
+            og.into_iter().map(|v| v.into_pyarray_bound(py)).collect(),
+        ))
+    }
+
+    #[pyfunction]
     #[pyo3(signature = (trial_ids, event_ids, day_of_year, rp_ids, losses, num_trials, group_cols=None))]
     #[allow(clippy::too_many_arguments)]
     fn sort_yelt_parallel_rust<'py>(
@@ -802,6 +911,7 @@ mod py_bindings {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (trial_ids, losses, num_trials, return_periods, event_ids=None))]
     #[allow(clippy::type_complexity)]
     fn oep_aep_and_rps_rust<'py>(
         py: Python<'py>,
@@ -809,10 +919,14 @@ mod py_bindings {
         losses: PyReadonlyArray1<'py, f64>,
         num_trials: usize,
         return_periods: Vec<f64>,
+        event_ids: Option<PyReadonlyArray1<'py, u64>>,
     ) -> PyResult<(f64, f64, Vec<(f64, f64, f64)>)> {
         let tr_s = trial_ids.as_slice()?;
         let ls_s = losses.as_slice()?;
-        let out = py.allow_threads(|| oep_aep_and_rps_core(tr_s, ls_s, num_trials, &return_periods));
+        let ev_s = validate_event_ids_slice(&event_ids, ls_s.len())?;
+        let out = py.allow_threads(|| {
+            oep_aep_and_rps_with_events_core(tr_s, ev_s, ls_s, num_trials, &return_periods)
+        });
         Ok(out)
     }
 
@@ -825,6 +939,7 @@ mod py_bindings {
         m.add_function(wrap_pyfunction!(iman_conover_sources_rust, m)?)?;
         m.add_function(wrap_pyfunction!(emit_mapped_years_rust, m)?)?;
         m.add_function(wrap_pyfunction!(map_cross_vendor_perils_rust, m)?)?;
+        m.add_function(wrap_pyfunction!(map_cross_vendor_groups_rust, m)?)?;
         m.add_function(wrap_pyfunction!(sort_yelt_parallel_rust, m)?)?;
         m.add_function(wrap_pyfunction!(oep_aep_and_rps_rust, m)?)?;
         m.add_function(wrap_pyfunction!(eval_occ_xl_yelt, m)?)?;

@@ -548,7 +548,8 @@ pub fn simulate_elt_beta_parallel_core(
 
             let sdi = sd_indep[i].max(0.0);
             let sdc = sd_corr[i].max(0.0);
-            let total_sd = sdi.hypot(sdc);
+            // Moody's RMS RiskLink/RDM convention: Total StdDev = StdDevI + StdDevC (linear sum, NOT RSS).
+            let total_sd = sdi + sdc;
             let mean_raw = mean_losses[i];
             let cap_in = max_losses[i];
             let cap = if cap_in > 0.0 && cap_in.is_finite() {
@@ -561,12 +562,10 @@ pub fn simulate_elt_beta_parallel_core(
             let mut losses_out = Vec::with_capacity(total);
             if let Some((a, b, cap_used)) = beta_params(mean, total_sd, cap) {
                 let ln_beta = ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b);
-                let var_i = sdi * sdi;
-                let var_c = sdc * sdc;
-                let rho = if (var_i + var_c) <= 1e-22 {
+                let rho = if total_sd <= 1e-12 {
                     0.0
                 } else {
-                    (var_c / (var_i + var_c)).clamp(0.0, 1.0)
+                    (sdc / total_sd).clamp(0.0, 1.0)
                 };
                 let sqrt_rho = rho.sqrt();
                 let sqrt_1m_rho = (1.0 - rho).max(0.0).sqrt();
@@ -946,5 +945,39 @@ mod tests {
         assert_eq!(o_rp, vec![0i32, 1i32]);
         assert!((o_ls[0] - 12.5).abs() < 1e-12);
         assert!((o_ls[1] - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_rms_elt_uses_linear_sum_of_sdi_and_sdc() {
+        // RMS RiskLink convention: Total SD = StdDevI + StdDevC = 6 + 6 = 12 (not hypot = 8.485).
+        let sim = simulate_elt_beta_parallel_core(
+            &[999_001u64],
+            &[1.0_f64],
+            &[50.0_f64],
+            &[6.0_f64],
+            &[6.0_f64],
+            &[200.0_f64],
+            &[200u16],
+            &[0i32],
+            &[],
+            &[],
+            &[],
+            &[],
+            25_000,
+            101,
+            202,
+            1_000.0,
+            10_000_000.0,
+        )
+        .unwrap();
+        let n = sim.losses.len() as f64;
+        assert!(n > 20_000.0);
+        let mean = sim.losses.iter().sum::<f64>() / n;
+        let var = sim.losses.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / n;
+        let sample_sd = var.sqrt();
+        assert!(
+            (sample_sd - 12.0).abs() < 0.5,
+            "Expected sample SD near RMS linear sum 12.0 (not RSS 8.485), got {sample_sd}"
+        );
     }
 }

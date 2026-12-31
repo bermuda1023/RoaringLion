@@ -1144,6 +1144,7 @@ def _stack_market_retro(
                         float(it.get("attachment_m") or 0.0),
                         float(it.get("cover_limit_m") or it.get("limit_1x") or 0.0),
                         str(it.get("retro_structure") or "AGGREGATE"),
+                        event_ids=yelt.event_ids,
                     )
                 )
     mat = np.vstack([mat, np.vstack(annual_rows)]).astype(np.float32)

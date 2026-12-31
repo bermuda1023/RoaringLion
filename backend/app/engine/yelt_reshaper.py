@@ -19,7 +19,7 @@ import numpy as np
 import roaring_lion_engine as rle
 from pydantic import Field
 
-from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable
+from app.engine.sim_generator import REGION_PERILS, YeltTable, rp_keys_for
 from app.engine.uplift_frequency import frequency_keep_mask, thin_losses_for_rules
 from app.models.common import CamelModel
 from app.models.domain import CurvePoint, GraphSpec, UpliftRule
@@ -143,22 +143,34 @@ class CalibrateUpliftResponse(CamelModel):
     calibration_mode: Literal["OEP", "LAYER_EL"] = "OEP"
 
 
-def _matching_rp_ids(region_peril_key: str) -> set[int] | None:
+def _matching_rp_ids(
+    region_peril_key: str,
+    rp_keys: list[str] | tuple[str, ...] | None = None,
+) -> set[int] | None:
+    """Resolve `region_peril_key` strictly against the YELT's own `rp_keys` table."""
     key = (region_peril_key or "ALL").strip().upper()
     if not key or key == "ALL":
         return None
-    if key in RP_TO_ID:
-        return {int(RP_TO_ID[key])}
+    keys = list(rp_keys) if rp_keys is not None else list(REGION_PERILS)
+    exact = {idx for idx, rp in enumerate(keys) if str(rp).strip().upper() == key}
+    if exact:
+        return exact
     # Peril-only match (e.g. "WS", "EQ", "WF") or region prefix (e.g. "US-CA")
     matched = {
         idx
-        for idx, rp in enumerate(REGION_PERILS)
-        if rp.upper() == key or rp.upper().endswith(f"-{key}") or rp.upper().startswith(f"{key}-")
+        for idx, rp in enumerate(keys)
+        if str(rp).strip().upper().endswith(f"-{key}")
+        or str(rp).strip().upper().startswith(f"{key}-")
     }
     return matched
 
 
-def _oep_aep_by_trial(trial_ids: np.ndarray, losses: np.ndarray, num_trials: int) -> tuple[np.ndarray, np.ndarray]:
+def _oep_aep_by_trial(
+    trial_ids: np.ndarray,
+    losses: np.ndarray,
+    num_trials: int,
+    event_ids: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     oep = np.zeros(num_trials, dtype=np.float64)
     aep = np.zeros(num_trials, dtype=np.float64)
     if trial_ids.size == 0:
@@ -167,8 +179,22 @@ def _oep_aep_by_trial(trial_ids: np.ndarray, losses: np.ndarray, num_trials: int
     valid = (t_idx >= 0) & (t_idx < num_trials)
     t_idx = t_idx[valid]
     l_v = losses[valid]
-    np.maximum.at(oep, t_idx, l_v)
     np.add.at(aep, t_idx, l_v)
+    if event_ids is not None and event_ids.size == trial_ids.size and t_idx.size > 1:
+        ev_v = event_ids[valid]
+        order = np.lexsort((ev_v, t_idx))
+        ts = t_idx[order]
+        es = ev_v[order]
+        ls = l_v[order]
+        is_new = np.empty(ts.size, dtype=bool)
+        is_new[0] = True
+        is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
+        if not np.all(is_new):
+            starts = np.flatnonzero(is_new)
+            ev_sums = np.add.reduceat(ls, starts)
+            np.maximum.at(oep, ts[starts], ev_sums)
+            return oep, aep
+    np.maximum.at(oep, t_idx, l_v)
     return oep, aep
 
 
@@ -181,14 +207,28 @@ def _rp_value(vec: np.ndarray, rp: float) -> float:
     return float(part[n - k])
 
 
-def _multi_event_yr_pct(trial_ids: np.ndarray, num_trials: int) -> float:
+def _multi_event_yr_pct(
+    trial_ids: np.ndarray,
+    num_trials: int,
+    event_ids: np.ndarray | None = None,
+) -> float:
     if trial_ids.size == 0 or num_trials <= 0:
         return 0.0
     t_idx = trial_ids.astype(np.int64) - 1
     valid = (t_idx >= 0) & (t_idx < num_trials)
     if not np.any(valid):
         return 0.0
-    counts = np.bincount(t_idx[valid], minlength=num_trials)
+    t_v = t_idx[valid]
+    if event_ids is not None and event_ids.size == trial_ids.size and t_v.size > 1:
+        ev_v = event_ids[valid]
+        order = np.lexsort((ev_v, t_v))
+        ts = t_v[order]
+        es = ev_v[order]
+        is_new = np.empty(ts.size, dtype=bool)
+        is_new[0] = True
+        is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
+        t_v = ts[is_new]
+    counts = np.bincount(t_v, minlength=num_trials)
     return float(np.sum(counts >= 2)) / float(num_trials) * 100.0
 
 
@@ -196,21 +236,28 @@ def _summary_stats_for_reshape(
     trial_ids: np.ndarray,
     losses: np.ndarray,
     num_trials: int,
+    event_ids: np.ndarray | None = None,
 ) -> tuple[float, float, dict[int, tuple[float, float]]]:
     """Compute `(aal, multi_event_yr_pct, {rp: (oep, aep)})` via Rust Rayon when available."""
     rps_f = [float(rp) for rp in RESHA_RPS]
     if hasattr(rle, "oep_aep_and_rps_rust"):
+        ev_arg = (
+            np.ascontiguousarray(event_ids, dtype=np.uint64)
+            if event_ids is not None and len(event_ids) == len(trial_ids)
+            else None
+        )
         aal, multi_pct, rp_rows = rle.oep_aep_and_rps_rust(
             np.ascontiguousarray(trial_ids, dtype=np.uint32),
             np.ascontiguousarray(losses, dtype=np.float64),
             int(num_trials),
             rps_f,
+            ev_arg,
         )
         rp_map = {int(round(rp)): (float(oep_v), float(aep_v)) for rp, oep_v, aep_v in rp_rows}
         return float(aal), float(multi_pct), rp_map
-    oep_v, aep_v = _oep_aep_by_trial(trial_ids, losses, num_trials)
+    oep_v, aep_v = _oep_aep_by_trial(trial_ids, losses, num_trials, event_ids=event_ids)
     aal_v = float(np.sum(losses)) / float(max(1, num_trials))
-    multi_v = _multi_event_yr_pct(trial_ids, num_trials)
+    multi_v = _multi_event_yr_pct(trial_ids, num_trials, event_ids=event_ids)
     rp_map = {rp: (_rp_value(oep_v, rp), _rp_value(aep_v, rp)) for rp in RESHA_RPS}
     return aal_v, multi_v, rp_map
 
@@ -224,7 +271,8 @@ def reshape_yelt_curve(
     """Deterministically skew/reshape a YELT by severity, frequency (Poisson / NegBin / Year-Block), and two-way OEP/AEP targets."""
     rng = np.random.default_rng(int(req.seed))
     n_trials = max(1, int(yelt.num_trials))
-    rp_filter = _matching_rp_ids(req.region_peril_key)
+    yelt_keys = rp_keys_for(yelt)
+    rp_filter = _matching_rp_ids(req.region_peril_key, rp_keys=yelt_keys)
 
     t_ids = np.asarray(yelt.trial_ids, dtype=np.uint32).copy()
     e_ids = np.asarray(yelt.event_ids, dtype=np.uint64).copy()
@@ -239,7 +287,7 @@ def reshape_yelt_curve(
 
     before_mask = _mask(rp_ids)
     before_aal, before_multi_pct, before_rp_map = _summary_stats_for_reshape(
-        t_ids[before_mask], losses[before_mask], n_trials
+        t_ids[before_mask], losses[before_mask], n_trials, event_ids=e_ids[before_mask]
     )
     before_events = int(np.sum(before_mask))
     before_oep_10, before_aep_10 = before_rp_map.get(10, (0.0, 0.0))
@@ -366,7 +414,7 @@ def reshape_yelt_curve(
             window_low = float(pt.target_loss)
             target_prob = 1.0 / float(pt.return_period)
             m = _mask(rp_ids)
-            cur_oep, _ = _oep_aep_by_trial(t_ids[m], losses[m], n_trials)
+            cur_oep, _ = _oep_aep_by_trial(t_ids[m], losses[m], n_trials, event_ids=e_ids[m])
             cur_count = int(np.sum(cur_oep > window_low))
             target_count = int(round(target_prob * n_trials))
             delta = target_count - cur_count
@@ -423,7 +471,7 @@ def reshape_yelt_curve(
             m_idx = np.flatnonzero(m)
             if m_idx.size == 0:
                 continue
-            _, cur_aep = _oep_aep_by_trial(t_ids[m], losses[m], n_trials)
+            _, cur_aep = _oep_aep_by_trial(t_ids[m], losses[m], n_trials, event_ids=e_ids[m])
             cur_count = int(np.sum(cur_aep > aep_low))
             target_count = int(round(target_prob * n_trials))
             delta = target_count - cur_count
@@ -522,7 +570,7 @@ def reshape_yelt_curve(
 
     after_mask = _mask(rp_ids)
     after_aal, after_multi_pct, after_rp_map = _summary_stats_for_reshape(
-        t_ids[after_mask], losses[after_mask], n_trials
+        t_ids[after_mask], losses[after_mask], n_trials, event_ids=e_ids[after_mask]
     )
     after_events = int(np.sum(after_mask))
     after_oep_10, after_aep_10 = after_rp_map.get(10, (0.0, 0.0))
@@ -557,6 +605,7 @@ def reshape_yelt_curve(
         }
     )
 
+    native_pvm = getattr(yelt, "peril_vendor_map", None)
     new_table = YeltTable(
         sim_set_id=new_id,
         name=new_name,
@@ -569,6 +618,8 @@ def reshape_yelt_curve(
         rp_ids=rp_ids,
         losses=losses,
         content_hash=new_hash,
+        region_peril_keys=list(yelt.region_peril_keys) if yelt.region_peril_keys else None,
+        peril_vendor_map=dict(native_pvm) if isinstance(native_pvm, dict) and native_pvm else None,
     )
 
     resp = YeltReshapeResponse(
@@ -607,21 +658,12 @@ def _apply_rules_preview(
     rp_keys: list[str] | tuple[str, ...] | None = None,
 ) -> np.ndarray:
     out = losses.astype(np.float64).copy()
-    key_lookup = (
-        {str(k).strip().upper(): idx for idx, k in enumerate(rp_keys)}
-        if rp_keys is not None
-        else None
-    )
     for r in rules:
         key = str(getattr(r, "region_peril_key", "ALL") or "ALL").upper()
         if key == "ALL":
             mask = out > 0
         else:
-            if key_lookup is not None:
-                kid = key_lookup.get(key)
-                rp_set = {kid} if kid is not None else set()
-            else:
-                rp_set = _matching_rp_ids(key)
+            rp_set = _matching_rp_ids(key, rp_keys=rp_keys)
             mask = (out > 0) & np.isin(rp_ids, list(rp_set or set()))
         if not np.any(mask):
             continue
@@ -699,11 +741,13 @@ def resolve_calibration_keys(
     """
     peril_u = (peril or "ALL").strip().upper() or "ALL"
 
+    source_upper = {str(k).strip().upper(): k for k in source_pairs}
+
     def for_peril(keys: set[str]) -> list[str]:
         if peril_u == "ALL":
             chosen = set(keys)
-        elif peril_u in RP_TO_ID:
-            chosen = {peril_u} & set(keys)
+        elif peril_u in source_upper:
+            chosen = {source_upper[peril_u]} & set(keys)
         else:
             suffix = f"-{peril_u}"
             chosen = {key for key in keys if key.upper().endswith(suffix) or key.upper() == peril_u}
@@ -786,19 +830,33 @@ def _occurrence_layer_el(
     limit: float,
     reinstatements: float | None,
     *,
+    event_ids: np.ndarray | None = None,
     raw: np.ndarray | None = None,
     annual: np.ndarray | None = None,
     idx: np.ndarray | None = None,
     valid_lo: np.ndarray | None = None,
     valid_hi: np.ndarray | None = None,
 ) -> float:
-    """Occurrence expected loss. Pass scratch buffers to reuse them across a fit."""
+    """Occurrence expected loss, collapsing multi-row events sharing `(trial_id, event_id)`."""
     if limit <= 1e-12 or num_trials <= 0 or losses.size == 0:
         return 0.0
-    n_events = int(losses.shape[0])
+    eff_losses = losses
+    eff_trials = trial_ids
+    if event_ids is not None and event_ids.size == losses.size and losses.size > 1:
+        order = np.lexsort((event_ids, trial_ids))
+        ts = trial_ids[order]
+        es = event_ids[order]
+        is_new = np.empty(ts.size, dtype=bool)
+        is_new[0] = True
+        is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
+        if not bool(np.all(is_new)):
+            starts = np.flatnonzero(is_new)
+            eff_trials = ts[starts]
+            eff_losses = np.add.reduceat(losses[order], starts)
+    n_events = int(eff_losses.shape[0])
     if raw is None or raw.shape[0] != n_events:
         raw = np.empty(n_events, dtype=np.float64)
-    np.subtract(losses, float(attachment), out=raw)
+    np.subtract(eff_losses, float(attachment), out=raw)
     np.maximum(raw, 0.0, out=raw)
     np.minimum(raw, float(limit), out=raw)
     if annual is None or annual.shape[0] != num_trials:
@@ -807,7 +865,7 @@ def _occurrence_layer_el(
         annual.fill(0.0)
     if idx is None or idx.shape[0] != n_events:
         idx = np.empty(n_events, dtype=np.int64)
-    idx[:] = trial_ids
+    idx[:] = eff_trials
     idx -= 1
     if valid_lo is None or valid_lo.shape[0] != n_events:
         valid_lo = np.empty(n_events, dtype=bool)
@@ -891,6 +949,7 @@ def _fit_layer_el_curve(
             layer.attachment,
             layer.limit,
             layer.reinstatements,
+            event_ids=event_ids,
             raw=raw,
             annual=annual,
             idx=idx,
@@ -977,17 +1036,19 @@ def calibrate_uplift_curve(
     ``region_peril_keys`` limits the events that are fitted. None keeps the
     peril-wide match used before structure filters were applied.
     """
+    yelt_keys = rp_keys_for(yelt)
+    key_to_id = {str(k).strip().upper(): idx for idx, k in enumerate(yelt_keys)}
     if region_peril_keys is not None:
-        matched_rps = [key for key in region_peril_keys if key in RP_TO_ID]
-        ids = [int(RP_TO_ID[key]) for key in matched_rps]
+        matched_rps = [key for key in region_peril_keys if str(key).strip().upper() in key_to_id]
+        ids = [int(key_to_id[str(key).strip().upper()]) for key in matched_rps]
         mask = np.isin(yelt.rp_ids, ids) if ids else np.zeros(yelt.losses.shape[0], dtype=bool)
     else:
-        rp_filter = _matching_rp_ids(peril)
+        rp_filter = _matching_rp_ids(peril, rp_keys=yelt_keys)
         if rp_filter is None:
-            matched_rps = list(REGION_PERILS)
+            matched_rps = list(yelt_keys)
             mask = np.ones(yelt.losses.shape[0], dtype=bool)
         else:
-            matched_rps = [REGION_PERILS[i] for i in sorted(rp_filter) if 0 <= i < len(REGION_PERILS)]
+            matched_rps = [yelt_keys[i] for i in sorted(rp_filter) if 0 <= i < len(yelt_keys)]
             mask = np.isin(yelt.rp_ids, list(rp_filter))
 
     n_trials = max(1, int(yelt.num_trials))
@@ -996,11 +1057,11 @@ def calibrate_uplift_curve(
     e_sub = yelt.event_ids[mask]
     l_unadj = np.asarray(yelt.losses[mask], dtype=np.float64)
 
-    unadj_oep_vec, unadj_aep_vec = _oep_aep_by_trial(t_sub, l_unadj, n_trials)
+    unadj_oep_vec, unadj_aep_vec = _oep_aep_by_trial(t_sub, l_unadj, n_trials, event_ids=e_sub)
     unadj_aal = float(np.sum(l_unadj)) / float(n_trials)
 
-    l_cur = _apply_rules_preview(l_unadj, rp_sub, list(current_rules or []), e_sub)
-    cur_oep_vec, cur_aep_vec = _oep_aep_by_trial(t_sub, l_cur, n_trials)
+    l_cur = _apply_rules_preview(l_unadj, rp_sub, list(current_rules or []), e_sub, rp_keys=yelt_keys)
+    cur_oep_vec, cur_aep_vec = _oep_aep_by_trial(t_sub, l_cur, n_trials, event_ids=e_sub)
     cur_aal = float(np.sum(l_cur)) / float(n_trials)
 
     w = max(0.0, min(1.0, float(blend_weight_pct) / 100.0))
@@ -1052,7 +1113,7 @@ def calibrate_uplift_curve(
         else:
             l_prop = l_unadj.copy()
 
-    prop_oep_vec, prop_aep_vec = _oep_aep_by_trial(t_sub, l_prop, n_trials)
+    prop_oep_vec, prop_aep_vec = _oep_aep_by_trial(t_sub, l_prop, n_trials, event_ids=e_sub)
     prop_aal = float(np.sum(l_prop)) / float(n_trials)
 
     ep_rows = [

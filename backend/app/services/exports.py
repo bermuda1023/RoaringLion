@@ -521,8 +521,8 @@ def build_programme_tearsheet_html(
   <div class="kpi-card">
     <div class="kpi-lbl">Expected Profit (At Line)</div>
     <div class="kpi-val">{profit_val}</div>
-    <div class="kpi-sub">EL {el_val} · Premium {_fmt_opt_money(p_line.premium, 2)} · Exp RIP {_fmt_opt_money(p_line.expected_rip, 2)}</div>
-    <div class="kpi-sub">100% Basis: Profit {full_profit_val} · EL {full_el_val} · Prem {_fmt_opt_money(p_full.premium, 2)}</div>
+    <div class="kpi-sub">EL {el_val} · Premium {_fmt_opt_money(p_line.premium, 2)} · Brok {_fmt_opt_money(getattr(p_line, "brokerage", 0.0), 2)} · Exp RIP {_fmt_opt_money(p_line.expected_rip, 2)}</div>
+    <div class="kpi-sub">100% Basis: Profit {full_profit_val} · EL {full_el_val} · Prem {_fmt_opt_money(p_full.premium, 2)} · Brok {_fmt_opt_money(getattr(p_full, "brokerage", 0.0), 2)}</div>
   </div>
   <div class="kpi-card">
     <div class="kpi-lbl">Portfolio Profit Δ (With − Without)</div>

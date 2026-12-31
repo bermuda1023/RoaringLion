@@ -518,9 +518,19 @@ pub struct PerilCopulaSpec<'a> {
     pub target_annual: &'a [f64],
 }
 
-/// Parallel cross-vendor per-peril Gaussian copula (Iman-Conover) mapping + parallel sort.
+/// Multi-region event-preserving group spec for `map_cross_vendor_groups_core`.
+/// All `rp_ids` in a group share one destination-year permutation so multi-region events
+/// sharing `(trial_id, event_id)` are never split across different book years.
+pub struct GroupCopulaSpec<'a> {
+    pub rp_ids: Vec<i32>,
+    pub rho: f64,
+    pub seed: u64,
+    pub target_annual: &'a [f64],
+}
+
+/// Parallel cross-vendor group Gaussian copula (Iman-Conover) mapping + parallel sort.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub fn map_cross_vendor_perils_core(
+pub fn map_cross_vendor_groups_core(
     trial_ids: &[u32],
     event_ids: &[u64],
     day_of_year: &[u16],
@@ -529,7 +539,7 @@ pub fn map_cross_vendor_perils_core(
     group_cols: &[&[f64]],
     num_native_trials: usize,
     book_trials: usize,
-    specs: &[PerilCopulaSpec<'_>],
+    specs: &[GroupCopulaSpec<'_>],
 ) -> Result<
     (
         Vec<u32>,
@@ -566,10 +576,12 @@ pub fn map_cross_vendor_perils_core(
         ));
     }
 
-    // Partition native row indices by rp_id in a single linear pass (preserving native order).
-    let mut rp_to_slot: HashMap<i32, usize> = HashMap::with_capacity(specs.len());
+    // Partition native row indices by connected rp group in a single linear pass.
+    let mut rp_to_slot: HashMap<i32, usize> = HashMap::new();
     for (slot, sp) in specs.iter().enumerate() {
-        rp_to_slot.insert(sp.rp_id, slot);
+        for &rp_id in &sp.rp_ids {
+            rp_to_slot.insert(rp_id, slot);
+        }
     }
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); specs.len()];
     for (i, &rp) in rp_ids.iter().enumerate() {
@@ -578,7 +590,7 @@ pub fn map_cross_vendor_perils_core(
         }
     }
 
-    // Process every peril in parallel via Rayon: annualize -> expand -> Iman-Conover -> emit.
+    // Process every group in parallel via Rayon: annualize -> expand -> Iman-Conover -> emit.
     let emitted_parts: Result<Vec<_>, String> = specs
         .par_iter()
         .zip(buckets.par_iter())
@@ -691,10 +703,58 @@ pub fn map_cross_vendor_perils_core(
     )
 }
 
-/// Single-pass OEP/AEP vectors, AAL, multi-event year %, and O(T) return-period quantiles.
-#[allow(clippy::type_complexity)]
-pub fn oep_aep_and_rps_core(
+/// Parallel cross-vendor per-peril Gaussian copula (Iman-Conover) mapping + parallel sort.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn map_cross_vendor_perils_core(
     trial_ids: &[u32],
+    event_ids: &[u64],
+    day_of_year: &[u16],
+    rp_ids: &[i32],
+    losses: &[f64],
+    group_cols: &[&[f64]],
+    num_native_trials: usize,
+    book_trials: usize,
+    specs: &[PerilCopulaSpec<'_>],
+) -> Result<
+    (
+        Vec<u32>,
+        Vec<u64>,
+        Vec<u16>,
+        Vec<i32>,
+        Vec<f64>,
+        Vec<Vec<f64>>,
+    ),
+    String,
+> {
+    let group_specs: Vec<GroupCopulaSpec<'_>> = specs
+        .iter()
+        .map(|sp| GroupCopulaSpec {
+            rp_ids: vec![sp.rp_id],
+            rho: sp.rho,
+            seed: sp.seed,
+            target_annual: sp.target_annual,
+        })
+        .collect();
+    map_cross_vendor_groups_core(
+        trial_ids,
+        event_ids,
+        day_of_year,
+        rp_ids,
+        losses,
+        group_cols,
+        num_native_trials,
+        book_trials,
+        &group_specs,
+    )
+}
+
+/// Single-pass OEP/AEP vectors, AAL, multi-event year %, and O(T) return-period quantiles.
+/// When `event_ids` is supplied, multi-row events sharing `(trial_id, event_id)` are summed into
+/// one occurrence before computing OEP and distinct multi-event year counts.
+#[allow(clippy::type_complexity)]
+pub fn oep_aep_and_rps_with_events_core(
+    trial_ids: &[u32],
+    event_ids: Option<&[u64]>,
     losses: &[f64],
     num_trials: usize,
     return_periods: &[f64],
@@ -711,15 +771,96 @@ pub fn oep_aep_and_rps_core(
     let mut counts = vec![0u32; num_trials];
     let mut sum_loss = 0.0_f64;
 
-    for (&t, &l) in trial_ids.iter().zip(losses.iter()) {
-        sum_loss += l;
-        if t >= 1 && (t as usize) <= num_trials {
-            let ti = (t - 1) as usize;
-            if l > oep[ti] {
-                oep[ti] = l;
+    if let Some(eids) = event_ids.filter(|e| e.len() == trial_ids.len() && e.len() == losses.len()) {
+        let sorted = trial_ids.windows(2).all(|w| w[0] <= w[1]);
+        if sorted {
+            // O(N) single-pass per-trial run scan: zero global HashSet/HashMap allocation on
+            // single-region 5M-10M row YELTs, and tiny reusable per-trial buffers when duplicates occur.
+            let mut trial_groups: Vec<(u64, f64)> = Vec::new();
+            let mut trial_map: HashMap<u64, f64> = HashMap::new();
+            let n = trial_ids.len();
+            let mut s = 0usize;
+            while s < n {
+                let t = trial_ids[s];
+                let mut e = s + 1;
+                while e < n && trial_ids[e] == t {
+                    e += 1;
+                }
+                for &l in &losses[s..e] {
+                    sum_loss += l;
+                }
+                if t >= 1 && (t as usize) <= num_trials {
+                    let ti = (t - 1) as usize;
+                    let run_eids = &eids[s..e];
+                    let run_losses = &losses[s..e];
+                    if !crate::terms::has_duplicate_events(run_eids) {
+                        for &l in run_losses {
+                            if l > oep[ti] {
+                                oep[ti] = l;
+                            }
+                            aep[ti] += l;
+                            counts[ti] = counts[ti].saturating_add(1);
+                        }
+                    } else if run_eids.len() <= 32 {
+                        trial_groups.clear();
+                        for (&eid, &l) in run_eids.iter().zip(run_losses.iter()) {
+                            if let Some(g) = trial_groups.iter_mut().find(|g| g.0 == eid) {
+                                g.1 += l;
+                            } else {
+                                trial_groups.push((eid, l));
+                            }
+                        }
+                        for &(_, ev_l) in &trial_groups {
+                            if ev_l > oep[ti] {
+                                oep[ti] = ev_l;
+                            }
+                            aep[ti] += ev_l;
+                            counts[ti] = counts[ti].saturating_add(1);
+                        }
+                    } else {
+                        trial_map.clear();
+                        for (&eid, &l) in run_eids.iter().zip(run_losses.iter()) {
+                            *trial_map.entry(eid).or_insert(0.0) += l;
+                        }
+                        for &ev_l in trial_map.values() {
+                            if ev_l > oep[ti] {
+                                oep[ti] = ev_l;
+                            }
+                            aep[ti] += ev_l;
+                            counts[ti] = counts[ti].saturating_add(1);
+                        }
+                    }
+                }
+                s = e;
             }
-            aep[ti] += l;
-            counts[ti] = counts[ti].saturating_add(1);
+        } else {
+            let mut ev_totals: HashMap<(u32, u64), f64> = HashMap::with_capacity(losses.len());
+            for ((&t, &e), &l) in trial_ids.iter().zip(eids.iter()).zip(losses.iter()) {
+                sum_loss += l;
+                if t >= 1 && (t as usize) <= num_trials {
+                    *ev_totals.entry((t, e)).or_insert(0.0) += l;
+                }
+            }
+            for ((t, _), ev_l) in ev_totals {
+                let ti = (t - 1) as usize;
+                if ev_l > oep[ti] {
+                    oep[ti] = ev_l;
+                }
+                aep[ti] += ev_l;
+                counts[ti] = counts[ti].saturating_add(1);
+            }
+        }
+    } else {
+        for (&t, &l) in trial_ids.iter().zip(losses.iter()) {
+            sum_loss += l;
+            if t >= 1 && (t as usize) <= num_trials {
+                let ti = (t - 1) as usize;
+                if l > oep[ti] {
+                    oep[ti] = l;
+                }
+                aep[ti] += l;
+                counts[ti] = counts[ti].saturating_add(1);
+            }
         }
     }
 
@@ -747,6 +888,17 @@ pub fn oep_aep_and_rps_core(
         .collect();
 
     (aal, multi_pct, rp_vals)
+}
+
+/// Single-pass OEP/AEP vectors, AAL, multi-event year %, and O(T) return-period quantiles.
+#[allow(clippy::type_complexity)]
+pub fn oep_aep_and_rps_core(
+    trial_ids: &[u32],
+    losses: &[f64],
+    num_trials: usize,
+    return_periods: &[f64],
+) -> (f64, f64, Vec<(f64, f64, f64)>) {
+    oep_aep_and_rps_with_events_core(trial_ids, None, losses, num_trials, return_periods)
 }
 
 #[cfg(test)]
@@ -825,5 +977,56 @@ mod tests {
         assert!(multi_pct >= 0.0);
         assert_eq!(rps.len(), 2);
         assert!(rps[1].1 >= rps[0].1);
+    }
+
+    #[test]
+    fn test_cross_vendor_groups_preserve_multi_region_events_and_oep() {
+        // Native trial 1 has ONE multi-region event (id=555) split across rp 0 (60) and rp 1 (60).
+        // Native trials 2..=4 have single-row events.
+        let t_ids = vec![1u32, 1, 2, 3, 4];
+        let e_ids = vec![555u64, 555, 556, 557, 558];
+        let days = vec![240u16, 240, 210, 220, 230];
+        let rp_ids = vec![0i32, 1, 0, 1, 0];
+        let losses = vec![60.0, 60.0, 10.0, 20.0, 30.0];
+        let target: Vec<f64> = (0..8).map(|i| (i as f64) * 5.0).collect();
+
+        let (ot, oe, _od, or, ol, _og) = map_cross_vendor_groups_core(
+            &t_ids,
+            &e_ids,
+            &days,
+            &rp_ids,
+            &losses,
+            &[],
+            4,
+            8,
+            &[GroupCopulaSpec {
+                rp_ids: vec![0, 1],
+                rho: 0.70,
+                seed: 99,
+                target_annual: &target,
+            }],
+        )
+        .unwrap();
+
+        // Every copy of event 555 must have rp 0 and rp 1 in the EXACT same book year!
+        let mut t_rp0: Vec<u32> = Vec::new();
+        let mut t_rp1: Vec<u32> = Vec::new();
+        for ((&t, &e), &r) in ot.iter().zip(oe.iter()).zip(or.iter()) {
+            if e == 555 {
+                if r == 0 {
+                    t_rp0.push(t);
+                } else if r == 1 {
+                    t_rp1.push(t);
+                }
+            }
+        }
+        assert_eq!(t_rp0.len(), 2);
+        assert_eq!(t_rp0, t_rp1, "multi-region event 555 must never be split across years");
+
+        // Per-event OEP must see 120.0 (not 60.0) and 0% multi-event years (each year has 1 event).
+        let (_aal, multi_pct, rps) =
+            oep_aep_and_rps_with_events_core(&ot, Some(&oe), &ol, 8, &[4.0]);
+        assert!((rps[0].1 - 120.0).abs() < 1e-9, "OEP should be 120, got {}", rps[0].1);
+        assert!((multi_pct - 0.0).abs() < 1e-9, "single multi-region event is 1 event/yr, got {multi_pct}%");
     }
 }

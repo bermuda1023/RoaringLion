@@ -179,19 +179,26 @@ def apply_deal_view(
     view: ViewOfRisk,
     *,
     model_vendor: str | None = None,
+    fx_rate: float = 1.0,
 ) -> np.ndarray:
+    apply_fx = abs(float(fx_rate) - 1.0) > 1e-12
+    src_losses = (
+        np.ascontiguousarray(yelt.losses, dtype=np.float64) * float(fx_rate)
+        if apply_fx
+        else yelt.losses
+    )
     if view == ViewOfRisk.UNADJUSTED or not uplift_set.rules:
-        return yelt.losses
+        return src_losses
     from app.engine.uplift_frequency import thin_losses_for_rules
 
     use_fused = hasattr(rle, "apply_uplifts_and_thin_yelt")
     pvm = getattr(yelt, "peril_vendor_map", None)
-    if isinstance(pvm, dict) and len(set(pvm.values())) > 1 and len(yelt.losses) > 0:
+    if isinstance(pvm, dict) and len(set(pvm.values())) > 1 and len(src_losses) > 0:
         # Bridged composite YELT: apply each peril's own source vendor uplift rules (e.g. AIR uplifts on bridged AIR CS, RMS uplifts on RMS WS).
         keys = rp_keys_for(yelt)
         key_index = {k: i for i, k in enumerate(keys)}
-        out = np.array(yelt.losses, dtype=np.float64, copy=True)
-        losses_c = np.ascontiguousarray(yelt.losses, dtype=np.float64)
+        out = np.array(src_losses, dtype=np.float64, copy=True)
+        losses_c = np.ascontiguousarray(src_losses, dtype=np.float64)
         events_c = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
         rps_c = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
 
@@ -226,20 +233,109 @@ def apply_deal_view(
 
     effective_rules = _rules_for_vendor(uplift_set.rules, model_vendor)
     if not effective_rules:
-        return yelt.losses
+        return src_losses
     y_keys = rp_keys_for(yelt)
     rules_json = _serialize_uplift_rules(
         uplift_set,
         {k: i for i, k in enumerate(y_keys)},
         model_vendor=model_vendor,
     )
-    losses_c = np.ascontiguousarray(yelt.losses, dtype=np.float64)
+    losses_c = np.ascontiguousarray(src_losses, dtype=np.float64)
     rps_c = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
     if use_fused:
         events_c = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
         return rle.apply_uplifts_and_thin_yelt(losses_c, events_c, rps_c, rules_json)
     adjusted = rle.apply_uplifts_yelt(losses_c, rps_c, rules_json)
     return thin_losses_for_rules(adjusted, yelt.event_ids, rps_c, effective_rules, rp_keys=y_keys)
+
+
+def _resolve_fx_node_rate(node: Any, yelt_currency: str | None, programme_currency: str | None) -> float:
+    """Resolve conversion multiplier for an explicit `FX_CONVERSION` DAG node."""
+    params = getattr(node, "params", None) or {}
+    for key in ("fxRate", "rate"):
+        raw = params.get(key)
+        if not _is_blank_param(raw):
+            val = float(raw)
+            if not np.isfinite(val) or val <= 0.0:
+                raise ValueError(f"Node {node.node_id} FX rate must be positive")
+            return val
+    from app.engine.pricing_periods_fx import fx_rate_between
+
+    from_ccy = str(params.get("fromCurrency") or yelt_currency or "USD").strip().upper()
+    to_ccy = str(params.get("toCurrency") or programme_currency or "USD").strip().upper()
+    profile_id = str(params.get("fxProfile") or params.get("profileId") or "FX-2027-PLAN").strip() or "FX-2027-PLAN"
+    return fx_rate_between(from_ccy, to_ccy, profile_id=profile_id)
+
+
+def _programme_fx_rate(programme: ProgrammeDeal, yelt: YeltTable) -> tuple[float, str | None]:
+    """Return `(fx_rate, fx_tag)` converting `yelt.currency` into `programme.currency`.
+
+    When the programme graph already includes an explicit `FX_CONVERSION` node, that node
+    governs FX conversion so losses are never double-converted. Otherwise, a mismatch between
+    `yelt.currency` and `programme.currency` converts deterministically via `FX-2027-PLAN`
+    rather than silently relabelling source-currency losses.
+    """
+    if any(n.node_type == NodeType.FX_CONVERSION for n in programme.graph.nodes):
+        return 1.0, None
+    src_ccy = (getattr(yelt, "currency", None) or "USD").strip().upper()
+    deal_ccy = (getattr(programme, "currency", None) or src_ccy).strip().upper()
+    if src_ccy == deal_ccy:
+        return 1.0, None
+    from app.engine.pricing_periods_fx import fx_rate_between
+
+    rate = fx_rate_between(src_ccy, deal_ccy)
+    return rate, f"{src_ccy}->{deal_ccy}@{rate:.6f}"
+
+
+def _find_trial_event_groups(
+    trial_ids: np.ndarray,
+    event_ids: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return `(order, starts, grp_idx)` if any two rows share `(trial_id, event_id)`, else `None`."""
+    n = int(trial_ids.size)
+    if n <= 1 or event_ids.size != n:
+        return None
+    strictly_increasing = bool(
+        np.all(
+            (trial_ids[1:] > trial_ids[:-1])
+            | ((trial_ids[1:] == trial_ids[:-1]) & (event_ids[1:] > event_ids[:-1]))
+        )
+    )
+    if strictly_increasing:
+        return None
+    order = np.lexsort((event_ids, trial_ids))
+    ts = trial_ids[order]
+    es = event_ids[order]
+    is_new = np.empty(n, dtype=bool)
+    is_new[0] = True
+    is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
+    if bool(np.all(is_new)):
+        return None
+    starts = np.flatnonzero(is_new)
+    grp_idx = np.cumsum(is_new) - 1
+    return order, starts, grp_idx
+
+
+def _max_occ_by_trial(
+    trial_ids: np.ndarray,
+    event_ids: np.ndarray,
+    losses: np.ndarray,
+    num_trials: int,
+) -> np.ndarray:
+    """Largest per-event loss in each trial, collapsing multi-row events sharing `(trial_id, event_id)`."""
+    mx = np.zeros(num_trials, dtype=np.float64)
+    if losses.size == 0 or num_trials <= 0:
+        return mx
+    t_idx = trial_ids.astype(np.int64) - 1
+    grouped = _find_trial_event_groups(trial_ids, event_ids)
+    if grouped is not None:
+        order, starts, _grp_idx = grouped
+        ts = t_idx[order]
+        ev_sums = np.add.reduceat(losses[order], starts)
+        np.maximum.at(mx, ts[starts], ev_sums)
+        return mx
+    np.maximum.at(mx, t_idx, losses)
+    return mx
 
 
 def _ep_stats_from_vector(vec: np.ndarray, return_periods: list[float] | None = None) -> dict[str, Any]:
@@ -550,6 +646,11 @@ def _validate_node_params(node: Any) -> None:
     elif t == NodeType.UPLIFT:
         if _num(node, "factor", 1.0) < 0:
             raise ValueError(f"Node {node.node_id} uplift factor must be >= 0")
+    elif t == NodeType.FX_CONVERSION:
+        for key in ("fxRate", "rate"):
+            if key in node.params and not _is_blank_param(node.params.get(key)):
+                if _num(node, key, 1.0) <= 0:
+                    raise ValueError(f"Node {node.node_id} FX rate must be > 0")
     for key in placed_keys:
         if key in node.params:
             share = _num(node, key, 1.0)
@@ -725,7 +826,14 @@ def _compile_rust_dag_plan(
                 )
             else:
                 used_industry = True
-                ind_ev = apply_deal_view(industry_yelt, programme.uplift_set, view, model_vendor=eval_vendor)
+                ind_fx_rate, _ = _programme_fx_rate(programme, industry_yelt)
+                ind_ev = apply_deal_view(
+                    industry_yelt,
+                    programme.uplift_set,
+                    view,
+                    model_vendor=eval_vendor,
+                    fx_rate=ind_fx_rate,
+                )
                 op = {"kind": "ExternalStream", "external_idx": _push_ext(ind_ev)}
         elif nt == NodeType.PORTFOLIO_ROLLUP:
             scope = scope_from_params(
@@ -805,6 +913,11 @@ def _compile_rust_dag_plan(
                 "kind": "Uplift",
                 "factor": _opt_float(node.params.get("factor"), 1.0),
                 "additive_load": _opt_float(node.params.get("additiveLoad"), 0.0),
+            }
+        elif nt == NodeType.FX_CONVERSION:
+            op = {
+                "kind": "FxConversion",
+                "rate": _resolve_fx_node_rate(node, yelt.currency, programme.currency),
             }
         elif nt == NodeType.OCC_XL:
             op = {
@@ -1008,7 +1121,10 @@ def evaluate_programmes_batch_rust(
                 keep_mx_ids = keep_out_ids if need_occurrence else set()
 
             eval_vendor = _resolve_eval_vendor(prog, prog_yelt)
-            base_losses = apply_deal_view(prog_yelt, prog.uplift_set, view, model_vendor=eval_vendor)
+            fx_rate, _ = _programme_fx_rate(prog, prog_yelt)
+            base_losses = apply_deal_view(
+                prog_yelt, prog.uplift_set, view, model_vendor=eval_vendor, fx_rate=fx_rate
+            )
             f_univ = filter_pair_universes(prog.graph, prog.sim_set_id, None)
             compiled = _compile_rust_dag_plan(
                 programme=prog,
@@ -1149,10 +1265,14 @@ def evaluate_programme_dag(
     used_industry_yelt = False
     used_snapshots: dict[str, str] = {}
 
+    fx_rate, fx_tag = _programme_fx_rate(programme, yelt)
+
     for view in target_views:
         view_key = view.value
         eval_vendor = _resolve_eval_vendor(programme, yelt)
-        base_losses = apply_deal_view(yelt, programme.uplift_set, view, model_vendor=eval_vendor)
+        base_losses = apply_deal_view(
+            yelt, programme.uplift_set, view, model_vendor=eval_vendor, fx_rate=fx_rate
+        )
 
         # Fast path: execute the entire DAG in one GIL-released Rust call when Studio metrics/caching aren't needed.
         if not compute_metrics and hasattr(rle, "eval_dag_rust"):
@@ -1235,6 +1355,9 @@ def evaluate_programme_dag(
             "sim_set": yelt.content_hash,
             "view": view_key,
             "vendor": eval_vendor,
+            "fx": fx_tag or "",
+            "yelt_ccy": (getattr(yelt, "currency", None) or "USD").upper(),
+            "ccy": (programme.currency or "USD").upper(),
             "pvm": pvm_sig,
             "uplift": programme.uplift_set.content_hash if view == ViewOfRisk.ADJUSTED else "UNADJ",
             "tax": region_taxonomy_signature(),
@@ -1249,13 +1372,13 @@ def evaluate_programme_dag(
         node_metrics: list[NodeViewMetrics] = []
         resolved_snapshots: dict[str, tuple[np.ndarray, str]] = {}
         remaining_uses = dict(out_counts)
+        ev_ids_u64 = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
 
         def _ann_and_mx(ev: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             if not compute_metrics:
                 return _ZERO_TRIALS, _ZERO_TRIALS
             ann_v = np.bincount(yelt.trial_ids - 1, weights=ev, minlength=yelt.num_trials)
-            mx_v = np.zeros(yelt.num_trials, dtype=np.float64)
-            np.maximum.at(mx_v, yelt.trial_ids - 1, ev)
+            mx_v = _max_occ_by_trial(yelt.trial_ids, ev_ids_u64, ev, yelt.num_trials)
             return ann_v, mx_v
 
         for nid in topo:
@@ -1279,9 +1402,16 @@ def evaluate_programme_dag(
                     resolved_snapshots[snap_cache_key] = portfolio_unl_resolver(scope, view)
                 snap_hash = resolved_snapshots[snap_cache_key][1]
                 used_snapshots[scope.manifest_key()] = snap_hash
+            fx_node_rate = (
+                _resolve_fx_node_rate(node, yelt.currency, programme.currency)
+                if node.node_type == NodeType.FX_CONVERSION
+                else None
+            )
             node_key = canonical_hash({
                 "src": view_source_hash if not in_edges else "",
                 "ind": industry_yelt.content_hash if (industry_yelt and node.node_type == NodeType.INDUSTRY_INDEX_SOURCE) else "",
+                "ind_ccy": (getattr(industry_yelt, "currency", None) or "USD").upper() if (industry_yelt and node.node_type == NodeType.INDUSTRY_INDEX_SOURCE) else "",
+                "fx_rate": fx_node_rate,
                 "snap": snap_hash,
                 "upstream": upstream_sig,
                 "type": node.node_type.value,
@@ -1405,7 +1535,14 @@ def evaluate_programme_dag(
                             "The programme losses are not used as the index, and the index is not used as the programme."
                         )
                     else:
-                        ev_out = apply_deal_view(industry_yelt, programme.uplift_set, view, model_vendor=eval_vendor)
+                        ind_fx_rate, _ = _programme_fx_rate(programme, industry_yelt)
+                        ev_out = apply_deal_view(
+                            industry_yelt,
+                            programme.uplift_set,
+                            view,
+                            model_vendor=eval_vendor,
+                            fx_rate=ind_fx_rate,
+                        )
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.PORTFOLIO_ROLLUP:
                     if portfolio_unl_resolver is not None:
@@ -1468,9 +1605,19 @@ def evaluate_programme_dag(
                 elif node.node_type == NodeType.LOSS_SIZE_FILTER:
                     min_l = _opt_float(node.params.get("minLoss"), 0.0)
                     max_l = _opt_nullable_float(node, "maxLoss")
-                    mask = combined >= min_l
-                    if max_l is not None:
-                        mask &= combined <= max_l
+                    grouped = _find_trial_event_groups(yelt.trial_ids, ev_ids_u64)
+                    if grouped is not None:
+                        te_ord, starts, grp_idx = grouped
+                        ev_sums = np.add.reduceat(combined[te_ord], starts)
+                        row_totals = np.empty(len(combined), dtype=np.float64)
+                        row_totals[te_ord] = ev_sums[grp_idx]
+                        mask = row_totals >= min_l
+                        if max_l is not None:
+                            mask &= row_totals <= max_l
+                    else:
+                        mask = combined >= min_l
+                        if max_l is not None:
+                            mask &= combined <= max_l
                     ev_out = np.where(mask, combined, 0.0)
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.EVENT_ORDER_FILTER:
@@ -1485,12 +1632,17 @@ def evaluate_programme_dag(
                         np.ascontiguousarray(combined, dtype=np.float64),
                         yelt.num_trials,
                         eo_json,
+                        ev_ids_u64,
                     )
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.UPLIFT:
                     factor = _opt_float(node.params.get("factor"), 1.0)
                     add_load = _opt_float(node.params.get("additiveLoad"), 0.0)
                     ev_out = np.where(combined > 0.0, np.maximum(combined * factor + add_load, 0.0), 0.0)
+                    ann, mx = _ann_and_mx(ev_out)
+                elif node.node_type == NodeType.FX_CONVERSION:
+                    rate = _resolve_fx_node_rate(node, yelt.currency, programme.currency)
+                    ev_out = combined * float(rate)
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.OCC_XL:
                     p_json = json.dumps({
@@ -1507,6 +1659,7 @@ def evaluate_programme_dag(
                         np.ascontiguousarray(combined, dtype=np.float64),
                         yelt.num_trials,
                         p_json,
+                        ev_ids_u64,
                     )
                 elif node.node_type == NodeType.AGG_XL:
                     p_json = json.dumps({
@@ -1521,6 +1674,7 @@ def evaluate_programme_dag(
                         np.ascontiguousarray(combined, dtype=np.float64),
                         yelt.num_trials,
                         p_json,
+                        ev_ids_u64,
                     )
                 elif node.node_type in (NodeType.QUOTA_SHARE, NodeType.AGG_QUOTA_SHARE):
                     p_json = json.dumps({
@@ -1534,6 +1688,7 @@ def evaluate_programme_dag(
                         np.ascontiguousarray(combined, dtype=np.float64),
                         yelt.num_trials,
                         p_json,
+                        ev_ids_u64,
                     )
                 elif node.node_type == NodeType.SURPLUS_SHARE:
                     p_json = json.dumps({
@@ -1547,6 +1702,7 @@ def evaluate_programme_dag(
                         np.ascontiguousarray(combined, dtype=np.float64),
                         yelt.num_trials,
                         p_json,
+                        ev_ids_u64,
                     )
                 elif node.node_type == NodeType.ILW_OPTION:
                     trig = _opt_float(node.params.get("trigger"), 40.0)
@@ -1557,7 +1713,60 @@ def evaluate_programme_dag(
                     trig_type = str(node.params.get("triggerType") or "BINARY").upper()
                     cap = lim * placed
                     trial_idx = yelt.trial_ids - 1
-                    if trig_type == "PRO_RATA" and exh > trig:
+                    grouped_ilw = (
+                        _find_trial_event_groups(yelt.trial_ids, ev_ids_u64)
+                        if trig_type != "AGGREGATE"
+                        else None
+                    )
+                    if grouped_ilw is not None:
+                        g_ord, g_starts, g_idx = grouped_ilw
+                        c_trials = yelt.trial_ids[g_ord][g_starts]
+                        c_events = ev_ids_u64[g_ord][g_starts]
+                        c_days = np.minimum.reduceat(yelt.day_of_year[g_ord], g_starts)
+                        c_losses = np.add.reduceat(combined[g_ord], g_starts)
+                        c_pos = np.maximum(combined[g_ord], 0.0)
+                        c_pos_sums = np.add.reduceat(c_pos, g_starts)
+                        c_counts = np.diff(np.append(g_starts, len(combined))).astype(np.float64)
+                        c_tidx = c_trials - 1
+                        if trig_type == "PRO_RATA" and exh > trig:
+                            c_pay, ann, mx = _pro_rata_occurrence_payments(
+                                c_losses, c_trials, c_days, c_events, trig, exh, cap, yelt.num_trials
+                            )
+                        elif trig_type == "SECOND_EVENT":
+                            exceed = c_losses >= trig
+                            counts = np.bincount(c_tidx, weights=exceed.astype(np.float64), minlength=yelt.num_trials)
+                            hit_trial = counts >= 2.0
+                            ann = np.where(hit_trial, cap, 0.0)
+                            c_pay = np.where(
+                                exceed & hit_trial[c_tidx],
+                                cap / np.maximum(counts[c_tidx], 1.0),
+                                0.0,
+                            )
+                            if compute_metrics:
+                                mx = np.zeros(yelt.num_trials, dtype=np.float64)
+                                np.maximum.at(mx, c_tidx, c_pay)
+                            else:
+                                mx = _ZERO_TRIALS
+                        else:
+                            c_pay = np.zeros_like(c_losses)
+                            hit_pos = np.flatnonzero(c_losses >= trig)
+                            if len(hit_pos):
+                                # Match Rust eval_ilw_option chronological order: (trial_id, day_of_year, event_id).
+                                chrono = np.lexsort((c_events[hit_pos], c_days[hit_pos], c_tidx[hit_pos]))
+                                hit_chrono = hit_pos[chrono]
+                                _, first_idx = np.unique(c_tidx[hit_chrono], return_index=True)
+                                c_pay[hit_chrono[first_idx]] = cap
+                            mx = np.zeros(yelt.num_trials, dtype=np.float64)
+                            np.maximum.at(mx, c_tidx, c_pay)
+                            ann = mx.copy()
+                        row_pay_ord = np.where(
+                            c_pos_sums[g_idx] > 1e-12,
+                            c_pay[g_idx] * (c_pos / np.maximum(c_pos_sums[g_idx], 1e-12)),
+                            c_pay[g_idx] / np.maximum(c_counts[g_idx], 1.0),
+                        )
+                        ev_out = np.empty_like(combined)
+                        ev_out[g_ord] = row_pay_ord
+                    elif trig_type == "PRO_RATA" and exh > trig:
                         ev_out, ann, mx = _pro_rata_occurrence_payments(
                             combined,
                             yelt.trial_ids,
@@ -1581,8 +1790,7 @@ def evaluate_programme_dag(
                             0.0,
                         )
                         if compute_metrics:
-                            mx = np.zeros(yelt.num_trials, dtype=np.float64)
-                            np.maximum.at(mx, trial_idx, ev_out)
+                            mx = _max_occ_by_trial(yelt.trial_ids, ev_ids_u64, ev_out, yelt.num_trials)
                         else:
                             mx = _ZERO_TRIALS
                     elif trig_type == "SECOND_EVENT":
@@ -1628,14 +1836,14 @@ def evaluate_programme_dag(
                         np.ascontiguousarray(combined, dtype=np.float64),
                         yelt.num_trials,
                         layers_json,
+                        ev_ids_u64,
                     )
                 else:
                     # Multi-input or weighted COMBINATION / PRICING_OUTPUT / YELT_OUTPUT / EP_OUTPUT
                     ev_out = combined
                     ann = np.bincount(yelt.trial_ids - 1, weights=ev_out, minlength=yelt.num_trials)
                     if compute_metrics:
-                        mx = np.zeros(yelt.num_trials, dtype=np.float64)
-                        np.maximum.at(mx, yelt.trial_ids - 1, ev_out)
+                        mx = _max_occ_by_trial(yelt.trial_ids, ev_ids_u64, ev_out, yelt.num_trials)
                     else:
                         mx = _ZERO_TRIALS
                     rip_acc = np.zeros(yelt.num_trials, dtype=np.float64)
@@ -1657,9 +1865,12 @@ def evaluate_programme_dag(
             # OEP is the largest event in the trial, from the same event stream as the annual sum.
             # Only computed when a constraint asks for it, so the default solve keeps one matrix.
             if need_occurrence and mx is _ZERO_TRIALS:
-                mx = np.zeros(yelt.num_trials, dtype=np.float64)
                 if ev_out is not None and len(ev_out) == len(yelt.trial_ids):
-                    np.maximum.at(mx, yelt.trial_ids - 1, np.asarray(ev_out, dtype=np.float64))
+                    mx = _max_occ_by_trial(
+                        yelt.trial_ids, ev_ids_u64, np.asarray(ev_out, dtype=np.float64), yelt.num_trials
+                    )
+                else:
+                    mx = np.zeros(yelt.num_trials, dtype=np.float64)
             if compute_metrics or need_occurrence:
                 node_mx[nid] = mx
                 if compute_metrics and ep is not None:
@@ -1777,6 +1988,15 @@ def evaluate_programme_dag(
         "uplift_set": programme.uplift_set.content_hash,
         "graph": programme.graph.content_hash,
     }
+    if fx_tag:
+        breadcrumb.append(
+            BreadcrumbStep(
+                entity_type="FX_CONVERSION",
+                entity_id=fx_tag,
+                label=f"FX Conversion ({fx_tag}, FX-2027-PLAN)",
+            )
+        )
+        input_hashes["fx_conversion"] = fx_tag
     if used_industry_yelt and industry_yelt is not None:
         breadcrumb.append(
             BreadcrumbStep(
@@ -1787,6 +2007,16 @@ def evaluate_programme_dag(
             )
         )
         input_hashes["industry_sim_set"] = industry_yelt.content_hash
+        _, ind_fx_tag = _programme_fx_rate(programme, industry_yelt)
+        if ind_fx_tag:
+            breadcrumb.append(
+                BreadcrumbStep(
+                    entity_type="FX_CONVERSION",
+                    entity_id=ind_fx_tag,
+                    label=f"Industry Index FX Conversion ({ind_fx_tag}, FX-2027-PLAN)",
+                )
+            )
+            input_hashes["industry_fx_conversion"] = ind_fx_tag
     for snap_date, snap_hash in sorted(used_snapshots.items()):
         breadcrumb.append(
             BreadcrumbStep(

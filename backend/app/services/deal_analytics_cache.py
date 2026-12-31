@@ -40,6 +40,7 @@ from app.engine.experience_blend import (
 )
 from app.engine.pricing_link import (
     _layer_limit_1x,
+    _node_brokerage_pct,
     cascade_participation,
     is_hedge_direction,
     node_rip_cap_terms,
@@ -69,6 +70,7 @@ class _LayerBaseline:
     prem_1x: float
     line_share: float
     line_premium: float
+    brokerage_pct: float
     in_programme_rollup: bool
 
 
@@ -116,6 +118,8 @@ def _programme_sig(p: ProgrammeDeal) -> dict[str, Any]:
         "esl": p.estimated_signed_line,
         "lim": float(getattr(p, "limit", 0.0) or 0.0),
         "prem": float(getattr(p, "deposit_premium", 0.0) or 0.0),
+        "brok": float(getattr(p, "brokerage_pct", 0.0) or 0.0),
+        "ccy": str(getattr(p, "currency", "USD") or "USD"),
         "rol": float(getattr(p, "rol", 0.0) or 0.0),
         "col": float(getattr(p, "collateral_required", 0.0) or 0.0),
         "sid": p.sim_set_id,
@@ -199,6 +203,11 @@ def _extract_layer_baselines(
         line_prem = prem_100 * line_share
         if node.node_type == NodeType.CASCADING_TOWER and basis == "SIGNED":
             _, prem_100, line_prem, _, _ = cascade_participation(node, subject.signed_line)
+        brok_pct = _node_brokerage_pct(
+            node,
+            is_hedge=subject_hedge,
+            default_brokerage=float(getattr(subject, "brokerage_pct", 0.0) or 0.0),
+        )
         if placed <= 1e-8:
             baselines.append(
                 _LayerBaseline(
@@ -210,6 +219,7 @@ def _extract_layer_baselines(
                     prem_1x=0.0,
                     line_share=line_share,
                     line_premium=0.0,
+                    brokerage_pct=brok_pct,
                     in_programme_rollup=n_ep.node_id in rollup_layer_ids,
                 )
             )
@@ -252,6 +262,7 @@ def _extract_layer_baselines(
                 prem_1x=prem_100,
                 line_share=line_share,
                 line_premium=line_prem,
+                brokerage_pct=brok_pct,
                 in_programme_rollup=n_ep.node_id in rollup_layer_ids,
             )
         )
@@ -371,6 +382,8 @@ def _reproject_response(
     new_prog_rip_line = 0.0
     new_prog_prem_full = 0.0
     new_prog_prem_line = 0.0
+    new_prog_brok_full = 0.0
+    new_prog_brok_line = 0.0
 
     for n_ep in adj.nodes:
         b = base_by_node.get(n_ep.node_id)
@@ -398,9 +411,13 @@ def _reproject_response(
         if entry.subject_is_hedge:
             pf = new_el_1x - b.prem_1x - new_rip_1x
             pl = new_el_line - b.line_premium - new_rip_line
+            brok_1x = 0.0
+            brok_line = 0.0
         else:
-            pf = b.prem_1x + new_rip_1x - new_el_1x
-            pl = b.line_premium + new_rip_line - new_el_line
+            brok_1x = b.prem_1x * b.brokerage_pct
+            brok_line = b.line_premium * b.brokerage_pct
+            pf = b.prem_1x - brok_1x + new_rip_1x - new_el_1x
+            pl = b.line_premium - brok_line + new_rip_line - new_el_line
 
         n_ep.full.expected_loss = round(new_el_1x, 4)
         n_ep.full.expected_rip = round(new_rip_1x, 4)
@@ -417,13 +434,15 @@ def _reproject_response(
             new_prog_rip_line += new_rip_line
             new_prog_prem_full += b.prem_1x
             new_prog_prem_line += b.line_premium
+            new_prog_brok_full += brok_1x
+            new_prog_brok_line += brok_line
 
     if entry.subject_is_hedge:
         new_prog_profit_full = new_prog_el_full - new_prog_prem_full - new_prog_rip_full
         new_prog_profit_line = new_prog_el_line - new_prog_prem_line - new_prog_rip_line
     else:
-        new_prog_profit_full = new_prog_prem_full + new_prog_rip_full - new_prog_el_full
-        new_prog_profit_line = new_prog_prem_line + new_prog_rip_line - new_prog_el_line
+        new_prog_profit_full = new_prog_prem_full - new_prog_brok_full + new_prog_rip_full - new_prog_el_full
+        new_prog_profit_line = new_prog_prem_line - new_prog_brok_line + new_prog_rip_line - new_prog_el_line
 
     adj.programme_full.expected_loss = round(new_prog_el_full, 4)
     adj.programme_full.expected_rip = round(new_prog_rip_full, 4)

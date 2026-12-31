@@ -22,6 +22,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from app.engine.pricing_link import _node_brokerage_pct
 from app.models.deal_analytics import DealAnalyticsResponse
 from app.models.domain import DagEvalResponse, GraphNodeSpec, ProgrammeDeal
 from app.models.enums import NodeType
@@ -591,6 +592,8 @@ def build_programme_tearsheet_excel(
         "Our Limit",
         "Prem 100%",
         "Our Prem",
+        "Brok %",
+        "Our Brok",
         "ROL",
         "Unadj EL",
         "Adj EL",
@@ -647,6 +650,15 @@ def build_programme_tearsheet_excel(
         att_100 = _attachment_for_node(gnode) if is_layer else None
         share = _effective_layer_share(programme, gnode, counts_in_programme=counts_in_prog) if is_layer else None
         prem_100 = _premium_100_for_node(gnode) if is_layer else None
+        brok_pct = (
+            _node_brokerage_pct(
+                gnode,
+                is_hedge=is_hedge,
+                default_brokerage=float(getattr(programme, "brokerage_pct", 0.0) or 0.0),
+            )
+            if is_layer
+            else None
+        )
         row_fill = _WARN_FILL if (is_layer and not counts_in_prog) else (_ZEBRA_FILL if zebra else None)
 
         # If a layer is excluded with 0% share, keep its 100% terms visible while showing 0% share & $0 Our Limit/Prem
@@ -660,24 +672,28 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_layers, row_idx, 8, f"=E{row_idx}*G{row_idx}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 9, prem_100, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 10, f"=I{row_idx}*G{row_idx}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 11, f"=IF(E{row_idx}>0,I{row_idx}/E{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 12, round(u_el, 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 13, round(a_el, 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 14, f"=IF(L{row_idx}>0,(M{row_idx}-L{row_idx})/L{row_idx},0)", num_fmt=_FMT_PCT_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 15, round(float(a.expected_rip), 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 16, round(float(a.sd), 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 17, round(tvar250, 4), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 18, f"=IF(H{row_idx}>0,M{row_idx}/H{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 19, f"=IF(J{row_idx}>0,M{row_idx}/J{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        profit_formula = (f"=M{row_idx}-J{row_idx}-O{row_idx}" if is_hedge else f"=J{row_idx}+O{row_idx}-M{row_idx}") if is_layer else None
-        _set_cell(ws_layers, row_idx, 20, profit_formula, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 21, round(tech_price, 4) if tech_price is not None else None, num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 22, f'=IF(ISNUMBER(U{row_idx}),IF(U{row_idx}>0,J{row_idx}/U{row_idx},""),"")' if is_layer else None, num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 11, brok_pct, num_fmt=_FMT_PCT_1, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 12, f"=J{row_idx}*K{row_idx}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 13, f"=IF(E{row_idx}>0,I{row_idx}/E{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 14, round(u_el, 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 15, round(a_el, 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 16, f"=IF(N{row_idx}>0,(O{row_idx}-N{row_idx})/N{row_idx},0)", num_fmt=_FMT_PCT_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 17, round(float(a.expected_rip), 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 18, round(float(a.sd), 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 19, round(tvar250, 4), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 20, f"=IF(H{row_idx}>0,O{row_idx}/H{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 21, f"=IF(J{row_idx}>0,O{row_idx}/J{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        profit_formula = (f"=O{row_idx}-J{row_idx}-Q{row_idx}" if is_hedge else f"=J{row_idx}-L{row_idx}+Q{row_idx}-O{row_idx}") if is_layer else None
+        _set_cell(ws_layers, row_idx, 22, profit_formula, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 23, round(tech_price, 4) if tech_price is not None else None, num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 24, f'=IF(ISNUMBER(W{row_idx}),IF(W{row_idx}>0,J{row_idx}/W{row_idx},""),"")' if is_layer else None, num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
 
     # Section 1: Active / Bound Programme Layers (included in totals)
     r = _write_section_bar(ws_layers, r, "1. Active / Bound Programme Layers (Included in Programme Totals & Rollup)", n_lcols)
     r = _style_header_row(ws_layers, r, layer_headers, num_cols_from=5)
     layer_tot_row: int | None = None
+    layer_start_row: int | None = None
+    layer_end_row: int | None = None
     if active_layer_nodes:
         s_r = r
         for idx, a in enumerate(active_layer_nodes):
@@ -686,6 +702,8 @@ def build_programme_tearsheet_excel(
             _write_layer_row(r, a, is_layer=True, counts_in_prog=True, status_text=st, rollup_note="YES", zebra=idx % 2 == 1)
             r += 1
         e_r = r - 1
+        layer_start_row = s_r
+        layer_end_row = e_r
         tot_r = r
         _set_cell(ws_layers, tot_r, 1, "TOTAL PROGRAMME LAYERS", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
         _set_cell(ws_layers, tot_r, 2, f"{len(active_layer_nodes)} active", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
@@ -696,22 +714,24 @@ def build_programme_tearsheet_excel(
             (8, _FMT_MONEY_2),
             (9, _FMT_MONEY_2),
             (10, _FMT_MONEY_2),
-            (12, _FMT_MONEY_3),
-            (13, _FMT_MONEY_3),
+            (12, _FMT_MONEY_2),
+            (14, _FMT_MONEY_3),
             (15, _FMT_MONEY_3),
-            (20, _FMT_MONEY_2),
-            (21, _FMT_MONEY_3),
+            (17, _FMT_MONEY_3),
+            (22, _FMT_MONEY_2),
+            (23, _FMT_MONEY_3),
         ):
             col_l = _c(col_i)
             _set_cell(ws_layers, tot_r, col_i, f"=SUM({col_l}{s_r}:{col_l}{e_r})", num_fmt=fmt, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        for empty_c in (6, 16, 17):
+        for empty_c in (6, 18, 19):
             _set_cell(ws_layers, tot_r, empty_c, None, fill=_TOTAL_FILL, border=_BORDER_TOTAL)
         _set_cell(ws_layers, tot_r, 7, f"=IF(E{tot_r}>0,H{tot_r}/E{tot_r},0)", num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 11, f"=IF(E{tot_r}>0,I{tot_r}/E{tot_r},0)", num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 14, f"=IF(L{tot_r}>0,(M{tot_r}-L{tot_r})/L{tot_r},0)", num_fmt=_FMT_PCT_SIGNED, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 18, f"=IF(H{tot_r}>0,M{tot_r}/H{tot_r},0)", num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 19, f"=IF(J{tot_r}>0,M{tot_r}/J{tot_r},0)", num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-        _set_cell(ws_layers, tot_r, 22, f'=IF(U{tot_r}>0,J{tot_r}/U{tot_r},"")', num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 11, f"=IF(J{tot_r}>0,L{tot_r}/J{tot_r},0)", num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 13, f"=IF(E{tot_r}>0,I{tot_r}/E{tot_r},0)", num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 16, f"=IF(N{tot_r}>0,(O{tot_r}-N{tot_r})/N{tot_r},0)", num_fmt=_FMT_PCT_SIGNED, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 20, f"=IF(H{tot_r}>0,O{tot_r}/H{tot_r},0)", num_fmt=_FMT_PCT_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 21, f"=IF(J{tot_r}>0,O{tot_r}/J{tot_r},0)", num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+        _set_cell(ws_layers, tot_r, 24, f'=IF(W{tot_r}>0,J{tot_r}/W{tot_r},"")', num_fmt=_FMT_PCT_1, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
         layer_tot_row = tot_r
         r += 2
     else:
@@ -937,6 +957,12 @@ def build_programme_tearsheet_excel(
             _set_cell(ws_marg, dr, 3, float(p_line.premium), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
             _set_cell(ws_marg, dr, 4, da.line_basis_label, font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
             dr += 1
+            r_brok = dr
+            _set_cell(ws_marg, dr, 1, "Less: Brokerage", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
+            _set_cell(ws_marg, dr, 2, float(getattr(p_full, "brokerage", 0.0) or 0.0), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+            _set_cell(ws_marg, dr, 3, float(getattr(p_line, "brokerage", 0.0) or 0.0), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+            _set_cell(ws_marg, dr, 4, "Layer brokerage (falls back to contract brokerage)", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
+            dr += 1
             r_el = dr
             _set_cell(ws_marg, dr, 1, "Expected Loss (Adjusted / Experience Mix)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
             _set_cell(ws_marg, dr, 2, float(p_full.expected_loss), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
@@ -950,11 +976,11 @@ def build_programme_tearsheet_excel(
             dr += 1
             r_prof = dr
             _set_cell(ws_marg, dr, 1, "Expected Profit", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
-            pf_full_f = f"=B{r_el}-B{r_prem}-B{r_rip}" if is_hedge else f"=B{r_prem}+B{r_rip}-B{r_el}"
-            pf_line_f = f"=C{r_el}-C{r_prem}-C{r_rip}" if is_hedge else f"=C{r_prem}+C{r_rip}-C{r_el}"
+            pf_full_f = f"=B{r_el}-B{r_prem}-B{r_rip}" if is_hedge else f"=B{r_prem}-B{r_brok}+B{r_rip}-B{r_el}"
+            pf_line_f = f"=C{r_el}-C{r_prem}-C{r_rip}" if is_hedge else f"=C{r_prem}-C{r_brok}+C{r_rip}-C{r_el}"
             _set_cell(ws_marg, dr, 2, pf_full_f, num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
             _set_cell(ws_marg, dr, 3, pf_line_f, num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-            _set_cell(ws_marg, dr, 4, "Hedge: EL - Prem - RIP" if is_hedge else "Long: Prem + RIP - EL", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
+            _set_cell(ws_marg, dr, 4, "Hedge: EL - Prem - RIP" if is_hedge else "Long: Prem - Brok + RIP - EL", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
             dr += 1
             r_elr = dr
             _set_cell(ws_marg, dr, 1, "Expected Loss Ratio (ELR)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
@@ -964,6 +990,8 @@ def build_programme_tearsheet_excel(
 
             marg_refs["prem_full"] = f"'Marginal & RoC'!B{r_prem}"
             marg_refs["prem_line"] = f"'Marginal & RoC'!C{r_prem}"
+            marg_refs["brok_full"] = f"'Marginal & RoC'!B{r_brok}"
+            marg_refs["brok_line"] = f"'Marginal & RoC'!C{r_brok}"
             marg_refs["el_full"] = f"'Marginal & RoC'!B{r_el}"
             marg_refs["el_line"] = f"'Marginal & RoC'!C{r_el}"
             marg_refs["rip_full"] = f"'Marginal & RoC'!B{r_rip}"
@@ -1286,13 +1314,27 @@ def build_programme_tearsheet_excel(
     _set_cell(ws_exec, er, 4, "= Premium / Limit", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
 
+    r_ebrok = er
+    _set_cell(ws_exec, er, 1, "Less: Brokerage", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
+    if "brok_full" in marg_refs:
+        _set_cell(ws_exec, er, 2, f"={marg_refs['brok_full']}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, f"={marg_refs['brok_line']}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    elif layer_tot_row is not None and layer_start_row is not None and layer_end_row is not None:
+        _set_cell(ws_exec, er, 2, f"=SUMPRODUCT('Layer Structure'!I{layer_start_row}:I{layer_end_row},'Layer Structure'!K{layer_start_row}:K{layer_end_row})", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, f"='Layer Structure'!L{layer_tot_row}", num_fmt=_FMT_MONEY_2, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    else:
+        _set_cell(ws_exec, er, 2, 0.0, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, 0.0, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    _set_cell(ws_exec, er, 4, "Linked to Deal Analytics / Active Programme Layers", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
+    er += 1
+
     r_eel = er
     _set_cell(ws_exec, er, 1, "Expected Loss (Adjusted / Mix)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
     if "el_full" in marg_refs:
         _set_cell(ws_exec, er, 2, f"={marg_refs['el_full']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"={marg_refs['el_line']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     elif layer_tot_row is not None:
-        _set_cell(ws_exec, er, 3, f"='Layer Structure'!M{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, f"='Layer Structure'!O{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     _set_cell(ws_exec, er, 4, "Includes active Experience Mix weights", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
 
@@ -1302,14 +1344,14 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_exec, er, 2, f"={marg_refs['rip_full']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"={marg_refs['rip_line']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     elif layer_tot_row is not None:
-        _set_cell(ws_exec, er, 3, f"='Layer Structure'!O{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, f"='Layer Structure'!Q{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     er += 1
 
     r_eprof = er
     _set_cell(ws_exec, er, 1, "Expected Profit", font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
-    _set_cell(ws_exec, er, 2, f"=B{r_eel}-B{r_eprem}-B{r_erip}" if is_hedge else f"=B{r_eprem}+B{r_erip}-B{r_eel}", num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-    _set_cell(ws_exec, er, 3, f"=C{r_eel}-C{r_eprem}-C{r_erip}" if is_hedge else f"=C{r_eprem}+C{r_erip}-C{r_eel}", num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-    _set_cell(ws_exec, er, 4, "= EL - Prem - RIP" if is_hedge else "= Prem + RIP - EL", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
+    _set_cell(ws_exec, er, 2, f"=B{r_eel}-B{r_eprem}-B{r_erip}" if is_hedge else f"=B{r_eprem}-B{r_ebrok}+B{r_erip}-B{r_eel}", num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+    _set_cell(ws_exec, er, 3, f"=C{r_eel}-C{r_eprem}-C{r_erip}" if is_hedge else f"=C{r_eprem}-C{r_ebrok}+C{r_erip}-C{r_eel}", num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+    _set_cell(ws_exec, er, 4, "= EL - Prem - RIP" if is_hedge else "= Prem - Brok + RIP - EL", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
     er += 1
 
     _set_cell(ws_exec, er, 1, "Expected Loss Ratio (ELR)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)

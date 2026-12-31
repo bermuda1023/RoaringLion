@@ -8,7 +8,7 @@ import time
 import numpy as np
 import roaring_lion_engine as rle
 
-from app.engine.sim_generator import RP_TO_ID, YeltTable
+from app.engine.sim_generator import YeltTable, rp_keys_for
 from app.models.domain import BreadcrumbStep
 from app.models.enums import ContractDirection, IlwTriggerType
 from app.models.phase1 import IlwPriceRequest, IlwPriceResponse
@@ -20,6 +20,8 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
 
     `ind_yelt.losses` are in $B industry loss.
     """
+    yelt_keys = rp_keys_for(ind_yelt)
+    key_to_id = {str(k).strip().upper(): idx for idx, k in enumerate(yelt_keys)}
     allowed = set(req.region_perils)
     if not allowed or "ALL" in allowed:
         mask = np.ones(len(ind_yelt.losses), dtype=bool)
@@ -30,10 +32,10 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
         if "US-ALL-WS" in expanded:
             expanded.discard("US-ALL-WS")
             expanded.update(("US-FL-WS", "US-TX-WS", "US-SE-WS", "US-NE-WS"))
-        unknown = sorted(k for k in expanded if k not in RP_TO_ID)
+        unknown = sorted(k for k in expanded if str(k).strip().upper() not in key_to_id)
         if unknown:
             raise ValueError(f"Unknown region-peril code(s): {', '.join(unknown[:8])}.")
-        allowed_ids = [RP_TO_ID[k] for k in expanded]
+        allowed_ids = [key_to_id[str(k).strip().upper()] for k in expanded]
         mask = np.isin(ind_yelt.rp_ids, allowed_ids)
 
     ind_vals = np.where(mask, ind_yelt.losses, 0.0)
@@ -41,10 +43,29 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
     trig = req.trigger_bn
     exh = req.exhaustion_bn if (req.exhaustion_bn is not None and req.exhaustion_bn > trig) else trig
 
+    # Collapse multi-row events sharing (trial_id, event_id) before occurrence/trigger checks.
+    ev_trials = ind_yelt.trial_ids
+    ev_ids = ind_yelt.event_ids
+    ev_days = ind_yelt.day_of_year
+    ev_vals = ind_vals
+    if len(ev_vals) > 1 and req.trigger_type != IlwTriggerType.AGGREGATE:
+        te_order = np.lexsort((ev_ids, ev_trials))
+        ts = ev_trials[te_order]
+        es = ev_ids[te_order]
+        is_new = np.empty(len(ts), dtype=bool)
+        is_new[0] = True
+        is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
+        if not np.all(is_new):
+            starts = np.flatnonzero(is_new)
+            ev_trials = ts[starts]
+            ev_ids = es[starts]
+            ev_days = ev_days[te_order][starts]
+            ev_vals = np.add.reduceat(ind_vals[te_order], starts)
+
     if req.trigger_type == IlwTriggerType.BINARY:
         # Per-trial max industry event >= trigger => full limit payout
         max_ev = np.zeros(n_trials, dtype=np.float64)
-        np.maximum.at(max_ev, ind_yelt.trial_ids - 1, ind_vals)
+        np.maximum.at(max_ev, ev_trials - 1, ev_vals)
         hit = max_ev >= trig
         payout = np.where(hit, req.limit_m, 0.0)
         attach_prob = float(np.mean(hit)) * 100.0
@@ -54,15 +75,15 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
         # limit is used up. The year pays min(limit, sum of those recoveries), not the
         # single largest event.
         span = max(exh - trig, 1e-6)
-        raw_ev = np.clip((ind_vals - trig) / span, 0.0, 1.0) * req.limit_m
+        raw_ev = np.clip((ev_vals - trig) / span, 0.0, 1.0) * req.limit_m
         order = np.lexsort((
-            np.arange(len(ind_vals), dtype=np.int64),
-            ind_yelt.event_ids,
-            ind_yelt.day_of_year,
-            ind_yelt.trial_ids,
+            np.arange(len(ev_vals), dtype=np.int64),
+            ev_ids,
+            ev_days,
+            ev_trials,
         ))
         raw_ord = raw_ev[order]
-        trial_ord = ind_yelt.trial_ids[order]
+        trial_ord = ev_trials[order]
         change = np.empty(len(raw_ord), dtype=bool)
         if len(raw_ord):
             change[0] = True
@@ -82,7 +103,7 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
             pay[order] = capped - prev_cap
         else:
             pay = raw_ev
-        payout = np.bincount(ind_yelt.trial_ids - 1, weights=pay, minlength=n_trials)
+        payout = np.bincount(ev_trials - 1, weights=pay, minlength=n_trials)
         attach_prob = float(np.mean(payout > 1e-12)) * 100.0
         exhaust_prob = float(np.mean(payout >= req.limit_m - 1e-9)) * 100.0
     elif req.trigger_type == IlwTriggerType.AGGREGATE:
@@ -98,10 +119,10 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
             attach_prob = float(np.mean(hit)) * 100.0
             exhaust_prob = attach_prob
     else:
-        # SECOND_EVENT: triggers only if >= 2 events in the same trial exceed trigger_bn
+        # SECOND_EVENT: triggers only if >= 2 distinct events in the same trial exceed trigger_bn
         exceed_counts = np.bincount(
-            ind_yelt.trial_ids - 1,
-            weights=(ind_vals >= trig).astype(np.float64),
+            ev_trials - 1,
+            weights=(ev_vals >= trig).astype(np.float64),
             minlength=n_trials,
         )
         hit = exceed_counts >= 2.0

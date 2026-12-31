@@ -31,6 +31,7 @@ from app.engine.pricing_link import (
     LAYER_NODE_TYPES,
     _kernel_share,
     _layer_limit_1x,
+    _node_brokerage_pct,
     cascade_participation,
     deployed_capital_m,
     extract_rollup_layers,
@@ -38,7 +39,7 @@ from app.engine.pricing_link import (
     link_catalog_for_programmes,
     node_rip_cap_terms,
 )
-from app.engine.sim_generator import RP_TO_ID, YeltTable
+from app.engine.sim_generator import YeltTable, rp_keys_for
 from app.engine.slice_runner import (
     _compute_portfolio_ep_splits,
     _resolve_prog_yelt,
@@ -182,6 +183,7 @@ def _kind(node_type: NodeType) -> str | None:
 class _Bucket:
     events: np.ndarray
     assumed_premium: float = 0.0
+    assumed_brokerage: float = 0.0
     assumed_el: float = 0.0
     assumed_rip: float = 0.0
     hedge_premium: float = 0.0
@@ -193,7 +195,7 @@ class _Bucket:
     collateral_tracked: bool = False
 
     def profit(self) -> float:
-        assumed = self.assumed_premium + self.assumed_rip - self.assumed_el
+        assumed = self.assumed_premium - self.assumed_brokerage + self.assumed_rip - self.assumed_el
         hedge = self.hedge_recovery - self.hedge_premium - self.hedge_rip
         return assumed + hedge
 
@@ -225,12 +227,24 @@ def _accumulate_entry(
             elif prog_yelt is not None and len(ev) == len(prog_yelt.trial_ids):
                 nz = np.flatnonzero(np.abs(ev) > 1e-12)
                 if nz.size > 0:
+                    chunk_rps = prog_yelt.rp_ids[nz]
+                    if base_yelt is not None:
+                        prog_keys = rp_keys_for(prog_yelt)
+                        base_keys = rp_keys_for(base_yelt)
+                        if prog_keys != base_keys:
+                            base_idx = {k.strip().upper(): i for i, k in enumerate(base_keys)}
+                            lut = np.array(
+                                [base_idx.get(k.strip().upper(), -1) for k in prog_keys],
+                                dtype=np.int32,
+                            )
+                            safe = np.clip(chunk_rps, 0, max(len(lut) - 1, 0))
+                            chunk_rps = np.where((chunk_rps >= 0) & (chunk_rps < len(lut)), lut[safe], -1).astype(np.int32)
                     bucket.extra_chunks.append(
                         (
                             np.ascontiguousarray(ev[nz] * mult, dtype=np.float64),
                             prog_yelt.trial_ids[nz],
                             prog_yelt.event_ids[nz],
-                            prog_yelt.rp_ids[nz],
+                            chunk_rps,
                         )
                     )
     if entry.is_hedge:
@@ -238,7 +252,10 @@ def _accumulate_entry(
         bucket.hedge_recovery += float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
         bucket.hedge_rip += float(entry.expected_rip)
     else:
-        bucket.assumed_premium += float(entry.premium)
+        prem = float(entry.premium)
+        brok_pct = float(getattr(entry, "brokerage_pct", 0.0) or 0.0)
+        bucket.assumed_premium += prem
+        bucket.assumed_brokerage += prem * brok_pct
         bucket.assumed_el += float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
         bucket.assumed_rip += float(entry.expected_rip)
     _track_entry_collateral(bucket, entry)
@@ -266,12 +283,13 @@ def _pack_from_events(
     rip: float,
     el: float,
     is_hedge: bool,
+    brokerage: float = 0.0,
 ) -> EpPack:
     curve, by_region, by_peril, by_rp = _compute_portfolio_ep_splits(events, yelt)
     if is_hedge:
         profit = el - premium - rip
     else:
-        profit = premium + rip - el
+        profit = premium - brokerage + rip - el
     return EpPack(
         ep_curve=curve,
         ep_by_region=by_region,
@@ -279,6 +297,7 @@ def _pack_from_events(
         ep_by_region_peril=by_rp,
         expected_loss=round(el, 4),
         premium=round(premium, 4),
+        brokerage=0.0 if is_hedge else round(brokerage, 4),
         expected_rip=round(rip, 4),
         expected_profit=round(profit, 4),
     )
@@ -297,6 +316,7 @@ def _pack_from_bucket(bucket: _Bucket, yelt: YeltTable) -> EpPack:
         ep_by_region_peril=by_rp,
         expected_loss=round(bucket.assumed_el - bucket.hedge_recovery, 4),
         premium=round(bucket.assumed_premium - bucket.hedge_premium, 4),
+        brokerage=round(bucket.assumed_brokerage, 4),
         expected_rip=round(bucket.assumed_rip - bucket.hedge_rip, 4),
         expected_profit=round(bucket.profit(), 4),
     )
@@ -335,6 +355,7 @@ def _combine(left: _Bucket, right: _Bucket) -> _Bucket:
     return _Bucket(
         events=events,
         assumed_premium=left.assumed_premium + right.assumed_premium,
+        assumed_brokerage=left.assumed_brokerage + right.assumed_brokerage,
         assumed_el=left.assumed_el + right.assumed_el,
         assumed_rip=left.assumed_rip + right.assumed_rip,
         hedge_premium=left.hedge_premium + right.hedge_premium,
@@ -515,6 +536,7 @@ def _negate_bucket(bucket: _Bucket) -> _Bucket:
     return _Bucket(
         events=np.negative(bucket.events),
         assumed_premium=-bucket.assumed_premium,
+        assumed_brokerage=-bucket.assumed_brokerage,
         assumed_el=-bucket.assumed_el,
         assumed_rip=-bucket.assumed_rip,
         hedge_premium=-bucket.hedge_premium,
@@ -530,6 +552,7 @@ def _recovery_delta(new: _Bucket, old: _Bucket) -> _Bucket:
     """Extra in-place retro recovery and reinstatement premium. Deposit premium does not change."""
     delta = _combine(new, _negate_bucket(old))
     delta.assumed_premium = 0.0
+    delta.assumed_brokerage = 0.0
     delta.assumed_el = 0.0
     delta.assumed_rip = 0.0
     delta.hedge_premium = 0.0
@@ -751,8 +774,10 @@ class _RetroCover:
     cost_per_el: float | None
 
 
-def _region_ids(prog: ProgrammeDeal) -> np.ndarray | None:
-    ids = [RP_TO_ID[key] for key in prog.region_perils if key in RP_TO_ID]
+def _region_ids(prog: ProgrammeDeal, yelt: YeltTable | None = None) -> np.ndarray | None:
+    keys = rp_keys_for(yelt) if yelt is not None else rp_keys_for(None)
+    lookup = {str(k).strip().upper(): idx for idx, k in enumerate(keys)}
+    ids = [lookup[str(key).strip().upper()] for key in prog.region_perils if str(key).strip().upper() in lookup]
     if not ids:
         return None
     return np.asarray(ids, dtype=np.int32)
@@ -795,7 +820,12 @@ def _find_layer_node(prog: ProgrammeDeal, catalog: dict[str, ProgrammeDeal], ent
     return None
 
 
-def _retro_cover(entry, prog: ProgrammeDeal, catalog: dict[str, ProgrammeDeal]) -> _RetroCover | None:
+def _retro_cover(
+    entry,
+    prog: ProgrammeDeal,
+    catalog: dict[str, ProgrammeDeal],
+    yelt: YeltTable | None = None,
+) -> _RetroCover | None:
     node = _find_layer_node(prog, catalog, entry)
     if node is None:
         return None
@@ -819,7 +849,7 @@ def _retro_cover(entry, prog: ProgrammeDeal, catalog: dict[str, ProgrammeDeal]) 
         programme_name=owner.programme_name,
         kind=kind,
         params_json=params_json,
-        region_ids=_region_ids(prog),
+        region_ids=_region_ids(prog, yelt),
         cost_per_el=rate,
     )
 
@@ -829,36 +859,57 @@ def _subject_rows(
     extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None,
     yelt: YeltTable,
     region_ids: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Losses and trial ids the retro layer sees, including a YELT that did not line up with the book."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Losses, trial ids, and event ids the retro layer sees, including non-aligned YELTs."""
     losses: list[np.ndarray] = []
     trials: list[np.ndarray] = []
+    ev_ids: list[np.ndarray] = []
     if events is not None and len(events):
         chosen = np.asarray(events, dtype=np.float64)
-        trial_ids = np.asarray(yelt.trial_ids[: len(chosen)])
+        trial_ids = np.asarray(yelt.trial_ids[: len(chosen)], dtype=np.uint32)
+        e_ids = np.asarray(yelt.event_ids[: len(chosen)], dtype=np.uint64)
         if region_ids is not None and len(yelt.rp_ids) >= len(chosen):
             keep = np.isin(yelt.rp_ids[: len(chosen)], region_ids)
             chosen = chosen[keep]
             trial_ids = trial_ids[keep]
+            e_ids = e_ids[keep]
         if chosen.size:
             losses.append(np.ascontiguousarray(chosen, dtype=np.float64))
-            trials.append(np.ascontiguousarray(trial_ids))
-    for values, trial_ids, _event_ids, rp_ids in extra_chunks or []:
+            trials.append(np.ascontiguousarray(trial_ids, dtype=np.uint32))
+            ev_ids.append(np.ascontiguousarray(e_ids, dtype=np.uint64))
+    for values, trial_ids, chunk_event_ids, rp_ids in extra_chunks or []:
         if values.size == 0:
             continue
         chunk_values = np.asarray(values, dtype=np.float64)
-        chunk_trials = np.asarray(trial_ids)
+        chunk_trials = np.asarray(trial_ids, dtype=np.uint32)
+        chunk_events = np.asarray(chunk_event_ids, dtype=np.uint64)
         if region_ids is not None:
             keep = np.isin(rp_ids, region_ids)
             chunk_values = chunk_values[keep]
             chunk_trials = chunk_trials[keep]
+            chunk_events = chunk_events[keep]
         if chunk_values.size == 0:
             continue
         losses.append(np.ascontiguousarray(chunk_values, dtype=np.float64))
-        trials.append(np.ascontiguousarray(chunk_trials))
+        trials.append(np.ascontiguousarray(chunk_trials, dtype=np.uint32))
+        ev_ids.append(np.ascontiguousarray(chunk_events, dtype=np.uint64))
     if not losses:
-        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.int32)
-    return np.concatenate(losses), np.concatenate(trials)
+        return (
+            np.zeros(0, dtype=np.float64),
+            np.zeros(0, dtype=np.uint32),
+            np.zeros(0, dtype=np.uint64),
+        )
+    if len(losses) == 1:
+        return losses[0], trials[0], ev_ids[0]
+    all_l = np.concatenate(losses)
+    all_t = np.concatenate(trials)
+    all_e = np.concatenate(ev_ids)
+    order = np.lexsort((all_e, all_t))
+    return (
+        np.ascontiguousarray(all_l[order], dtype=np.float64),
+        np.ascontiguousarray(all_t[order], dtype=np.uint32),
+        np.ascontiguousarray(all_e[order], dtype=np.uint64),
+    )
 
 
 def _recovery_mean(
@@ -867,14 +918,15 @@ def _recovery_mean(
     yelt: YeltTable,
     extra_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None = None,
 ) -> float:
-    subject, trial_ids = _subject_rows(events, extra_chunks, yelt, cover.region_ids)
+    subject, trial_ids, event_ids = _subject_rows(events, extra_chunks, yelt, cover.region_ids)
     subject = np.ascontiguousarray(subject, dtype=np.float64)
-    trial_ids = np.ascontiguousarray(trial_ids)
+    trial_ids = np.ascontiguousarray(trial_ids, dtype=np.uint32)
+    event_ids = np.ascontiguousarray(event_ids, dtype=np.uint64)
     n = int(yelt.num_trials)
     if cover.kind == "AGG":
-        _ev, ann, _mx = rle.eval_agg_xl_yelt(trial_ids, subject, n, cover.params_json)
+        _ev, ann, _mx = rle.eval_agg_xl_yelt(trial_ids, subject, n, cover.params_json, event_ids)
     else:
-        _ev, ann, _mx, _rip = rle.eval_occ_xl_yelt(trial_ids, subject, n, cover.params_json)
+        _ev, ann, _mx, _rip = rle.eval_occ_xl_yelt(trial_ids, subject, n, cover.params_json, event_ids)
     return float(np.mean(ann)) if len(ann) else 0.0
 
 
@@ -949,6 +1001,7 @@ def _scale_bucket(bucket: _Bucket, scale: float) -> _Bucket:
     return _Bucket(
         events=np.asarray(bucket.events, dtype=np.float64) * scale,
         assumed_premium=bucket.assumed_premium * scale,
+        assumed_brokerage=bucket.assumed_brokerage * scale,
         assumed_el=bucket.assumed_el * scale,
         assumed_rip=bucket.assumed_rip * scale,
         hedge_premium=bucket.hedge_premium * scale,
@@ -1135,9 +1188,20 @@ def build_deal_analytics(
                         is_hedge=subject_hedge,
                     )
                 el_line = el_1x * line_share
+                brok_pct = _node_brokerage_pct(
+                    node,
+                    is_hedge=subject_hedge,
+                    default_brokerage=float(getattr(subject, "brokerage_pct", 0.0) or 0.0),
+                )
                 note = "This layer at 100% of its limit, and at the line held on the deal."
                 node_full = _pack_from_events(
-                    ev_full, subject_yelt, premium=prem_used, rip=rip_used, el=el_1x, is_hedge=subject_hedge
+                    ev_full,
+                    subject_yelt,
+                    premium=prem_used,
+                    rip=rip_used,
+                    el=el_1x,
+                    is_hedge=subject_hedge,
+                    brokerage=prem_used * brok_pct,
                 )
                 node_line = _pack_from_events(
                     ev_line,
@@ -1146,6 +1210,7 @@ def build_deal_analytics(
                     rip=rip_used * line_share,
                     el=el_line,
                     is_hedge=subject_hedge,
+                    brokerage=prem_line_amount * brok_pct,
                 )
                 del ev_full, ev_line
             else:
@@ -1176,7 +1241,7 @@ def build_deal_analytics(
 
         curve_full = np.zeros(n_subject_events, dtype=np.float64)
         curve_line = np.zeros(n_subject_events, dtype=np.float64)
-        prem_full = prem_line = rip_full = rip_line = el_full = el_line = 0.0
+        prem_full = prem_line = brok_full = brok_line_tot = rip_full = rip_line = el_full = el_line = 0.0
         collateral_full = collateral_line = 0.0
         collateral_tracked = False
         entries = _rollup_for(
@@ -1226,15 +1291,22 @@ def build_deal_analytics(
                 line_premium = prem_1x * line_share
                 line_limit = limit_1x * line_share
             if subject_hedge:
+                brok_1x = 0.0
+                brok_line = 0.0
                 profit_full = layer_el - prem_1x - rip_1x
                 profit_line = layer_el_line - line_premium - rip_1x * line_share
             else:
-                profit_full = prem_1x + rip_1x - layer_el
-                profit_line = line_premium + rip_1x * line_share - layer_el_line
+                entry_brok_pct = float(getattr(entry, "brokerage_pct", 0.0) or 0.0)
+                brok_1x = prem_1x * entry_brok_pct
+                brok_line = line_premium * entry_brok_pct
+                profit_full = prem_1x - brok_1x + rip_1x - layer_el
+                profit_line = line_premium - brok_line + rip_1x * line_share - layer_el_line
             np.add(curve_full, full_ev, out=curve_full)
             np.add(curve_line, line_ev, out=curve_line)
             prem_full += prem_1x
             prem_line += line_premium
+            brok_full += brok_1x
+            brok_line_tot += brok_line
             rip_full += rip_1x
             rip_line += rip_1x * line_share
             el_full += layer_el
@@ -1259,10 +1331,22 @@ def build_deal_analytics(
                 )
             )
         programme_full[key] = _pack_from_events(
-            curve_full, subject_yelt, premium=prem_full, rip=rip_full, el=el_full, is_hedge=subject_hedge
+            curve_full,
+            subject_yelt,
+            premium=prem_full,
+            rip=rip_full,
+            el=el_full,
+            is_hedge=subject_hedge,
+            brokerage=brok_full,
         )
         programme_line[key] = _pack_from_events(
-            curve_line, subject_yelt, premium=prem_line, rip=rip_line, el=el_line, is_hedge=subject_hedge
+            curve_line,
+            subject_yelt,
+            premium=prem_line,
+            rip=rip_line,
+            el=el_line,
+            is_hedge=subject_hedge,
+            brokerage=brok_line_tot,
         )
         full_bucket = _empty_bucket(n_events)
         line_bucket = _empty_bucket(n_events)
@@ -1330,9 +1414,11 @@ def build_deal_analytics(
             line_bucket.hedge_rip = rip_line
         else:
             full_bucket.assumed_premium = prem_full
+            full_bucket.assumed_brokerage = brok_full
             full_bucket.assumed_el = el_full
             full_bucket.assumed_rip = rip_full
             line_bucket.assumed_premium = prem_line
+            line_bucket.assumed_brokerage = brok_line_tot
             line_bucket.assumed_el = el_line
             line_bucket.assumed_rip = rip_line
         full_bucket.deployed_collateral = collateral_full
@@ -1497,7 +1583,7 @@ def build_deal_analytics(
             if sides is not None:
                 _accumulate_entry(sides[key], entry, ev_m, prog_yelt, yelt)
             if open_retro:
-                cover = _retro_cover(entry, prog, all_programmes)
+                cover = _retro_cover(entry, prog, all_programmes, yelt)
                 if cover is not None:
                     retro[key].append(cover)
         ev_m.clear()

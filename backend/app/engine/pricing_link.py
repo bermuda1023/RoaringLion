@@ -78,7 +78,7 @@ class RollupLayerEntry:
     attachment_1x_m: float | None = None
     # Largest event in each trial, scaled like loss_vec_1x. Empty unless a constraint asked for OEP.
     occ_vec_1x: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
-    # Fraction of gross premium. Zero when the layer did not record brokeragePct.
+    # Fraction of gross premium. Falls back to the contract's brokerage_pct when omitted on the layer (0 on hedges).
     brokerage_pct: float = 0.0
     no_loss_data: bool = False
     # Contractual 100%-basis maximum paid RIP (`reinstatements * ripRate * prem_1x`; None = unlimited reinstatements).
@@ -225,18 +225,23 @@ def _layer_share_and_premium(
     return _kernel_share(node, programme, default_signed), _safe_float(p.get("depositPremium"), 0.0)
 
 
-def _node_brokerage_pct(node: Any, *, is_hedge: bool) -> float:
-    """Brokerage stored on the layer, as a fraction of gross premium.
+def _node_brokerage_pct(
+    node: Any,
+    *,
+    is_hedge: bool,
+    default_brokerage: float = 0.0,
+) -> float:
+    """Brokerage stored on the layer, falling back to the contract's `brokerage_pct`.
 
-    A missing value is zero. The contract default of 10% is not filled in here,
-    because a layer that never recorded brokerage must not change every profit figure.
-    Hedges do not pay this brokerage.
+    Matches `graph_layers` in `contracts.py` so Dossier, Pricing Output, Portfolio Rollup,
+    Optimizer, and Deal Analytics all apply the exact same brokerage fraction.
+    Hedges do not pay assumed brokerage.
     """
-    if is_hedge or node is None:
+    if is_hedge:
         return 0.0
-    raw = (getattr(node, "params", None) or {}).get("brokeragePct")
+    raw = (getattr(node, "params", None) or {}).get("brokeragePct") if node is not None else None
     if raw is None or raw == "":
-        return 0.0
+        raw = default_brokerage
     try:
         value = float(raw)
     except (TypeError, ValueError):
@@ -789,7 +794,11 @@ def extract_rollup_layers(
                     layer_structure=target_struct,
                     attachment_1x_m=target_att_1x,
                     occ_vec_1x=occ_1x,
-                    brokerage_pct=_node_brokerage_pct(target_layer, is_hedge=target_is_hedge),
+                    brokerage_pct=_node_brokerage_pct(
+                        target_layer,
+                        is_hedge=target_is_hedge,
+                        default_brokerage=float(getattr(target_prog, "brokerage_pct", 0.0) or 0.0),
+                    ),
                     max_rip_1x=max_rip_1x,
                     rip_rate_per_loss=rip_per_loss,
                 )
@@ -890,7 +899,11 @@ def extract_rollup_layers(
                     layer_structure=node_struct,
                     attachment_1x_m=att_1x,
                     occ_vec_1x=occ_1x,
-                    brokerage_pct=_node_brokerage_pct(node, is_hedge=prog_is_hedge),
+                    brokerage_pct=_node_brokerage_pct(
+                        node,
+                        is_hedge=prog_is_hedge,
+                        default_brokerage=float(getattr(prog, "brokerage_pct", 0.0) or 0.0),
+                    ),
                     max_rip_1x=max_rip_1x,
                     rip_rate_per_loss=rip_per_loss,
                 )

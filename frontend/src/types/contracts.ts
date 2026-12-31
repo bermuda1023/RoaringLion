@@ -132,6 +132,7 @@ export interface ProgrammeDeal {
   depositPremium: number;
   limit: number;
   rol: number;
+  brokeragePct?: number;
   collateralRequired: number;
   regionPerils: string[];
   version?: number;
