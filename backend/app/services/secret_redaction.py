@@ -109,10 +109,8 @@ def mask_secret(value: str) -> str:
         return ""
     if looks_masked(text):
         return text
-    if len(text) < 12:
+    if len(text) <= 12:
         return "••••"
-    if len(text) < 16:
-        return f"{text[:2]}••••{text[-2:]}"
     return f"{text[:4]}…{text[-4:]}"
 
 
