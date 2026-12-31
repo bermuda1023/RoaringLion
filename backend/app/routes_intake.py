@@ -103,6 +103,8 @@ def create_intake_router(
         event_rate_file: UploadFile | None = File(default=None),
         folder_bucket: str | None = Form(default=None),
         contract_stage: str | None = Form(default=None),
+        # Currency of an uploaded YELT or ELT. Left out, it is read from the file.
+        currency: str | None = Form(default=None),
     ) -> SubmissionDraftOut:
         # Take the single ingest slot before reading the body, so a second upload
         # waits without a second copy of the file in memory. The wait is in a
@@ -137,6 +139,7 @@ def create_intake_router(
                         event_rate_filename=rate_name,
                         folder_bucket=folder_bucket,
                         contract_stage=contract_stage,
+                        loss_currency=currency,
                     )
                 )
             except KeyError as exc:

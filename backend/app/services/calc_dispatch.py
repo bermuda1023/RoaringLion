@@ -422,12 +422,22 @@ def bound_gross_loss_vector(
         ann_by_prog[prog.programme_id] = vecs["annual"][view.value]
         rip_by_prog[prog.programme_id] = vecs["rip"][view.value]
     total = np.zeros(yelt.num_trials, dtype=np.float64)
-    for entry in extract_rollup_layers(
+    # A book in one currency stays in it. A mixed book is summed in the reporting currency
+    # at the plan rate, so no programme is added one-for-one in the wrong currency.
+    from app.services.currency import book_currency, book_fx_rates, convert_rollup_entries, shown_currency
+
+    target = book_currency((p.currency for p in bound), fallback=shown_currency(yelt.currency))
+    book_fx_rates(bound, target)
+    entries = extract_rollup_layers(
         bound,
         ann_by_prog,
         rip_by_prog,
         all_programmes=link_catalog_for_programmes(bound, all_deals),
-    ):
+    )
+    ccy_by_pid = {pid: p.currency for pid, p in (all_deals or {}).items()}
+    ccy_by_pid.update({p.programme_id: p.currency for p in bound})
+    convert_rollup_entries(entries, ccy_by_pid, target)
+    for entry in entries:
         total += entry.loss_vec
     return total
 

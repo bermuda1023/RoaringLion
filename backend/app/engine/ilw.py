@@ -154,6 +154,7 @@ def price_ilw_with_portfolio_hedge(
     ind_yelt: YeltTable,
     portfolio_gross_loss_by_trial: np.ndarray,
     lineage: LineageRegistry,
+    portfolio_fx: dict[str, str] | None = None,
 ) -> IlwPriceResponse:
     """Price an ILW standalone AND quantify exact basis-risk & TVaR hedge impact against a portfolio."""
     t0 = time.perf_counter()
@@ -195,7 +196,8 @@ def price_ilw_with_portfolio_hedge(
     req_hash = canonical_hash(req.model_dump())
     manifest = lineage.record_manifest(
         run_type="ILW_PRICE",
-        input_hashes={"industry_sim_set": ind_yelt.content_hash, "ilw_spec": req_hash},
+        # `portfolio_fx` says how the book was restated in the ILW's currency for the hedge figures.
+        input_hashes={"industry_sim_set": ind_yelt.content_hash, "ilw_spec": req_hash, **(portfolio_fx or {})},
         parameters=req.model_dump(),
         output_payload={"el_m": round(el_m, 4), "tvar_250_reduction_m": round(tvar_reduction, 4)},
         breadcrumb=[

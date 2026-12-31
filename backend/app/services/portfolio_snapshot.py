@@ -329,8 +329,6 @@ def programme_scope_contributions(
     zeros = {view.value: np.zeros_like(yelt.losses, dtype=np.float64) for view in views}
     if not programme_in_rollup_scope(deal, scope):
         return zeros
-    if (getattr(deal, "currency", None) or yelt.currency) != yelt.currency:
-        return zeros
     included = apply_scope([deal], scope)
     if not included:
         return zeros
@@ -349,15 +347,34 @@ def programme_scope_contributions(
     )
     catalog = {prog.programme_id: prog}
     out: dict[str, np.ndarray] = {}
+    # A hedge snapshot is in the reporting currency. A deal in another currency is converted
+    # into it, never left out. An unknown currency raises, it does not return zeros.
+    to_snapshot = _snapshot_rate(prog)
     try:
         for view in views:
             ev_map = vecs["events"][view.value]
             contrib = _rolled_up_programme_events(prog, ev_map, catalog)
+            if contrib is not None and abs(to_snapshot - 1.0) > 1e-15:
+                contrib = contrib * to_snapshot
             out[view.value] = contrib if contrib is not None else zeros[view.value]
             ev_map.clear()
     finally:
         del vecs
     return out
+
+
+def _snapshot_rate(prog: Any) -> float:
+    """Multiplier that turns a programme's results into the snapshot (reporting) currency."""
+    from app.services.currency import REPORTING_CURRENCY, CurrencyError, fx_rate, programme_currency
+
+    src = programme_currency(prog, REPORTING_CURRENCY)
+    try:
+        return fx_rate(src, REPORTING_CURRENCY)
+    except ValueError as exc:
+        raise CurrencyError(
+            f"Programme {prog.programme_id} is in {src}, which cannot be converted to the "
+            f"reporting currency {REPORTING_CURRENCY} for the portfolio snapshot: {exc}"
+        ) from exc
 
 
 def layer_is_included(programme_id: str, node_id: str, scope: PortfolioScope, *, default_on: bool) -> bool:
@@ -937,14 +954,17 @@ def compute_unl_portfolio_events(
     scope_token: str = "",
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> tuple[np.ndarray, str]:
-    """Sum event-level losses of the given programmes. Pass only the layers that stay in scope."""
-    from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programmes_batch_rust
+    """Sum event-level losses of the given programmes. Pass only the layers that stay in scope.
 
-    currencies = {getattr(d, "currency", yelt.currency) for d in deals}
-    if len(currencies) > 1 or (currencies and yelt.currency not in currencies):
-        raise ValueError(
-            f"Cannot mix currencies without FX_CONVERSION in UNL portfolio snapshot: {sorted(currencies | {yelt.currency})}"
-        )
+    The result is in the reporting currency. Each programme is priced in its own
+    currency and then converted at the plan rate, so a book of several currencies is
+    summed correctly. A PORTFOLIO_ROLLUP node converts the stream to its own
+    programme's currency. A currency the rate table does not hold raises CurrencyError.
+    """
+    from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programmes_batch_rust
+    from app.services.currency import FX_PLAN_PROFILE_ID, REPORTING_CURRENCY
+
+    snapshot_rates = {d.programme_id: _snapshot_rate(d) for d in deals}
 
     total = np.zeros_like(yelt.losses, dtype=np.float64)
     house_index: tuple[np.ndarray, np.ndarray] | None = None
@@ -968,6 +988,9 @@ def compute_unl_portfolio_events(
     ):
         prog, prog_yelt, _v, _ind = unl_jobs[job_idx]
         contrib = _rolled_up_programme_events(prog, ev_map, deals_by_id)
+        prog_rate = snapshot_rates[prog.programme_id]
+        if contrib is not None and abs(prog_rate - 1.0) > 1e-15:
+            contrib = contrib * prog_rate
         if contrib is not None:
             if contrib.shape != total.shape and house_index is None and total.size > 0:
                 house_index = _build_house_event_index(yelt)
@@ -981,6 +1004,11 @@ def compute_unl_portfolio_events(
             "uplift": prog.uplift_set.content_hash if view == ViewOfRisk.ADJUSTED else "UNADJ",
             "signed": prog.signed_line,
             "sim": prog_yelt.content_hash,
+            **(
+                {"fx": f"{prog.currency}->{REPORTING_CURRENCY}@{prog_rate:.9f}", "fx_profile": FX_PLAN_PROFILE_ID}
+                if abs(prog_rate - 1.0) > 1e-15
+                else {}
+            ),
         })
 
     snap_hash = canonical_hash({

@@ -678,6 +678,19 @@ async def _license_entitlement_exceeded(request: Request, exc: LicenseEntitlemen
     )
 
 
+from app.services.currency import CurrencyError
+
+
+@app.exception_handler(CurrencyError)
+async def _currency_problem(request: Request, exc: CurrencyError) -> JSONResponse:
+    """A currency the rate table cannot convert is the user's to fix: 422 with the reason, never a 500."""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": str(exc)},
+        headers=_cors_headers_for_origin(request.headers.get("origin")),
+    )
+
+
 @app.exception_handler(FundAssumptionsReadError)
 async def _fund_assumptions_unread(_request: Request, exc: FundAssumptionsReadError) -> JSONResponse:
     return JSONResponse(status_code=503, content={"detail": str(exc)})
@@ -870,7 +883,13 @@ def _book_snapshot() -> tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]:
     return deals, {deal.programme_id: deal for deal in deals}
 
 
-def _compute_bound_gross_loss_vector(view: ViewOfRisk) -> np.ndarray:
+def _compute_bound_gross_loss_vector(
+    view: ViewOfRisk, currency: str | None = None, fx_out: dict[str, str] | None = None
+) -> np.ndarray:
+    """Bound assumed book loss by trial. With `currency`, restated in it at the plan rate.
+
+    `fx_out` receives the manifest entries for that restatement (rate and rate table id).
+    """
     all_contracts = CONTRACT_STORE.list_contracts()
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
     bound = [
@@ -879,7 +898,27 @@ def _compute_bound_gross_loss_vector(view: ViewOfRisk) -> np.ndarray:
         if c.status == ProgrammeStatus.BOUND and c.direction == ContractDirection.ASSUMED and c.structure != StructureType.ILW
     ]
     yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
-    return dispatch_bound_gross_loss(bound=bound, yelt=yelt, view=view, all_deals=all_deals)
+    vec = dispatch_bound_gross_loss(bound=bound, yelt=yelt, view=view, all_deals=all_deals)
+    if currency is not None:
+        # The vector comes back in the book currency. A hedge quoted in another currency
+        # is compared with the book in the hedge's own currency.
+        from app.services.currency import (
+            FX_PLAN_PROFILE_ID,
+            book_currency,
+            fx_rate,
+            fx_tag,
+            require_known_currency,
+            shown_currency,
+        )
+
+        target = require_known_currency(currency, what="currency")
+        book_ccy = book_currency((p.currency for p in bound), fallback=shown_currency(yelt.currency))
+        rate = fx_rate(book_ccy, target)
+        if abs(rate - 1.0) > 1e-15:
+            vec = np.asarray(vec, dtype=np.float64) * rate
+            if fx_out is not None:
+                fx_out.update({"portfolio_fx": fx_tag(book_ccy, target, rate), "fx_profile": FX_PLAN_PROFILE_ID})
+    return vec
 
 
 @app.get("/api/health")
@@ -981,7 +1020,8 @@ async def ingest_yelt_upload(
     name: str = Form(...),
     event_catalog_id: str = Form("SYNTH_CAT_V1"),
     num_trials: int | None = Form(None),
-    currency: str = Form("USD"),
+    # Left out, the currency is read from the file. It is never stamped USD on a guess.
+    currency: str | None = Form(None),
     trial_col: str = Form("trial_id"),
     event_col: str = Form("event_id"),
     loss_col: str = Form("loss_amount"),
@@ -1076,7 +1116,8 @@ async def ingest_loss_file(
     name: str = Form(...),
     event_catalog_id: str = Form("SYNTH_CAT_V1"),
     num_trials: int | None = Form(None),
-    currency: str = Form("USD"),
+    # Left out, the currency is read from the file. It is never stamped USD on a guess.
+    currency: str | None = Form(None),
     trial_col: str = Form(""),
     event_col: str = Form(""),
     loss_col: str = Form(""),
@@ -1924,13 +1965,15 @@ def price_ilw(req: IlwPriceRequest) -> IlwPriceResponse:
         ind_yelt = SIM_STORE.get_yelt(req.industry_sim_set_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    gross_vec = _compute_bound_gross_loss_vector(req.portfolio_view)
+    portfolio_fx: dict[str, str] = {}
+    gross_vec = _compute_bound_gross_loss_vector(req.portfolio_view, req.currency, portfolio_fx)
     try:
         return price_ilw_with_portfolio_hedge(
             req=req,
             ind_yelt=ind_yelt,
             portfolio_gross_loss_by_trial=gross_vec,
             lineage=LINEAGE,
+            portfolio_fx=portfolio_fx,
         )
     except UnknownRegionPerilError as exc:
         # A region-peril the industry table does not have is a bad request, not a server fault.
@@ -2087,6 +2130,18 @@ def rollup_cms_slice(req: SliceRollupRequest) -> PortfolioRollupResponse:
         selected = [c for c in selected if not is_hedge_direction(c.direction)]
     if not selected:
         raise HTTPException(status_code=400, detail="No matching contracts in slice")
+    # A hand-picked slice in more than one currency is still refused on this route. The book
+    # rollup (GET /api/portfolio/rollup) converts every programme to the reporting currency.
+    # tests/test_ilw_hedges_and_portfolio.py pins this refusal, so lifting it is the owner's call.
+    slice_ccys = sorted({(c.currency or "USD").strip().upper() for c in selected})
+    if len(slice_ccys) > 1:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This slice mixes currencies ({', '.join(slice_ccys)}). Pick programmes in one currency, "
+                "or use the book rollup, which converts every programme to the reporting currency."
+            ),
+        )
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in CONTRACT_STORE.list_contracts()}
     yelt = _active_master_yelt()
     ind_yelt = SIM_STORE.get_yelt(_ind_yelt.sim_set_id)

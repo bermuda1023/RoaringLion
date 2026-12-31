@@ -252,6 +252,15 @@ class SimSetSummary(CamelModel):
     region_perils: list[str]
     content_hash: str
     book_sim_set_id: str = ""
+    # False when nobody stated the table's currency. `currency` is then "XXX" and the table
+    # is read as the currency of each programme that uses it, with no conversion.
+    currency_stated: bool = True
+
+    @model_validator(mode="after")
+    def _v_currency_stated(self) -> SimSetSummary:
+        if (self.currency or "").strip().upper() in ("", "XXX"):
+            self.currency_stated = False
+        return self
 
 
 class GraphNodeSpec(CamelModel):
@@ -433,6 +442,8 @@ class DagEvalResponse(CamelModel):
     cache_misses: int = 0
     views: dict[str, list[NodeViewMetrics]]
     manifest: RunManifest
+    # Plain-word warnings the user must see, e.g. a loss table whose currency was assumed.
+    warnings: list[str] = Field(default_factory=list)
 
 
 class LayerCotvarPoint(CamelModel):

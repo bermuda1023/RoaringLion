@@ -388,6 +388,15 @@ class ContractCreate(CamelModel):
     def _v_expiry(cls, v: str | None) -> str | None:
         return _validate_iso_date_str(v, "expiryDate")
 
+    @field_validator("currency")
+    @classmethod
+    def _v_currency(cls, v: str) -> str:
+        # A blank or unknown currency is refused when the contract is saved, with a clear
+        # message. Otherwise it fails later, in the middle of a calculation or an export.
+        from app.services.currency import require_known_currency
+
+        return require_known_currency(v, what="currency")
+
     @model_validator(mode="after")
     def _v_date_order(self) -> ContractCreate:
         if self.inception_date and self.expiry_date and self.expiry_date < self.inception_date:
@@ -538,7 +547,9 @@ class EltIngestRequest(CamelModel):
     name: str
     event_catalog_id: str = "SYNTH_CAT_V1"
     num_trials: int = 50_000
-    currency: str = "USD"
+    # Currency of the losses. Leave it out when unknown: the table is then recorded as
+    # "currency not stated" and is never converted on that guess.
+    currency: str | None = None
     seed: int = 42
     is_industry_catalog: bool = False
     # Set when this upload is one vendor file for a single region and peril.
@@ -583,6 +594,14 @@ class IlwPriceRequest(CamelModel):
     direction: ContractDirection = ContractDirection.EXTERNAL_RETRO
     currency: str = "USD"
     portfolio_view: ViewOfRisk = ViewOfRisk.ADJUSTED
+
+    @field_validator("currency")
+    @classmethod
+    def _v_currency(cls, v: str) -> str:
+        # The limit and premium are in this currency. An unknown code is refused at the door.
+        from app.services.currency import require_known_currency
+
+        return require_known_currency(v, what="currency")
 
 
 class IlwPriceResponse(CamelModel):

@@ -634,6 +634,9 @@ class OptimizerBaselineResponse(CamelModel):
     retro_spend_pct_gross_prem: float = 0.0
     constraint_evaluations: list[ConstraintBaselineReadout] = []
     compute_ms: float = 0.0
+    # Currency every amount is stated in, and the plan rates that got each programme there.
+    currency: str = "USD"
+    fx_conversions: dict[str, str] = {}
 
 
 class OptimizedDealRow(CamelModel):
@@ -696,6 +699,9 @@ class OptimizerResponse(CamelModel):
     conflicts: list[ConstraintConflict] = []
     manifest: RunManifest
     fund_assumptions: dict | None = None
+    # Currency every amount is stated in, and the plan rates that got each programme there.
+    currency: str = "USD"
+    fx_conversions: dict[str, str] = {}
 
 
 class FrontierPoint(CamelModel):
@@ -950,6 +956,9 @@ class FrontierExplorerResponse(CamelModel):
     conflicts: list[ConstraintConflict] = []
     manifest: RunManifest
     fund_assumptions: dict | None = None
+    # Currency every amount is stated in, and the plan rates that got each programme there.
+    currency: str = "USD"
+    fx_conversions: dict[str, str] = {}
 
 
 # A layer recorded at a 0% line (usual for a declined or NTU deal) is "unplaced".
@@ -1167,6 +1176,27 @@ def _stack_market_retro(
     return items, mat, occ_mat
 
 
+def optimizer_book_fx(
+    programmes: list[ProgrammeDeal], req: OptimizerRequest, yelt: YeltTable
+) -> tuple[str, dict[str, str]]:
+    """Currency the optimizer states its book in, and what it did to get each programme there.
+
+    Same rule as the portfolio rollup: a book in one currency stays in it, a mixed book is
+    converted to the reporting currency at the plan rate. The second value is ready for a
+    manifest: `book_currency`, `fx_profile` and one `fx_conversion:<CCY>` per converted
+    currency. It is empty when nothing was converted. An unknown currency raises CurrencyError.
+    """
+    from app.services.currency import book_currency, book_fx_manifest_entries, book_fx_rates, shown_currency
+
+    allowed = set(resolve_optimizer_statuses(req.mode, req.included_statuses))
+    active = [p for p in programmes if p.status in allowed]
+    target = book_currency((p.currency for p in active), fallback=shown_currency(yelt.currency))
+    rates = book_fx_rates(active, target)
+    if all(abs(rate - 1.0) <= 1e-15 for rate in rates.values()):
+        return target, {}
+    return target, book_fx_manifest_entries(active, target)
+
+
 def _build_vectors(
     programmes: list[ProgrammeDeal],
     yelt: YeltTable,
@@ -1190,6 +1220,8 @@ def _build_vectors(
 
     allowed = set(resolve_optimizer_statuses(req.mode, req.included_statuses))
     active_progs = [p for p in programmes if p.status in allowed]
+    # Refuse a currency the rate table does not hold before any pricing, naming the programme.
+    optimizer_book_fx(programmes, req, yelt)
     link_allowed = optimizer_link_target_statuses(req.included_statuses)
     link_source = all_programmes if all_programmes is not None else {p.programme_id: p for p in programmes}
     link_targets = {pid: p for pid, p in link_source.items() if p.status in link_allowed}
@@ -1340,6 +1372,16 @@ def _build_vectors(
         deferred_rip.clear()
         deferred_occ.clear()
 
+    # State every layer in the book currency before anything is summed or compared.
+    from app.services.currency import book_fx_rates as _book_fx_rates, convert_rollup_entries as _convert_entries
+
+    book_ccy, _fx_lineage = optimizer_book_fx(programmes, req, yelt)
+    ccy_by_pid = {pid: p.currency for pid, p in link_source.items()}
+    ccy_by_pid.update({p.programme_id: p.currency for p in active_progs})
+    entry_fx = _convert_entries(rollup_entries, ccy_by_pid, book_ccy)
+    # Deal mode reads the deposit and limit off the programme, so those need the rate too.
+    prog_fx = _book_fx_rates(active_progs, book_ccy)
+
     blank_loss = {
         p.programme_id
         for p in active_progs
@@ -1397,6 +1439,7 @@ def _build_vectors(
                 req.view,
                 fits_by_programme,
                 active_vendor=getattr(entry_prog, "active_model_view", None),
+                fx=entry_fx.get((entry.programme_id, entry.layer_id), 1.0),
             )
             rip_1x = _adjusted_mean_rip(
                 entry,
@@ -1514,8 +1557,8 @@ def _build_vectors(
                     premium_entries = placed
                 else:
                     rip_1x = sum(entry.expected_rip for entry in p_entries) * scale
-                    prem_1x = float(p.deposit_premium)
-                    lim_1x = float(p.limit)
+                    prem_1x = float(p.deposit_premium) * prog_fx.get(p.programme_id, 1.0)
+                    lim_1x = float(p.limit) * prog_fx.get(p.programme_id, 1.0)
                     cap_1x = sum(deployed_capital_m(entry.limit, entry.premium, is_hedge=entry.is_hedge) for entry in p_entries) * scale
                     premium_entries = p_entries
             el_model = float(np.mean(loss_1x))
@@ -1532,6 +1575,7 @@ def _build_vectors(
                         req.view,
                         fits_by_programme,
                         active_vendor=getattr(entry_src_prog, "active_model_view", None),
+                        fx=entry_fx.get((entry.programme_id, entry.layer_id), 1.0),
                     )
                     blend_extra += blended_l - model
                     rip_blend_extra += (
@@ -1554,6 +1598,7 @@ def _build_vectors(
                         req.view,
                         fits_by_programme,
                         active_vendor=getattr(entry_src_prog, "active_model_view", None),
+                        fx=entry_fx.get((entry.programme_id, entry.layer_id), 1.0),
                     )
                     entry_scale = (1.0 / max(sh, 1e-6)) if partly_placed else placed_scale
                     blend_extra += (blended - model) * entry_scale
@@ -1945,7 +1990,13 @@ def _adjusted_mean_el(
     fits: dict | None,
     *,
     active_vendor: str | None = None,
+    fx: float = 1.0,
 ) -> float:
+    """Blend the modelled loss with the saved experience mix.
+
+    `fx` is the rate that restated `model_el` in book currency. The saved mix is in the
+    programme's own currency, so the blend is done there and the answer is restated.
+    """
     if getattr(entry, "is_hedge", False) or view != ViewOfRisk.ADJUSTED or not fits or share <= 1e-12:
         return model_el
     from app.engine.experience_blend import economics_from_candidates, rollup_mix_keys
@@ -1953,11 +2004,12 @@ def _adjusted_mean_el(
     return float(
         economics_from_candidates(
             rollup_mix_keys(entry, entry.programme_id),
-            model_el,
+            model_el / fx,
             share,
             fits,
             active_vendor=active_vendor,
         )
+        * fx
     )
 
 
@@ -5937,6 +5989,8 @@ def solve_portfolio_optimization(
     compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     included_statuses = resolve_optimizer_statuses(req.mode, req.included_statuses)
     solve_input_hashes = {"sim_set": yelt.content_hash, "req": canonical_hash(req.model_dump()), **snapshot_hashes}
+    book_ccy, book_fx = optimizer_book_fx(programmes, req, yelt)
+    solve_input_hashes.update({"book_currency": book_ccy, **book_fx})
     solve_breadcrumb = [
         BreadcrumbStep(entity_type="SIM_SET", entity_id=yelt.sim_set_id, label=yelt.name, content_hash=yelt.content_hash),
         *[
@@ -5975,6 +6029,8 @@ def solve_portfolio_optimization(
     opt_tvar_1000_r = round(opt_tvar_1000, 4)
 
     return OptimizerResponse(
+        currency=book_ccy,
+        fx_conversions=book_fx,
         mode=req.mode,
         objective=req.objective,
         solver=solver_name,
@@ -6724,6 +6780,8 @@ def explore_efficient_frontier(
         ]
         compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         explore_input_hashes = {"sim_set": yelt.content_hash, "req": canonical_hash(req.model_dump()), **snapshot_hashes}
+        book_ccy, book_fx = optimizer_book_fx(programmes, req, yelt)
+        explore_input_hashes.update({"book_currency": book_ccy, **book_fx})
         explore_breadcrumb = [
             BreadcrumbStep(entity_type="SIM_SET", entity_id=yelt.sim_set_id, label=yelt.name, content_hash=yelt.content_hash),
             *[
@@ -6763,6 +6821,8 @@ def explore_efficient_frontier(
             recommended_index=0,
         )
         return FrontierExplorerResponse(
+            currency=book_ccy,
+            fx_conversions=book_fx,
             mode=req.mode,
             granularity=req.granularity,
             view=req.view.value,
@@ -7154,6 +7214,8 @@ def explore_efficient_frontier(
 
     compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     explore_input_hashes = {"sim_set": yelt.content_hash, "req": canonical_hash(req.model_dump()), **snapshot_hashes}
+    book_ccy, book_fx = optimizer_book_fx(programmes, req, yelt)
+    explore_input_hashes.update({"book_currency": book_ccy, **book_fx})
     explore_breadcrumb = [
         BreadcrumbStep(entity_type="SIM_SET", entity_id=yelt.sim_set_id, label=yelt.name, content_hash=yelt.content_hash),
         *[
@@ -7195,6 +7257,8 @@ def explore_efficient_frontier(
     )
 
     return FrontierExplorerResponse(
+        currency=book_ccy,
+        fx_conversions=book_fx,
         mode=req.mode,
         granularity=req.granularity,
         view=req.view.value,
@@ -7575,7 +7639,10 @@ def compute_optimizer_baseline(
         )
 
     compute_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    book_ccy, book_fx = optimizer_book_fx(programmes, layer_req, yelt)
     return OptimizerBaselineResponse(
+        currency=book_ccy,
+        fx_conversions=book_fx,
         mode=req.mode,
         view=req.view.value,
         included_statuses=included_statuses,

@@ -476,6 +476,9 @@ def _blank_templates() -> list[GraphTemplate]:
             "minOrder": 2, "maxOrder": "", "minLossThreshold": 0.0,
         }),
         ("blank-combo", "Transforms", "Combination (+/- Inuring)", "COMBINATION", {}),
+        # No rate to type: the node marks where its stream is converted, from the loss table's
+        # currency to the programme's currency, at the plan rate. Put it before the layers.
+        ("blank-fx", "Transforms", "FX Conversion (plan rate)", "FX_CONVERSION", {}),
         ("blank-out-pricing", "Outputs", "Pricing Output", "PRICING_OUTPUT", {}),
         ("blank-out-yelt", "Outputs", "YELT Output", "YELT_OUTPUT", {"view": "ADJUSTED"}),
     ]

@@ -182,12 +182,13 @@ def apply_deal_view(
     model_vendor: str | None = None,
     fx_rate: float = 1.0,
 ) -> np.ndarray:
-    apply_fx = abs(float(fx_rate) - 1.0) > 1e-12
-    src_losses = (
-        np.ascontiguousarray(yelt.losses, dtype=np.float64) * float(fx_rate)
-        if apply_fx
-        else yelt.losses
-    )
+    # Uplift thresholds, curves, additive loads, min and max are amounts in the loss
+    # table's currency. So the uplift runs on the table as stored, and the result is
+    # converted afterwards. Converting first would test yen losses against dollar thresholds.
+    if abs(float(fx_rate) - 1.0) > 1e-12:
+        in_table_ccy = apply_deal_view(yelt, uplift_set, view, model_vendor=model_vendor)
+        return np.ascontiguousarray(in_table_ccy, dtype=np.float64) * float(fx_rate)
+    src_losses = yelt.losses
     if view == ViewOfRisk.UNADJUSTED or not uplift_set.rules:
         return src_losses
     from app.engine.uplift_frequency import thin_losses_for_rules
@@ -266,8 +267,53 @@ def apply_deal_view(
     return thin_losses_for_rules(adjusted, yelt.event_ids, rps_c, effective_rules, rp_keys=y_keys)
 
 
+# ---------------------------------------------------------------------------
+# Currency conversion inside one programme's DAG.
+#
+# The rules, in plain words:
+# - A LOSS_SOURCE is converted from the loss table's currency to the programme's
+#   currency at the plan rate, after the uplift. That is the automatic conversion.
+# - An FX_CONVERSION node replaces the automatic rate for the stream it sits on, and
+#   only for that stream. Other sources in the same graph still convert automatically.
+# - An INDUSTRY_INDEX_SOURCE is never converted. The trigger is tested in the index's
+#   own currency. Only the payout and the limit are in contract currency.
+# - A PORTFOLIO_ROLLUP stream arrives in the reporting currency and is converted to
+#   the programme's currency.
+# - A loss table that does not state its currency is read as the programme's
+#   currency. It is not converted, and the manifest carries a warning.
+# - Every conversion that was really done is written on the manifest with its rate.
+# ---------------------------------------------------------------------------
+
+from app.services.currency import CURRENCY_NOT_STATED, CurrencyError  # noqa: E402
+
+# Nodes that pass amounts on without looking at their size.
+_FX_PASS_THROUGH_TYPES = frozenset({
+    NodeType.REGION_PERIL_FILTER,
+    NodeType.DATE_WINDOW_FILTER,
+    NodeType.COMBINATION,
+})
+_FX_OUTPUT_TYPES = frozenset({NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT})
+
+
+def _table_currency(yelt: Any) -> str:
+    """Currency label of a loss table. Blank counts as not stated."""
+    return str(getattr(yelt, "currency", None) or "").strip().upper() or CURRENCY_NOT_STATED
+
+
+def _table_currency_stated(yelt: Any) -> bool:
+    return _table_currency(yelt) != CURRENCY_NOT_STATED
+
+
+def _deal_currency(programme: Any, yelt: Any) -> str:
+    """Currency the programme is priced in. A blank programme currency falls back to the table."""
+    deal_ccy = str(getattr(programme, "currency", None) or "").strip().upper()
+    if deal_ccy:
+        return deal_ccy
+    return _table_currency(yelt) if _table_currency_stated(yelt) else "USD"
+
+
 def _resolve_fx_node_rate(node: Any, yelt_currency: str | None, programme_currency: str | None) -> float:
-    """Resolve conversion multiplier for an explicit `FX_CONVERSION` DAG node."""
+    """The rate an explicit `FX_CONVERSION` node asks for: its typed rate, or the plan-table rate."""
     params = getattr(node, "params", None) or {}
     for key in ("fxRate", "rate"):
         raw = params.get(key)
@@ -276,32 +322,344 @@ def _resolve_fx_node_rate(node: Any, yelt_currency: str | None, programme_curren
             if not np.isfinite(val) or val <= 0.0:
                 raise ValueError(f"Node {node.node_id} FX rate must be positive")
             return val
-    from app.engine.pricing_periods_fx import fx_rate_between
+    from app.services.currency import fx_rate_between
 
     from_ccy = str(params.get("fromCurrency") or yelt_currency or "USD").strip().upper()
     to_ccy = str(params.get("toCurrency") or programme_currency or "USD").strip().upper()
+    if from_ccy == CURRENCY_NOT_STATED:
+        raise CurrencyError(
+            f"FX node {node.node_id} cannot look up a rate: the loss table does not state its currency. "
+            "Set the node's from-currency or its rate, or state the currency on the loss file."
+        )
     profile_id = str(params.get("fxProfile") or params.get("profileId") or "FX-2027-PLAN").strip() or "FX-2027-PLAN"
     return fx_rate_between(from_ccy, to_ccy, profile_id=profile_id)
 
 
-def _programme_fx_rate(programme: ProgrammeDeal, yelt: YeltTable) -> tuple[float, str | None]:
-    """Return `(fx_rate, fx_tag)` converting `yelt.currency` into `programme.currency`.
+def _fx_explicit_only(graph: Any) -> bool:
+    """True when every LOSS_SOURCE feeds FX_CONVERSION nodes and nothing else.
 
-    When the programme graph already includes an explicit `FX_CONVERSION` node, that node
-    governs FX conversion so losses are never double-converted. Otherwise, a mismatch between
-    `yelt.currency` and `programme.currency` converts deterministically via `FX-2027-PLAN`
-    rather than silently relabelling source-currency losses.
+    A source may reach its FX node through region filters, date filters and
+    combinations, which do not look at amounts. In that case the sources are left
+    in table currency and the FX nodes do the whole conversion.
     """
-    if any(n.node_type == NodeType.FX_CONVERSION for n in programme.graph.nodes):
+    types = {n.node_id: n.node_type for n in graph.nodes}
+    if NodeType.FX_CONVERSION not in types.values():
+        return False
+    consumers: dict[str, list[str]] = {}
+    for edge in graph.edges:
+        consumers.setdefault(edge.source, []).append(edge.target)
+    memo: dict[str, bool] = {}
+
+    def covered(nid: str) -> bool:
+        if nid in memo:
+            return memo[nid]
+        memo[nid] = False  # a cycle is never covered
+        outs = consumers.get(nid, [])
+        ok = bool(outs) and all(
+            types.get(t) == NodeType.FX_CONVERSION
+            or (types.get(t) in _FX_PASS_THROUGH_TYPES and covered(t))
+            for t in outs
+        )
+        memo[nid] = ok
+        return ok
+
+    sources = [nid for nid, t in types.items() if t == NodeType.LOSS_SOURCE]
+    return bool(sources) and all(covered(nid) for nid in sources)
+
+
+def _programme_fx_rate(programme: ProgrammeDeal, yelt: YeltTable) -> tuple[float, str | None]:
+    """Return `(fx_rate, fx_tag)` for the automatic conversion of this programme's loss sources.
+
+    The rate turns loss-table currency into programme currency at the plan rate table.
+    It is 1.0 with no tag when:
+    - the two currencies are the same,
+    - the table does not state its currency (it is read as the programme's currency),
+    - every loss source feeds only FX_CONVERSION nodes, which then do the conversion.
+    One FX node on one branch does not switch this off for the other branches.
+    """
+    if not _table_currency_stated(yelt):
         return 1.0, None
-    src_ccy = (getattr(yelt, "currency", None) or "USD").strip().upper()
-    deal_ccy = (getattr(programme, "currency", None) or src_ccy).strip().upper()
+    src_ccy = _table_currency(yelt)
+    deal_ccy = _deal_currency(programme, yelt)
     if src_ccy == deal_ccy:
         return 1.0, None
-    from app.engine.pricing_periods_fx import fx_rate_between
+    if _fx_explicit_only(programme.graph):
+        return 1.0, None
+    from app.services.currency import fx_rate_between
 
-    rate = fx_rate_between(src_ccy, deal_ccy)
+    try:
+        rate = fx_rate_between(src_ccy, deal_ccy)
+    except ValueError as exc:
+        # Name the programme, so a book-level run says which deal has the bad currency.
+        raise CurrencyError(
+            f"Programme {programme.programme_id} is in {deal_ccy} and its loss table is in {src_ccy}: {exc}"
+        ) from exc
     return rate, f"{src_ccy}->{deal_ccy}@{rate:.6f}"
+
+
+def _snapshot_fx_rate(programme: Any) -> float:
+    """Rate that turns a hedge snapshot stream (reporting currency) into programme currency."""
+    from app.services.currency import REPORTING_CURRENCY, fx_rate
+
+    deal_ccy = str(getattr(programme, "currency", None) or "").strip().upper() or REPORTING_CURRENCY
+    return fx_rate(REPORTING_CURRENCY, deal_ccy)
+
+
+def _walk_fx_streams(
+    graph: Any,
+    *,
+    base_rate: float = 1.0,
+    snapshot_rate: float = 1.0,
+    table_ccy: str | None = None,
+    snapshot_ccy: str | None = None,
+    deal_ccy: str | None = None,
+    resolve_rates: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Follow each stream through the graph and work out what every FX node must do.
+
+    Each stream remembers the rate already applied to it. An FX node replaces that
+    rate with its own, so its multiplier is `node rate / rate already applied`.
+    Raises `ValueError` for an FX node that would convert twice or convert too late:
+    two FX nodes on one path, an FX node after a term, an FX node on the industry index.
+    """
+    nodes = {n.node_id: n for n in graph.nodes}
+    incoming: dict[str, list[str]] = {nid: [] for nid in nodes}
+    outgoing: dict[str, list[str]] = {nid: [] for nid in nodes}
+    for edge in graph.edges:
+        if edge.source in nodes and edge.target in nodes:
+            incoming[edge.target].append(edge.source)
+            outgoing[edge.source].append(edge.target)
+    in_degree = {nid: len(srcs) for nid, srcs in incoming.items()}
+    queue = [nid for nid, deg in in_degree.items() if deg == 0]
+    topo: list[str] = []
+    while queue:
+        cur = queue.pop(0)
+        topo.append(cur)
+        for nxt in outgoing[cur]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    def name(nid: str) -> str:
+        return str(getattr(nodes[nid], "label", "") or nid)
+
+    # nid -> stream state. `applied` is the rate already applied (None = mixed).
+    # `fx` names the FX node already on the path. `term` names the first term passed.
+    state: dict[str, dict[str, Any]] = {}
+    plans: dict[str, dict[str, Any]] = {}
+    empty = {"applied": 1.0, "fx": "", "term": "", "kinds": frozenset()}
+    for nid in topo:
+        node = nodes[nid]
+        t = node.node_type
+        if t == NodeType.LOSS_SOURCE:
+            state[nid] = {"applied": float(base_rate), "fx": "", "term": "", "kinds": frozenset({"LOSS"})}
+            continue
+        if t == NodeType.INDUSTRY_INDEX_SOURCE:
+            state[nid] = {"applied": 1.0, "fx": "", "term": "", "kinds": frozenset({"INDEX"})}
+            continue
+        if t == NodeType.PORTFOLIO_ROLLUP:
+            state[nid] = {"applied": float(snapshot_rate), "fx": "", "term": "", "kinds": frozenset({"SNAPSHOT"})}
+            continue
+        ins = [state[src] for src in incoming[nid] if state[src]["kinds"]]
+        if not ins:
+            # Nothing real flows in. The node is inert, whatever its type.
+            state[nid] = dict(empty)
+            if t == NodeType.FX_CONVERSION:
+                plans[nid] = {"wired": False, "multiplier": 1.0}
+            continue
+        kinds = frozenset().union(*(s["kinds"] for s in ins))
+        applied_values = {s["applied"] for s in ins}
+        applied = next(iter(applied_values)) if len(applied_values) == 1 else None
+        prior_fx = next((s["fx"] for s in ins if s["fx"]), "")
+        prior_term = next((s["term"] for s in ins if s["term"]), "")
+        if t == NodeType.FX_CONVERSION:
+            if "INDEX" in kinds:
+                raise CurrencyError(
+                    f"FX node '{name(nid)}' sits on an industry index. The index trigger is tested in the "
+                    "index's own currency, so the index is never converted. Remove the FX node."
+                )
+            if prior_fx:
+                raise CurrencyError(
+                    f"Two FX nodes on one path ('{prior_fx}' then '{name(nid)}'). A stream is converted once. "
+                    "Remove one of them."
+                )
+            if prior_term:
+                raise CurrencyError(
+                    f"FX node '{name(nid)}' sits after '{prior_term}'. Put the FX node between the loss source "
+                    "and the first term, so the terms are applied to amounts in programme currency."
+                )
+            if applied is None:
+                raise CurrencyError(
+                    f"FX node '{name(nid)}' is fed by streams that were converted at different rates. "
+                    "Give each stream its own FX node."
+                )
+            plan: dict[str, Any] = {"wired": True, "multiplier": 1.0}
+            node_rate = 1.0
+            if resolve_rates:
+                params = getattr(node, "params", None) or {}
+                default_from = snapshot_ccy if kinds == frozenset({"SNAPSHOT"}) else table_ccy
+                node_rate = _resolve_fx_node_rate(node, default_from, deal_ccy)
+                typed = any(not _is_blank_param(params.get(key)) for key in ("fxRate", "rate"))
+                if abs(applied - 1.0) <= 1e-15:
+                    multiplier = node_rate
+                elif abs(node_rate - applied) <= 1e-12 * abs(applied):
+                    multiplier = 1.0
+                else:
+                    multiplier = node_rate / applied
+                plan.update({
+                    "multiplier": float(multiplier),
+                    "rate": float(node_rate),
+                    "typed_rate": typed,
+                    "from_ccy": str(params.get("fromCurrency") or default_from or "").strip().upper(),
+                    "to_ccy": str(params.get("toCurrency") or deal_ccy or "").strip().upper(),
+                    "profile": str(params.get("fxProfile") or params.get("profileId") or "FX-2027-PLAN").strip()
+                    or "FX-2027-PLAN",
+                    "label": name(nid),
+                })
+            plans[nid] = plan
+            state[nid] = {"applied": float(node_rate), "fx": name(nid), "term": "", "kinds": kinds}
+        elif t in _FX_PASS_THROUGH_TYPES or t in _FX_OUTPUT_TYPES:
+            state[nid] = {"applied": applied, "fx": prior_fx, "term": prior_term, "kinds": kinds}
+        else:
+            # A term, a size test or a loaded uplift. Its output is in programme currency for good.
+            state[nid] = {"applied": applied, "fx": prior_fx, "term": prior_term or name(nid), "kinds": frozenset({"TERM"})}
+    return plans
+
+
+def _check_fx_node_placement(graph: Any) -> None:
+    """Refuse a graph whose FX nodes would convert twice or too late. Needs no currencies."""
+    if any(n.node_type == NodeType.FX_CONVERSION for n in graph.nodes):
+        _walk_fx_streams(graph, resolve_rates=False)
+
+
+def _fx_node_plans(programme: ProgrammeDeal, yelt: YeltTable) -> dict[str, dict[str, Any]]:
+    """What each FX_CONVERSION node in this programme does. Empty when the graph has none."""
+    if not any(n.node_type == NodeType.FX_CONVERSION for n in programme.graph.nodes):
+        return {}
+    from app.services.currency import REPORTING_CURRENCY
+
+    base_rate, _ = _programme_fx_rate(programme, yelt)
+    has_snapshot = any(n.node_type == NodeType.PORTFOLIO_ROLLUP for n in programme.graph.nodes)
+    return _walk_fx_streams(
+        programme.graph,
+        base_rate=base_rate,
+        snapshot_rate=_snapshot_fx_rate(programme) if has_snapshot else 1.0,
+        table_ccy=_table_currency(yelt),
+        snapshot_ccy=REPORTING_CURRENCY,
+        deal_ccy=_deal_currency(programme, yelt),
+    )
+
+
+def _fx_node_multiplier(programme: ProgrammeDeal, yelt: YeltTable, node: Any) -> float:
+    """Number an FX_CONVERSION node multiplies its input by.
+
+    It is the node's own rate when the input is still in table currency. When the
+    input was already converted automatically, the node replaces that rate, so the
+    stream is never converted twice.
+    """
+    plan = _fx_node_plans(programme, yelt).get(node.node_id)
+    return float(plan["multiplier"]) if plan else 1.0
+
+
+def _unconverted_deal_view(
+    programme: ProgrammeDeal,
+    yelt: YeltTable,
+    view: ViewOfRisk,
+    eval_vendor: str | None,
+    base_losses: np.ndarray,
+) -> np.ndarray:
+    """Programme losses after the uplift and before any conversion.
+
+    Used when the programme's own table stands in for a missing industry index:
+    an index is never converted to programme currency.
+    """
+    rate, _ = _programme_fx_rate(programme, yelt)
+    if abs(rate - 1.0) <= 1e-12:
+        return base_losses
+    return apply_deal_view(yelt, programme.uplift_set, view, model_vendor=eval_vendor)
+
+
+def _fx_manifest_entries(
+    programme: ProgrammeDeal,
+    yelt: YeltTable,
+    *,
+    industry_yelt: YeltTable | None = None,
+    used_industry: bool = False,
+    used_snapshot: bool = False,
+) -> tuple[dict[str, str], list[BreadcrumbStep], list[str]]:
+    """What the manifest must say about currency for one programme run.
+
+    Returns `(input_hashes, breadcrumb steps, warnings)`. It lists only conversions
+    that were really done, each with its rate and the rate table it came from.
+    """
+    from app.services.currency import FX_PLAN_PROFILE_ID, REPORTING_CURRENCY, fx_tag
+
+    hashes: dict[str, str] = {}
+    steps: list[BreadcrumbStep] = []
+    warnings: list[str] = []
+    deal_ccy = _deal_currency(programme, yelt)
+    has_loss_source = any(n.node_type == NodeType.LOSS_SOURCE for n in programme.graph.nodes)
+
+    if has_loss_source and not _table_currency_stated(yelt):
+        message = (
+            f"The loss table '{yelt.name}' does not state its currency. It was read as {deal_ccy}, "
+            "the programme's currency, and was not converted. State the currency on the loss file "
+            "if it is different."
+        )
+        hashes["loss_table_currency"] = f"ASSUMED {deal_ccy} (not stated on the file; not converted)"
+        steps.append(BreadcrumbStep(entity_type="FX_WARNING", entity_id="loss-table-currency-assumed", label=message))
+        warnings.append(message)
+
+    _rate, auto_tag = _programme_fx_rate(programme, yelt)
+    if auto_tag and has_loss_source:
+        steps.append(
+            BreadcrumbStep(
+                entity_type="FX_CONVERSION",
+                entity_id=auto_tag,
+                label=f"FX Conversion ({auto_tag}, {FX_PLAN_PROFILE_ID})",
+            )
+        )
+        hashes["fx_conversion"] = auto_tag
+        hashes["fx_profile"] = FX_PLAN_PROFILE_ID
+
+    for nid, plan in _fx_node_plans(programme, yelt).items():
+        if not plan.get("wired"):
+            continue
+        node_tag = fx_tag(plan["from_ccy"] or "?", plan["to_ccy"] or "?", plan["rate"])
+        source = "rate typed on the node" if plan["typed_rate"] else plan["profile"]
+        hashes[f"fx_node:{nid}"] = f"{node_tag} ({source})"
+        if not plan["typed_rate"]:
+            hashes["fx_profile"] = plan["profile"]
+        steps.append(
+            BreadcrumbStep(
+                entity_type="FX_CONVERSION",
+                entity_id=f"{nid}:{node_tag}",
+                label=f"FX node {plan['label']} ({node_tag}, {source})",
+            )
+        )
+
+    if used_industry and industry_yelt is not None:
+        ind_ccy = _table_currency(industry_yelt)
+        shown = ind_ccy if ind_ccy != CURRENCY_NOT_STATED else "not stated"
+        hashes["industry_index_currency"] = (
+            f"{shown} (not converted: the trigger is tested in the index's own currency)"
+        )
+
+    if used_snapshot:
+        snap_rate = _snapshot_fx_rate(programme)
+        hashes["portfolio_snapshot_currency"] = REPORTING_CURRENCY
+        if abs(snap_rate - 1.0) > 1e-12:
+            snap_tag = fx_tag(REPORTING_CURRENCY, deal_ccy, snap_rate)
+            hashes["portfolio_snapshot_fx"] = snap_tag
+            hashes["fx_profile"] = FX_PLAN_PROFILE_ID
+            steps.append(
+                BreadcrumbStep(
+                    entity_type="FX_CONVERSION",
+                    entity_id=f"snapshot:{snap_tag}",
+                    label=f"Portfolio snapshot FX Conversion ({snap_tag}, {FX_PLAN_PROFILE_ID})",
+                )
+            )
+    return hashes, steps, warnings
 
 
 def _find_trial_event_groups(
@@ -760,6 +1118,7 @@ def validate_dag_acyclic(graph: GraphSpec) -> list[str]:
                 queue.append(nxt)
     if len(topo) != len(nodes_by_id):
         raise ValueError("Graph contains a cycle")
+    _check_fx_node_placement(graph)
     return topo
 
 
@@ -885,7 +1244,13 @@ def _compile_rust_dag_plan(
                 op = {"kind": "LossSource"}
         elif nt == NodeType.INDUSTRY_INDEX_SOURCE:
             if industry_yelt is None:
-                op = {"kind": "LossSource"}
+                # No index table: the programme's own losses stand in, and an index is never converted.
+                idx_raw = _unconverted_deal_view(programme, yelt, view, eval_vendor, base_losses)
+                op = (
+                    {"kind": "LossSource"}
+                    if idx_raw is base_losses
+                    else {"kind": "ExternalStream", "external_idx": _push_ext(idx_raw)}
+                )
             elif (
                 len(industry_yelt.losses) != len(yelt.losses)
                 or not np.array_equal(industry_yelt.trial_ids, yelt.trial_ids)
@@ -897,13 +1262,12 @@ def _compile_rust_dag_plan(
                 )
             else:
                 used_industry = True
-                ind_fx_rate, _ = _programme_fx_rate(programme, industry_yelt)
+                # The index stays in its own currency. The trigger is tested there.
                 ind_ev = apply_deal_view(
                     industry_yelt,
                     programme.uplift_set,
                     view,
                     model_vendor=eval_vendor,
-                    fx_rate=ind_fx_rate,
                 )
                 op = {"kind": "ExternalStream", "external_idx": _push_ext(ind_ev)}
         elif nt == NodeType.PORTFOLIO_ROLLUP:
@@ -917,6 +1281,10 @@ def _compile_rust_dag_plan(
                 snap_ev = resolved_snapshots[snap_key][0]
                 if len(snap_ev) != n_rows:
                     return None
+                # The snapshot is in the reporting currency. Convert it to this programme's currency.
+                snap_rate = _snapshot_fx_rate(programme)
+                if abs(snap_rate - 1.0) > 1e-12:
+                    snap_ev = np.asarray(snap_ev, dtype=np.float64) * snap_rate
                 op = {"kind": "ExternalStream", "external_idx": _push_ext(snap_ev)}
             else:
                 return None
@@ -987,7 +1355,7 @@ def _compile_rust_dag_plan(
         elif nt == NodeType.FX_CONVERSION:
             op = {
                 "kind": "FxConversion",
-                "rate": _resolve_fx_node_rate(node, yelt.currency, programme.currency),
+                "rate": _fx_node_multiplier(programme, yelt, node),
             }
         elif nt == NodeType.OCC_XL:
             op = {
@@ -1481,7 +1849,7 @@ def evaluate_programme_dag(
                 snap_hash = resolved_snapshots[snap_cache_key][1]
                 used_snapshots[scope.manifest_key()] = snap_hash
             fx_node_rate = (
-                _resolve_fx_node_rate(node, yelt.currency, programme.currency)
+                _fx_node_multiplier(programme, yelt, node)
                 if node.node_type == NodeType.FX_CONVERSION
                 else None
             )
@@ -1491,6 +1859,7 @@ def evaluate_programme_dag(
                 "ind_ccy": (getattr(industry_yelt, "currency", None) or "USD").upper() if (industry_yelt and node.node_type == NodeType.INDUSTRY_INDEX_SOURCE) else "",
                 "fx_rate": fx_node_rate,
                 "snap": snap_hash,
+                "snap_fx": _snapshot_fx_rate(programme) if snap_hash else None,
                 "upstream": upstream_sig,
                 "type": node.node_type.value,
                 "params": node.params,
@@ -1602,7 +1971,8 @@ def evaluate_programme_dag(
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.INDUSTRY_INDEX_SOURCE:
                     if industry_yelt is None:
-                        ev_out = base_losses
+                        # No index table: the programme's own losses stand in, and an index is never converted.
+                        ev_out = _unconverted_deal_view(programme, yelt, view, eval_vendor, base_losses)
                     elif (
                         len(industry_yelt.losses) != len(yelt.losses)
                         or not np.array_equal(industry_yelt.trial_ids, yelt.trial_ids)
@@ -1613,13 +1983,12 @@ def evaluate_programme_dag(
                             "The programme losses are not used as the index, and the index is not used as the programme."
                         )
                     else:
-                        ind_fx_rate, _ = _programme_fx_rate(programme, industry_yelt)
+                        # The index stays in its own currency. The trigger is tested there.
                         ev_out = apply_deal_view(
                             industry_yelt,
                             programme.uplift_set,
                             view,
                             model_vendor=eval_vendor,
-                            fx_rate=ind_fx_rate,
                         )
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.PORTFOLIO_ROLLUP:
@@ -1630,6 +1999,10 @@ def evaluate_programme_dag(
                             exclude_programme_id=programme.programme_id,
                         )
                         ev_out = resolved_snapshots[scope.cache_token()][0]
+                        # The snapshot is in the reporting currency. Convert it to this programme's currency.
+                        snap_rate = _snapshot_fx_rate(programme)
+                        if abs(snap_rate - 1.0) > 1e-12:
+                            ev_out = np.asarray(ev_out, dtype=np.float64) * snap_rate
                     else:
                         ev_out = combined
                     ann, mx = _ann_and_mx(ev_out)
@@ -1726,7 +2099,7 @@ def evaluate_programme_dag(
                     )
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.FX_CONVERSION:
-                    rate = _resolve_fx_node_rate(node, yelt.currency, programme.currency)
+                    rate = _fx_node_multiplier(programme, yelt, node)
                     ev_out = combined * float(rate)
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.OCC_XL:
@@ -2087,15 +2460,16 @@ def evaluate_programme_dag(
         "uplift_set": programme.uplift_set.content_hash,
         "graph": programme.graph.content_hash,
     }
-    if fx_tag:
-        breadcrumb.append(
-            BreadcrumbStep(
-                entity_type="FX_CONVERSION",
-                entity_id=fx_tag,
-                label=f"FX Conversion ({fx_tag}, FX-2027-PLAN)",
-            )
-        )
-        input_hashes["fx_conversion"] = fx_tag
+    # Currency: write down every conversion that was really done, with its rate and rate table.
+    fx_hashes, fx_steps, fx_warnings = _fx_manifest_entries(
+        programme,
+        yelt,
+        industry_yelt=industry_yelt,
+        used_industry=used_industry_yelt,
+        used_snapshot=bool(used_snapshots),
+    )
+    breadcrumb.extend(fx_steps)
+    input_hashes.update(fx_hashes)
     if used_industry_yelt and industry_yelt is not None:
         breadcrumb.append(
             BreadcrumbStep(
@@ -2106,16 +2480,6 @@ def evaluate_programme_dag(
             )
         )
         input_hashes["industry_sim_set"] = industry_yelt.content_hash
-        _, ind_fx_tag = _programme_fx_rate(programme, industry_yelt)
-        if ind_fx_tag:
-            breadcrumb.append(
-                BreadcrumbStep(
-                    entity_type="FX_CONVERSION",
-                    entity_id=ind_fx_tag,
-                    label=f"Industry Index FX Conversion ({ind_fx_tag}, FX-2027-PLAN)",
-                )
-            )
-            input_hashes["industry_fx_conversion"] = ind_fx_tag
     for snap_date, snap_hash in sorted(used_snapshots.items()):
         breadcrumb.append(
             BreadcrumbStep(
@@ -2174,6 +2538,7 @@ def evaluate_programme_dag(
         cache_misses=cache_misses,
         views=views_output,
         manifest=manifest,
+        warnings=fx_warnings,
     )
     out: dict[str, Any] = {"annual": annual_vectors, "rip": rip_vectors, "events": event_vectors}
     if need_occurrence:
@@ -2474,10 +2839,25 @@ def evaluate_portfolio_rollup(
         return cached
     t0 = time.perf_counter()
     active_progs = [p for p in programmes if include_hedges or not is_hedge_direction(p.direction)]
-    currencies = {p.currency for p in active_progs}
-    if len(currencies) > 1:
-        raise ValueError(f"Cannot silently mix currencies in portfolio rollup without FX_CONVERSION: {sorted(currencies)}")
-    portfolio_currency = next(iter(currencies), yelt.currency)
+    # Book totals are stated in one currency. A book in one currency stays in it. A mixed book
+    # is converted, programme by programme, to the reporting currency at the plan rate. A
+    # currency the rate table does not hold raises CurrencyError: nothing is added one-for-one.
+    from app.services.currency import (
+        book_currency,
+        book_fx_manifest_entries,
+        book_fx_rates,
+        convert_rollup_entries,
+        shown_currency,
+    )
+
+    portfolio_currency = book_currency(
+        (p.currency for p in active_progs), fallback=shown_currency(yelt.currency)
+    )
+    book_fx_rates(active_progs, portfolio_currency)  # fail early, naming the programme
+    ccy_by_pid: dict[str, str] = {pid: p.currency for pid, p in (all_programmes or {}).items()}
+    ccy_by_pid.update({p.programme_id: p.currency for p in active_progs})
+    # (programme id, layer id) -> rate applied, for layers that were converted.
+    fx_converted: dict[tuple[str, str], float] = {}
     long_progs = [p for p in active_progs if not is_hedge_direction(p.direction)]
     hedge_progs = [p for p in active_progs if is_hedge_direction(p.direction)]
     link_catalog = link_catalog_for_programmes(active_progs, all_programmes)
@@ -2594,6 +2974,7 @@ def evaluate_portfolio_rollup(
                 include_1x=False,
                 consume_maps=True,
             )
+            fx_converted.update(convert_rollup_entries(local, ccy_by_pid, portfolio_currency))
             for e in local:
                 if len(e.rip_vec):
                     if e.is_hedge:
@@ -2700,6 +3081,7 @@ def evaluate_portfolio_rollup(
             include_1x=False,
             consume_maps=True,
         )
+        fx_converted.update(convert_rollup_entries(deferred_entries, ccy_by_pid, portfolio_currency))
         for e in deferred_entries:
             src_pid = getattr(e, "source_programme_id", "") or e.programme_id
             if src_pid in ev_by_prog:
@@ -2769,13 +3151,16 @@ def evaluate_portfolio_rollup(
                 prog_vendor_by_id.get(getattr(entry, "source_programme_id", "") or "")
                 or prog_vendor_by_id.get(entry.programme_id)
             )
+            # The saved experience mix is an amount in the programme's own currency. Blend
+            # there, then restate in book currency. The rate is 1.0 for an unconverted layer.
+            entry_fx = fx_converted.get((entry.programme_id, entry.layer_id), 1.0)
             blended = economics_from_candidates(
                 rollup_mix_keys(entry, entry.programme_id),
-                model_el,
+                model_el / entry_fx,
                 share,
                 fits_by_programme,
                 active_vendor=entry_vendor,
-            )
+            ) * entry_fx
             blend_delta = float(blended) - model_el
             max_rip_1x = getattr(entry, "max_rip_1x", None)
             max_rip_line = None if max_rip_1x is None else float(max_rip_1x) * share
@@ -2964,6 +3349,19 @@ def evaluate_portfolio_rollup(
     break_even_prob = float(np.mean(trial_profit >= 0.0)) * 100.0
     rotvar = (exp_profit / float(port_tvar_250)) * 100.0 if float(port_tvar_250) > 1e-9 else 0.0
 
+    if fx_converted:
+        # Programmes were converted: write the book currency, the rate table and each rate used.
+        fx_entries = book_fx_manifest_entries(active_progs, portfolio_currency)
+        input_hashes.update(fx_entries)
+        for fx_key, fx_value in sorted(fx_entries.items()):
+            if fx_key.startswith("fx_conversion:"):
+                breadcrumbs.append(
+                    BreadcrumbStep(
+                        entity_type="FX_CONVERSION",
+                        entity_id=fx_value,
+                        label=f"FX Conversion to book currency ({fx_value}, {fx_entries['fx_profile']})",
+                    )
+                )
     manifest = lineage.record_manifest(
         run_type="PORTFOLIO_ROLLUP",
         input_hashes=input_hashes,

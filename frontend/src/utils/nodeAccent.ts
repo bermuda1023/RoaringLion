@@ -28,7 +28,7 @@ export function nodeAccent(nodeType: string): string {
     return NODE_ACCENT.source;
   }
   if (nodeType === 'PRICING_OUTPUT' || nodeType === 'EP_OUTPUT') return NODE_ACCENT.pricing;
-  if (nodeType.includes('FILTER') || nodeType === 'COMBINATION' || nodeType === 'UPLIFT') return NODE_ACCENT.filter;
+  if (nodeType.includes('FILTER') || nodeType === 'COMBINATION' || nodeType === 'UPLIFT' || nodeType === 'FX_CONVERSION') return NODE_ACCENT.filter;
   if (LAYER_TYPES.has(nodeType)) return NODE_ACCENT.layer;
   return NODE_ACCENT.output;
 }

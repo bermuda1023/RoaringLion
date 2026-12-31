@@ -173,6 +173,14 @@ export function nodeTerms(nodeType: string, params: Params | undefined): string 
       if (add) s += ` ${add > 0 ? '+' : '−'} ${amt(Math.abs(add))}`;
       return s;
     }
+    case 'FX_CONVERSION': {
+      // Blank ends mean the loss table's currency and the programme's currency.
+      const from = typeof p.fromCurrency === 'string' ? p.fromCurrency.trim().toUpperCase() : '';
+      const to = typeof p.toCurrency === 'string' ? p.toCurrency.trim().toUpperCase() : '';
+      const rate = num(p.fxRate);
+      const ends = `${from || 'Loss table'} → ${to || 'programme currency'}`;
+      return rate == null ? `${ends} · plan rate` : `${ends} @ ${trim(rate)}`;
+    }
     case 'YELT_OUTPUT':
       return p.view === 'ADJUSTED' ? 'Adjusted' : p.view === 'UNADJUSTED' ? 'Unadjusted' : null;
     case 'PRICING_OUTPUT':

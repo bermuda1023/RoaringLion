@@ -756,7 +756,21 @@ def _owned_entries(entries, prog: ProgrammeDeal, claims: dict[tuple[str, str], s
     return kept
 
 
-def _rollup_for(prog, ann, rip, all_programmes, claims, *, exclude_source: str | None):
+def _rollup_for(
+    prog,
+    ann,
+    rip,
+    all_programmes,
+    claims,
+    *,
+    exclude_source: str | None,
+    book_fx: tuple[str, dict[str, str]] | None = None,
+):
+    """Rollup layers of one programme.
+
+    `book_fx` is `(currency to state them in, programme id -> programme currency)`. With it,
+    layers of a programme in another currency are converted at the plan rate before use.
+    """
     catalog = link_catalog_for_programmes(
         _analytics_link_programmes(prog, list((all_programmes or {}).values()) or [prog]),
         all_programmes,
@@ -771,6 +785,10 @@ def _rollup_for(prog, ann, rip, all_programmes, claims, *, exclude_source: str |
         include_rip_vecs=False,
         consume_maps=True,
     )
+    if book_fx is not None:
+        from app.services.currency import convert_rollup_entries
+
+        convert_rollup_entries(entries, book_fx[1], book_fx[0])
     return _owned_entries(entries, prog, claims, exclude_source=exclude_source)
 
 
@@ -893,24 +911,33 @@ def _cover_region_ids(cover: _RetroCover, yelt: YeltTable) -> np.ndarray | None:
     return cover.resolved[1]
 
 
-def _cover_params(node, placed: float) -> tuple[str, str] | None:
+def _cover_params(node, placed: float, fx: float = 1.0) -> tuple[str, str] | None:
+    """Terms of a retro layer. `fx` restates its money terms in the currency of the loss it is applied to."""
+
+    def _amount(raw) -> float:
+        return _num(raw) * fx
+
+    def _amount_or_none(raw) -> float | None:
+        value = _num_or_none(raw)
+        return None if value is None else value * fx
+
     if node.node_type == NodeType.OCC_XL:
         payload = {
-            "occ_limit": _num(node.params.get("occLimit")),
-            "occ_attachment": _num(node.params.get("occAttachment")),
-            "occ_franchise": _num(node.params.get("occFranchise")),
+            "occ_limit": _amount(node.params.get("occLimit")),
+            "occ_attachment": _amount(node.params.get("occAttachment")),
+            "occ_franchise": _amount(node.params.get("occFranchise")),
             "reinstatements": _num_or_none(node.params.get("reinstatements")),
             "rip_rate": _num(node.params.get("ripRate")),
-            "deposit_premium": _num(node.params.get("depositPremium")),
+            "deposit_premium": _amount(node.params.get("depositPremium")),
             "placed_share": placed,
         }
         return "OCC", json.dumps(payload)
     if node.node_type == NodeType.AGG_XL:
         payload = {
-            "agg_limit": _num(node.params.get("aggLimit")),
-            "agg_attachment": _num(node.params.get("aggAttachment")),
-            "per_event_franchise": _num(node.params.get("perEventFranchise")),
-            "per_event_cap": _num_or_none(node.params.get("perEventCap")),
+            "agg_limit": _amount(node.params.get("aggLimit")),
+            "agg_attachment": _amount(node.params.get("aggAttachment")),
+            "per_event_franchise": _amount(node.params.get("perEventFranchise")),
+            "per_event_cap": _amount_or_none(node.params.get("perEventCap")),
             "placed_share": placed,
         }
         return "AGG", json.dumps(payload)
@@ -935,11 +962,12 @@ def _retro_cover(
     prog: ProgrammeDeal,
     catalog: dict[str, ProgrammeDeal],
     yelt: YeltTable | None = None,
+    fx: float = 1.0,
 ) -> _RetroCover | None:
     node = _find_layer_node(prog, catalog, entry)
     if node is None:
         return None
-    built = _cover_params(node, float(entry.signed_line))
+    built = _cover_params(node, float(entry.signed_line), fx)
     if built is None:
         return None
     kind, params_json = built
@@ -1212,6 +1240,30 @@ def build_deal_analytics(
     hedge, With Deal net re-prices that hedge on the book plus the deal. An ineligible deal keeps
     the in-place recoveries and only adds its own loss.
     """
+    # Everything here is stated in the deal's own currency. A book programme in another
+    # currency is converted to it at the plan rate, never left out and never added as is.
+    from app.services.currency import FX_PLAN_PROFILE_ID, CurrencyError, fx_rate, programme_currency, shown_currency
+
+    subject_ccy = programme_currency(subject, shown_currency(yelt.currency))
+    ccy_by_pid: dict[str, str] = {
+        pid: programme_currency(p, subject_ccy) for pid, p in (all_programmes or {}).items()
+    }
+    ccy_by_pid.update({p.programme_id: programme_currency(p, subject_ccy) for p in book})
+    ccy_by_pid[subject.programme_id] = subject_ccy
+    book_fx = (subject_ccy, ccy_by_pid)
+
+    def _to_subject_rate(prog: ProgrammeDeal) -> float:
+        src = ccy_by_pid.get(prog.programme_id) or subject_ccy
+        if src == subject_ccy:
+            return 1.0
+        try:
+            return fx_rate(src, subject_ccy)
+        except ValueError as exc:
+            raise CurrencyError(
+                f"Programme '{prog.programme_name}' ({prog.programme_id}) is in {src}, which cannot be "
+                f"converted to {subject_ccy} for the portfolio lines: {exc}"
+            ) from exc
+
     n_events = len(yelt.losses)
     subject_yelt = _resolve_prog_yelt(subject, yelt, yelt_by_sim_id, industry_yelt)
     n_subject_events = len(subject_yelt.losses)
@@ -1383,6 +1435,7 @@ def build_deal_analytics(
             all_programmes,
             claims,
             exclude_source=None,
+            book_fx=book_fx,
         )
         for entry in entries:
             full_ev = _full_events(entry, ev_map, n_subject_events)
@@ -1502,6 +1555,7 @@ def build_deal_analytics(
                 all_programmes,
                 claims,
                 exclude_source=None,
+                book_fx=book_fx,
             ):
                 full_ev = _full_events(entry, port_ev_map, len(port_yelt.losses))
                 if full_ev is None:
@@ -1570,8 +1624,6 @@ def build_deal_analytics(
     if portfolio_unl_resolver is not None and not is_hedge_direction(subject.direction):
         for prog in book:
             if prog.programme_id == subject.programme_id:
-                continue
-            if (prog.currency or "USD") != (subject.currency or "USD"):
                 continue
             if _status(prog) in _DEAD:
                 continue
@@ -1650,14 +1702,15 @@ def build_deal_analytics(
     for prog in book:
         if prog.programme_id == subject.programme_id:
             continue
-        if (prog.currency or "USD") != (subject.currency or "USD"):
-            limitations.append(
-                f"{prog.programme_name} is in {prog.currency or 'USD'} and is left out of the {subject.currency or 'USD'} portfolio."
-            )
-            continue
         status = _status(prog)
         if status in _DEAD:
             continue
+        prog_rate = _to_subject_rate(prog)
+        if abs(prog_rate - 1.0) > 1e-15:
+            limitations.append(
+                f"{prog.programme_name} is in {ccy_by_pid[prog.programme_id]}. Its portfolio lines are converted to "
+                f"{subject_ccy} at {prog_rate:.6f} ({FX_PLAN_PROFILE_ID})."
+            )
         hedge = is_hedge_direction(prog.direction)
         bound = status in _BOUND
         if not bound:
@@ -1706,6 +1759,7 @@ def build_deal_analytics(
             all_programmes,
             claims,
             exclude_source=subject.programme_id,
+            book_fx=book_fx,
         )
         bucket = books[key][
             ("current_hedge" if bound else "planned_hedge")
@@ -1717,7 +1771,7 @@ def build_deal_analytics(
             if sides is not None:
                 _accumulate_entry(sides[key], entry, ev_m, prog_yelt, yelt)
             if open_retro:
-                cover = _retro_cover(entry, prog, all_programmes, yelt)
+                cover = _retro_cover(entry, prog, all_programmes, yelt, fx=_to_subject_rate(prog))
                 if cover is not None:
                     retro[key].append(cover)
         ev_m.clear()
@@ -1738,6 +1792,7 @@ def build_deal_analytics(
                         all_programmes,
                         claims,
                         exclude_source=subject.programme_id,
+                        book_fx=book_fx,
                     )
                     ev_with = vecs_with["events"][k_w]
                     for entry in entries_with:
@@ -1870,7 +1925,7 @@ def build_deal_analytics(
 
     return DealAnalyticsResponse(
         programme_id=subject.programme_id,
-        currency=subject.currency or yelt.currency,
+        currency=subject_ccy,
         status=_status(subject),
         written_line=float(subject.written_line),
         signed_line=float(subject.signed_line),
@@ -1921,6 +1976,15 @@ def tail_basis_view(
             if cid in touched:
                 touched.add(prog.programme_id)
 
+    # The summed layers are stated in one currency: theirs when they share one, else the
+    # reporting currency at the plan rate.
+    from app.services.currency import book_currency, book_fx_rates, shown_currency
+
+    touched_progs = [clones[pid] for pid in touched]
+    basis_ccy = book_currency((p.currency for p in touched_progs), fallback=shown_currency(yelt.currency))
+    book_fx_rates(touched_progs, basis_ccy)  # an unknown currency is refused by name
+    basis_fx = (basis_ccy, {pid: p.currency for pid, p in clones.items()})
+
     bucket = _empty_bucket(len(yelt.losses))
     for pid in touched:
         prog = clones[pid]
@@ -1944,6 +2008,7 @@ def tail_basis_view(
             clones,
             claims,
             exclude_source=None,
+            book_fx=basis_fx,
         )
         ev_map = vecs["events"][key]
         for entry in entries:
@@ -1956,7 +2021,7 @@ def tail_basis_view(
     return TailBasisView(
         solver_basis=SOLVER_BASIS,
         note=SOLVER_BASIS_NOTE,
-        currency=yelt.currency,
+        currency=basis_ccy,
         ep_curve=pack.ep_curve,
         expected_profit=pack.expected_profit,
         expected_loss=pack.expected_loss,

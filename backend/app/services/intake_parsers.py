@@ -146,7 +146,8 @@ class DetectedYeltSpec:
     region_peril_col: str | None
     default_region_peril: str = ""
     num_trials: int | None = None
-    currency: str = "USD"
+    # Not set here: the ingest reads the currency from the file itself.
+    currency: str | None = None
     loss_unit: str | None = None
     dense_trials: bool = False
 
@@ -154,7 +155,8 @@ class DetectedYeltSpec:
 @dataclass
 class DetectedEltSpec:
     rows: list[EltRowInput]
-    currency: str = "USD"
+    # Currency the file itself carries (a currency column or a loss header). None = not stated.
+    currency: str | None = None
     num_trials: int = 100_000
     loss_unit: str | None = None
     vendor_elt: bool = False
@@ -304,6 +306,18 @@ def _looks_like_modelling_header(col_map: dict[str, str]) -> bool:
     return (has_event and has_loss) or (has_trial and has_loss) or (has_event and has_rate)
 
 
+def _rows_currency(header: list[str], rows: list[dict[str, str]], loss_col: str | None) -> str | None:
+    """Currency an ELT file carries: one value in a currency column, or a code in the loss header.
+
+    Mixed values are refused. None means the file does not say.
+    """
+    from app.services.currency import currency_from_header, currency_from_values, find_currency_column
+
+    col = find_currency_column(header)
+    found = currency_from_values((row.get(col) for row in rows), what="The ELT") if col else None
+    return found or currency_from_header(loss_col)
+
+
 def _parse_elt_rows(
     parsed_rows: list[dict[str, str]],
     *,
@@ -440,6 +454,7 @@ def _detect_parquet_modelling(
             None,
             DetectedEltSpec(
                 rows=rows,
+                currency=_rows_currency(names, parsed, val_col),
                 num_trials=100_000,
                 loss_unit=header_unit,
                 vendor_elt=True,
@@ -628,6 +643,7 @@ def _detect_csv_modelling(raw_bytes: bytes) -> tuple[IntakeFileKind | None, Dete
                 None,
                 DetectedEltSpec(
                     rows=rows,
+                    currency=_rows_currency(header_rows, parsed_rows, val_col),
                     num_trials=100_000,
                     loss_unit=elt_unit,
                     vendor_elt=vendor_elt or not rate_col,
