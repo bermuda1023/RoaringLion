@@ -16,6 +16,7 @@ import {
   type XAxisKey,
   type YAxisKey,
 } from '../utils/frontierMetrics';
+import { escapeHtml } from '../utils/escapeHtml';
 import { fmtMoneyM, fmtPct } from '../utils/format';
 
 export type { XAxisKey, YAxisKey };
@@ -135,10 +136,10 @@ function buildPointTooltip(
   const r1000 = getRatioValue(metrics, 'returnToTvar1000');
   const rSd = getRatioValue(metrics, 'returnToStdDev');
   const peakTag = isPeak
-    ? ` <span style="color:${chartTheme.positive};font-weight:700">★ Peak ${horizonShortLabel}</span>`
+    ? ` <span style="color:${chartTheme.positive};font-weight:700">★ Peak ${escapeHtml(horizonShortLabel)}</span>`
     : '';
   return [
-    `<b>${title}</b>${peakTag}`,
+    `<b>${escapeHtml(title)}</b>${peakTag}`,
     `${AXIS_LABELS[xKey]}: <b>${formatAxisValue(xKey, xVal)}</b>`,
     `${AXIS_LABELS[yKey]}: <b>${formatAxisValue(yKey, yVal)}</b>`,
     `<span style="color:${chartTheme.text}">Exp Return:</span> <b>${fmtMoneyM(metrics.expectedProfitM, 2)}</b> · <span style="color:${chartTheme.text}">ROC:</span> <b>${fmtPct(metrics.meanRocPct, 2)}</b>`,
@@ -601,7 +602,7 @@ export function LayerContributionBarChart({
         formatter: (params: any) => {
           const p = params?.[0];
           if (!p) return '';
-          return `<b>${p.name}</b><br/>${unit === '$' + 'M' ? `$${Number(p.value).toFixed(2)}m` : `${Number(p.value).toFixed(1)}%`}`;
+          return `<b>${escapeHtml(p.name)}</b><br/>${unit === '$' + 'M' ? `$${Number(p.value).toFixed(2)}m` : `${Number(p.value).toFixed(1)}%`}`;
         },
       },
       grid: { left: 48, right: 14, top: 16, bottom: 56 },

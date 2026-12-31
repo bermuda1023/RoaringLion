@@ -33,7 +33,9 @@ FROM python:3.12-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 kraken \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin kraken
 
 WORKDIR /app
 
@@ -55,8 +57,18 @@ ENV PYTHONPATH=/app/backend \
     PORT=8000 \
     MALLOC_ARENA_MAX=2
 
-RUN mkdir -p /data
+COPY deploy/docker/api-entrypoint.sh /usr/local/bin/api-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/api-entrypoint.sh \
+    && mkdir -p /data && chown -R kraken:kraken /data
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Runs as UID 10001, the same UID as the customer appliance image.
+# Only for a host whose data volume is root-owned: build with
+# --build-arg KRAKEN_IMAGE_USER=0:0 (or start the container as root). The entrypoint
+# then fixes the volume owner and drops to UID 10001 before the API starts.
+ARG KRAKEN_IMAGE_USER=10001:10001
+USER ${KRAKEN_IMAGE_USER}
+
+ENTRYPOINT ["/usr/local/bin/api-entrypoint.sh"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --no-server-header"]

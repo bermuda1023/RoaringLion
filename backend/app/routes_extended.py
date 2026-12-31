@@ -1046,7 +1046,10 @@ def create_extended_router(
         existing = claims_svc.list_claims(programme_id=payload.programme_id)
         if any(c.claim_no == payload.claim_no for c in existing):
             raise HTTPException(status_code=409, detail=f"Claim {payload.claim_no} already exists for this programme; revise it instead")
-        return claims_svc.create_claim(payload)
+        try:
+            return claims_svc.create_claim(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/api/claims/import-batch", response_model=ClaimBatchImportResponse)
     def import_claims_batch(req: ClaimBatchImportRequest) -> ClaimBatchImportResponse:
@@ -1060,7 +1063,10 @@ def create_extended_router(
 
     @router.post("/api/claims/{claim_id}/revise", response_model=ClaimOut)
     def revise_claim(claim_id: str, rev: ClaimRevision) -> ClaimOut:
-        out = claims_svc.revise_claim(claim_id, rev)
+        try:
+            out = claims_svc.revise_claim(claim_id, rev)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not out:
             raise HTTPException(status_code=404, detail="Claim not found")
         return out
@@ -1087,7 +1093,10 @@ def create_extended_router(
     @router.delete("/api/claims/{claim_id}", response_model=ClaimOut)
     def delete_claim(claim_id: str, entered_name: str = Query(default="", alias="enteredName")) -> ClaimOut:
         check_permission("underwriter", "delete", "claim")
-        out = claims_svc.delete_claim(claim_id, entered_name=entered_name)
+        try:
+            out = claims_svc.delete_claim(claim_id, entered_name=entered_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not out:
             raise HTTPException(status_code=404, detail="Claim not found")
         return out

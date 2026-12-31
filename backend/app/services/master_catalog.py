@@ -13,7 +13,7 @@ from app.models.common import CamelModel
 from app.models.enums import ModelVendor
 from app.services.lineage import canonical_hash
 from app.services.model_views import vendor_from_sim
-from app.services.preferences import get_preference, save_preference
+from app.services.preferences import read_governed_preference, write_governed_preference
 
 MASTER_CATALOG_PREF_KEY = "cat-master-catalog"
 DEFAULT_OVERLAP_RHO = 0.70
@@ -65,7 +65,7 @@ class MasterCatalogResponse(MasterCatalogSettings):
 
 
 def get_master_catalog_settings() -> MasterCatalogSettings:
-    pref = get_preference(MASTER_CATALOG_PREF_KEY)
+    pref = read_governed_preference(MASTER_CATALOG_PREF_KEY)
     if pref is None or not isinstance(pref.value, dict):
         return MasterCatalogSettings()
     try:
@@ -76,7 +76,7 @@ def get_master_catalog_settings() -> MasterCatalogSettings:
 
 def save_master_catalog_settings(settings: MasterCatalogSettings) -> MasterCatalogSettings:
     normalized = MasterCatalogSettings.model_validate(settings.model_dump(mode="json"))
-    save_preference(MASTER_CATALOG_PREF_KEY, normalized.model_dump(mode="json", by_alias=True))
+    write_governed_preference(MASTER_CATALOG_PREF_KEY, normalized.model_dump(mode="json", by_alias=True))
     try:
         from app.services.calc_cache import mark_results_stale
 

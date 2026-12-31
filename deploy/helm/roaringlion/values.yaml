@@ -1,8 +1,42 @@
 api:
-  image: ghcr.io/bermuda1023/roaringlion-api:latest
-  replicas: 2
+  image:
+    # Customer appliance image (non-root UID 10001, licence enforced, fails closed without login).
+    repository: ghcr.io/anfossi-capital/kraken-appliance
+    # Required: a released version such as "2027.1", or "2027.1@sha256:<digest>" to pin by digest.
+    # There is no default and "latest" is refused.
+    tag: ""
+  # Keep at 1. The API keeps state on local disk and in memory (uploaded Parquet files,
+  # caches, running jobs; audit findings c-deploy-2 / c-data-1), so two replicas would
+  # disagree with each other. Raise this only once shared storage exists.
+  replicas: 1
   port: 8000
   rayonThreads: "4"
+  # How callers log in: "trusted_proxy" (SSO gateway in front) or "api_key".
+  # There is no open mode in this chart.
+  authMode: trusted_proxy
+  # Header in which the SSO gateway passes the signed-in user (trusted_proxy only).
+  authUserHeader: X-Auth-Request-User
+  # Browser origins allowed to call the API, comma separated. Empty = https://<ingress.host> only.
+  corsAllowOrigins: ""
+  # Extra plain (non-secret) variables, e.g. KRAKEN_DEPLOYMENT_PROFILE or KRAKEN_TRUSTED_PROXY_CIDRS.
+  # AI: KRAKEN_AI_DISABLED=1 switches AI off; KRAKEN_AI_ALLOWED_HOSTS approves your own gateway host
+  # (comma separated); ROARING_LION_AI_BASE_URL names it. KRAKEN_AI_HOSTS_RESOLVED_BY_PROXY=1 is only for
+  # pods that reach the network through an egress proxy that does the name lookup. Example:
+  #   - name: KRAKEN_AI_ALLOWED_HOSTS
+  #     value: llm-gateway.corp.internal
+  extraEnv: []
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
   resources:
     requests:
       cpu: "2"
@@ -11,10 +45,35 @@ api:
       cpu: "4"
       memory: "8Gi"
 
+# Data directory of the API (/data): uploaded files, Parquet catalogues, job spool.
+persistence:
+  enabled: true
+  # Use a claim you created yourself instead of the one this chart makes.
+  existingClaim: ""
+  size: 100Gi
+  # Empty = the cluster's default storage class.
+  storageClassName: ""
+  accessModes: ["ReadWriteOnce"]
+
 web:
-  image: ghcr.io/bermuda1023/roaringlion-web:latest
+  image:
+    # Customer web image (unprivileged nginx, UID 101, listens on 8080).
+    repository: ghcr.io/anfossi-capital/kraken-web
+    # Required, same rule as api.image.tag.
+    tag: ""
   replicas: 2
-  port: 80
+  port: 8080
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 101
+    runAsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
   resources:
     requests:
       cpu: "100m"
@@ -23,6 +82,13 @@ web:
       cpu: "500m"
       memory: "512Mi"
 
+# Secrets are never written in this file. Create the Secret yourself (see deploy/README.md)
+# and name it here. Keys read from it:
+#   DATABASE_URL               required
+#   KRAKEN_AUTH_PROXY_SECRET   required for authMode trusted_proxy (openssl rand -hex 32)
+#   KRAKEN_API_KEYS_JSON       required for authMode api_key
+#   KRAKEN_LICENSE_KEY         required by the appliance image
+# A missing, empty or CHANGE_ME value leaves the API closed (503), never open.
 secrets:
   existingSecretName: "roaringlion-secrets"
 
@@ -30,4 +96,11 @@ ingress:
   enabled: true
   className: "nginx"
   host: "roaringlion.example.com"
+  # TLS certificate Secret for the host. Rendering fails when this is empty,
+  # unless allowPlainHttp is set because TLS ends somewhere in front of the ingress.
   tlsSecretName: "roaringlion-tls"
+  allowPlainHttp: false
+  # The ingress controller is the hop that talks to the API, so with authMode
+  # trusted_proxy it must do the SSO check and set the identity header and
+  # X-Kraken-Proxy-Secret on /api (see "SSO topologies" in deploy/README.md).
+  annotations: {}

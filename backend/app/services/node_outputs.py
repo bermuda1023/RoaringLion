@@ -18,6 +18,7 @@ from app.models.phase1 import ContractFull, ContractLayer
 from app.services.contracts import contract_layers
 from app.services.lineage import canonical_hash
 from app.services.our_share import layer_share
+from app.services.spreadsheet_safety import csv_safe
 
 
 def _participation_line(contract: ContractFull, layer: ContractLayer) -> float:
@@ -129,11 +130,15 @@ def _region_peril_names(rp_ids: np.ndarray, keys: list[str] | None = None) -> li
 
 
 def yelt_export_bytes(table: YeltTable, fmt: str) -> bytes:
+    keys = list(getattr(table, "region_peril_keys", None) or REGION_PERILS)
+    if fmt != "parquet":
+        # Region-peril names come from uploaded files. In a CSV they must open as text, never as a formula.
+        keys = [csv_safe(key) for key in keys]
     pa_table = pa.table({
         "trial_id": pa.array(table.trial_ids, type=pa.uint32()),
         "event_id": pa.array(table.event_ids, type=pa.uint64()),
         "day_of_year": pa.array(table.day_of_year, type=pa.uint16()),
-        "region_peril": pa.array(_region_peril_names(table.rp_ids, getattr(table, "region_peril_keys", None)), type=pa.string()),
+        "region_peril": pa.array(_region_peril_names(table.rp_ids, keys), type=pa.string()),
         "loss_amount": pa.array(table.losses, type=pa.float64()),
     })
     buf = io.BytesIO()

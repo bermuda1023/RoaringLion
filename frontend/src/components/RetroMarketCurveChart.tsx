@@ -1,5 +1,6 @@
 import * as echarts from 'echarts';
 import { useEffect, useRef } from 'react';
+import { escapeHtml } from '../utils/escapeHtml';
 import {
   CATASTROPHE_XL_AXIS,
   CATASTROPHE_XL_X_INTERVAL,
@@ -31,15 +32,11 @@ function plotRect(chart: echarts.ECharts, lolMin: number, lolMax: number, rolMin
   };
 }
 
-function escapeTip(value: string): string {
-  return value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] ?? ch));
-}
-
 function scatterTip(row: InwardsRetroPoint): string {
   return [
-    escapeTip(row.programmeName),
-    escapeTip(row.layerName),
-    escapeTip(row.status),
+    escapeHtml(row.programmeName),
+    escapeHtml(row.layerName),
+    escapeHtml(row.status),
     `Unadjusted LOL ${formatMarketPct(row.unadjustedLolPct)}`,
     `Quoted/Bound ROL ${formatMarketPct(row.quotedRolPct)}`,
   ].join('<br/>');

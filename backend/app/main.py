@@ -113,6 +113,7 @@ from app.routes_live_weather import create_live_weather_router
 from app.routes_public_api import create_public_api_router
 from app.services.api_keys import (
     api_key_actor_name,
+    api_keys_env_present,
     extract_api_key_from_headers,
     extract_api_key_with_source,
     has_configured_api_keys,
@@ -269,8 +270,25 @@ def _is_placeholder_secret(raw: str) -> bool:
     return not clean or clean.upper().startswith("CHANGE_ME")
 
 
+# API answers are data, not pages: nothing in them may load or run anything.
+_API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+# The HTML tear-sheets carry their own <style> block and one inline handler, the print button.
+# The hash is of the text "window.print()", so no other inline script can run.
+_API_HTML_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+    "script-src 'unsafe-hashes' 'sha256-MguIPR6qNR8D3B+eAlK+bIRTZe8t3wkOY4B/56Me9FU='; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+)
+
+
 def _apply_security_headers(request: Request, response: Response, request_id: str) -> None:
     response.headers["X-Request-ID"] = request_id
+    # The interactive API docs load their script from a CDN, so they are left out. They are off in production.
+    if request.url.path not in _OPENAPI_DOC_PATHS:
+        is_html = (response.headers.get("content-type") or "").lower().startswith("text/html")
+        response.headers.setdefault("Content-Security-Policy", _API_HTML_CSP if is_html else _API_CSP)
+        # Book data must not be kept by a browser or a shared cache.
+        response.headers.setdefault("Cache-Control", "no-store")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -281,22 +299,54 @@ def _apply_security_headers(request: Request, response: Response, request_id: st
         response.headers.setdefault("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 
 
+_AUTH_MODE_INVALID = "invalid"
+_AUTH_NOT_SET_UP_DETAIL = (
+    "Sign-in is not set up, so the API is not serving data. Set KRAKEN_AUTH_MODE=trusted_proxy "
+    "(with KRAKEN_AUTH_PROXY_SECRET) or KRAKEN_AUTH_MODE=api_key "
+    "(with KRAKEN_API_KEYS_JSON or KRAKEN_API_KEYS_FILE). "
+    "For local development only, set KRAKEN_DEV_NO_AUTH=1."
+)
+_AUTH_MODE_INVALID_DETAIL = (
+    "KRAKEN_AUTH_MODE has a value the app does not know, so the API is not serving data. "
+    "Use trusted_proxy or api_key."
+)
+
+
+def _raw_auth_mode() -> str:
+    return (os.environ.get("KRAKEN_AUTH_MODE") or "none").strip().lower().replace("-", "_")
+
+
 def _active_auth_mode() -> str:
-    raw = (os.environ.get("KRAKEN_AUTH_MODE") or "none").strip().lower().replace("-", "_")
+    raw = _raw_auth_mode()
     if raw in {"trusted_proxy", "proxy", "sso"}:
         return "trusted_proxy"
     if raw in {"api_key", "apikey", "bearer"}:
         return "api_key"
-    return "none"
+    if raw == "none":
+        # A key list with no mode must not leave the API open to a caller who sends no key.
+        return "api_key" if api_keys_env_present() else "none"
+    # A typo or a guess such as "oidc" must never mean "no sign-in".
+    return _AUTH_MODE_INVALID
+
+
+def _env_flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _allow_unauthenticated_lan() -> bool:
-    return (os.environ.get("KRAKEN_ALLOW_UNAUTHENTICATED_LAN") or "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    return _env_flag("KRAKEN_ALLOW_UNAUTHENTICATED_LAN")
+
+
+def _dev_no_auth() -> bool:
+    """The developer said, in so many words, to run with no sign-in. Ignored on a locked appliance."""
+    from app.services.licensing import APPLIANCE_LOCKED
+
+    return not APPLIANCE_LOCKED and _env_flag("KRAKEN_DEV_NO_AUTH")
+
+
+def _unauthenticated_allowed() -> bool:
+    """With no sign-in mode, serve only when an operator has asked for that explicitly."""
+    return _allow_unauthenticated_lan() or _dev_no_auth()
 
 
 def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -319,15 +369,40 @@ def _is_auth_configured() -> bool:
 
     mode = _active_auth_mode()
     if mode == "trusted_proxy":
-        raw_secret = (os.environ.get("KRAKEN_AUTH_PROXY_SECRET") or "").strip()
-        has_secret = not _is_placeholder_secret(raw_secret)
-        has_cidrs = bool(_trusted_proxy_networks())
-        return has_secret or has_cidrs
+        # The shared secret is required. An address list alone is not sign-in: behind the
+        # bundled web container every request arrives from the same trusted bridge address.
+        return not _is_placeholder_secret((os.environ.get("KRAKEN_AUTH_PROXY_SECRET") or "").strip())
     if mode == "api_key":
         return has_configured_api_keys()
+    if mode == _AUTH_MODE_INVALID:
+        return False
     if APPLIANCE_LOCKED:
         return _allow_unauthenticated_lan() or has_configured_api_keys()
-    return True
+    return _unauthenticated_allowed()
+
+
+def _log_auth_posture() -> None:
+    """Say once, at start, how callers are checked. An open API is never silent."""
+    mode = _active_auth_mode()
+    if mode == _AUTH_MODE_INVALID:
+        logger.error("KRAKEN_AUTH_MODE is not a known value. Every data request will be refused (503).")
+    elif mode != "none":
+        logger.info("Sign-in mode: %s (configured: %s).", mode, _is_auth_configured())
+    elif _dev_no_auth():
+        logger.warning(
+            "KRAKEN_DEV_NO_AUTH is set: THE API IS SERVING DATA WITH NO SIGN-IN. "
+            "Use this on a developer machine only. Never on a shared or hosted server."
+        )
+    elif _allow_unauthenticated_lan():
+        logger.warning("KRAKEN_ALLOW_UNAUTHENTICATED_LAN is set: the API is serving data with no sign-in.")
+    else:
+        logger.error(
+            "No sign-in mode is set. Every data request will be refused (503) until "
+            "KRAKEN_AUTH_MODE=trusted_proxy or api_key is set."
+        )
+
+
+_log_auth_posture()
 
 
 def _verify_trusted_proxy_origin(request: Request) -> tuple[bool, int, str]:
@@ -335,16 +410,16 @@ def _verify_trusted_proxy_origin(request: Request) -> tuple[bool, int, str]:
     raw_secret = (os.environ.get("KRAKEN_AUTH_PROXY_SECRET") or "").strip()
     proxy_secret = "" if _is_placeholder_secret(raw_secret) else raw_secret
     proxy_nets = _trusted_proxy_networks()
-    if not proxy_secret and not proxy_nets:
+    if not proxy_secret:
         return (
             False,
             503,
-            "KRAKEN_AUTH_MODE=trusted_proxy requires a non-placeholder KRAKEN_AUTH_PROXY_SECRET or KRAKEN_TRUSTED_PROXY_CIDRS.",
+            "KRAKEN_AUTH_MODE=trusted_proxy requires a non-placeholder KRAKEN_AUTH_PROXY_SECRET. "
+            "KRAKEN_TRUSTED_PROXY_CIDRS is an extra check on top of the secret, not a replacement.",
         )
-    if proxy_secret:
-        hdr_secret = (request.headers.get("x-kraken-proxy-secret") or "").strip()
-        if not hdr_secret or not hmac.compare_digest(proxy_secret, hdr_secret):
-            return False, 401, "Untrusted proxy request: invalid or missing X-Kraken-Proxy-Secret."
+    hdr_secret = (request.headers.get("x-kraken-proxy-secret") or "").strip()
+    if not hdr_secret or not hmac.compare_digest(proxy_secret.encode("utf-8"), hdr_secret.encode("utf-8")):
+        return False, 401, "Untrusted proxy request: invalid or missing X-Kraken-Proxy-Secret."
     if proxy_nets:
         peer_host = (request.client.host if request.client else "") or ""
         try:
@@ -354,6 +429,11 @@ def _verify_trusted_proxy_origin(request: Request) -> tuple[bool, int, str]:
         if not any(peer_ip in net for net in proxy_nets):
             return False, 401, "Untrusted proxy request: peer IP is outside KRAKEN_TRUSTED_PROXY_CIDRS."
     return True, 200, ""
+
+
+def _sso_user_header() -> str:
+    """The one header the sign-in proxy puts the user in. No other header is ever read as an identity."""
+    return (os.environ.get("KRAKEN_AUTH_USER_HEADER") or "x-auth-request-user").strip().lower()
 
 
 def _effective_cors_origins() -> list[str]:
@@ -449,12 +529,16 @@ async def enterprise_governance_middleware(request: Request, call_next):
     # 2. Authentication & Actor Identity (fails closed on locked appliances unless configured)
     auth_mode = _active_auth_mode()
     name: str | None = None
+    # True only when the name comes from the sign-in proxy or an API key.
+    verified = False
     presented_api_key, key_source = extract_api_key_with_source(request.headers)
     api_keys_enabled = has_configured_api_keys()
     is_openapi_doc_get = (
         not _DISABLE_OPENAPI
         and method in {"GET", "HEAD"}
         and request.url.path in _OPENAPI_DOC_PATHS
+        # Keys with no mode set: the operator never chose to publish the API docs, so they need a key too.
+        and _raw_auth_mode() != "none"
     )
 
     if auth_mode == "api_key":
@@ -474,6 +558,7 @@ async def enterprise_governance_middleware(request: Request, call_next):
             if not key_res.authenticated:
                 return JSONResponse(status_code=key_res.status_code, content={"detail": key_res.detail})
             name = api_key_actor_name(key_res.key_id)
+            verified = True
             if lic is not None and lic.enforced and lic.max_seats is not None:
                 try:
                     record_and_enforce_seat(name, lic)
@@ -489,6 +574,7 @@ async def enterprise_governance_middleware(request: Request, call_next):
                 key_res = verify_api_key(presented_api_key, method=method, path=request.url.path)
                 if key_res.authenticated:
                     name = api_key_actor_name(key_res.key_id)
+                    verified = True
                     used_api_key = True
                     if lic is not None and lic.enforced and lic.max_seats is not None:
                         try:
@@ -506,30 +592,14 @@ async def enterprise_governance_middleware(request: Request, call_next):
                     # Unknown Authorization: Bearer token may be an OIDC JWT forwarded by OAuth2-Proxy/Entra.
                     # Only fall through when the request genuinely originates from the trusted SSO proxy.
                     ok_proxy_probe, _, _ = _verify_trusted_proxy_origin(request)
-                    primary_hdr_probe = (
-                        os.environ.get("KRAKEN_AUTH_USER_HEADER") or "x-auth-request-user"
-                    ).strip().lower()
-                    has_sso_hdr = bool(
-                        (
-                            request.headers.get(primary_hdr_probe)
-                            or request.headers.get("x-auth-request-email")
-                            or request.headers.get("x-forwarded-user")
-                            or ""
-                        ).strip()
-                    )
+                    has_sso_hdr = bool((request.headers.get(_sso_user_header()) or "").strip())
                     if not (ok_proxy_probe and has_sso_hdr):
                         return JSONResponse(status_code=key_res.status_code, content={"detail": key_res.detail})
             if not used_api_key:
                 ok_proxy, err_status, err_msg = _verify_trusted_proxy_origin(request)
                 if not ok_proxy:
                     return JSONResponse(status_code=err_status, content={"detail": err_msg})
-                primary_hdr = (os.environ.get("KRAKEN_AUTH_USER_HEADER") or "x-auth-request-user").strip().lower()
-                raw_sso = (
-                    request.headers.get(primary_hdr)
-                    or request.headers.get("x-auth-request-email")
-                    or request.headers.get("x-forwarded-user")
-                    or ""
-                ).strip()
+                raw_sso = (request.headers.get(_sso_user_header()) or "").strip()
                 if not raw_sso:
                     return JSONResponse(
                         status_code=401,
@@ -539,6 +609,7 @@ async def enterprise_governance_middleware(request: Request, call_next):
                     name = _validate_sso_identity(raw_sso)
                 except ActorNameError as exc:
                     return JSONResponse(status_code=422, content={"detail": str(exc)})
+                verified = True
                 if lic is not None and lic.enforced and lic.max_seats is not None:
                     try:
                         record_and_enforce_seat(name, lic)
@@ -548,39 +619,31 @@ async def enterprise_governance_middleware(request: Request, call_next):
                             content={"detail": str(exc), "licenseStatus": exc.code},
                         )
     else:
-        if not is_exempt and presented_api_key is not None and api_keys_enabled:
-            key_res = verify_api_key(presented_api_key, method=method, path=request.url.path)
-            if not key_res.authenticated:
-                return JSONResponse(status_code=key_res.status_code, content={"detail": key_res.detail})
-            name = api_key_actor_name(key_res.key_id)
-            if lic is not None and lic.enforced and lic.max_seats is not None:
-                try:
-                    record_and_enforce_seat(name, lic)
-                except LicenseEntitlementError as exc:
-                    return JSONResponse(
-                        status_code=403,
-                        content={"detail": str(exc), "licenseStatus": exc.code},
-                    )
-        elif not is_exempt and APPLIANCE_LOCKED and not _allow_unauthenticated_lan():
-            if api_keys_enabled:
-                return JSONResponse(
-                    status_code=401,
-                    content={
-                        "detail": "Authentication required: supply a valid Authorization: Bearer or X-API-Key header.",
-                        "authMode": auth_mode,
-                    },
-                )
+        # No sign-in mode. A key list always selects api_key mode above, so no key is checked here.
+        if is_exempt:
+            pass
+        elif auth_mode == _AUTH_MODE_INVALID:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": _AUTH_MODE_INVALID_DETAIL, "authMode": auth_mode},
+            )
+        elif APPLIANCE_LOCKED and not _allow_unauthenticated_lan():
             return JSONResponse(
                 status_code=503,
                 content={
                     "detail": (
                         "Enterprise appliance requires authentication. Configure KRAKEN_AUTH_MODE=trusted_proxy "
-                        "with KRAKEN_AUTH_PROXY_SECRET or KRAKEN_TRUSTED_PROXY_CIDRS, or configure "
+                        "with KRAKEN_AUTH_PROXY_SECRET, or configure "
                         "KRAKEN_AUTH_MODE=api_key with KRAKEN_API_KEYS_JSON (or set "
                         "KRAKEN_ALLOW_UNAUTHENTICATED_LAN=1 for isolated evaluations)."
                     ),
                     "authMode": auth_mode,
                 },
+            )
+        elif not _unauthenticated_allowed():
+            return JSONResponse(
+                status_code=503,
+                content={"detail": _AUTH_NOT_SET_UP_DETAIL, "authMode": auth_mode},
             )
         else:
             raw_name = request.headers.get(NAME_HEADER)
@@ -596,7 +659,7 @@ async def enterprise_governance_middleware(request: Request, call_next):
         forwarded_for=request.headers.get("x-forwarded-for"),
         connecting_ip=request.headers.get("cf-connecting-ip") or request.headers.get("true-client-ip"),
     )
-    token = set_request_identity(ActorIdentity(name=name, address=address))
+    token = set_request_identity(ActorIdentity(name=name, address=address, verified=verified and bool(name)))
     try:
         return await call_next(request)
     finally:
@@ -689,9 +752,10 @@ async def _redact_secrets_middleware(request: Request, call_next):
         _apply_security_headers(request, out, req_id)
         return out
 
-    body = b""
+    parts: list[bytes] = []
     async for chunk in response.body_iterator:
-        body += chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+        parts.append(chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk))
+    body = b"".join(parts)
     redacted = scrub_response_body(body, content_type)
     headers = dict(response.headers)
     headers.pop("content-length", None)
@@ -857,12 +921,16 @@ def system_deployment_status() -> dict:
     live_programmes = CONTRACT_STORE.count_customer_contracts()
     auth_ok = _is_auth_configured()
     overall = "ok" if (lic.permitted and auth_ok) else ("license_blocked" if not lic.permitted else "auth_unconfigured")
+    auth_mode = _active_auth_mode()
 
     return {
         "status": overall,
         "profile": prof.profile,
-        "authMode": _active_auth_mode(),
+        "authMode": auth_mode,
         "authConfigured": auth_ok,
+        # True when data is being served to callers who have not signed in.
+        "unauthenticatedAccess": auth_mode == "none" and auth_ok,
+        "devNoAuth": auth_mode == "none" and _dev_no_auth(),
         "apiKeys": summarize_api_keys_for_status(),
         "headlessApiVersion": "v1",
         "applianceLocked": APPLIANCE_LOCKED,

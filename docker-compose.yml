@@ -1,3 +1,6 @@
+# Developer stack. Not for client data: the API here runs with no login (KRAKEN_DEV_NO_AUTH=1)
+# and every port is published on this machine only (127.0.0.1).
+# For a real deployment use deploy/customer-bundle/ or the Helm chart.
 services:
   postgres:
     image: postgres:16-alpine
@@ -20,11 +23,22 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # Starts as root only so the entrypoint can fix a data volume left root-owned by an
+    # older build; it drops to UID 10001 before the API starts.
+    user: "0:0"
     environment:
+      # Developer flag: serve without login. Without it (or a real KRAKEN_AUTH_MODE) the API answers 503.
+      KRAKEN_DEV_NO_AUTH: "1"
       DATABASE_URL: postgresql+psycopg://roaringlion:${POSTGRES_PASSWORD:-roaringlion_dev}@postgres:5432/roaringlion
       ROARING_LION_DATA_DIR: /data
       RAYON_NUM_THREADS: ${RAYON_NUM_THREADS:-4}
       ROARING_LION_AI_PROVIDER: ${ROARING_LION_AI_PROVIDER:-AUTO}
+      # AI calls go to the built-in vendor hosts only. To use your own endpoint, name its host in
+      # KRAKEN_AI_ALLOWED_HOSTS. A plain http:// endpoint (a local Ollama or vLLM) also needs
+      # KRAKEN_ALLOW_INSECURE_OUTBOUND=1. KRAKEN_AI_DISABLED=1 switches AI off.
+      KRAKEN_AI_ALLOWED_HOSTS: ${KRAKEN_AI_ALLOWED_HOSTS:-}
+      KRAKEN_ALLOW_INSECURE_OUTBOUND: ${KRAKEN_ALLOW_INSECURE_OUTBOUND:-0}
+      KRAKEN_AI_DISABLED: ${KRAKEN_AI_DISABLED:-0}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -33,7 +47,7 @@ services:
     volumes:
       - yeltdata:/data
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
       interval: 20s
@@ -47,7 +61,7 @@ services:
     depends_on:
       - api
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:8080"
 
 volumes:
   pgdata:

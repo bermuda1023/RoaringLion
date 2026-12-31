@@ -921,6 +921,15 @@ def pull_from_rms_rdm(
             })
         return pa.concat_tables(tables) if len(tables) > 1 else tables[0]
 
+    # Checked again here, with a name lookup, because this is the server that is connected to.
+    from app.services.cat_model_connections import _validate_endpoint_destination
+
+    _validate_endpoint_destination(
+        str(doc.get("rms_rdm_host") or "").strip() or (os.environ.get("RMS_RDM_HOST") or "").strip(),
+        field_name="rmsRdmHost",
+        sql_server=True,
+        connecting=True,
+    )
     with pyodbc.connect(conn_str, timeout=30) as cn:
         main_tbl = _fetch_arrow(cn, sql_odbc, (int(req.analysis_id), req.perspective))
         if req.table_kind == "ELT":

@@ -61,6 +61,7 @@ PROTECTED_SYSTEM_PREFERENCE_KEYS = frozenset({
     "cat_model_connections",
     "kraken_region_taxonomy_v1",
     "fund_assumptions",
+    "cat-master-catalog",
 })
 
 
@@ -92,6 +93,18 @@ def get_preference(pref_key: str) -> PreferenceOut | None:
     if not clean:
         return None
     _assert_preference_key_permitted(clean)
+    return _read_preference(clean)
+
+
+def read_governed_preference(pref_key: str) -> PreferenceOut | None:
+    """Read a protected record for the service that owns it. Not for a route that takes the key from a caller."""
+    clean = pref_key.strip()
+    if not clean:
+        return None
+    return _read_preference(clean)
+
+
+def _read_preference(clean: str) -> PreferenceOut | None:
     with get_session() as db:
         row = db.get(DeskPreferenceRecord, clean)
         if row is None:
@@ -123,6 +136,18 @@ def save_preference(pref_key: str, value: Any) -> PreferenceOut:
     if not clean:
         raise ValueError("Preference key is required")
     _assert_preference_key_permitted(clean)
+    return _write_preference(clean, value)
+
+
+def write_governed_preference(pref_key: str, value: Any) -> PreferenceOut:
+    """Write a protected record for the service that owns it, after that service has validated the value."""
+    clean = pref_key.strip()
+    if not clean:
+        raise ValueError("Preference key is required")
+    return _write_preference(clean, value)
+
+
+def _write_preference(clean: str, value: Any) -> PreferenceOut:
     from app.services.llm_router import AI_SETTINGS_PREF_KEY, save_ai_settings_preference
 
     if clean == AI_SETTINGS_PREF_KEY:

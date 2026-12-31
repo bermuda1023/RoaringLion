@@ -5,6 +5,7 @@
 
 import mapboxgl, { type GeoJSONSource, type Map as MbMap } from 'mapbox-gl';
 import { useEffect } from 'react';
+import { strikeProbabilityPopupHtml } from './layerPopupHtml';
 import type { CountyStrikeProb, EnsembleRiskResponse } from './weatherTypes';
 
 const SRC = 'ee-ensemble-strike';
@@ -118,24 +119,10 @@ export function StrikeProbabilityLayer({ map, show, data }: Props) {
     const onEnter = (e: mapboxgl.MapMouseEvent) => {
       const f = (e as unknown as { features?: mapboxgl.GeoJSONFeature[] }).features?.[0];
       if (!f?.properties) return;
-      const p = f.properties as {
-        name?: string;
-        stateUsps?: string;
-        strikeProbability?: number;
-        memberCount?: number;
-        ensembleTotal?: number;
-        maxIntensityKt?: number;
-      };
       popup?.remove();
       popup = new mapboxgl.Popup({ closeButton: false, closeOnClick: false })
         .setLngLat(e.lngLat)
-        .setHTML(
-          `<div style="font-size:11px;line-height:1.4;min-width:190px">
-            <div style="font-weight:700">${p.name ?? ''}, ${p.stateUsps ?? ''}</div>
-            <div>P(strike): <strong>${((p.strikeProbability ?? 0) * 100).toFixed(0)}%</strong> · ${p.memberCount ?? 0}/${p.ensembleTotal ?? 0} members</div>
-            <div style="color:#64748b">Peak intensity: ${p.maxIntensityKt ?? 0} kt</div>
-          </div>`,
-        )
+        .setHTML(strikeProbabilityPopupHtml(f.properties))
         .addTo(map);
       map.getCanvas().style.cursor = 'pointer';
     };

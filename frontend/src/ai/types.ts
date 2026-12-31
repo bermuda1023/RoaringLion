@@ -90,6 +90,10 @@ export interface AiSettings {
   activeResolvedProvider: string;
   sectionModes: Record<SectionKey, SectionMode>;
   sectionInstructions: Partial<Record<SectionKey, string>>;
+  /** True when the deployment has switched AI off. */
+  aiDisabled: boolean;
+  /** Why no model call will be made with these settings. Empty when calls can go out. */
+  unavailableReason: string;
 }
 
 export interface AskResponse {

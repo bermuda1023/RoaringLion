@@ -60,6 +60,8 @@ cp deploy/customer-bundle/docker-compose.onprem.yml "${OUT_DIR}/"
 cp deploy/customer-bundle/docker-compose.cloud.yml "${OUT_DIR}/"
 cp deploy/customer-bundle/.env.example "${OUT_DIR}/"
 cp deploy/customer-bundle/install.sh "${OUT_DIR}/"
+# The shipped .env.example and deployment doc point at this file (SSO option B).
+cp deploy/customer-bundle/nginx.sso-auth-request.conf.example "${OUT_DIR}/"
 cp docs/ENTERPRISE_LICENSING_AND_DEPLOYMENT.md "${OUT_DIR}/"
 chmod +x "${OUT_DIR}/install.sh"
 

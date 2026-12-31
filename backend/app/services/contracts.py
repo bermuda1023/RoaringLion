@@ -103,6 +103,7 @@ from app.services.portfolio_snapshot import (
     snapshot_loss_files,
 )
 from app.services.pricing_bind import validate_pricing_output_single_connection
+from app.services.safe_ids import safe_file_id
 from app.services.seed_book import build_synthetic_book_records
 from app.services.seed_data import _build_eurowind_programme, _build_farmers_programme, _build_pacific_eq_programme
 
@@ -279,6 +280,9 @@ def _is_unique_code_taken(db, unique_code: str, *, exclude_programme_id: str | N
     reg = db.get(IssuedProgrammeIdRecord, _unique_code_key(unique_code))
     in_registry = reg is not None and (exclude_programme_id is None or reg.programme_id != exclude_programme_id)
     return in_active, in_registry
+
+
+_MAX_PROGRAMME_ID_LEN = 64
 
 
 def _allocate_programme_id(db) -> str:
@@ -2986,6 +2990,8 @@ class ContractStore:
                 prog_id = payload.programme_id.strip()
                 if not prog_id:
                     raise ValueError("Programme ID must not be empty")
+                # The id becomes part of file names (shadow sim sets), so it must be a plain file-safe token.
+                safe_file_id(prog_id, "programme ID", max_len=_MAX_PROGRAMME_ID_LEN)
                 in_active, in_registry = _is_programme_id_taken(db, prog_id)
                 if in_active:
                     raise ValueError(f"Programme ID '{prog_id}' already exists")
@@ -3958,15 +3964,27 @@ class ContractStore:
         from app.models.domain import BreadcrumbStep
         from app.services.cat_model_recipes import lock_programme_recipe_at_bind
 
-        from app.services.actor_identity import ActorNameError, current_identity, validate_actor_name
+        from app.services.actor_identity import (
+            ActorNameError,
+            current_identity,
+            validate_actor_name,
+            verified_actor_name,
+            verified_actor_source,
+        )
 
-        try:
-            actor = validate_actor_name(actor_name)
-        except ActorNameError as exc:
-            raise ValueError(str(exc)) from exc
+        # A signed-in identity (SSO or API key) is who bound the deal. A name sent in the
+        # request never replaces it, and the typed-name rule is not applied to it.
+        actor = verified_actor_name()
+        actor_verified = actor is not None
+        actor_source = verified_actor_source(actor) if actor_verified else "entered"
         if actor is None:
-            ident = current_identity()
-            actor = ident.name if ident is not None and not ident.system_job else None
+            try:
+                actor = validate_actor_name(actor_name)
+            except ActorNameError as exc:
+                raise ValueError(str(exc)) from exc
+            if actor is None:
+                ident = current_identity()
+                actor = ident.name if ident is not None and not ident.system_job else None
         actor = actor or ""
 
         def layer_row(node, deal_status: str) -> dict:
@@ -4082,8 +4100,8 @@ class ContractStore:
                         "rol": full.rol,
                         "layer_ids": [n.node_id for n in chosen],
                         "actor_name": actor,
-                        "actor_verified": False,
-                        "actor_source": "entered",
+                        "actor_verified": actor_verified,
+                        "actor_source": actor_source,
                         "layers_without_loss_data": missing_loss,
                         "no_loss_data_note": no_loss_data_note(missing_loss),
                     },
@@ -4092,7 +4110,7 @@ class ContractStore:
                         "version": full.version,
                         "layer_ids": [n.node_id for n in chosen],
                         "actor_name": actor,
-                        "actor_verified": False,
+                        "actor_verified": actor_verified,
                         "layers_without_loss_data": missing_loss,
                         "no_loss_data_note": no_loss_data_note(missing_loss),
                         "recipe_lock": recipe_note,

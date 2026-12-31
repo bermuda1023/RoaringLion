@@ -17,6 +17,7 @@ import logging
 import os
 import re
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -33,6 +34,7 @@ from app.services.business_planning import BusinessPlanStore
 from app.services.cat_model_recipes import get_or_init_programme_recipe
 from app.services.contracts import ContractStore, contract_layers
 from app.services.lineage import LineageRegistry
+from app.services.outbound_urls import OutboundUrlError, check_outbound_url
 from app.services.secret_redaction import looks_masked, mask_secret
 
 AiProviderType = Literal["AUTO", "OPENAI", "ANTHROPIC", "GEMINI", "GROK", "MODAL", "OPENAI_COMPATIBLE"]
@@ -148,6 +150,10 @@ class AiSettingsOut(CamelModel):
     active_resolved_provider: str = "DATA_SYNTHESIS"
     section_modes: dict[str, str] = Field(default_factory=dict)
     section_instructions: dict[str, str] = Field(default_factory=dict)
+    # True when the deployment has switched AI off (KRAKEN_AI_DISABLED).
+    ai_disabled: bool = False
+    # Why no model call will be made with these settings. Empty when calls can go out.
+    unavailable_reason: str = ""
 
 
 class AiSettingsUpdateRequest(CamelModel):
@@ -199,18 +205,115 @@ _DEFAULT_PROVIDER_URLS = {
 }
 
 
+AI_DISABLED_ENV = "KRAKEN_AI_DISABLED"
+AI_ALLOWED_HOSTS_ENV = "KRAKEN_AI_ALLOWED_HOSTS"
+AI_PROXY_DNS_ENV = "KRAKEN_AI_HOSTS_RESOLVED_BY_PROXY"
+AI_DISABLED_MESSAGE = "AI is disabled for this deployment."
+# Vendor hosts the built-in providers call. Modal gives each endpoint its own
+# name under modal.direct, so that entry is a suffix.
+_OFFICIAL_AI_HOSTS = (
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "api.x.ai",
+    ".modal.direct",
+)
+# Providers whose call goes to a URL taken from settings or the environment.
+_URL_PROVIDERS = frozenset({"OPENAI", "OPENAI_COMPATIBLE", "GROK", "MODAL"})
+_UNCONFIGURED = ("DATA_SYNTHESIS", "actuarial-deterministic-v1", "", "")
+
+
+def ai_disabled() -> bool:
+    """Deployment switch. When set, no model call leaves this server."""
+    return (os.environ.get(AI_DISABLED_ENV) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _url_host(url: str) -> str:
+    try:
+        return (urlsplit((url or "").strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _host_matches(host: str, entry: str) -> bool:
+    """An entry is an exact host, or a suffix when it starts with a dot."""
+    if entry.startswith("."):
+        return len(host) > len(entry) and host.endswith(entry)
+    return host == entry
+
+
+def _operator_ai_hosts() -> tuple[str, ...]:
+    """Hosts approved in deployment config: the allowed list and the endpoint URLs set in the environment."""
+    listed = [
+        item.strip().lower().rstrip(".") for item in (os.environ.get(AI_ALLOWED_HOSTS_ENV) or "").split(",")
+    ]
+    from_urls = [_url_host(os.environ.get("ROARING_LION_AI_BASE_URL") or ""), _url_host(modal_env_base_url())]
+    return tuple(item for item in (*listed, *from_urls) if item.strip("."))
+
+
+def _proxy_resolves_ai_hosts() -> bool:
+    """Deployment switch for servers that reach the network only through an egress proxy.
+
+    The proxy does the name lookup there, so a name this server cannot resolve is still
+    called. It applies only to a host the deployment named exactly. Off unless set.
+    """
+    return (os.environ.get(AI_PROXY_DNS_ENV) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def ai_endpoint_problem(url: str, *, resolve: bool = True) -> str:
+    """Why this endpoint may not receive model calls, in plain words. Empty when it may.
+
+    The host must be a built-in vendor host or one the deployment approved. Only
+    an exact host the deployment named may sit on the company network. Vendor
+    names are not looked up: a user cannot change where they point.
+
+    A name that does not resolve here is refused. The one exception is an exact
+    host the deployment named, on a deployment that says its egress proxy does
+    the lookup (KRAKEN_AI_HOSTS_RESOLVED_BY_PROXY). Plain http passes only for an
+    exact named host and only with KRAKEN_ALLOW_INSECURE_OUTBOUND set.
+    """
+    host = _url_host(url)
+    operator = _operator_ai_hosts()
+    official = any(_host_matches(host, entry) for entry in _OFFICIAL_AI_HOSTS)
+    named = bool(host) and host in operator
+    approved = official or named or any(_host_matches(host, entry) for entry in operator)
+    try:
+        check_outbound_url(
+            url,
+            field="The AI endpoint",
+            allow_internal=named,
+            resolve=resolve and approved and not official,
+            unresolved_ok=named and _proxy_resolves_ai_hosts(),
+            allow_http_host=named,
+        )
+    except OutboundUrlError as exc:
+        reason = str(exc)
+        if named and "could not be looked up" in reason:
+            reason += (
+                f" If this server reaches the network through an egress proxy, "
+                f"an administrator can set {AI_PROXY_DNS_ENV}=1."
+            )
+        return reason
+    if not approved:
+        return (
+            f"The AI endpoint host {host} is not on the approved list for this deployment. "
+            f"An administrator can approve it with {AI_ALLOWED_HOSTS_ENV}."
+        )
+    return ""
+
+
 def _destination_fingerprint(raw: dict[str, Any]) -> tuple[str, str]:
     """Provider and outbound URL a saved key would be sent to."""
     probe = dict(raw)
     if not str(probe.get("api_key") or "").strip():
         probe["api_key"] = "sk-destination-probe"
-    provider, _model, _key, url = resolve_active_provider(probe)
+    provider, _model, _key, url = _resolve_configured_provider(probe)
     return provider, (url or "").rstrip("/")
 
 
 def _secret_in_use(raw: dict[str, Any]) -> str:
     """The credential the router would send for these settings, if any."""
-    _provider, _model, key, _url = resolve_active_provider(raw)
+    _provider, _model, key, _url = _resolve_configured_provider(raw)
     if not key or key == "local":
         return ""
     return key
@@ -411,7 +514,21 @@ def modal_rejects_images(reason: str) -> bool:
 
 
 def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str, str, str]:
-    """Return (provider, model, api_key, base_url). Falls back to DATA_SYNTHESIS if unconfigured."""
+    """Return (provider, model, api_key, base_url). Falls back to DATA_SYNTHESIS if unconfigured.
+
+    A deployment with AI switched off, or an endpoint that is not approved,
+    reads as unconfigured here so no caller sends anything.
+    """
+    if ai_disabled():
+        return _UNCONFIGURED
+    resolved = _resolve_configured_provider(raw)
+    if resolved[0] in _URL_PROVIDERS and ai_endpoint_problem(resolved[3], resolve=False):
+        return _UNCONFIGURED
+    return resolved
+
+
+def _resolve_configured_provider(raw: dict[str, Any] | None = None) -> tuple[str, str, str, str]:
+    """What the saved settings and environment name, before the deployment rules are applied."""
     cfg = raw if raw is not None else _load_raw_ai_settings()
     pref_prov = str(cfg.get("provider") or os.environ.get("ROARING_LION_AI_PROVIDER") or "AUTO").upper()
     pref_model = str(cfg.get("model") or os.environ.get("ROARING_LION_AI_MODEL") or "").strip()
@@ -484,6 +601,10 @@ def resolve_active_provider(raw: dict[str, Any] | None = None) -> tuple[str, str
             "https://generativelanguage.googleapis.com",
             stored_key,
         )
+    # A chosen provider is the only one used. Without its key or URL it is not
+    # configured, and the call must not go to another vendor's environment key.
+    if pref_prov in {"OPENAI", "ANTHROPIC", "GEMINI", "OPENAI_COMPATIBLE"}:
+        return "DATA_SYNTHESIS", "actuarial-deterministic-v1", "", ""
 
     # Auto-detect uses a saved key. The model name wins, then the key prefix.
     # An unrecognized saved key is left unused so an environment key can still match.
@@ -576,7 +697,13 @@ def _replace_section_instructions(incoming: dict[str, str]) -> dict[str, str]:
 
 def get_ai_settings() -> AiSettingsOut:
     raw = _load_raw_ai_settings()
-    resolved_prov, _, resolved_key, _ = resolve_active_provider(raw)
+    resolved_prov, _, resolved_key, resolved_url = _resolve_configured_provider(raw)
+    disabled = ai_disabled()
+    unavailable = ""
+    if disabled:
+        unavailable = AI_DISABLED_MESSAGE
+    elif resolved_prov in _URL_PROVIDERS:
+        unavailable = ai_endpoint_problem(resolved_url, resolve=False)
     # Report the key the router will actually send. "local" means an endpoint with no secret.
     report_key = "" if resolved_key == "local" else resolved_key
     prov_val = str(raw.get("provider") or "AUTO").upper()
@@ -598,9 +725,11 @@ def get_ai_settings() -> AiSettingsOut:
         has_api_key=has_key,
         masked_api_key=_mask_key(report_key),
         automation_mode="AUTO_PIPELINE" if mode_val == "AUTO_PIPELINE" else "COPILOT",
-        active_resolved_provider=resolved_prov,
+        active_resolved_provider="DATA_SYNTHESIS" if disabled else resolved_prov,
         section_modes=_stored_section_modes(raw),
         section_instructions=_stored_section_instructions(raw),
+        ai_disabled=disabled,
+        unavailable_reason=unavailable,
     )
 
 
@@ -614,6 +743,17 @@ def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
     raw["provider"] = req.provider
     raw["model"] = req.model.strip()
     raw["base_url"] = req.base_url.strip()
+    if raw["base_url"]:
+        # The URL must be well formed and must not point inside this network. Whether
+        # its host is approved is decided when a call is about to be made.
+        operator_named = _url_host(raw["base_url"]) in _operator_ai_hosts()
+        check_outbound_url(
+            raw["base_url"],
+            field="Endpoint base URL",
+            allow_internal=operator_named,
+            resolve=False,
+            allow_http_host=operator_named,
+        )
     raw["automation_mode"] = req.automation_mode
     if incoming_key is not None:
         raw["api_key"] = incoming_key
@@ -806,8 +946,10 @@ def complete_json_agnostic(
     sanitized reason for ``consume_provider_error``. The reason never includes
     an API key.
     """
-    prov, model, api_key, base_url = resolve_active_provider()
     _provider_error.set("")
+    if ai_disabled():
+        return None, "DATA_SYNTHESIS", "actuarial-deterministic-v1"
+    prov, model, api_key, base_url = resolve_active_provider()
     if prov == "DATA_SYNTHESIS":
         return None, prov, model
 
@@ -833,6 +975,12 @@ def complete_json_agnostic(
                 headers = {"Content-Type": "application/json"}
                 if secret:
                     headers["Authorization"] = f"Bearer {secret}"
+            # Checked again here, with a name lookup, because this is the address that is called.
+            refused = ai_endpoint_problem(url)
+            if refused:
+                _remember_provider_error(refused)
+                logger.warning("AI provider %s endpoint refused (%s)", prov, refused)
+                return None, "DATA_SYNTHESIS", "actuarial-deterministic-v1"
             # Grok answers in its own words. Do not demand JSON and do not attach tools.
             # Modal follows the same JSON instruction as the other chat providers.
             # response_format is left off: some open models reject it and that used
@@ -861,6 +1009,7 @@ def complete_json_agnostic(
                 body["max_tokens"] = int(max_output_tokens)
 
             def _post(payload: dict[str, Any]) -> Any:
+                # httpx.post does not follow redirects, so an approved host cannot pass the call on.
                 return httpx.post(url, headers=headers, json=payload, timeout=request_timeout)
 
             resp = _post(body)

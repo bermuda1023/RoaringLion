@@ -2,6 +2,7 @@ import * as echarts from 'echarts';
 import { chartTheme } from './chartTheme';
 import { useEffect, useRef } from 'react';
 import type { PortfolioRollupResponse } from '../types/contracts';
+import { escapeHtml } from '../utils/escapeHtml';
 
 export function RocCdfChart({
   data,
@@ -84,7 +85,7 @@ export function RocCdfChart({
           const lines = [`Cumulative Prob: <b>${first[0].toFixed(2)}%</b>`];
           for (const item of arr) {
             if (item?.data) {
-              lines.push(`${item.seriesName}: <b>${item.data[1].toFixed(2)}%</b>`);
+              lines.push(`${escapeHtml(item.seriesName)}: <b>${item.data[1].toFixed(2)}%</b>`);
             }
           }
           return lines.join('<br/>');

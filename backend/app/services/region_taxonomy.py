@@ -37,6 +37,7 @@ from app.engine.sim_generator import YeltTable, rp_keys_for
 from app.models.common import CamelModel
 from app.services.actor_identity import current_identity
 from app.services.lineage import canonical_hash
+from app.services.spreadsheet_safety import SafeCsvWriter, starts_like_formula
 
 REGION_TAXONOMY_PREF_KEY = "kraken_region_taxonomy_v1"
 
@@ -704,7 +705,8 @@ def preview_region_mapping(req: RegionMappingPreviewRequest) -> RegionMappingPre
 def export_region_taxonomy_csv(taxonomy: RegionTaxonomyConfig | None = None) -> str:
     tax = taxonomy if taxonomy is not None else load_region_taxonomy()
     buf = io.StringIO()
-    writer = csv.writer(buf)
+    # A label is free text. It must open in a spreadsheet as text, never as a formula.
+    writer = SafeCsvWriter(buf)
     writer.writerow(["region_code", "label", "country", "area"])
     for r in tax.regions:
         if not r.areas:
@@ -737,6 +739,11 @@ def parse_region_taxonomy_csv(csv_text: str) -> list[RegionDefinition]:
     if not reg_col or not area_col:
         raise ValueError("CSV must contain 'region_code' (or 'region') and 'area' (or 'state') columns.")
 
+    def _label(row: dict[str, Any]) -> str:
+        text = (row.get(label_col) or "").strip() if label_col else ""
+        # The export puts a single quote in front of formula-like text. Take it off again.
+        return text[1:] if text.startswith("'") and starts_like_formula(text[1:]) else text
+
     grouped: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     for row in reader:
@@ -747,12 +754,12 @@ def parse_region_taxonomy_csv(csv_text: str) -> list[RegionDefinition]:
             order.append(rc)
             grouped[rc] = {
                 "region_code": rc,
-                "label": (row.get(label_col) or "").strip() if label_col else "",
+                "label": _label(row),
                 "country": _norm_code(row.get(country_col) or "") if country_col else "",
                 "areas": [],
             }
-        elif label_col and not grouped[rc]["label"] and (row.get(label_col) or "").strip():
-            grouped[rc]["label"] = (row.get(label_col) or "").strip()
+        elif label_col and not grouped[rc]["label"] and _label(row):
+            grouped[rc]["label"] = _label(row)
         raw_area = (row.get(area_col) or "").strip()
         if raw_area:
             for token in re.split(r"[;|,]", raw_area):

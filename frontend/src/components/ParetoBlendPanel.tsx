@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { chartTheme } from './chartTheme';
+import { escapeHtml } from '../utils/escapeHtml';
 import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
 import { SortableTh } from './SortableTh';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -158,11 +159,11 @@ function ParetoFitChart({
           const p = params as { seriesName?: string; data?: { value?: [number, number]; eventName?: string; year?: number; peril?: string } | [number, number] };
           if (p.seriesName === 'Historical Trended Events' && p.data && !Array.isArray(p.data)) {
             const [rp, loss] = p.data.value ?? [0, 0];
-            return `<strong>${p.data.eventName} (${p.data.year})</strong><br/>${p.data.peril}<br/>Trended GU: <b>${fmtMoneyM(loss, 2)}</b><br/>Empirical RP: <b>1-in-${rp} yr</b>`;
+            return `<strong>${escapeHtml(p.data.eventName)} (${escapeHtml(p.data.year)})</strong><br/>${escapeHtml(p.data.peril)}<br/>Trended GU: <b>${fmtMoneyM(loss, 2)}</b><br/>Empirical RP: <b>1-in-${escapeHtml(rp)} yr</b>`;
           }
           const arr = Array.isArray(p.data) ? p.data : p.data?.value;
           if (arr) {
-            return `<strong>${p.seriesName}</strong><br/>1-in-${arr[0]} yr: <b>${fmtMoneyM(arr[1], 2)}</b>`;
+            return `<strong>${escapeHtml(p.seriesName)}</strong><br/>1-in-${escapeHtml(arr[0])} yr: <b>${fmtMoneyM(arr[1], 2)}</b>`;
           }
           return '';
         },

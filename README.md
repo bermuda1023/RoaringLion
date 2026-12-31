@@ -59,7 +59,7 @@ RoaringLion/
 │       └── utils/              # URL router, share-basis resolver, formatters
 ├── deploy/
 │   ├── README.md               # Docker Compose, PostgreSQL cutover, ECS & Helm deployment guide
-│   ├── customer-bundle/        # 4-file turnkey customer bundle (onprem/cloud compose, .env.example, install.sh)
+│   ├── customer-bundle/        # Turnkey customer bundle (onprem/cloud compose, .env.example, install.sh, SSO nginx example)
 │   └── enterprise/             # Closed-source appliance release & SBOM/CVE verification script
 ├── docs/
 │   ├── API_GUIDE.md            # Headless REST API (/api/v1/*), scoped Service API keys & SDK codegen guide
@@ -93,9 +93,10 @@ pip install -e ".[dev]"
 # Apply Alembic schema migrations (defaults to local SQLite unless DATABASE_URL is set to Postgres)
 alembic upgrade head
 
-# Launch FastAPI server
-PYTHONPATH=. uvicorn app.main:app --reload --port 8000
+# Launch FastAPI server (KRAKEN_DEV_NO_AUTH=1 is the developer flag: no login, local use only)
+KRAKEN_DEV_NO_AUTH=1 PYTHONPATH=. uvicorn app.main:app --reload --port 8000
 ```
+Without `KRAKEN_DEV_NO_AUTH=1`, or a real `KRAKEN_AUTH_MODE` (`trusted_proxy` or `api_key`), the API answers `503` to every route except `/api/health` and `/api/system/deployment-status`.
 
 > **Migrating an existing local SQLite database to PostgreSQL:**
 > ```bash
@@ -120,12 +121,15 @@ Open `http://localhost:5173` (proxies `/api` to `http://localhost:8000`). Visit 
 | :--- | :--- | :--- |
 | `DATABASE_URL` | Backend | PostgreSQL connection URL (`postgresql://...` or `postgresql+psycopg://...`). Falls back to local SQLite when unset in dev. |
 | `KRAKEN_DEPLOYMENT_PROFILE` | Backend | Runtime sizing profile: `starter_cloud` (default 2 GB / 1 vCPU baseline), `onprem` (32–48 core bare-metal/VM, large RAM caches & Postgres pool `24+36`), or `enterprise_cloud` (AWS/Azure/GCP managed Postgres + workers, pool `20+30`). |
-| `KRAKEN_WORKER_URL` / `KRAKEN_WORKER_SECRET` | Backend | Routes heavy optimizer/frontier sweeps (and page rollups when `KRAKEN_WORKER_PAGE_CALC=1`) to stateless HTTP compute worker containers (`worker_app.py`) over gzip JSON + timestamped/nonce-bound HMAC-SHA256. Replaces Modal in corporate VPCs. |
+| `KRAKEN_WORKER_URL` / `KRAKEN_WORKER_SECRET` | Backend | Routes heavy optimizer/frontier sweeps (and page rollups when `KRAKEN_WORKER_PAGE_CALC=1`) to stateless HTTP compute worker containers (`worker_app.py`) over gzip JSON + timestamped/nonce-bound HMAC-SHA256. Replaces Modal in corporate VPCs. The worker answers `503` to every job until `KRAKEN_WORKER_SECRET` is set; only a source build with `KRAKEN_DEV_NO_AUTH=1` runs unsigned jobs. |
 | `KRAKEN_LICENSE_KEY` / `KRAKEN_REQUIRE_LICENSE` | Backend | Offline Ed25519 license certificate (`KRL1.<payload>.<sig>`). Compiled appliances (`Dockerfile.appliance`) bake `APPLIANCE_LOCKED=True` and the vendor public key into the `.so` binary so licensing cannot be bypassed via env vars. |
-| `KRAKEN_AUTH_MODE` / `KRAKEN_AUTH_PROXY_SECRET` / `KRAKEN_TRUSTED_PROXY_CIDRS` | Backend | Set `KRAKEN_AUTH_MODE=trusted_proxy` behind corporate Entra ID / Okta / ALB OIDC reverse proxies. Verified via constant-time `X-Kraken-Proxy-Secret` and/or socket-peer CIDR allowlist (`KRAKEN_AUTH_USER_HEADER`, default `X-Auth-Request-User`). Locked appliances fail closed (`HTTP 503`) unless configured (or `KRAKEN_ALLOW_UNAUTHENTICATED_LAN=1` for isolated single-desk evaluations). |
+| `KRAKEN_AUTH_MODE` / `KRAKEN_AUTH_PROXY_SECRET` / `KRAKEN_TRUSTED_PROXY_CIDRS` | Backend | Set `KRAKEN_AUTH_MODE=trusted_proxy` behind corporate Entra ID / Okta / ALB OIDC reverse proxies. Verified via constant-time `X-Kraken-Proxy-Secret` (required), optionally narrowed by a socket-peer CIDR allowlist; an allowlist with no secret answers `503`. The user is read only from `KRAKEN_AUTH_USER_HEADER` (default `X-Auth-Request-User`). Every build fails closed (`HTTP 503`) until an auth mode is configured. The only ways to serve without login are `KRAKEN_DEV_NO_AUTH=1` (source builds, local development and the public synthetic-data demo only; ignored by locked appliances) and `KRAKEN_ALLOW_UNAUTHENTICATED_LAN=1` (isolated single-desk evaluations). |
 | `CORS_ALLOW_ORIGINS` | Backend | Comma-separated allowed frontend origins for production CORS (never reflected on untrusted error responses). |
 | `KRAKEN_DISABLE_OPENAPI_DOCS` / `KRAKEN_ENABLE_HSTS` | Backend | Set to `1` in production to disable `/docs`, `/redoc`, `/openapi.json` and enforce `Strict-Transport-Security`. |
 | `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `XAI_API_KEY` | Backend | Optional environment fallback LLM keys (can also be configured in `/settings`, where stored keys are redacted on all API reads). |
+| `KRAKEN_AI_DISABLED` / `KRAKEN_AI_ALLOWED_HOSTS` / `ROARING_LION_AI_BASE_URL` | Backend | `KRAKEN_AI_DISABLED=1` switches AI off for the deployment. AI calls go only to the built-in vendor hosts (OpenAI, Anthropic, Google, xAI, Modal) and to hosts listed in `KRAKEN_AI_ALLOWED_HOSTS` (comma-separated; an exact host may be on the company network, a leading dot approves every host under it) or named by `ROARING_LION_AI_BASE_URL`. An endpoint saved in `/settings` on any other host is stored but never called, and the AI settings page shows why. |
+| `KRAKEN_AI_HOSTS_RESOLVED_BY_PROXY` | Backend | Set to `1` only when the server reaches the network through an egress proxy that does the name lookup. A host named exactly in `KRAKEN_AI_ALLOWED_HOSTS` / `ROARING_LION_AI_BASE_URL` is then called even if its name does not resolve on the server. Off by default: an approved name that does not resolve is refused. |
+| `KRAKEN_ALLOW_INSECURE_OUTBOUND` | Backend | Outbound AI and cat-model addresses must use `https://`. Set to `1` to allow plain `http://` for a loopback address, or for an AI host named exactly in `KRAKEN_AI_ALLOWED_HOSTS` / `ROARING_LION_AI_BASE_URL`. For a local Ollama: `KRAKEN_ALLOW_INSECURE_OUTBOUND=1 KRAKEN_AI_ALLOWED_HOSTS=localhost`. |
 | `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` | Backend | Enables remote 8-CPU / 16-GiB Modal offload for `/api/optimizer/solve`, `/frontier`, and `/explore`. |
 | `MODAL_APP_NAME` / `MODAL_ENVIRONMENT` | Backend | Optional Modal app override (defaults to `roaring-lion-optimizer`). |
 | `MODAL_PAGE_CALC` | Backend | Set to `1` only for very large books where interactive page rollups should also route to Modal; defaults to `0` (in-process). |
@@ -157,10 +161,10 @@ python ../bench/benchmark_kernel.py
 1. **Backend Container (`Dockerfile` / `render.yaml`):** Multi-stage Docker build compiles `engine/` in release mode with Rust/maturin, installs `backend/`, runs schema checks, and serves `uvicorn app.main:app` on `$PORT` with health check `/api/health`.
 2. **Modal Compute Worker (Optional):** Install `pip install -e "./backend[modal]"`, run `modal deploy backend/app/modal_app.py`, and set `MODAL_TOKEN_ID` + `MODAL_TOKEN_SECRET` on the API container.
 3. **Frontend (`vercel.json`):** Builds `frontend/dist` with SPA route rewrites for all deep links (`/contracts`, `/exposuremap`, `/burn`, `/structuring`, `/portfolio`, `/planning`, `/optimizer`, `/retro`, `/manual`, etc.). Set `VITE_API_BASE_URL` and `VITE_MAPBOX_TOKEN` in Vercel environment settings and redeploy when changed.
-4. **Closed-Source Enterprise Appliance (On-Premise & AWS/Azure/GCP):** See **[docs/ENTERPRISE_LICENSING_AND_DEPLOYMENT.md](docs/ENTERPRISE_LICENSING_AND_DEPLOYMENT.md)** and **[deploy/README.md](deploy/README.md)** for compiling the zero-source Rust + Cython `.so` appliance images (`Dockerfile.appliance` + `frontend/Dockerfile.appliance`), minting offline Ed25519 customer license keys (`issue_license.py`), and installing via the 4-file turnkey bundle in `deploy/customer-bundle/` (`./install.sh onprem` or `./install.sh cloud`). Check live runtime sizing, worker topology, auth posture, and redacted license entitlements at `GET /api/system/deployment-status`.
+4. **Closed-Source Enterprise Appliance (On-Premise & AWS/Azure/GCP):** See **[docs/ENTERPRISE_LICENSING_AND_DEPLOYMENT.md](docs/ENTERPRISE_LICENSING_AND_DEPLOYMENT.md)** and **[deploy/README.md](deploy/README.md)** for compiling the zero-source Rust + Cython `.so` appliance images (`Dockerfile.appliance` + `frontend/Dockerfile.appliance`), minting offline Ed25519 customer license keys (`issue_license.py`), and installing via the 5-file turnkey bundle in `deploy/customer-bundle/` (two compose files, `.env.example`, `install.sh`, and the SSO `nginx.sso-auth-request.conf.example`) (`./install.sh onprem` or `./install.sh cloud`). Check live runtime sizing, worker topology, auth posture, and redacted license entitlements at `GET /api/system/deployment-status`.
 
 ---
 
 ## Architectural Note on Workstation Actor Identity & Enterprise SSO
 - **Developer / Local Audit Label (`frontend/src/audit/rememberedName.ts`):** All underwriting, pricing, preferences, and fund settings persist to PostgreSQL. In unauthenticated local dev, the optional sidebar actor name (`kraken.auditName` sent via `X-Kraken-Actor-Name`) is kept in browser `localStorage` so one workstation does not overwrite another colleague's label.
-- **Enterprise SSO Proxy Mode (`KRAKEN_AUTH_MODE=trusted_proxy`):** In production and compiled customer appliances, `backend/app/main.py` authenticates every request against your corporate Entra ID / Okta / AWS ALB OIDC reverse proxy using `KRAKEN_AUTH_PROXY_SECRET` (`X-Kraken-Proxy-Secret`) and/or `KRAKEN_TRUSTED_PROXY_CIDRS`, binds the verified SSO identity header (`KRAKEN_AUTH_USER_HEADER`) into the immutable audit trail and rolling 30-day license seat counter, and ignores untrusted client-supplied actor headers. Locked appliances fail closed (`HTTP 503`) until authentication is configured.
+- **Enterprise SSO Proxy Mode (`KRAKEN_AUTH_MODE=trusted_proxy`):** In production and compiled customer appliances, `backend/app/main.py` authenticates every request against your corporate Entra ID / Okta / AWS ALB OIDC reverse proxy using `KRAKEN_AUTH_PROXY_SECRET` (`X-Kraken-Proxy-Secret`, required; `KRAKEN_TRUSTED_PROXY_CIDRS` is an optional extra check), binds the verified SSO identity header (`KRAKEN_AUTH_USER_HEADER`) into the immutable audit trail and rolling 30-day license seat counter, and ignores untrusted client-supplied actor headers. Locked appliances fail closed (`HTTP 503`) until authentication is configured.

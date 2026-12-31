@@ -28,6 +28,49 @@ def safe_segment(value: str, fallback: str = "unknown") -> str:
     return cleaned or fallback
 
 
+_HASHED_TAIL = re.compile(r"-[0-9a-f]{10}$")
+
+
+def _is_plain_segment(value: str | None) -> bool:
+    """True when the name is stored exactly as given, so no other name maps to its folder."""
+    raw = (value or "").strip()
+    return bool(raw) and safe_segment(raw) == raw and not _HASHED_TAIL.search(raw)
+
+
+def _distinct_segment(value: str | None, fallback: str) -> str:
+    """Folder name that carries a hash of the full name. Two different names never share it."""
+    raw = (value or "").strip()
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    return f"{safe_segment(raw, fallback)}-{digest}"
+
+
+def _snapshot_key(
+    client_key: str | None,
+    edm_name: str | None,
+    portfolio_id: object,
+    programme_id: str | None,
+) -> tuple[str, str, str, str]:
+    return (
+        (client_key or "").strip(),
+        (programme_id or "").strip(),
+        (edm_name or "").strip(),
+        str(portfolio_id if portfolio_id is not None else "").strip(),
+    )
+
+
+def _folder_owner(folder: Path) -> tuple[str, str, str, str] | None:
+    """The snapshot that last wrote this folder, read from its manifest. None when unknown."""
+    try:
+        data = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _snapshot_key(
+        data.get("client_key"), data.get("edm_name"), data.get("portfolio_id"), data.get("programme_id")
+    )
+
+
 def locations_root() -> Path:
     root = get_data_dir() / "edm_locations"
     root.mkdir(parents=True, exist_ok=True)
@@ -40,10 +83,32 @@ def snapshot_dir(
     portfolio_id: str,
     programme_id: str | None = None,
 ) -> Path:
-    path = locations_root() / safe_segment(client_key, "client")
+    """Folder for one snapshot. Different client, programme, EDM or portfolio names never share one.
+
+    Cleaning a name for the file system can make two names look the same
+    ("A&B Re" and "A B Re"). A folder is reused only by the snapshot recorded in
+    its manifest, or by a name that needs no cleaning. Any other name gets a
+    folder with a hash of the full name, so one client cannot replace another's file.
+    Files already stored stay where they are.
+    """
+    parts: list[tuple[str | None, str]] = [(client_key, "client")]
     if programme_id:
-        path = path / safe_segment(programme_id, "programme")
-    path = path / safe_segment(edm_name, "edm") / safe_segment(str(portfolio_id), "portfolio")
+        parts.append((programme_id, "programme"))
+    parts += [(edm_name, "edm"), (str(portfolio_id), "portfolio")]
+    key = _snapshot_key(client_key, edm_name, portfolio_id, programme_id)
+    root = locations_root()
+
+    path = root.joinpath(*(safe_segment(value or "", fallback) for value, fallback in parts))
+    owner = _folder_owner(path)
+    unclaimed_plain = owner is None and all(_is_plain_segment(value) for value, _ in parts)
+    if owner != key and not unclaimed_plain:
+        path = root.joinpath(*(_distinct_segment(value, fallback) for value, fallback in parts))
+        other = _folder_owner(path)
+        if other is not None and other != key:
+            raise ValueError(
+                "This location folder is already used by a different client, programme or EDM name. "
+                "Rename the EDM and upload again."
+            )
     path.mkdir(parents=True, exist_ok=True)
     return path
 

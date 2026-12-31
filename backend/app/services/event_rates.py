@@ -29,6 +29,7 @@ from app.services.loss_catalogue import (
     polars_series_to_u64,
     validate_csv_not_truncated,
 )
+from app.services.safe_ids import assert_inside_root, safe_file_id
 
 _EVENT_COLS = {"event_id", "eventid", "event", "evt_id"}
 _RATE_COLS = {"annual_rate", "rate", "frequency", "freq", "annual_frequency"}
@@ -50,6 +51,31 @@ def _find(header: list[str], candidates: set[str]) -> str | None:
 def _rate_dir() -> Path:
     path = get_data_dir() / "event_rates"
     path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+# Same length as the catalogue id column and the occurrence-file name in elt_simulator.
+_MAX_CATALOG_ID_LEN = 80
+
+
+def _safe_catalog_id(catalog_id: str) -> str:
+    """The catalogue id names the stored file, so it must be a plain file-safe id."""
+    catalog = (catalog_id or "").strip()
+    if not catalog:
+        raise CatalogueError("An event-rate table needs a vendor catalogue id.")
+    try:
+        return safe_file_id(catalog, "vendor catalogue id", max_len=_MAX_CATALOG_ID_LEN)
+    except ValueError as exc:
+        raise CatalogueError(str(exc)) from exc
+
+
+def _rate_path(catalog: str) -> Path:
+    root = _rate_dir()
+    path = root / f"{catalog}.parquet"
+    try:
+        assert_inside_root(path, root, "event-rate table")
+    except ValueError as exc:
+        raise CatalogueError(str(exc)) from exc
     return path
 
 
@@ -171,11 +197,9 @@ def store_event_rate_table(
     filename: str,
     vendor: str | None = None,
 ) -> dict[int, tuple[float, int | None]]:
-    catalog = (catalog_id or "").strip()
-    if not catalog:
-        raise CatalogueError("An event-rate table needs a vendor catalogue id.")
+    catalog = _safe_catalog_id(catalog_id)
     ev_s, rt_s, dy_s = _parse_event_rate_arrays(raw_bytes, filename)
-    path = _rate_dir() / f"{catalog}.parquet"
+    path = _rate_path(catalog)
     pq.write_table(
         pa.table({
             "event_id": pa.array(ev_s, type=pa.uint64()),
@@ -215,9 +239,7 @@ def store_event_rate_arrays(
     vendor: str | None = None,
 ) -> int:
     """Fast columnar persistence for large vendor event-rate tables (e.g. RDM pulls)."""
-    catalog = (catalog_id or "").strip()
-    if not catalog:
-        raise CatalogueError("An event-rate table needs a vendor catalogue id.")
+    catalog = _safe_catalog_id(catalog_id)
     ev_u64 = np.ascontiguousarray(event_ids, dtype=np.uint64)
     rt_f64 = np.ascontiguousarray(rates, dtype=np.float64)
     dy_i16 = (
@@ -236,7 +258,7 @@ def store_event_rate_arrays(
         ev_s = np.ascontiguousarray(ev_s[keep], dtype=np.uint64)
         rt_s = np.ascontiguousarray(rt_s[keep], dtype=np.float64)
         dy_s = np.ascontiguousarray(dy_s[keep], dtype=np.int16)
-    path = _rate_dir() / f"{catalog}.parquet"
+    path = _rate_path(catalog)
     pq.write_table(
         pa.table({
             "event_id": pa.array(ev_s, type=pa.uint64()),
@@ -271,6 +293,11 @@ def load_event_rate_arrays(
         if rec is None or not rec.parquet_path:
             return None
         path = Path(rec.parquet_path)
+    try:
+        # A stored path that points outside the rate folder is never read.
+        assert_inside_root(path, _rate_dir(), "event-rate table")
+    except ValueError:
+        return None
     if not path.exists():
         return None
     table = pq.read_table(path)

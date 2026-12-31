@@ -254,7 +254,12 @@ class ContractLayersUpdateRequest(CamelModel):
 
 
 class BindLayersRequest(CamelModel):
-    """Choose which layers to bind. The name is stored as entered and unverified."""
+    """Choose which layers to bind.
+
+    When the caller is signed in (SSO or API key) the signed-in identity is recorded and
+    ``actor_name`` is ignored. With no sign-in (developer mode) the name is stored as
+    entered and unverified.
+    """
 
     layer_ids: list[str] = []
     actor_name: str = ""

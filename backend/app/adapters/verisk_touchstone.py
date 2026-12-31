@@ -44,6 +44,7 @@ from app.exposure.edm_schema import ERT_PERILS, gross_tiv_column, net_tiv_column
 from app.models.domain import BreadcrumbStep
 from app.models.enums import SimSetFormat
 from app.services.lineage import canonical_hash
+from app.services.outbound_urls import check_outbound_url
 
 # ── WCF SOAP 1.2 & WS-Addressing Namespaces ──
 
@@ -375,7 +376,11 @@ class VeriskTouchstoneClient:
             resp = self._http.post(self.cfg.service_url, content=payload, headers=headers, timeout=self.cfg.timeout_s)
             resp.raise_for_status()
             return resp.content
-        with httpx.Client(verify=self.cfg.verify_ssl, timeout=self.cfg.timeout_s) as client:
+        # Checked again here, with a name lookup, because this is the address that is called.
+        check_outbound_url(self.cfg.service_url, field="airHost", allow_internal=True)
+        with httpx.Client(
+            verify=self.cfg.verify_ssl, timeout=self.cfg.timeout_s, follow_redirects=False
+        ) as client:
             resp = client.post(self.cfg.service_url, content=payload, headers=headers)
             resp.raise_for_status()
             return resp.content
@@ -544,7 +549,10 @@ class SynergyStudioAuthClient:
             resp.raise_for_status()
             body = resp.json()
         else:
-            with httpx.Client(verify=self.cfg.verify_ssl, timeout=self.cfg.timeout_s) as client:
+            check_outbound_url(self.cfg.synergy_token_url, field="synergyTokenUrl", allow_internal=True)
+            with httpx.Client(
+                verify=self.cfg.verify_ssl, timeout=self.cfg.timeout_s, follow_redirects=False
+            ) as client:
                 resp = client.post(self.cfg.synergy_token_url, data=form)
                 resp.raise_for_status()
                 body = resp.json()

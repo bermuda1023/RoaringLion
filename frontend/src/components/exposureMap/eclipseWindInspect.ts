@@ -5,6 +5,7 @@
  */
 
 import type { Map as MbMap } from 'mapbox-gl';
+import { escapeHtml, safeCssColor } from '../../utils/escapeHtml';
 import type { WindMapMode } from './weatherTypes';
 
 export const WIND_MAP_COLOR: unknown[] = [
@@ -73,16 +74,6 @@ function num(value: unknown): number | null {
   if (value == null || value === '') return null;
   const n = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(n) ? n : null;
-}
-
-export function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (ch) => {
-    if (ch === '&') return '&amp;';
-    if (ch === '<') return '&lt;';
-    if (ch === '>') return '&gt;';
-    if (ch === '"') return '&quot;';
-    return '&#39;';
-  });
 }
 
 export function formatObsTime(raw: string | null | undefined): string {
@@ -336,7 +327,7 @@ export function vortexHoverHtml(props: Record<string, unknown>): string {
 
 export function watchHoverHtml(props: Record<string, unknown>): string {
   const event = escapeHtml(String(props.event ?? 'Watch'));
-  const color = escapeHtml(String(props.color ?? '#db2777'));
+  const color = safeCssColor(props.color, '#db2777');
   const headline = escapeHtml(String(props.headline ?? ''));
   const areas = escapeHtml(String(props.areasAffected ?? ''));
   return `<div style="font-size:11px;line-height:1.4;max-width:280px">

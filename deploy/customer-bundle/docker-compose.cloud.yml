@@ -38,11 +38,21 @@ services:
       KRAKEN_API_KEYS_JSON: ${KRAKEN_API_KEYS_JSON:-}
       KRAKEN_ALLOW_UNAUTHENTICATED_LAN: ${KRAKEN_ALLOW_UNAUTHENTICATED_LAN:-0}
       ROARING_LION_AI_PROVIDER: ${ROARING_LION_AI_PROVIDER:-AUTO}
+      ROARING_LION_AI_BASE_URL: ${ROARING_LION_AI_BASE_URL:-}
+      KRAKEN_AI_DISABLED: ${KRAKEN_AI_DISABLED:-0}
+      KRAKEN_AI_ALLOWED_HOSTS: ${KRAKEN_AI_ALLOWED_HOSTS:-}
+      KRAKEN_AI_HOSTS_RESOLVED_BY_PROXY: ${KRAKEN_AI_HOSTS_RESOLVED_BY_PROXY:-0}
+      KRAKEN_ALLOW_INSECURE_OUTBOUND: ${KRAKEN_ALLOW_INSECURE_OUTBOUND:-0}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
     volumes:
       - kraken_data:/data
+    # For the SSO gateway only (trusted_proxy): it sends /api straight to this port and adds
+    # the identity header and X-Kraken-Proxy-Secret itself, because the web container drops
+    # both. Published on this host only unless KRAKEN_API_BIND says otherwise.
+    ports:
+      - "${KRAKEN_API_BIND:-127.0.0.1}:${KRAKEN_API_PORT:-8000}:8000"
     security_opt:
       - no-new-privileges:true
 

@@ -28,6 +28,9 @@ class ActorIdentity:
     name: str | None = None
     address: str | None = None
     system_job: str | None = None
+    # True only when the name came from the sign-in proxy or an API key.
+    # A name typed into the sidebar or a form is never verified.
+    verified: bool = False
 
 
 _current: ContextVar[ActorIdentity | None] = ContextVar("kraken_actor", default=None)
@@ -35,6 +38,19 @@ _current: ContextVar[ActorIdentity | None] = ContextVar("kraken_actor", default=
 
 def current_identity() -> ActorIdentity | None:
     return _current.get()
+
+
+def verified_actor_name(identity: ActorIdentity | None = None) -> str | None:
+    """The signed-in name for this request, or None when nobody is signed in."""
+    ident = identity if identity is not None else _current.get()
+    if ident is None or not ident.verified or ident.system_job:
+        return None
+    return (ident.name or "").strip() or None
+
+
+def verified_actor_source(name: str) -> str:
+    """How a verified name signed in. Only an API key name starts with 'api:'."""
+    return "api_key" if name.startswith("api:") else "sso"
 
 
 def set_request_identity(identity: ActorIdentity) -> Token:

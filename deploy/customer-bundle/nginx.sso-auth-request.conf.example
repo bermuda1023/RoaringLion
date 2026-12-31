@@ -1,0 +1,138 @@
+# Kraken web container as the SSO check point (option B in the deployment guide).
+#
+# Use this when users reach Kraken only through this container's port 8080 and an
+# oauth2-proxy (or any service that answers 2xx for a signed-in user and 401 otherwise)
+# is reachable from it. Here THIS nginx is the hop that talks to the API, so it sets the
+# identity header and the proxy secret itself, after the SSO service has confirmed the user.
+#
+# 1. Copy to nginx.sso.conf, set the two CHANGE_ME values below, then: chmod 640 nginx.sso.conf
+# 2. Mount it over the default config by adding to the `web` service in the compose file:
+#        volumes:
+#          - ./nginx.sso.conf:/etc/nginx/conf.d/default.conf:ro
+# 3. Keep KRAKEN_AUTH_MODE=trusted_proxy and the same secret in KRAKEN_AUTH_PROXY_SECRET (.env).
+#
+# Rules this file follows, keep them when you edit it:
+# - Headers typed by the caller are never trusted: every identity header is cleared first.
+# - The user name comes only from the SSO service's answer ($kraken_sso_user).
+# - No signed-in user means no identity header, so the API answers 401.
+
+# HSTS only when the request reached the edge over HTTPS (TLS ends at the customer's load balancer).
+map $http_x_forwarded_proto $kraken_hsts {
+    default "";
+    https   "max-age=63072000; includeSubDomains";
+}
+
+server {
+    listen 8080;
+    server_name _;
+    server_tokens off;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    gzip on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml;
+
+    # Default for every proxied location that sets no header of its own: pass nothing
+    # that could name a user. (A location that sets any proxy_set_header must repeat these.)
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Kraken-Proxy-Secret "";
+    proxy_set_header X-Auth-Request-User "";
+    proxy_set_header X-Auth-Request-Email "";
+    proxy_set_header X-Auth-Request-Preferred-Username "";
+    proxy_set_header X-Auth-Request-Groups "";
+    proxy_set_header X-Forwarded-User "";
+    proxy_set_header X-Forwarded-Email "";
+    proxy_set_header X-Forwarded-Preferred-Username "";
+    proxy_set_header X-Forwarded-Groups "";
+    proxy_set_header X-Remote-User "";
+    proxy_set_header Remote-User "";
+    # The API trusts these for the audit address when its peer is a private proxy address.
+    proxy_set_header CF-Connecting-IP "";
+    proxy_set_header True-Client-IP "";
+
+    # SSO service. CHANGE_ME: address of your oauth2-proxy as seen from this container.
+    location /oauth2/ {
+        proxy_pass http://oauth2-proxy:4180;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+    }
+
+    location = /oauth2/auth {
+        internal;
+        proxy_pass http://oauth2-proxy:4180;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+        proxy_set_header X-Forwarded-Uri $request_uri;
+    }
+
+    # Health and status stay reachable without login (load balancer checks, install.sh).
+    location = /api/health {
+        proxy_pass http://api:8000/api/health;
+    }
+    location = /api/system/deployment-status {
+        proxy_pass http://api:8000/api/system/deployment-status;
+    }
+
+    # Every other API call needs a signed-in user.
+    location /api/ {
+        auth_request /oauth2/auth;
+        auth_request_set $kraken_sso_user $upstream_http_x_auth_request_user;
+
+        proxy_pass http://api:8000/api/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Auth-Request-Email "";
+        proxy_set_header X-Auth-Request-Preferred-Username "";
+        proxy_set_header X-Auth-Request-Groups "";
+        proxy_set_header X-Forwarded-User "";
+        proxy_set_header X-Forwarded-Email "";
+        proxy_set_header X-Forwarded-Preferred-Username "";
+        proxy_set_header X-Forwarded-Groups "";
+        proxy_set_header X-Remote-User "";
+        proxy_set_header Remote-User "";
+        # The API trusts these for the audit address when its peer is a private proxy address.
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header True-Client-IP "";
+        # The verified user, and proof to the API that this request passed the SSO check.
+        # CHANGE_ME: the same value as KRAKEN_AUTH_PROXY_SECRET in .env.
+        proxy_set_header X-Auth-Request-User $kraken_sso_user;
+        proxy_set_header X-Kraken-Proxy-Secret "CHANGE_ME_SAME_VALUE_AS_KRAKEN_AUTH_PROXY_SECRET";
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        client_max_body_size 512m;
+    }
+
+    # Static UI: send people who are not signed in to the SSO sign-in page.
+    location / {
+        auth_request /oauth2/auth;
+        error_page 401 = @kraken_sso_sign_in;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+        add_header Strict-Transport-Security $kraken_hsts always;
+        # Built from what the UI loads: its own scripts, styles and Mapbox worker file, Google
+        # Fonts, Mapbox GL (style, tiles, telemetry), and the satellite and radar tile hosts on
+        # the Exposure map. Inline styles are allowed because the charts and map popups use them.
+        # Scripts are same-origin only. If the UI was built with a cross-origin VITE_API_BASE_URL,
+        # add that origin to connect-src.
+        add_header Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https://api.mapbox.com https://*.tiles.mapbox.com https://gibs.earthdata.nasa.gov https://realearth.ssec.wisc.edu https://mesonet.agron.iastate.edu; media-src 'self'; connect-src 'self' https://api.mapbox.com https://*.tiles.mapbox.com https://events.mapbox.com https://gibs.earthdata.nasa.gov https://realearth.ssec.wisc.edu https://mesonet.agron.iastate.edu" always;
+        try_files $uri $uri/ /index.html;
+    }
+
+    location @kraken_sso_sign_in {
+        return 302 /oauth2/start?rd=$request_uri;
+    }
+}

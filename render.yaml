@@ -11,6 +11,17 @@ services:
       mountPath: /data
       sizeGB: 1
     envVars:
+      # This service is a deliberately open public demo: the Vercel UI calls it from another
+      # origin with no login. It is for synthetic data only and must never hold client data.
+      # Without this flag (or a real KRAKEN_AUTH_MODE) the API answers 503 to every request.
+      - key: KRAKEN_DEV_NO_AUTH
+        value: "1"
+      # Render passes this to the Docker build as a build arg. The disk below may be mounted
+      # root-owned, so the container starts as root, hands /data to UID 10001 and drops to
+      # that user before the API starts (deploy/docker/api-entrypoint.sh). The API itself
+      # never runs as root.
+      - key: KRAKEN_IMAGE_USER
+        value: "0:0"
       - key: ROARING_LION_DATA_DIR
         value: /data
       - key: MALLOC_ARENA_MAX

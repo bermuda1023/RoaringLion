@@ -306,6 +306,22 @@ _TZ_HOURS = {
     "HST": -10, "CHST": 10,
     "UTC": 0, "GMT": 0, "Z": 0,
 }
+# NHC / ATCF id: two basin letters, two-digit storm number, four-digit year (AL092022).
+# JMA id: TC and a short run of digits (TC2501). ASCII only, bounded length.
+_STORM_ID_RE = re.compile(r"[A-Z]{2}[0-9]{6}|TC[0-9]{1,8}")
+
+
+def _require_storm_id(storm_id: str) -> str:
+    """Upper-cased storm id when it is an NHC or JMA id. Anything else is refused before any outbound call."""
+    sid = (storm_id or "").strip().upper()
+    if not _STORM_ID_RE.fullmatch(sid):
+        raise HTTPException(
+            status_code=422,
+            detail="Storm id must be an NHC id such as AL092022 or a JMA id such as TC2501.",
+        )
+    return sid
+
+
 _NHC_CLOCK_RE = re.compile(
     r"(\d{1,2})(?::(\d{2}))?\s*(AM|PM)\s+([A-Z]{1,4})\s+"
     r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+)?"
@@ -854,7 +870,7 @@ def create_live_weather_router(
         storm_id: str,
         refresh: bool = Query(default=False),
     ) -> dict[str, Any]:
-        sid = storm_id.strip().upper()
+        sid = _require_storm_id(storm_id)
         if is_jma_id(sid):
             jma_storm = fetch_typhoon(sid, refresh=refresh)
             if jma_storm is None:
@@ -1078,6 +1094,7 @@ def create_live_weather_router(
         storm_id: str,
         bbox: str | None = Query(default=None, description="west,south,east,north"),
     ) -> dict[str, Any]:
+        storm_id = _require_storm_id(storm_id)
         recon = fetch_live_recon(include_replay_fallback=False)
         regrid_cells: list[dict[str, Any]] | None = None
         if bbox:

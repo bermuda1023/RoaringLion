@@ -28,6 +28,7 @@ from app.models.enums import NodeType
 from app.services.layer_bind import layer_counts_in_bound_totals, layer_status
 from app.services.model_yoy_ep import ModelYoyEpResponse, ModelYoyEpSlice, ModelYoyVendorComparison
 from app.services.our_share import layer_share
+from app.services.spreadsheet_safety import excel_text_cell
 
 _LAYER_NODE_TYPES = {
     NodeType.OCC_XL,
@@ -87,14 +88,14 @@ def _c(col_idx: int) -> str:
 
 def _write_banner(ws: Any, title: str, subtitle: str, max_col: int = 10) -> int:
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max_col)
-    cell = ws.cell(row=1, column=1, value=title)
+    cell = excel_text_cell(ws.cell(row=1, column=1, value=title))
     cell.font = _FONT_TITLE
     cell.fill = _NAVY_FILL
     cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
     ws.row_dimensions[1].height = 24
 
     ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=max_col)
-    sub = ws.cell(row=2, column=1, value=subtitle)
+    sub = excel_text_cell(ws.cell(row=2, column=1, value=subtitle))
     sub.font = _FONT_SUBTITLE
     sub.fill = _NAVY_FILL
     sub.alignment = Alignment(horizontal="left", vertical="center", indent=1)
@@ -104,7 +105,7 @@ def _write_banner(ws: Any, title: str, subtitle: str, max_col: int = 10) -> int:
 
 def _write_section_bar(ws: Any, row: int, title: str, max_col: int) -> int:
     ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=max_col)
-    cell = ws.cell(row=row, column=1, value=title)
+    cell = excel_text_cell(ws.cell(row=row, column=1, value=title))
     cell.font = _FONT_SECTION
     cell.fill = _SECTION_FILL
     cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
@@ -114,7 +115,7 @@ def _write_section_bar(ws: Any, row: int, title: str, max_col: int) -> int:
 
 def _style_header_row(ws: Any, row: int, headers: Sequence[str], num_cols_from: int = 2) -> int:
     for idx, text in enumerate(headers, start=1):
-        cell = ws.cell(row=row, column=idx, value=text)
+        cell = excel_text_cell(ws.cell(row=row, column=idx, value=text))
         cell.font = _FONT_HEADER
         cell.fill = _SUBHEADER_FILL
         cell.border = _BORDER_HEADER
@@ -134,8 +135,13 @@ def _set_cell(
     align: Alignment | None = None,
     fill: PatternFill | None = None,
     border: Border | None = None,
+    text: bool = False,
 ) -> Any:
+    """Write one cell. Pass ``text=True`` for any value that comes from user data
+    (names, labels, ids), so it is stored as text and can never run as a formula."""
     cell = ws.cell(row=row, column=col, value=value)
+    if text:
+        excel_text_cell(cell)
     if num_fmt:
         cell.number_format = num_fmt
     if font:
@@ -329,6 +335,7 @@ def _write_yoy_ep_table(
                     fill=_VENDOR_FILL,
                     align=_ALIGN_CENTER,
                     border=_BORDER_HEADER,
+                    text=True,
                 )
             col += 4
         else:
@@ -341,13 +348,14 @@ def _write_yoy_ep_table(
                 fill=_VENDOR_FILL,
                 align=_ALIGN_RIGHT,
                 border=_BORDER_HEADER,
+                text=True,
             )
             col += 1
     cross_start_col = col
     if show_cross:
         ws.merge_cells(start_row=r, start_column=col, end_row=r, end_column=col + 1)
         cross_lbl = f"{vendors[1].vendor} vs {vendors[0].vendor} ({yoy.treaty_year})"
-        _set_cell(ws, r, col, cross_lbl, font=_FONT_HEADER, fill=_SUBHEADER_FILL, align=_ALIGN_CENTER, border=_BORDER_HEADER)
+        _set_cell(ws, r, col, cross_lbl, font=_FONT_HEADER, fill=_SUBHEADER_FILL, align=_ALIGN_CENTER, border=_BORDER_HEADER, text=True)
         _set_cell(ws, r, col + 1, None, font=_FONT_HEADER, fill=_SUBHEADER_FILL, align=_ALIGN_CENTER, border=_BORDER_HEADER)
     ws.row_dimensions[r].height = 19
     r += 1
@@ -359,7 +367,7 @@ def _write_yoy_ep_table(
         for _ in vendors:
             if has_prior:
                 for sub_lbl in (str(yoy.treaty_year), str(yoy.prior_treaty_year or "Prior"), "YoY $ Δ", "YoY % Δ"):
-                    _set_cell(ws, r, col, sub_lbl, font=_FONT_HEADER, fill=_SUBHEADER_FILL, align=_ALIGN_RIGHT, border=_BORDER_HEADER)
+                    _set_cell(ws, r, col, sub_lbl, font=_FONT_HEADER, fill=_SUBHEADER_FILL, align=_ALIGN_RIGHT, border=_BORDER_HEADER, text=True)
                     col += 1
             else:
                 _set_cell(ws, r, col, "$M", font=_FONT_HEADER, fill=_SUBHEADER_FILL, align=_ALIGN_RIGHT, border=_BORDER_HEADER)
@@ -642,10 +650,10 @@ def build_programme_tearsheet_excel(
         row_fill = _WARN_FILL if (is_layer and not counts_in_prog) else (_ZEBRA_FILL if zebra else None)
 
         # If a layer is excluded with 0% share, keep its 100% terms visible while showing 0% share & $0 Our Limit/Prem
-        _set_cell(ws_layers, row_idx, 1, a.node_label, font=_FONT_BOLD if is_layer else _FONT_TEXT, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 1, a.node_label, font=_FONT_BOLD if is_layer else _FONT_TEXT, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
         _set_cell(ws_layers, row_idx, 2, a.node_type.value, font=_FONT_MUTED, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 3, status_text, font=_FONT_BOLD if status_text == "BOUND" else _FONT_MUTED, fill=row_fill, align=_ALIGN_CENTER, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 4, rollup_note, font=_FONT_TEXT if counts_in_prog else _FONT_MUTED, fill=row_fill, align=_ALIGN_CENTER, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 4, rollup_note, font=_FONT_TEXT if counts_in_prog else _FONT_MUTED, fill=row_fill, align=_ALIGN_CENTER, border=_BORDER_CELL, text=True)
         _set_cell(ws_layers, row_idx, 5, lim_100, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 6, att_100, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 7, share, num_fmt=_FMT_PCT_1, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
@@ -807,8 +815,8 @@ def build_programme_tearsheet_excel(
                 if getattr(f, "rollup_baseline_el_100_m", None) is not None
                 else f.cat_model_el_100_m
             )
-            _set_cell(ws_mix, mr, 1, node_label_map.get(f.layer_id, f.layer_id), font=_FONT_BOLD, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
-            _set_cell(ws_mix, mr, 2, f"  ↳ {p_str}" if is_rp else p_str, font=_FONT_MUTED if is_rp else _FONT_BOLD, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
+            _set_cell(ws_mix, mr, 1, node_label_map.get(f.layer_id, f.layer_id), font=_FONT_BOLD, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
+            _set_cell(ws_mix, mr, 2, f"  ↳ {p_str}" if is_rp else p_str, font=_FONT_MUTED if is_rp else _FONT_BOLD, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
             _set_cell(ws_mix, mr, 3, base_el, num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
             _set_cell(ws_mix, mr, 4, f.unadjusted_el_100_m, num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
             _set_cell(ws_mix, mr, 5, float(f.unadjusted_weight or 0.0), num_fmt=_FMT_PCT_1, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
@@ -927,7 +935,7 @@ def build_programme_tearsheet_excel(
             _set_cell(ws_marg, dr, 1, "Deposit Premium", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
             _set_cell(ws_marg, dr, 2, float(p_full.premium), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
             _set_cell(ws_marg, dr, 3, float(p_line.premium), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-            _set_cell(ws_marg, dr, 4, da.line_basis_label, font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
+            _set_cell(ws_marg, dr, 4, da.line_basis_label, font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
             dr += 1
             r_el = dr
             _set_cell(ws_marg, dr, 1, "Expected Loss (Adjusted / Experience Mix)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
@@ -1142,7 +1150,7 @@ def build_programme_tearsheet_excel(
                     aep100 = next((float(p.aep) for p in sl.ep_points if abs(p.return_period - 100.0) < 1e-4), 0.0)
                     aep250 = next((float(p.aep) for p in sl.ep_points if abs(p.return_period - 250.0) < 1e-4), 0.0)
                     tvar250 = next((float(p.aep_tvar) for p in sl.ep_points if abs(p.return_period - 250.0) < 1e-4), 0.0)
-                    _set_cell(ws_marg, dr, 1, sl.label or sl.key, font=_FONT_BOLD, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL)
+                    _set_cell(ws_marg, dr, 1, sl.label or sl.key, font=_FONT_BOLD, fill=row_fill, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
                     _set_cell(ws_marg, dr, 2, float(sl.aal), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
                     _set_cell(ws_marg, dr, 3, f"=IF($B${s_tot_row}>0,B{dr}/$B${s_tot_row},0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
                     _set_cell(ws_marg, dr, 4, float(sl.sd), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
@@ -1164,8 +1172,8 @@ def build_programme_tearsheet_excel(
                     dr = _style_header_row(ws_marg, dr, ["Retro Layer", "Programme", "Cost (At Line)", "Extra Recovery", "Cost / $1 EL"], num_cols_from=3)
                     c_start = dr
                     for cov in cur.covers:
-                        _set_cell(ws_marg, dr, 1, cov.layer_name, font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
-                        _set_cell(ws_marg, dr, 2, cov.programme_name, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL)
+                        _set_cell(ws_marg, dr, 1, cov.layer_name, font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
+                        _set_cell(ws_marg, dr, 2, cov.programme_name, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
                         _set_cell(ws_marg, dr, 3, cov.cost_line, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
                         _set_cell(ws_marg, dr, 4, float(cov.added_el_line), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
                         _set_cell(ws_marg, dr, 5, f'=IF(AND(ISNUMBER(C{dr}),D{dr}>0),C{dr}/D{dr},"")', num_fmt='$#,##0.00', font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
@@ -1180,7 +1188,7 @@ def build_programme_tearsheet_excel(
                 if cur.layers:
                     dr = _style_header_row(ws_marg, dr, ["Deal Layer", "Expected Profit", "Extra Recovery", "Retro Cost", "Net Profit After Retro", "Verdict"], num_cols_from=2)
                     for lyr in cur.layers:
-                        _set_cell(ws_marg, dr, 1, lyr.layer_name, font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
+                        _set_cell(ws_marg, dr, 1, lyr.layer_name, font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
                         _set_cell(ws_marg, dr, 2, float(lyr.profit_line), num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
                         _set_cell(ws_marg, dr, 3, float(lyr.added_el_line), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
                         _set_cell(ws_marg, dr, 4, lyr.retro_cost_line, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, align=_ALIGN_RIGHT, border=_BORDER_CELL)
@@ -1231,9 +1239,9 @@ def build_programme_tearsheet_excel(
     ]
     for lbl1, val1, lbl2, val2 in profile_pairs:
         _set_cell(ws_exec, er, 1, lbl1, font=_FONT_BOLD, fill=_ZEBRA_FILL, align=_ALIGN_LEFT, border=_BORDER_CELL)
-        _set_cell(ws_exec, er, 2, val1, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 2, val1, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
         _set_cell(ws_exec, er, 3, lbl2, font=_FONT_BOLD, fill=_ZEBRA_FILL, align=_ALIGN_LEFT, border=_BORDER_CELL)
-        _set_cell(ws_exec, er, 4, val2, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 4, val2, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
         er += 1
     _set_cell(ws_exec, er, 1, "Layer Participation", font=_FONT_BOLD, fill=_ZEBRA_FILL, align=_ALIGN_LEFT, border=_BORDER_CELL)
     ws_exec.merge_cells(start_row=er, start_column=2, end_row=er, end_column=6)
@@ -1242,7 +1250,7 @@ def build_programme_tearsheet_excel(
     if rate_line:
         _set_cell(ws_exec, er, 1, "Rate Change", font=_FONT_BOLD, fill=_ZEBRA_FILL, align=_ALIGN_LEFT, border=_BORDER_CELL)
         ws_exec.merge_cells(start_row=er, start_column=2, end_row=er, end_column=6)
-        _set_cell(ws_exec, er, 2, rate_line, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 2, rate_line, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
         er += 1
     er += 1
 
@@ -1342,10 +1350,10 @@ def build_programme_tearsheet_excel(
         er = _style_header_row(ws_exec, er, ["Vendor", "Native Table", "Book View", "Format"], num_cols_from=99)
         for mv in programme.model_views:
             v_str = mv.vendor.value if hasattr(mv.vendor, "value") else str(mv.vendor)
-            _set_cell(ws_exec, er, 1, v_str, font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
-            _set_cell(ws_exec, er, 2, mv.native_sim_set_id, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL)
-            _set_cell(ws_exec, er, 3, mv.book_sim_set_id, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL)
-            _set_cell(ws_exec, er, 4, mv.source_format, font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
+            _set_cell(ws_exec, er, 1, v_str, font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
+            _set_cell(ws_exec, er, 2, mv.native_sim_set_id, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
+            _set_cell(ws_exec, er, 3, mv.book_sim_set_id, font=_FONT_TEXT, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
+            _set_cell(ws_exec, er, 4, mv.source_format, font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
             er += 1
         er += 1
 
@@ -1353,7 +1361,7 @@ def build_programme_tearsheet_excel(
         er = _write_section_bar(ws_exec, er, "4. Actuarial & Modeling Notes", 6)
         for note in deal_analytics.limitations:
             ws_exec.merge_cells(start_row=er, start_column=1, end_row=er, end_column=6)
-            _set_cell(ws_exec, er, 1, f"• {note}", font=_FONT_MUTED, align=_ALIGN_LEFT)
+            _set_cell(ws_exec, er, 1, f"• {note}", font=_FONT_MUTED, align=_ALIGN_LEFT, text=True)
             er += 1
 
     ws_exec.freeze_panes = "A4"

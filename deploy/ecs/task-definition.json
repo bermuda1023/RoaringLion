@@ -9,7 +9,7 @@
   "containerDefinitions": [
     {
       "name": "roaringlion-api",
-      "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/roaringlion-api:latest",
+      "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/roaringlion-api:<IMAGE_TAG>",
       "essential": true,
       "portMappings": [
         { "containerPort": 8000, "protocol": "tcp" }
@@ -18,10 +18,16 @@
         { "name": "PORT", "value": "8000" },
         { "name": "ROARING_LION_DATA_DIR", "value": "/data" },
         { "name": "RAYON_NUM_THREADS", "value": "4" },
-        { "name": "ROARING_LION_AI_PROVIDER", "value": "AUTO" }
+        { "name": "ROARING_LION_AI_PROVIDER", "value": "AUTO" },
+        { "name": "KRAKEN_AUTH_MODE", "value": "trusted_proxy" },
+        { "name": "KRAKEN_AUTH_USER_HEADER", "value": "X-Auth-Request-User" },
+        { "name": "CORS_ALLOW_ORIGINS", "value": "https://<PUBLIC_HOSTNAME>" },
+        { "name": "KRAKEN_DISABLE_OPENAPI_DOCS", "value": "1" },
+        { "name": "KRAKEN_ENABLE_HSTS", "value": "1" }
       ],
       "secrets": [
         { "name": "DATABASE_URL", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:roaringlion/database-url" },
+        { "name": "KRAKEN_AUTH_PROXY_SECRET", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:roaringlion/auth-proxy-secret" },
         { "name": "MODAL_TOKEN_ID", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:roaringlion/modal-token-id" },
         { "name": "MODAL_TOKEN_SECRET", "valueFrom": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:roaringlion/modal-token-secret" }
       ],
@@ -43,7 +49,7 @@
     },
     {
       "name": "roaringlion-web",
-      "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/roaringlion-web:latest",
+      "image": "<ACCOUNT_ID>.dkr.ecr.<REGION>.amazonaws.com/roaringlion-web:<IMAGE_TAG>",
       "essential": true,
       "portMappings": [
         { "containerPort": 80, "protocol": "tcp" }

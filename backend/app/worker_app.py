@@ -8,8 +8,8 @@ Security & operational invariants:
 - Requires timestamped + nonce-bound constant-time HMAC-SHA256 verification
   (``X-Kraken-Timestamp`` + ``X-Kraken-Nonce`` + ``X-Kraken-Signature``) paired with a bounded
   TTL nonce cache so captured payloads cannot be replayed even inside the ±300s clock window.
-- Fails closed automatically in compiled appliances (``APPLIANCE_LOCKED=True``) when
-  ``KRAKEN_WORKER_SECRET`` is unset.
+- Fails closed (HTTP 503) when ``KRAKEN_WORKER_SECRET`` is unset. Only a source build with the
+  developer flag ``KRAKEN_DEV_NO_AUTH=1`` runs unsigned jobs; a compiled appliance never does.
 - Enforces streaming compressed & decompressed payload caps (defeats gzip bombs with HTTP 413).
 - Bounds concurrent heavy jobs via an independent worker semaphore sized by runtime profile.
 - Zero Python ``pickle`` deserialization: strictly JSON + base64 byte-buffer envelopes.
@@ -63,6 +63,17 @@ async def worker_security_headers(request: Request, call_next):
     return response
 
 
+def _env_flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _worker_secret_required() -> bool:
+    """Unsigned jobs run only when a developer asked for no sign-in, and never on a locked appliance."""
+    if APPLIANCE_LOCKED or _env_flag("KRAKEN_REQUIRE_WORKER_SECRET"):
+        return True
+    return not _env_flag("KRAKEN_DEV_NO_AUTH")
+
+
 async def _read_verified_payload(request: Request) -> tuple[dict, str, str]:
     content_length = request.headers.get("content-length")
     comp_cap = max_compressed_wire_bytes()
@@ -83,14 +94,13 @@ async def _read_verified_payload(request: Request) -> tuple[dict, str, str]:
     raw_body = b"".join(chunks)
 
     secret = resolve_worker_secret()
-    require_secret = APPLIANCE_LOCKED or (
-        (os.environ.get("KRAKEN_REQUIRE_WORKER_SECRET") or "").strip().lower()
-        in {"1", "true", "yes", "on"}
-    )
-    if require_secret and not secret:
+    if _worker_secret_required() and not secret:
         raise HTTPException(
             status_code=503,
-            detail="Worker shared secret is required (non-placeholder KRAKEN_WORKER_SECRET) but not configured.",
+            detail=(
+                "Worker shared secret is required (non-placeholder KRAKEN_WORKER_SECRET) but not configured. "
+                "For local development only, set KRAKEN_DEV_NO_AUTH=1."
+            ),
         )
     nonce = (request.headers.get("x-kraken-nonce") or "").strip()
     if secret:
@@ -155,6 +165,7 @@ def worker_health() -> dict:
         "solverEngineRev": SOLVER_ENGINE_REV,
         "retroEngineRev": RETRO_ENGINE_REV,
         "hmacAuthEnabled": bool(resolve_worker_secret()),
+        "hmacAuthRequired": _worker_secret_required(),
         "antiReplayNonceEnabled": True,
         "sharedStorageEnabled": (os.environ.get(WORKER_SHARED_STORAGE_ENV) or "").strip().lower() in {"1", "true", "yes", "on"},
     }

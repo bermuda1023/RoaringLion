@@ -5,6 +5,7 @@
 
 import mapboxgl, { type GeoJSONSource, type Map as MbMap } from 'mapbox-gl';
 import { useEffect } from 'react';
+import { gtwoPopupHtml } from './layerPopupHtml';
 import type { GTWOArea, GTWOResponse } from './weatherTypes';
 
 export const GTWO_BUCKET_COLOR: Record<string, string> = {
@@ -147,20 +148,10 @@ export function TWOLayer({ map, show, data }: Props) {
     const onEnter = (e: mapboxgl.MapMouseEvent) => {
       const f = (e as unknown as { features?: mapboxgl.GeoJSONFeature[] }).features?.[0];
       if (!f?.properties) return;
-      const p = f.properties as { label?: string; chancePct?: number; chanceBucket?: string; color?: string; description?: string };
       popup?.remove();
       popup = new mapboxgl.Popup({ closeButton: false, closeOnClick: false })
         .setLngLat(e.lngLat)
-        .setHTML(
-          `<div style="font-size:11px;line-height:1.4;max-width:280px">
-            <div style="display:flex;align-items:center;gap:6px;margin-bottom:2px">
-              <span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${p.color ?? '#94a3b8'}"></span>
-              <strong>${p.label ?? 'GTWO Area'}</strong>
-            </div>
-            <div><strong>${p.chancePct ?? 0}%</strong> (${p.chanceBucket ?? 'none'}) · 7-day formation</div>
-            ${p.description ? `<div style="color:#475569;font-size:10px;margin-top:2px">${p.description}</div>` : ''}
-          </div>`,
-        )
+        .setHTML(gtwoPopupHtml(f.properties))
         .addTo(map);
       map.getCanvas().style.cursor = 'pointer';
     };

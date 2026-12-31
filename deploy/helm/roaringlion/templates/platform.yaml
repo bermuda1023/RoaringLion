@@ -1,9 +1,15 @@
+{{- if not (has .Values.api.authMode (list "trusted_proxy" "api_key")) }}
+{{- fail "api.authMode must be trusted_proxy or api_key: this chart never deploys an API without login" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: roaringlion-api
 spec:
   replicas: {{ .Values.api.replicas }}
+  # The data volume can be mounted by one pod at a time, so stop the old pod before starting the new one.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: roaringlion-api
@@ -12,9 +18,14 @@ spec:
       labels:
         app: roaringlion-api
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.api.podSecurityContext | nindent 8 }}
       containers:
         - name: api
-          image: {{ .Values.api.image }}
+          image: {{ include "roaringlion.image" (dict "name" "api" "image" .Values.api.image) | quote }}
+          securityContext:
+            {{- toYaml .Values.api.containerSecurityContext | nindent 12 }}
           ports:
             - containerPort: {{ .Values.api.port }}
           env:
@@ -22,11 +33,50 @@ spec:
               value: "{{ .Values.api.port }}"
             - name: RAYON_NUM_THREADS
               value: "{{ .Values.api.rayonThreads }}"
+            - name: ROARING_LION_DATA_DIR
+              value: "/data"
+            - name: KRAKEN_AUTH_MODE
+              value: {{ .Values.api.authMode | quote }}
+            - name: KRAKEN_AUTH_USER_HEADER
+              value: {{ .Values.api.authUserHeader | quote }}
+            - name: CORS_ALLOW_ORIGINS
+              value: {{ .Values.api.corsAllowOrigins | default (printf "https://%s" .Values.ingress.host) | quote }}
+            - name: KRAKEN_DISABLE_OPENAPI_DOCS
+              value: "1"
+            - name: KRAKEN_ENABLE_HSTS
+              value: "1"
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecretName }}
                   key: DATABASE_URL
+            # Optional keys: when one is missing the variable is unset and the API stays closed (503).
+            - name: KRAKEN_AUTH_PROXY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: KRAKEN_AUTH_PROXY_SECRET
+                  optional: true
+            - name: KRAKEN_API_KEYS_JSON
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: KRAKEN_API_KEYS_JSON
+                  optional: true
+            - name: KRAKEN_LICENSE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: KRAKEN_LICENSE_KEY
+                  optional: true
+            {{- with .Values.api.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /api/health
@@ -41,6 +91,33 @@ spec:
             periodSeconds: 30
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default "roaringlion-data" }}
+          {{- else }}
+          # persistence.enabled=false: everything under /data is lost when the pod restarts.
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+{{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: roaringlion-data
+spec:
+  accessModes:
+    {{- toYaml .Values.persistence.accessModes | nindent 4 }}
+  {{- with .Values.persistence.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size | quote }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -56,13 +133,25 @@ spec:
       labels:
         app: roaringlion-web
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.web.podSecurityContext | nindent 8 }}
       containers:
         - name: web
-          image: {{ .Values.web.image }}
+          image: {{ include "roaringlion.image" (dict "name" "web" "image" .Values.web.image) | quote }}
+          securityContext:
+            {{- toYaml .Values.web.containerSecurityContext | nindent 12 }}
           ports:
             - containerPort: {{ .Values.web.port }}
+          volumeMounts:
+            # nginx keeps its pid file and temp files here; the rest of the filesystem is read-only.
+            - name: tmp
+              mountPath: /tmp
           resources:
             {{- toYaml .Values.web.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -91,10 +180,22 @@ apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: roaringlion-ingress
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
+  {{- if .Values.ingress.tlsSecretName }}
+  tls:
+    - hosts:
+        - {{ .Values.ingress.host | quote }}
+      secretName: {{ .Values.ingress.tlsSecretName | quote }}
+  {{- else if not .Values.ingress.allowPlainHttp }}
+  {{- fail "ingress.tlsSecretName is required. Set ingress.allowPlainHttp=true only when TLS ends in front of the ingress." }}
+  {{- end }}
   rules:
-    - host: {{ .Values.ingress.host }}
+    - host: {{ .Values.ingress.host | quote }}
       http:
         paths:
           - path: /api

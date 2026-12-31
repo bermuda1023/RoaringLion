@@ -6,6 +6,7 @@
 
 import mapboxgl, { type GeoJSONSource, type Map as MbMap } from 'mapbox-gl';
 import { useEffect } from 'react';
+import { modelTrackPopupHtml } from './layerPopupHtml';
 import type { ModelFamily, ModelTrack, ModelTracksResponse } from './weatherTypes';
 
 export const FAMILY_COLOR: Record<ModelFamily, string> = {
@@ -217,15 +218,7 @@ export function ModelTrackLayer({ map, show, data, visibleFamilies, showEnvelope
       popup?.remove();
       popup = new mapboxgl.Popup({ closeButton: false, closeOnClick: false })
         .setLngLat(e.lngLat)
-        .setHTML(
-          `<div style="font-size:11px;line-height:1.4">
-            <div style="display:flex;align-items:center;gap:6px">
-              <span style="display:inline-block;width:12px;height:3px;background:${FAMILY_COLOR[p.family ?? 'other'] ?? '#94a3b8'}"></span>
-              <strong>${p.label ?? p.techId}</strong>
-            </div>
-            <div style="color:#64748b">Tech: <code>${p.techId}</code> · T+${p.maxHours ?? 0}h</div>
-          </div>`,
-        )
+        .setHTML(modelTrackPopupHtml(p, FAMILY_COLOR[p.family ?? 'other']))
         .addTo(map);
       map.getCanvas().style.cursor = 'pointer';
     };

@@ -71,6 +71,49 @@ def _param_text(parameters: dict[str, Any], *keys: str) -> str | None:
     return None
 
 
+_TYPED_NAME_KEYS = ("actor_name", "actorName", "entered_name", "enteredName")
+# Written by record_manifest only. A caller can never set them.
+_ACTOR_STAMP_KEYS = ("actor_verified", "actor_source", "typed_name_unverified")
+
+
+def _stamp_verified_actor(parameters: dict[str, Any], name: str, typed: str) -> dict[str, Any]:
+    """Mark the record as made by a signed-in identity. A typed name is kept apart, as unverified."""
+    from app.services.actor_identity import ActorNameError, validate_actor_name, verified_actor_source
+
+    out = dict(parameters)
+    for key in _TYPED_NAME_KEYS:
+        if key not in out:
+            continue
+        raw = out[key]
+        if not typed and isinstance(raw, str) and raw.strip() and not _placeholder_actor(raw):
+            typed = raw.strip()
+        out[key] = name
+    out["actor_verified"] = True
+    out["actor_source"] = verified_actor_source(name)
+    out.pop("typed_name_unverified", None)
+    if typed and typed.casefold() != name.casefold():
+        try:
+            clean = validate_actor_name(typed)
+        except ActorNameError:
+            clean = None
+        if clean:
+            out["typed_name_unverified"] = clean
+    return out
+
+
+def _drop_verified_claim(parameters: Any) -> Any:
+    """No signed-in identity made this record, so it cannot say one did."""
+    if not isinstance(parameters, dict):
+        return parameters
+    if parameters.get("actor_verified") in (None, False) and parameters.get("actor_source") not in ("sso", "api_key"):
+        return parameters
+    out = dict(parameters)
+    out["actor_verified"] = False
+    if out.get("actor_source") in ("sso", "api_key"):
+        out["actor_source"] = "entered"
+    return out
+
+
 def _capped_json(payload: Any) -> str | None:
     if payload is None:
         return None
@@ -139,7 +182,7 @@ class LineageRegistry:
         stored_actor = "" if _placeholder_actor(actor) else (actor or "").strip()[:80]
         entered = (actor_name or "").strip()
         if not entered:
-            for key in ("actor_name", "actorName", "entered_name", "enteredName"):
+            for key in _TYPED_NAME_KEYS:
                 raw_name = parameters.get(key) if isinstance(parameters, dict) else None
                 if isinstance(raw_name, str) and raw_name.strip() and not _placeholder_actor(raw_name):
                     entered = raw_name.strip()
@@ -147,9 +190,17 @@ class LineageRegistry:
         if _placeholder_actor(entered):
             entered = ""
         resolved_category = category or ("business" if is_business_run_type(run_type) else "routine")
-        from app.services.actor_identity import current_identity, validate_actor_name
+        from app.services.actor_identity import current_identity, validate_actor_name, verified_actor_name
 
         ident = current_identity()
+        # A signed-in identity (SSO or API key) is the actor on every record, calculation runs included.
+        # A name typed in a form or sent in a body never replaces it.
+        signed_in = verified_actor_name(ident)
+        typed = ""
+        if signed_in:
+            typed = entered
+            entered = signed_in
+            stored_actor = signed_in[:80]
         stored_address = None
         stored_job = None
         if resolved_category == "business" and ident is not None and ident.system_job:
@@ -159,8 +210,14 @@ class LineageRegistry:
             stored_address = ident.address
             if not entered and ident.name:
                 entered = ident.name
-        if entered:
-            entered = validate_actor_name(entered) or ""
+        if signed_in:
+            # The sign-in proxy or the key list already vouched for this name.
+            # The typed-name rule would refuse an email address or 'api:<id>'.
+            parameters = _stamp_verified_actor(parameters, signed_in, typed)
+        else:
+            parameters = _drop_verified_claim(parameters)
+            if entered:
+                entered = validate_actor_name(entered) or ""
         if entered and not stored_actor:
             stored_actor = entered[:80]
         persist_row = True
@@ -290,9 +347,13 @@ class LineageRegistry:
                 return None
             try:
                 same_inputs = json.loads(rec.input_hashes_json) == input_hashes
-                same_params = json.loads(rec.parameters_json) == parameters
+                stored_params = json.loads(rec.parameters_json)
             except json.JSONDecodeError:
                 return None
+            if isinstance(stored_params, dict):
+                # Who ran it is not part of what was run.
+                stored_params = {k: v for k, v in stored_params.items() if k not in _ACTOR_STAMP_KEYS}
+            same_params = stored_params == parameters
             if same_inputs and same_params:
                 return self._to_manifest(rec)
         return None
@@ -301,6 +362,14 @@ class LineageRegistry:
         """Persist a pre-built RunManifest (e.g., returned by a remote worker)."""
         self._mem_manifests[manifest.manifest_id] = manifest
         if self.persist:
+            from app.services.actor_identity import verified_actor_name
+
+            # The worker has no sign-in of its own. The run belongs to the signed-in caller who started it.
+            signed_in = verified_actor_name()
+            if signed_in:
+                stored_parameters = _stamp_verified_actor(manifest.parameters, signed_in, "")
+            else:
+                stored_parameters = _drop_verified_claim(manifest.parameters)
             with get_session() as db:
                 existing = db.get(LineageManifestRecord, manifest.manifest_id)
                 if existing is not None and (
@@ -312,10 +381,11 @@ class LineageRegistry:
                         manifest_id=manifest.manifest_id,
                         run_type=manifest.run_type,
                         created_at=manifest.created_at,
-                        actor=manifest.actor,
+                        actor=signed_in[:80] if signed_in else manifest.actor,
+                        actor_name=signed_in[:120] if signed_in else None,
                         engine_version=manifest.engine_version,
                         input_hashes_json=json.dumps(manifest.input_hashes),
-                        parameters_json=json.dumps(manifest.parameters, default=str),
+                        parameters_json=json.dumps(stored_parameters, default=str),
                         output_hash=manifest.output_hash,
                         breadcrumb_json=json.dumps([b.model_dump() for b in manifest.breadcrumb]),
                     )

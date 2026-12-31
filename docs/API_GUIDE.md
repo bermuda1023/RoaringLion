@@ -80,7 +80,7 @@ Every authenticated API key call is automatically stamped into audit logs and ca
 
 ### Mode B: Corporate SSO Reverse Proxy (`KRAKEN_AUTH_MODE=trusted_proxy`)
 
-For interactive browser users, place Entra ID / Okta / OAuth2-Proxy / Nginx in front of Kraken with `KRAKEN_AUTH_PROXY_SECRET` and/or `KRAKEN_TRUSTED_PROXY_CIDRS`. If `KRAKEN_API_KEYS_JSON` / `KRAKEN_API_KEYS_FILE` is also configured, machine callers presenting a valid Bearer or `X-API-Key` header authenticate directly while unauthenticated requests remain blocked.
+For interactive browser users, place Entra ID / Okta / OAuth2-Proxy / Nginx in front of Kraken with `KRAKEN_AUTH_PROXY_SECRET` (required; `KRAKEN_TRUSTED_PROXY_CIDRS` is an optional extra check and does not turn sign-in on by itself). The signed-in user is read only from the header named in `KRAKEN_AUTH_USER_HEADER`. If `KRAKEN_API_KEYS_JSON` / `KRAKEN_API_KEYS_FILE` is also configured, machine callers presenting a valid Bearer or `X-API-Key` header authenticate directly while unauthenticated requests remain blocked.
 
 ---
 

@@ -2,6 +2,7 @@ import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type ProgrammeProfile } from '../api/client';
 import { rememberedAuditName } from '../audit/rememberedName';
+import { escapeHtml } from '../utils/escapeHtml';
 import { fmtMoneyM, fmtPct } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { chartTheme } from './chartTheme';
@@ -176,9 +177,10 @@ function RateChart({ view }: { view: RateChangeView }) {
         formatter: (params: unknown) => {
           const item = params as { seriesName?: string; name?: string; value?: number[] };
           const value = item.value;
-          if (!value || value.length < 2) return item.seriesName ?? '';
-          const name = item.name ? `${item.name}<br/>` : '';
-          return `${name}${item.seriesName ?? ''}<br/>EL ${fmtPct(value[0], 2)} · ROL ${fmtPct(value[1], 2)}`;
+          const seriesName = escapeHtml(item.seriesName);
+          if (!value || value.length < 2) return seriesName;
+          const name = item.name ? `${escapeHtml(item.name)}<br/>` : '';
+          return `${name}${seriesName}<br/>EL ${fmtPct(value[0], 2)} · ROL ${fmtPct(value[1], 2)}`;
         },
       },
       xAxis: {

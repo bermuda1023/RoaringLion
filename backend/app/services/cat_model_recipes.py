@@ -29,6 +29,7 @@ from app.models.phase1 import ContractFull, ContractUpdate
 from app.services.contracts import ContractStore, contract_to_programme_deal
 from app.services.fund_assumptions import rollup_rate_kwargs
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.safe_ids import is_safe_file_id
 from app.services.sim_sets import SimSetStore
 
 
@@ -588,6 +589,17 @@ def _build_scaled_yelt_for_runs(
     )
 
 
+def _file_token(programme_id: str) -> str:
+    """A programme id as it may appear inside a sim-set id, which becomes a file name.
+
+    Programmes created before ids were checked can hold any text. Those get a hash.
+    """
+    pid = str(programme_id or "")
+    if is_safe_file_id(pid, 64):
+        return pid
+    return "p" + canonical_hash({"programmeId": pid})[:15]
+
+
 def execute_programme_recipe(
     c: ContractFull,
     req: ExecuteRecipeRequest,
@@ -607,7 +619,7 @@ def execute_programme_recipe(
         )
     base_yelt = sim_store.get_yelt(base_sim_id)
 
-    sim_id = f"sim-recipe-{c.programme_id[:16]}-v{recipe.recipe_version}-{uuid.uuid4().hex[:6]}"
+    sim_id = f"sim-recipe-{_file_token(c.programme_id)[:16]}-v{recipe.recipe_version}-{uuid.uuid4().hex[:6]}"
     vendors_lbl = "+".join(sorted({r.vendor for r in recipe.peril_runs})) or "CAT"
     vers_lbl = "/".join(sorted({r.model_version for r in recipe.peril_runs})) or "v23.0"
     sim_name = f"{c.cedent_name} ({vendors_lbl} {vers_lbl} · Recipe v{recipe.recipe_version})"
@@ -876,7 +888,7 @@ def run_book_model_revaluation(
         if not touched_any:
             continue
 
-        reval_sim_id = f"sim-shadow-comp-{campaign_id}-{c.programme_id}"
+        reval_sim_id = f"sim-shadow-comp-{campaign_id}-{_file_token(c.programme_id)}"
         reval_yelt = YeltTable(
             sim_set_id=reval_sim_id,
             name=f"[Shadow] {c.cedent_name} -> {req.to_version}",

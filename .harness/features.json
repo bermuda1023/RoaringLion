@@ -294,5 +294,17 @@
     ],
     "verify": "cd engine && cargo test --locked",
     "passes": false
+  },
+  {
+    "id": "F-025",
+    "category": "security",
+    "description": "The API refuses to serve data until sign-in is set up, and blocks unsafe file ids, unsafe outbound addresses, spreadsheet formulas and script in chart text",
+    "steps": [
+      "start the API with no sign-in mode and confirm data routes answer 503",
+      "sign in through a proxy or API key and confirm the audit trail records that identity",
+      "send unsafe file ids, outbound addresses and formula text and confirm each is refused or made safe"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_security_auth_default.py tests/test_security_audit_actor.py tests/test_security_deploy_templates.py tests/test_security_export_formulas.py tests/test_security_outbound_urls.py tests/test_security_path_ids.py tests/test_security_review_followups.py tests/test_security_scrubber.py tests/test_security_scrubber_edge_cases.py && cd ../frontend && npm test -- src/utils/escapeHtml.test.ts src/utils/htmlSinks.test.ts src/components/chartTooltipEscaping.test.tsx src/components/exposureMap/layerPopups.test.tsx",
+    "passes": false
   }
 ]

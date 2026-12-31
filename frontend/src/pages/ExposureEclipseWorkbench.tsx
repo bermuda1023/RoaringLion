@@ -45,6 +45,7 @@ import type {
   WindMapMode,
   WindModelGrid,
 } from '../components/exposureMap/weatherTypes';
+import { liveFeedStormIdOf } from '../components/exposureMap/liveStormId';
 import { windDiffKindForMode } from '../components/exposureMap/windDiff';
 import { HurricaneControls } from '../components/HurricaneControls';
 import { SortableTh } from '../components/SortableTh';
@@ -1411,22 +1412,26 @@ export function ExposureEclipseWorkbench({
 
   const activeLiveStormId = selectedStormId ?? liveStormsQ.data?.active?.[0]?.stormId ?? null;
 
+  const liveFeedStormId = liveFeedStormIdOf(activeLiveStormId);
+
   const liveBundleQ = useQuery({
-    queryKey: ['liveStormBundle', activeLiveStormId],
-    queryFn: () => fetchJson<LiveStormBundle>(`/api/live/storms/${activeLiveStormId}`),
-    enabled: Boolean(activeLiveStormId) && showNhcGis,
+    queryKey: ['liveStormBundle', liveFeedStormId],
+    queryFn: () => fetchJson<LiveStormBundle>(`/api/live/storms/${encodeURIComponent(liveFeedStormId ?? '')}`),
+    enabled: Boolean(liveFeedStormId) && showNhcGis,
   });
 
   const modelTracksQ = useQuery({
-    queryKey: ['liveModelTracks', activeLiveStormId],
-    queryFn: () => fetchJson<ModelTracksResponse>(`/api/live/storms/${activeLiveStormId}/models`),
-    enabled: Boolean(activeLiveStormId) && showModelTracks,
+    queryKey: ['liveModelTracks', liveFeedStormId],
+    queryFn: () =>
+      fetchJson<ModelTracksResponse>(`/api/live/storms/${encodeURIComponent(liveFeedStormId ?? '')}/models`),
+    enabled: Boolean(liveFeedStormId) && showModelTracks,
   });
 
   const ensembleRiskQ = useQuery({
-    queryKey: ['liveEnsembleRisk', activeLiveStormId],
-    queryFn: () => fetchJson<EnsembleRiskResponse>(`/api/live/storms/${activeLiveStormId}/ensemble-risk`),
-    enabled: Boolean(activeLiveStormId) && showStrikeProb,
+    queryKey: ['liveEnsembleRisk', liveFeedStormId],
+    queryFn: () =>
+      fetchJson<EnsembleRiskResponse>(`/api/live/storms/${encodeURIComponent(liveFeedStormId ?? '')}/ensemble-risk`),
+    enabled: Boolean(liveFeedStormId) && showStrikeProb,
   });
 
   const windDiffKind = windDiffKindForMode(windMode);

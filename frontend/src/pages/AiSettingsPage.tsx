@@ -71,7 +71,7 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
     setBusy('provider');
     setError(null);
     try {
-      await saveProviderSettings(settings, {
+      const saved = await saveProviderSettings(settings, {
         provider,
         model,
         baseUrl,
@@ -79,6 +79,8 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
         apiKey,
       });
       setApiKey('');
+      // Show the reply now, so a refused endpoint is visible the moment the save returns.
+      qc.setQueryData(['ai-settings'], saved);
       void qc.invalidateQueries({ queryKey: ['ai-settings'] });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -165,6 +167,13 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
       <p className="ask-muted">Provider choices stay separate from section modes. A blank API key keeps the saved key. Changing the provider or endpoint requires the key again.</p>
       {settingsQ.isError ? <div className="error-banner">{String((settingsQ.error as Error).message)}</div> : null}
       {error ? <div className="error-banner">{error}</div> : null}
+      {settings?.unavailableReason ? (
+        <div className="error-banner" role="alert" data-testid="ai-unavailable-reason">
+          {settings.aiDisabled
+            ? settings.unavailableReason
+            : `No AI calls are being made with these settings. ${settings.unavailableReason} Answers use stored data only until this is fixed.`}
+        </div>
+      ) : null}
       {settings ? (
         <>
           <section className="ai-section" aria-label="Provider">
@@ -193,7 +202,7 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
                 <option value="OPENAI">OpenAI</option>
                 <option value="GROK">xAI Grok</option>
                 <option value="MODAL">Modal</option>
-                <option value="OPENAI_COMPATIBLE">OpenAI-compatible (Ollama or vLLM)</option>
+                <option value="OPENAI_COMPATIBLE">OpenAI-compatible (company gateway or self-hosted)</option>
               </select>
             </label>
             {provider === 'GROK' ? (
@@ -246,8 +255,18 @@ export function AiSettingsPage({ onBack, embedded = false }: { onBack: () => voi
             {provider === 'OPENAI_COMPATIBLE' ? (
               <label className="ask-field">
                 Endpoint base URL
-                <input aria-label="Endpoint base URL" value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} />
+                <input
+                  aria-label="Endpoint base URL"
+                  value={baseUrl}
+                  placeholder="https://llm-gateway.company.example/v1"
+                  onChange={(event) => setBaseUrl(event.target.value)}
+                />
               </label>
+            ) : null}
+            {provider === 'OPENAI_COMPATIBLE' ? (
+              <p className="ask-muted">
+                The address must start with https:// and its host must be approved by an administrator for this deployment (KRAKEN_AI_ALLOWED_HOSTS). Until it is approved, no AI calls are made.
+              </p>
             ) : null}
             <label className="ask-field">
               API key {settings.maskedApiKey ? `(${settings.maskedApiKey})` : ''}

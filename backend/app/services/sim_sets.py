@@ -52,6 +52,7 @@ from app.services.loss_catalogue import (
 from app.services.loss_files import files_from_keys, files_from_stored, loss_file
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.runtime_profile import get_runtime_profile
+from app.services.safe_ids import assert_inside_root, safe_file_id
 
 
 # Base, industry, and a few programme or reshaped tables on 2 GB starter_cloud;
@@ -70,6 +71,14 @@ def _sim_dir() -> Path:
     d = get_data_dir() / "sim_sets"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _sim_parquet_path(sim_set_id: str) -> Path:
+    """The file for a sim set. Refuses an id that is not a plain file name or that leaves the folder."""
+    root = _sim_dir()
+    path = root / f"{safe_file_id(sim_set_id, 'sim set id')}.parquet"
+    assert_inside_root(path, root, "sim set")
+    return path
 
 
 def _trim_memory() -> None:
@@ -324,7 +333,7 @@ class SimSetStore:
         vendor: str | None = None,
         book_sim_set_id: str | None = None,
     ) -> SimSetRecord:
-        p = _sim_dir() / f"{table.sim_set_id}.parquet"
+        p = _sim_parquet_path(table.sim_set_id)
         write_yelt_parquet(table, p)
         keys = rp_keys_for(table)
         unique_rps = sorted({keys[int(i)] for i in np.unique(table.rp_ids) if 0 <= int(i) < len(keys)})
@@ -365,7 +374,10 @@ class SimSetStore:
         if not sid:
             return
         self._cache.pop(sid, None)
-        path = _sim_dir() / f"{sid}.parquet"
+        try:
+            path: Path | None = _sim_parquet_path(sid)
+        except ValueError:
+            path = None
         with get_session() as db:
             rec = db.get(SimSetRecord, sid)
             stored = Path(rec.parquet_path) if rec and rec.parquet_path else path
@@ -373,10 +385,14 @@ class SimSetStore:
                 db.delete(rec)
                 db.commit()
         for candidate in {path, stored}:
+            if candidate is None:
+                continue
             try:
+                # Only ever delete inside the sim-set folder, whatever the stored record says.
+                assert_inside_root(candidate, _sim_dir(), "sim set")
                 if candidate.exists():
                     candidate.unlink()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
     def get_yelt(self, sim_set_id: str) -> YeltTable:

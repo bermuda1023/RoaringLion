@@ -33,6 +33,8 @@ export function normalizeSettings(raw: Partial<AiSettings> | null | undefined): 
     activeResolvedProvider: raw?.activeResolvedProvider ?? 'DATA_SYNTHESIS',
     sectionModes: completeSectionModes(raw?.sectionModes),
     sectionInstructions: instructions,
+    aiDisabled: Boolean(raw?.aiDisabled),
+    unavailableReason: typeof raw?.unavailableReason === 'string' ? raw.unavailableReason.trim() : '',
   };
 }
 

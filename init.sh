@@ -50,6 +50,10 @@ stop_pidfile() {
 stop_pidfile .harness/api.pid
 stop_pidfile .harness/dev.pid
 
+# Developer flag: the local API serves without login. Without it (or a real
+# KRAKEN_AUTH_MODE) every route but health answers 503.
+export KRAKEN_DEV_NO_AUTH=1
+
 PYTHONPATH=backend .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 \
   > .harness/api.log 2>&1 &
 echo $! > .harness/api.pid

@@ -233,6 +233,12 @@ def has_configured_api_keys(
     return any(_is_entry_valid_now(e, check_now) for e in load_configured_api_keys(env))
 
 
+def api_keys_env_present(env: Mapping[str, str] | None = None) -> bool:
+    """True when the operator has pointed the app at any key list, valid or not."""
+    source = env if env is not None else os.environ
+    return bool((source.get(API_KEYS_FILE_ENV) or "").strip() or (source.get(API_KEYS_JSON_ENV) or "").strip())
+
+
 def extract_api_key_with_source(headers: Mapping[str, str]) -> tuple[str | None, str]:
     """Extract `(token, source_header)` preferring explicit `X-API-Key` over `Authorization: Bearer`.
 

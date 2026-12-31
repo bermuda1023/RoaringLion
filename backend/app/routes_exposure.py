@@ -673,6 +673,9 @@ def create_exposure_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except NotImplementedError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
+        except ValueError as exc:
+            # For example a location folder already claimed by a different client or EDM name.
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)

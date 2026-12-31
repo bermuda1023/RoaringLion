@@ -212,7 +212,9 @@ def actor_display(
 ) -> tuple[str | None, str, bool, str]:
     """Return the stored name, the label to show, whether it is unverified, and the note.
 
-    An address is never a name. A typed name is unverified because there is no login.
+    An address is never a name. A typed name is unverified. A name is verified only
+    when the record says it came from the sign-in proxy or an API key; the writer sets
+    that mark itself and never takes it from a caller.
     A blank name and the old fixed actor text are 'not recorded' when there is no address.
     Older rows have no address and stay as they were.
     """
@@ -220,6 +222,8 @@ def actor_display(
     if job:
         return None, "System", False, job
     name = (actor_name or "").strip()
+    if name and isinstance(parameters, dict) and parameters.get("actor_verified") is True:
+        return name, name, False, _verified_note(parameters)
     if not name and isinstance(parameters, dict):
         for key in ("actor_name", "actorName", "entered_name", "enteredName"):
             raw = parameters.get(key)
@@ -236,6 +240,14 @@ def actor_display(
     if actor and not _placeholder_actor(actor):
         return actor.strip(), actor.strip(), True, "Name entered, unverified. There is no login."
     return None, "not recorded", False, "No name was entered."
+
+
+def _verified_note(parameters: dict[str, Any]) -> str:
+    note = "API key, verified." if parameters.get("actor_source") == "api_key" else "Signed in through single sign-on, verified."
+    typed = parameters.get("typed_name_unverified")
+    if isinstance(typed, str) and typed.strip():
+        note += f" A different name was typed and is not verified: {typed.strip()[:80]}."
+    return note
 
 
 def _summary(run_type: str, stored: str | None) -> str:

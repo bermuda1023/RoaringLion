@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import html
 import io
 
@@ -10,12 +9,14 @@ from typing import Any
 
 from app.models.deal_analytics import DealAnalyticsResponse
 from app.models.domain import DagEvalResponse, PortfolioRollupResponse, ProgrammeDeal
+from app.services.spreadsheet_safety import SafeCsvWriter
 
 
 def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
     """Serialize a PortfolioRollupResponse to an Excel-compatible CSV with manifest provenance."""
     buf = io.StringIO()
-    w = csv.writer(buf)
+    # Names typed by users must not run as formulas when the CSV is opened in Excel.
+    w = SafeCsvWriter(buf)
 
     w.writerow(["RoaringLion Portfolio Rollup Export"])
     w.writerow(["Portfolio", rollup.portfolio_name])

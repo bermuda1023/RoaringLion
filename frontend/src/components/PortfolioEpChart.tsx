@@ -2,6 +2,7 @@ import * as echarts from 'echarts';
 import { chartTheme } from './chartTheme';
 import { useEffect, useRef } from 'react';
 import type { EpDeltaPoint, PortfolioEpPoint, PortfolioEpSlice } from '../types/contracts';
+import { escapeHtml } from '../utils/escapeHtml';
 import { fmtMoneyM } from '../utils/format';
 
 export type EpMetricKey = 'aep' | 'oep' | 'aepTvar' | 'oepTvar';
@@ -16,11 +17,12 @@ function fmtChartMoney(value: number, currency: string): string {
 function formatAxisTooltip(params: unknown, currency: string): string {
   const arr = params as { seriesName: string; value: unknown; marker: string; axisValue: string }[];
   if (!arr?.length) return '';
-  const lines = [`<b>${arr[0].axisValue}</b>`];
+  const lines = [`<b>${escapeHtml(arr[0].axisValue)}</b>`];
   for (const item of arr) {
     const value = item.value;
     const shown = typeof value === 'number' && Number.isFinite(value) ? fmtChartMoney(value, currency) : '—';
-    lines.push(`${item.marker} ${item.seriesName}: <b>${shown}</b>`);
+    // item.marker is the colour swatch markup ECharts builds itself; the rest is data.
+    lines.push(`${item.marker} ${escapeHtml(item.seriesName)}: <b>${escapeHtml(shown)}</b>`);
   }
   return lines.join('<br/>');
 }

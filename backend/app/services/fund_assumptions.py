@@ -214,15 +214,23 @@ def _fund_change_out(row: FundAssumptionChangeRecord) -> FundAssumptionChange:
 
 
 def save_fund_assumptions(body: FundAssumptionsSave) -> FundAssumptionsOut:
-    from app.services.actor_identity import ActorNameError, current_identity, validate_actor_name
+    from app.services.actor_identity import (
+        ActorNameError,
+        current_identity,
+        validate_actor_name,
+        verified_actor_name,
+    )
 
-    try:
-        name = validate_actor_name(body.entered_name)
-    except ActorNameError as exc:
-        raise ValueError(str(exc)) from exc
     ident = current_identity()
-    if name is None and ident is not None and not ident.system_job:
-        name = ident.name
+    # A signed-in caller is recorded under the signed-in name. A name typed into the form never replaces it.
+    name = verified_actor_name(ident)
+    if name is None:
+        try:
+            name = validate_actor_name(body.entered_name)
+        except ActorNameError as exc:
+            raise ValueError(str(exc)) from exc
+        if name is None and ident is not None and not ident.system_job:
+            name = ident.name
     address = None if ident is None or ident.system_job else ident.address
     name = name or ""
     current = load_fund_assumptions()
