@@ -25,7 +25,7 @@ import numpy as np
 import roaring_lion_engine as rle
 
 from app.engine.experience_blend import region_peril_contributions
-from app.engine.occurrences import occurrence_index
+from app.engine.occurrences import occurrence_index, uplift_occurrence_rows
 from app.engine.pricing_link import (
     LAYER_NODE_TYPES,
     PricingLink,
@@ -202,6 +202,10 @@ def apply_deal_view(
         losses_c = np.ascontiguousarray(src_losses, dtype=np.float64)
         events_c = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
         rps_c = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
+        # Size-based rules (curve, additive load, min/max) read the occurrence total, so the
+        # kernel gets the full occurrence key (trial, event id, day).
+        trials_c = np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32)
+        days_c = np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16)
 
         def _norm_p_code(raw_k: str) -> str:
             pc = raw_k.rsplit("-", 1)[-1].upper() if "-" in raw_k else raw_k.upper()
@@ -224,7 +228,9 @@ def apply_deal_view(
                 continue
             rules_json = _serialize_uplift_rules(uplift_set, key_index, model_vendor=src_vendor)
             if use_fused:
-                v_thinned = rle.apply_uplifts_and_thin_yelt(losses_c, events_c, rps_c, rules_json)
+                v_thinned = rle.apply_uplifts_and_thin_yelt(
+                    losses_c, events_c, rps_c, rules_json, trials_c, days_c, int(yelt.num_trials)
+                )
             else:
                 v_adj = rle.apply_uplifts_yelt(losses_c, rps_c, rules_json)
                 v_thinned = thin_losses_for_rules(v_adj, events_c, rps_c, v_rules, rp_keys=keys)
@@ -245,7 +251,17 @@ def apply_deal_view(
     rps_c = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
     if use_fused:
         events_c = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
-        return rle.apply_uplifts_and_thin_yelt(losses_c, events_c, rps_c, rules_json)
+        # Size-based rules (curve, additive load, min/max) read the occurrence total, so the
+        # kernel gets the full occurrence key (trial, event id, day).
+        return rle.apply_uplifts_and_thin_yelt(
+            losses_c,
+            events_c,
+            rps_c,
+            rules_json,
+            np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32),
+            np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16),
+            int(yelt.num_trials),
+        )
     adjusted = rle.apply_uplifts_yelt(losses_c, rps_c, rules_json)
     return thin_losses_for_rules(adjusted, yelt.event_ids, rps_c, effective_rules, rp_keys=y_keys)
 
@@ -1624,7 +1640,13 @@ def evaluate_programme_dag(
                 elif node.node_type == NodeType.UPLIFT:
                     factor = _opt_float(node.params.get("factor"), 1.0)
                     add_load = _opt_float(node.params.get("additiveLoad"), 0.0)
-                    ev_out = np.where(combined > 0.0, np.maximum(combined * factor + add_load, 0.0), 0.0)
+                    # The additive load is added once per occurrence and shared across its rows.
+                    ev_out = uplift_occurrence_rows(
+                        occurrence_index(yelt.trial_ids, ev_ids_u64, yelt.day_of_year),
+                        combined,
+                        factor,
+                        add_load,
+                    )
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.FX_CONVERSION:
                     rate = _resolve_fx_node_rate(node, yelt.currency, programme.currency)
@@ -1711,7 +1733,6 @@ def evaluate_programme_dag(
                     if grouped_ilw is not None:
                         g_ord, g_starts, g_idx = grouped_ilw
                         c_trials = yelt.trial_ids[g_ord][g_starts]
-                        c_events = ev_ids_u64[g_ord][g_starts]
                         c_days = np.minimum.reduceat(yelt.day_of_year[g_ord], g_starts)
                         c_losses = np.add.reduceat(combined[g_ord], g_starts)
                         c_pos = np.maximum(combined[g_ord], 0.0)
@@ -1719,8 +1740,10 @@ def evaluate_programme_dag(
                         c_counts = np.diff(np.append(g_starts, len(combined))).astype(np.float64)
                         c_tidx = c_trials - 1
                         if trig_type == "PRO_RATA" and exh > trig:
+                            # The groups are already in occurrence order (day, then first row), so
+                            # ties on the day are broken by that order, not by the event id.
                             c_pay, ann, mx = _pro_rata_occurrence_payments(
-                                c_losses, c_trials, c_days, c_events, trig, exh, cap, yelt.num_trials
+                                c_losses, c_trials, c_days, None, trig, exh, cap, yelt.num_trials
                             )
                         elif trig_type == "SECOND_EVENT":
                             exceed = c_losses >= trig
@@ -1741,11 +1764,11 @@ def evaluate_programme_dag(
                             c_pay = np.zeros_like(c_losses)
                             hit_pos = np.flatnonzero(c_losses >= trig)
                             if len(hit_pos):
-                                # Match Rust eval_ilw_option chronological order: (trial_id, day_of_year, event_id).
-                                chrono = np.lexsort((c_events[hit_pos], c_days[hit_pos], c_tidx[hit_pos]))
-                                hit_chrono = hit_pos[chrono]
-                                _, first_idx = np.unique(c_tidx[hit_chrono], return_index=True)
-                                c_pay[hit_chrono[first_idx]] = cap
+                                # The groups are in occurrence order (trial, day, then first row), the
+                                # same order the Rust kernel uses, so the first hit of a trial is
+                                # its first triggering occurrence.
+                                _, first_idx = np.unique(c_tidx[hit_pos], return_index=True)
+                                c_pay[hit_pos[first_idx]] = cap
                             mx = np.zeros(yelt.num_trials, dtype=np.float64)
                             np.maximum.at(mx, c_tidx, c_pay)
                             ann = mx.copy()

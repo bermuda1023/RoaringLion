@@ -837,8 +837,14 @@ pub struct TermOutput {
     pub rip: Vec<f64>,
 }
 
+/// A fused stage chain: it fills the buffer with the staged values of one trial's rows.
+/// Arguments: first row of the trial, the trial's root rows, the number of occurrences in the
+/// trial (0 for a plain trial), the occurrence rank of each row (empty for a plain trial), the
+/// buffer to fill, and a scratch buffer. A stage that decides on size reads the occurrence
+/// total, so it gets the occurrences of the trial, not single rows.
+///
 /// Stage type for callers that have no fused stage.
-pub type NoStage = fn(usize, f64) -> f64;
+pub type NoStage = fn(usize, &[f64], usize, &[u32], &mut Vec<f64>, &mut Vec<f64>);
 
 /// Run one term over trials `t_start..t_end`.
 /// `ev` covers exactly the rows of those trials when `want_ev`, and is empty otherwise.
@@ -856,7 +862,7 @@ fn term_chunk<G, S, P>(
     period: &P,
 ) where
     G: TrialGroups + ?Sized,
-    S: Fn(usize, f64) -> f64,
+    S: Fn(usize, &[f64], usize, &[u32], &mut Vec<f64>, &mut Vec<f64>),
     P: Fn(&[f64], &mut [f64]) -> (f64, f64, f64),
 {
     let offsets = g.offsets();
@@ -871,17 +877,14 @@ fn term_chunk<G, S, P>(
             continue;
         }
         let len = e - s;
+        let (nocc, ro) = g.trial(t, &mut gs);
         let in_slice: &[f64] = match stage {
             None => &root[s..e],
             Some(st) => {
-                sc.in_buf.clear();
-                for i in s..e {
-                    sc.in_buf.push(st(i, root[i]));
-                }
+                st(s, &root[s..e], nocc, ro, &mut sc.in_buf, &mut sc.pos);
                 &sc.in_buf
             }
         };
-        let (nocc, ro) = g.trial(t, &mut gs);
         let (a, m, r) = if nocc == 0 {
             // Plain trial: one row per occurrence, already in order.
             if want_ev {
@@ -922,7 +925,8 @@ fn term_chunk<G, S, P>(
 
 /// Run one treaty term over every trial of a table.
 ///
-/// - `stage`: optional per-row transform applied to `root` before the term (fused filters).
+/// - `stage`: optional transform applied to the rows of each trial before the term (fused
+///   filters and uplifts). It is given the trial's occurrences, see `NoStage`.
 /// - `period`: the term for one trial; it gets one loss per occurrence, in order, and returns
 ///   `(annual ceded, largest occurrence ceded, reinstatement premium)`.
 /// - `parallel`: split the trials across Rayon workers. A trial is never cut.
@@ -936,7 +940,7 @@ pub fn eval_term_trials<G, S, P>(
 ) -> TermOutput
 where
     G: TrialGroups + ?Sized,
-    S: Fn(usize, f64) -> f64 + Sync,
+    S: Fn(usize, &[f64], usize, &[u32], &mut Vec<f64>, &mut Vec<f64>) + Sync,
     P: Fn(&[f64], &mut [f64]) -> (f64, f64, f64) + Sync,
 {
     let num_trials = g.num_trials();
@@ -1047,6 +1051,135 @@ where
         parts.into_par_iter().for_each(|(a, b, dst)| run(a, b, dst));
     }
     out
+}
+
+/// Run a per-row transform that needs the occurrences of each trial, over every trial.
+///
+/// `f` gets the row range `s..e` of one trial, the number of occurrences in it (0 for a plain
+/// trial), the occurrence rank of each row (empty for a plain trial), the output rows of the
+/// trial and a scratch buffer. `parallel` splits the trials across Rayon workers; a trial is
+/// never cut. Rows of an empty table stay untouched.
+pub fn eval_rows_trials<G, F>(g: &G, n_rows: usize, parallel: bool, f: &F) -> Vec<f64>
+where
+    G: TrialGroups + ?Sized,
+    F: Fn(usize, usize, usize, &[u32], &mut [f64], &mut OccScratch) + Sync,
+{
+    let num_trials = g.num_trials();
+    let offsets = g.offsets();
+    let mut out = vec![0.0_f64; n_rows];
+    let run = |t_start: usize, t_end: usize, out: &mut [f64]| {
+        let row_base = offsets[t_start];
+        let mut sc = OccScratch::default();
+        let mut gs = GroupScratch::default();
+        for t in t_start..t_end {
+            let s = offsets[t];
+            let e = offsets[t + 1];
+            if s >= e {
+                continue;
+            }
+            let (nocc, ro) = g.trial(t, &mut gs);
+            f(s, e, nocc, ro, &mut out[(s - row_base)..(e - row_base)], &mut sc);
+        }
+    };
+    if !parallel || num_trials == 0 {
+        run(0, num_trials, &mut out);
+    } else {
+        let chunk = (num_trials / (rayon::current_num_threads() * 4).max(1)).max(256);
+        let mut parts: Vec<(usize, usize, &mut [f64])> = Vec::with_capacity(num_trials / chunk + 1);
+        let mut rest: &mut [f64] = &mut out[..];
+        let mut t0 = 0usize;
+        while t0 < num_trials {
+            let t1 = (t0 + chunk).min(num_trials);
+            let (head, tail) = std::mem::take(&mut rest).split_at_mut(offsets[t1] - offsets[t0]);
+            parts.push((t0, t1, head));
+            rest = tail;
+            t0 = t1;
+        }
+        parts.into_par_iter().for_each(|(a, b, dst)| run(a, b, dst));
+    }
+    out
+}
+
+/// Loss-size test on the occurrence total: rows of an occurrence whose total is outside
+/// `min_loss..=max_loss` become zero, the others keep their value. `vals` holds the rows of one
+/// mapped trial and `row_occ` the occurrence rank of each row.
+#[inline]
+pub fn loss_size_rows(
+    vals: &mut [f64],
+    row_occ: &[u32],
+    nocc: usize,
+    min_loss: f64,
+    max_loss: Option<f64>,
+    totals: &mut Vec<f64>,
+) {
+    totals.clear();
+    totals.resize(nocc, 0.0);
+    for (&v, &o) in vals.iter().zip(row_occ.iter()) {
+        totals[o as usize] += v;
+    }
+    for (v, &o) in vals.iter_mut().zip(row_occ.iter()) {
+        let t = totals[o as usize];
+        let ok = match max_loss {
+            Some(mx) => (min_loss..=mx).contains(&t),
+            None => t >= min_loss,
+        };
+        if !ok {
+            *v = 0.0;
+        }
+    }
+}
+
+/// Uplift of one row that is its own occurrence: scale, add the load, floor at zero.
+/// A row with no positive loss stays zero.
+#[inline]
+pub fn uplift_row(v: f64, factor: f64, additive_load: f64) -> f64 {
+    if v > 0.0 {
+        (v * factor + additive_load).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Uplift with an additive load on the rows of one mapped trial, in place.
+///
+/// Each positive row is scaled by `factor`. The load is added once per occurrence, not once per
+/// row, and shared across the occurrence's positive rows in proportion to their scaled loss
+/// (evenly when the scaled losses are all zero). The occurrence is floored at zero. Rows with no
+/// positive loss become zero and take no share. An occurrence with one row gets exactly
+/// `uplift_row`.
+#[inline]
+pub fn uplift_additive_rows(
+    vals: &mut [f64],
+    row_occ: &[u32],
+    nocc: usize,
+    factor: f64,
+    additive_load: f64,
+    scratch: &mut Vec<f64>,
+) {
+    // scratch[o] is the scaled positive total of occurrence o, scratch[nocc + o] its number of
+    // positive rows.
+    scratch.clear();
+    scratch.resize(2 * nocc, 0.0);
+    for (&v, &o) in vals.iter().zip(row_occ.iter()) {
+        if v > 0.0 {
+            scratch[o as usize] += v * factor;
+            scratch[nocc + o as usize] += 1.0;
+        }
+    }
+    for (v, &o) in vals.iter_mut().zip(row_occ.iter()) {
+        if *v > 0.0 {
+            let scaled = *v * factor;
+            let total = scratch[o as usize];
+            let share = if total > 0.0 {
+                scaled / total
+            } else {
+                1.0 / scratch[nocc + o as usize]
+            };
+            *v = (scaled + additive_load * share).max(0.0);
+        } else {
+            *v = 0.0;
+        }
+    }
 }
 
 /// Largest occurrence total in each trial.

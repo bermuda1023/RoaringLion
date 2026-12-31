@@ -2,7 +2,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::occurrence::{
-    eval_filter_trials, eval_term_trials, NoStage, SortedTable, TermOutput, TrialGroups,
+    eval_filter_trials, eval_rows_trials, eval_term_trials, NoStage, OccScratch, SortedTable,
+    TermOutput, TrialGroups,
 };
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -682,6 +683,191 @@ pub fn apply_uplifts_and_thin_parallel(
             v
         })
         .collect()
+}
+
+/// True when a rule's result depends on the size of the loss: it has a severity curve, an
+/// additive load or a min/max clamp. A flat factor alone gives the same answer row by row.
+#[inline]
+fn rule_reads_size(r: &UpliftRule) -> bool {
+    !r.curve_points.is_empty()
+        || r.additive_load != 0.0
+        || r.min_loss.is_some()
+        || r.max_loss.is_some()
+}
+
+/// Uplift rules on the rows `s..e` of one mapped trial, written to `out`.
+///
+/// A rule's size threshold is about the occurrence, not a single row. For each rule, in order:
+/// 1. The size of an occurrence is the current total of its rows (all region-perils).
+/// 2. Every row the rule covers (its region-peril, or all rows for the wildcard) is multiplied
+///    by `flat_severity_factor` times the curve factor read at that size.
+/// 3. The additive load is added once to the covered total of the occurrence, and `min_loss` /
+///    `max_loss` clamp that covered total. The change is shared across the covered rows in
+///    proportion to their positive loss (evenly when none is positive).
+/// A row with no positive loss stays zero and is not counted. A row is floored at zero at the
+/// end. An occurrence with a single row gets exactly `apply_uplift_scalar`.
+fn uplift_occurrence_rows(
+    losses: &[f64],
+    rp_ids: &[i32],
+    row_occ: &[u32],
+    nocc: usize,
+    rules: &[UpliftRule],
+    out: &mut [f64],
+    sc: &mut OccScratch,
+) {
+    // Per occurrence: `size` is the current total of all its live rows, `covered` the total of
+    // the rows the rule covers after the factor, `covered_pos` the positive part of that, and
+    // `count` the number of covered rows.
+    let OccScratch {
+        totals: size,
+        pos: covered,
+        ceded: covered_pos,
+        in_buf: count,
+        ..
+    } = sc;
+    out.copy_from_slice(losses);
+    let live = |j: usize| losses[j] > 0.0;
+    for r in rules {
+        let covers = |j: usize| live(j) && (r.region_peril_id == -1 || r.region_peril_id == rp_ids[j]);
+        if !(0..losses.len()).any(&covers) {
+            continue;
+        }
+        size.clear();
+        size.resize(nocc, 0.0);
+        for j in 0..losses.len() {
+            if live(j) {
+                size[row_occ[j] as usize] += out[j];
+            }
+        }
+        covered.clear();
+        covered.resize(nocc, 0.0);
+        covered_pos.clear();
+        covered_pos.resize(nocc, 0.0);
+        count.clear();
+        count.resize(nocc, 0.0);
+        for j in 0..losses.len() {
+            if covers(j) {
+                let o = row_occ[j] as usize;
+                let curve_f = interpolate_curve(size[o], &r.curve_points);
+                out[j] = out[j] * r.flat_severity_factor * curve_f;
+                covered[o] += out[j];
+                covered_pos[o] += out[j].max(0.0);
+                count[o] += 1.0;
+            }
+        }
+        if r.additive_load == 0.0 && r.min_loss.is_none() && r.max_loss.is_none() {
+            continue;
+        }
+        for j in 0..losses.len() {
+            if !covers(j) {
+                continue;
+            }
+            let o = row_occ[j] as usize;
+            let mut target = covered[o] + r.additive_load;
+            if let Some(mn) = r.min_loss {
+                if target < mn {
+                    target = mn;
+                }
+            }
+            if let Some(mx) = r.max_loss {
+                if target > mx {
+                    target = mx;
+                }
+            }
+            if count[o] == 1.0 {
+                out[j] = target;
+            } else {
+                let change = target - covered[o];
+                let share = if covered_pos[o] > 0.0 {
+                    out[j].max(0.0) / covered_pos[o]
+                } else {
+                    1.0 / count[o]
+                };
+                out[j] += change * share;
+            }
+        }
+    }
+    for (j, v) in out.iter_mut().enumerate() {
+        if !live(j) || *v < 0.0 {
+            *v = 0.0;
+        }
+    }
+}
+
+/// Uplift rules and frequency thinning over a whole loss table, per occurrence
+/// `(trial_id, event_id, day_of_year)`.
+///
+/// A rule's severity curve, additive load and min/max clamp read the occurrence, not a single
+/// row (see `uplift_occurrence_rows`). Rules with a flat factor only are applied row by row,
+/// which gives the same numbers. A table whose trial ids are not sorted is sorted once and the
+/// result comes back in the caller's row order.
+pub fn apply_uplifts_and_thin_occurrences(
+    losses: &[f64],
+    trial_ids: &[u32],
+    event_ids: &[u64],
+    day_of_year: Option<&[u16]>,
+    rp_ids: &[i32],
+    rules: &[UpliftRule],
+    num_trials: usize,
+) -> Result<Vec<f64>, String> {
+    let n = losses.len();
+    if trial_ids.len() != n || event_ids.len() != n || rp_ids.len() != n {
+        return Err(format!(
+            "uplift columns must have one value per loss row ({n}): trial_ids {}, event_ids {}, rp_ids {}",
+            trial_ids.len(),
+            event_ids.len(),
+            rp_ids.len()
+        ));
+    }
+    if !rules.iter().any(rule_reads_size) {
+        return Ok(apply_uplifts_and_thin_parallel(losses, event_ids, rp_ids, rules));
+    }
+    let tab = SortedTable::new(trial_ids, Some(event_ids), day_of_year, num_trials)?;
+    let ls = tab.sorted_rows(losses);
+    let rps = tab.sorted_rows(rp_ids);
+    let evs = tab.sorted_rows(event_ids);
+    let thinning_rules: Vec<(i32, f64)> = rules
+        .iter()
+        .filter_map(|r| {
+            let f = r.frequency_factor?;
+            if f < 1.0 - 1e-9 {
+                Some((r.region_peril_id, f))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let out = eval_rows_trials(
+        &tab.groups(),
+        n,
+        true,
+        &|s: usize, e: usize, nocc: usize, row_occ: &[u32], dst: &mut [f64], sc: &mut OccScratch| {
+            if nocc == 0 {
+                for (k, d) in dst.iter_mut().enumerate() {
+                    *d = apply_uplift_scalar(ls[s + k], rps[s + k], rules);
+                }
+            } else {
+                uplift_occurrence_rows(&ls[s..e], &rps[s..e], row_occ, nocc, rules, dst, sc);
+            }
+            // Frequency thinning, as in `apply_uplifts_and_thin_parallel`.
+            if !thinning_rules.is_empty() {
+                for (k, d) in dst.iter_mut().enumerate() {
+                    if *d != 0.0 {
+                        let rp = rps[s + k];
+                        for &(rule_rp, factor) in &thinning_rules {
+                            if (rule_rp == -1 || rule_rp == rp)
+                                && !frequency_keep_event(evs[s + k], factor)
+                            {
+                                *d = 0.0;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    );
+    Ok(tab.unsort_rows(out))
 }
 
 /// Core single-period QuotaShare / AggregateQuotaShare pass.

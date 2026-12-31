@@ -17,7 +17,8 @@ fi
 .venv/bin/python -m pip install --upgrade pip --quiet
 .venv/bin/python -m pip install "maturin>=1.7,<2.0" --quiet
 .venv/bin/python -m pip install -e "./backend[dev]" --quiet
-.venv/bin/maturin develop --locked --manifest-path engine/Cargo.toml
+# Optimised build. Without --release the kernel is 4x to 11x slower.
+.venv/bin/maturin develop --release --locked --manifest-path engine/Cargo.toml
 
 (
   cd backend

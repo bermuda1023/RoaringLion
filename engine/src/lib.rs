@@ -26,7 +26,8 @@ mod py_bindings {
         compute_portfolio_tvar_weighted_f32, eval_retro_cat_xl_batch_occurrences,
     };
     use crate::terms::{
-        apply_uplifts_and_thin_parallel, apply_uplifts_parallel, eval_agg_xl_occurrences,
+        apply_uplifts_and_thin_occurrences, apply_uplifts_and_thin_parallel,
+        apply_uplifts_parallel, eval_agg_xl_occurrences,
         eval_cascading_occurrences, eval_event_order_filter_occurrences, eval_occ_xl_occurrences,
         eval_quota_share_occurrences, eval_surplus_share_occurrences, trace_agg_xl_deterministic,
         trace_occ_xl_deterministic, AggXlParams, EventOrderParams, OccXlParams, QuotaShareParams,
@@ -646,21 +647,58 @@ mod py_bindings {
         ))
     }
 
+    /// Uplift rules and frequency thinning.
+    ///
+    /// With `trial_ids` and `num_trials` the rules act per occurrence
+    /// `(trial_id, event_id, day_of_year)`: a severity curve, an additive load and a min/max
+    /// clamp read the occurrence, not a single row. Without them every row is treated as its
+    /// own occurrence (the caller asks for per-row maths on purpose).
     #[pyfunction]
+    #[pyo3(signature = (losses, event_ids, rp_ids, rules_json, trial_ids=None, day_of_year=None, num_trials=None))]
+    #[allow(clippy::too_many_arguments)]
     fn apply_uplifts_and_thin_yelt<'py>(
         py: Python<'py>,
         losses: PyReadonlyArray1<'py, f64>,
         event_ids: PyReadonlyArray1<'py, u64>,
         rp_ids: PyReadonlyArray1<'py, i32>,
         rules_json: &str,
+        trial_ids: Option<PyReadonlyArray1<'py, u32>>,
+        day_of_year: Option<PyReadonlyArray1<'py, u16>>,
+        num_trials: Option<usize>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let rules: Vec<UpliftRule> = serde_json::from_str(rules_json)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
         let l_slice = losses.as_slice()?;
         let e_slice = event_ids.as_slice()?;
         let rp_slice = rp_ids.as_slice()?;
-        let out =
-            py.allow_threads(|| apply_uplifts_and_thin_parallel(l_slice, e_slice, rp_slice, &rules));
+        let out = match (&trial_ids, num_trials) {
+            (Some(t), Some(nt)) => {
+                let t_slice = t.as_slice()?;
+                let d_slice = validate_day_slice(&day_of_year, true, l_slice.len())?;
+                py.allow_threads(|| {
+                    apply_uplifts_and_thin_occurrences(
+                        l_slice, t_slice, e_slice, d_slice, rp_slice, &rules, nt,
+                    )
+                })
+                .map_err(value_err)?
+            }
+            (None, None) => {
+                if day_of_year.is_some() {
+                    return Err(value_err(
+                        "day_of_year was given without trial_ids and num_trials; occurrences need all three"
+                            .to_string(),
+                    ));
+                }
+                py.allow_threads(|| {
+                    apply_uplifts_and_thin_parallel(l_slice, e_slice, rp_slice, &rules)
+                })
+            }
+            _ => {
+                return Err(value_err(
+                    "trial_ids and num_trials must be given together".to_string(),
+                ));
+            }
+        };
         Ok(out.into_pyarray_bound(py))
     }
 

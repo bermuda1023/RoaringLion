@@ -7,8 +7,8 @@
 //! - Multi-deal batch evaluation (`eval_dags_batch_core`) uses Rayon across deals with
 //!   `parallel_inner=false` so each CPU core executes an entire deal DAG in L1/L2 cache with
 //!   zero Python/GIL overhead.
-//! - **L1-Cache Pipeline Fusion:** Linear chains of elementwise filter/uplift/FX nodes
-//!   (`RegionPerilFilter`, `DateWindowFilter`, `Uplift`, `FxConversion`) feeding directly into
+//! - **L1-Cache Pipeline Fusion:** Linear chains of filter/uplift/FX nodes
+//!   (`RegionPerilFilter`, `DateWindowFilter`, `LossSizeFilter`, `Uplift`, `FxConversion`) feeding directly into
 //!   a treaty term (`OccXl`, `AggXl`, `QuotaShare`, `SurplusShare`, `CascadingTower`) are fused
 //!   into a single per-trial register pass using a tiny reusable L1 buffer (~512 B) — avoiding
 //!   multi-megabyte intermediate `Vec<f64>` allocations while preserving bit-for-bit `f64` math.
@@ -16,15 +16,15 @@
 //!   no downstream consumers, e.g. optimizer matrix builds), per-event output buffers are elided
 //!   entirely via a tiny reusable scratch buffer.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::occurrence::{
-    attribute_to_rows, eval_term_trials, gather, max_occurrence_by_trial, scatter_rows,
-    scan_table, stable_trial_perm, NoStage, OccGrouping, OccScratch,
+    eval_rows_trials, eval_term_trials, gather, loss_size_rows, max_occurrence_by_trial,
+    scatter_rows, scan_table, stable_trial_perm, uplift_additive_rows, uplift_row, NoStage,
+    OccGrouping, OccScratch,
 };
 use crate::terms::{
     eval_agg_xl_period, eval_cascading_period, eval_event_order_filter_on,
@@ -212,6 +212,11 @@ enum FusedStage<'a> {
         start_day: u16,
         end_day: u16,
     },
+    /// Keeps an occurrence when its total is inside `min_loss..=max_loss`.
+    LossSize {
+        min_loss: f64,
+        max_loss: Option<f64>,
+    },
     Uplift {
         factor: f64,
         additive_load: f64,
@@ -221,6 +226,22 @@ enum FusedStage<'a> {
     },
 }
 
+impl FusedStage<'_> {
+    /// True when the stage reads the occurrence total, so it cannot be done row by row in a
+    /// trial where an occurrence has more than one row. A size filter always does. An uplift
+    /// does when it has an additive load: the load is added once per occurrence.
+    #[inline]
+    fn needs_occurrence(&self) -> bool {
+        match self {
+            FusedStage::LossSize { .. } => true,
+            FusedStage::Uplift { additive_load, .. } => *additive_load != 0.0,
+            _ => false,
+        }
+    }
+}
+
+/// Apply a chain of stages to one row. Right for every stage when the row is its own
+/// occurrence, and for the stages that do not read the occurrence total in any trial.
 #[inline]
 fn apply_fused_stages(
     mut v: f64,
@@ -252,15 +273,20 @@ fn apply_fused_stages(
                     v = 0.0;
                 }
             }
+            FusedStage::LossSize { min_loss, max_loss } => {
+                let ok = match max_loss {
+                    Some(mx) => (*min_loss..=*mx).contains(&v),
+                    None => v >= *min_loss,
+                };
+                if !ok {
+                    v = 0.0;
+                }
+            }
             FusedStage::Uplift {
                 factor,
                 additive_load,
             } => {
-                v = if v > 0.0 {
-                    (v * *factor + *additive_load).max(0.0)
-                } else {
-                    0.0
-                };
+                v = uplift_row(v, *factor, *additive_load);
             }
             FusedStage::FxConversion { rate } => {
                 v *= *rate;
@@ -268,6 +294,69 @@ fn apply_fused_stages(
         }
     }
     v
+}
+
+/// Apply a chain of stages to the rows of one trial and leave the result in `buf`.
+///
+/// `rows` are the trial's root rows, starting at table row `s`. `nocc == 0` means the trial is
+/// plain (one row per occurrence): the whole chain runs row by row in one pass. In a mapped
+/// trial the stages that read the occurrence total (`needs_occurrence`) sum the rows of each
+/// occurrence first; the row-by-row stages between them still run in one pass each.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn apply_fused_stages_trial(
+    s: usize,
+    rows: &[f64],
+    nocc: usize,
+    row_occ: &[u32],
+    rp_ids: &[i32],
+    day_of_year: &[u16],
+    stages: &[FusedStage<'_>],
+    any_occurrence_stage: bool,
+    buf: &mut Vec<f64>,
+    scratch: &mut Vec<f64>,
+) {
+    buf.clear();
+    if nocc == 0 || !any_occurrence_stage {
+        for (k, &v) in rows.iter().enumerate() {
+            buf.push(apply_fused_stages(v, s + k, rp_ids, day_of_year, stages));
+        }
+        return;
+    }
+    let mut i = 0usize;
+    while i < stages.len() {
+        // Row-by-row stages up to the next stage that reads the occurrence total.
+        let mut j = i;
+        while j < stages.len() && !stages[j].needs_occurrence() {
+            j += 1;
+        }
+        if i == 0 {
+            // First run: read the trial's rows and write the buffer in one pass.
+            for (k, &v) in rows.iter().enumerate() {
+                buf.push(apply_fused_stages(v, s + k, rp_ids, day_of_year, &stages[..j]));
+            }
+        } else if j > i {
+            for (k, v) in buf.iter_mut().enumerate() {
+                *v = apply_fused_stages(*v, s + k, rp_ids, day_of_year, &stages[i..j]);
+            }
+        }
+        if j == stages.len() {
+            break;
+        }
+        match &stages[j] {
+            FusedStage::LossSize { min_loss, max_loss } => {
+                loss_size_rows(buf, row_occ, nocc, *min_loss, *max_loss, scratch);
+            }
+            FusedStage::Uplift {
+                factor,
+                additive_load,
+            } => {
+                uplift_additive_rows(buf, row_occ, nocc, *factor, *additive_load, scratch);
+            }
+            _ => {}
+        }
+        i = j + 1;
+    }
 }
 
 #[inline]
@@ -283,6 +372,7 @@ fn is_fusible_stage_op(op: &DagNodeOp) -> bool {
         op,
         DagNodeOp::RegionPerilFilter { .. }
             | DagNodeOp::DateWindowFilter { .. }
+            | DagNodeOp::LossSizeFilter { .. }
             | DagNodeOp::Uplift { .. }
             | DagNodeOp::FxConversion { .. }
     )
@@ -329,6 +419,12 @@ fn compile_fused_stages<'a>(
                 out.push(FusedStage::DateWindow {
                     start_day: *start_day,
                     end_day: *end_day,
+                });
+            }
+            DagNodeOp::LossSizeFilter { min_loss, max_loss } => {
+                out.push(FusedStage::LossSize {
+                    min_loss: *min_loss,
+                    max_loss: *max_loss,
                 });
             }
             DagNodeOp::Uplift {
@@ -413,7 +509,26 @@ fn eval_term_fused(
     let out = if stages.is_empty() {
         eval_term_trials(g, root_losses, want_ev, parallel_inner, None::<&NoStage>, &period)
     } else {
-        let stage = |i: usize, v: f64| apply_fused_stages(v, i, rp_ids, day_of_year, stages);
+        let any_occurrence_stage = stages.iter().any(|st| st.needs_occurrence());
+        let stage = |s: usize,
+                     rows: &[f64],
+                     nocc: usize,
+                     row_occ: &[u32],
+                     buf: &mut Vec<f64>,
+                     scratch: &mut Vec<f64>| {
+            apply_fused_stages_trial(
+                s,
+                rows,
+                nocc,
+                row_occ,
+                rp_ids,
+                day_of_year,
+                stages,
+                any_occurrence_stage,
+                buf,
+                scratch,
+            )
+        };
         eval_term_trials(g, root_losses, want_ev, parallel_inner, Some(&stage), &period)
     };
     (
@@ -427,90 +542,48 @@ fn eval_term_fused(
 /// Native Rust ILW Option evaluator across all 4 trigger types.
 ///
 /// Triggers look at the occurrence total `(trial_id, event_id, day_of_year)`. Occurrences are
-/// taken in day order, then by first row, as laid down by the table's grouping `g`.
+/// taken in day order, then by first row, as laid down by the table's grouping `g`. The three
+/// occurrence triggers run through the same per-trial pass as the treaty terms: the grouping is
+/// reused, nothing is allocated per occurrence, and the trials are split across Rayon workers
+/// when `parallel` is set. A payout is shared across the rows of its occurrence in proportion to
+/// each row's positive loss.
+///
+/// Returns `(per-row payout, annual payout, largest occurrence payout)`. The per-row vector is
+/// empty when `want_ev` is false and the largest-occurrence vector is empty when `want_mx` is
+/// false.
 #[allow(clippy::too_many_arguments)]
 fn eval_ilw_option(
     subject: &[f64],
     trial_ids: &[u32],
-    day_of_year: &[u16],
-    event_ids: &[u64],
     g: &OccGrouping,
     trigger: f64,
     exhaustion: f64,
     cap: f64,
     trigger_type: &str,
+    want_ev: bool,
     want_mx: bool,
+    parallel: bool,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let n = subject.len();
     let num_trials = g.num_trials();
-    let mut ev = vec![0.0_f64; n];
-    let mut ann = vec![0.0_f64; num_trials];
-    let mut mx = if want_mx {
-        vec![0.0_f64; num_trials]
-    } else {
-        Vec::new()
-    };
+    let zeros = |want: bool, len: usize| if want { vec![0.0_f64; len] } else { Vec::new() };
 
     let ttype = trigger_type.to_ascii_uppercase();
     if cap <= 0.0 {
-        return (ev, ann, mx);
+        return (zeros(want_ev, n), vec![0.0_f64; num_trials], zeros(want_mx, num_trials));
     }
     if n == 0 {
+        let mut ann = vec![0.0_f64; num_trials];
         if ttype == "AGGREGATE" && exhaustion <= trigger && trigger <= 0.0 {
             ann.fill(cap);
         }
-        return (ev, ann, mx);
-    }
-
-    if ttype == "PRO_RATA" && exhaustion > trigger {
-        let denom = exhaustion - trigger;
-        let mut sc = OccScratch::default();
-        let mut pay: Vec<f64> = Vec::new();
-        for t in 0..num_trials {
-            let s = g.offsets[t];
-            let e = g.offsets[t + 1];
-            if s >= e {
-                continue;
-            }
-            let nocc = g.nocc(t);
-            let mut used = 0.0_f64;
-            let mut max_v = 0.0_f64;
-            if nocc == 0 {
-                for idx in s..e {
-                    let raw = ((subject[idx] - trigger) / denom).clamp(0.0, 1.0) * cap;
-                    let rem = (cap - used).max(0.0);
-                    let p = raw.min(rem);
-                    ev[idx] = p;
-                    used += p;
-                    if p > max_v {
-                        max_v = p;
-                    }
-                }
-            } else {
-                let ro = &g.row_occ[s..e];
-                sc.sum_totals(&subject[s..e], ro, nocc);
-                pay.clear();
-                for &tot in &sc.totals {
-                    let raw = ((tot - trigger) / denom).clamp(0.0, 1.0) * cap;
-                    let rem = (cap - used).max(0.0);
-                    let p = raw.min(rem);
-                    used += p;
-                    if p > max_v {
-                        max_v = p;
-                    }
-                    pay.push(p);
-                }
-                attribute_to_rows(&subject[s..e], ro, &pay, &mut sc.pos, &mut ev[s..e]);
-            }
-            ann[t] = used;
-            if want_mx {
-                mx[t] = max_v;
-            }
-        }
-        return (ev, ann, mx);
+        return (Vec::new(), ann, zeros(want_mx, num_trials));
     }
 
     if ttype == "AGGREGATE" {
+        // The trigger is the trial total, so no occurrence grouping is needed for the payout.
+        let mut ev = vec![0.0_f64; n];
+        let mut ann = vec![0.0_f64; num_trials];
         let mut ann_ind = vec![0.0_f64; num_trials];
         for (&t, &v) in trial_ids.iter().zip(subject.iter()) {
             if t >= 1 && (t as usize) <= num_trials {
@@ -536,102 +609,69 @@ fn eval_ilw_option(
                 }
             }
         }
-        if want_mx {
-            mx = max_occurrence_by_trial(g, &ev);
-        }
-        return (ev, ann, mx);
-    }
-
-    if ttype == "SECOND_EVENT" {
-        // Keyed on the full occurrence identity: trial, event id and day.
-        let mut ev_totals: HashMap<(u32, u64, u16), (f64, f64, Vec<usize>)> =
-            HashMap::with_capacity(n);
-        for i in 0..n {
-            let tr = trial_ids[i];
-            if tr >= 1 && (tr as usize) <= num_trials {
-                let v = subject[i];
-                let pos = v.max(0.0);
-                ev_totals
-                    .entry((tr, event_ids[i], day_of_year[i]))
-                    .and_modify(|g| {
-                        g.0 += v;
-                        g.1 += pos;
-                        g.2.push(i);
-                    })
-                    .or_insert_with(|| (v, pos, vec![i]));
-            }
-        }
-        let mut counts = vec![0u32; num_trials];
-        for (&(tr, _, _), (tot, _, _)) in &ev_totals {
-            if *tot >= trigger {
-                counts[(tr - 1) as usize] += 1;
-            }
-        }
-        for (dst, &cnt) in ann.iter_mut().zip(counts.iter()) {
-            if cnt >= 2 {
-                *dst = cap;
-            }
-        }
-        for ((tr, _, _), (tot, pos_sum, rows)) in ev_totals {
-            if tot >= trigger {
-                let ti = (tr - 1) as usize;
-                let c = counts[ti];
-                if c >= 2 {
-                    let ev_pay = cap / (c as f64);
-                    let cnt = rows.len() as f64;
-                    for idx in rows {
-                        ev[idx] = if pos_sum > 1e-12 {
-                            ev_pay * (subject[idx].max(0.0) / pos_sum)
-                        } else {
-                            ev_pay / cnt
-                        };
-                    }
-                    if want_mx && ev_pay > mx[ti] {
-                        mx[ti] = ev_pay;
-                    }
-                }
-            }
-        }
-        return (ev, ann, mx);
-    }
-
-    // Default: BINARY occurrence ILW (first triggering occurrence in each trial pays `cap`)
-    let mut sc = OccScratch::default();
-    let mut pay: Vec<f64> = Vec::new();
-    for t in 0..num_trials {
-        let s = g.offsets[t];
-        let e = g.offsets[t + 1];
-        if s >= e {
-            continue;
-        }
-        let nocc = g.nocc(t);
-        if nocc == 0 {
-            for i in s..e {
-                if subject[i] >= trigger {
-                    ev[i] = cap;
-                    ann[t] = cap;
-                    if want_mx {
-                        mx[t] = cap;
-                    }
-                    break;
-                }
-            }
+        let mx = if want_mx {
+            max_occurrence_by_trial(g, &ev)
         } else {
-            let ro = &g.row_occ[s..e];
-            sc.sum_totals(&subject[s..e], ro, nocc);
-            if let Some(hit) = sc.totals.iter().position(|&tot| tot >= trigger) {
-                pay.clear();
-                pay.resize(nocc, 0.0);
-                pay[hit] = cap;
-                attribute_to_rows(&subject[s..e], ro, &pay, &mut sc.pos, &mut ev[s..e]);
-                ann[t] = cap;
-                if want_mx {
-                    mx[t] = cap;
+            Vec::new()
+        };
+        return (ev, ann, mx);
+    }
+
+    // The occurrence triggers. Each closure gets the occurrence totals of one trial, in order,
+    // writes one payout per occurrence and returns (annual payout, largest payout, 0).
+    let out = if ttype == "PRO_RATA" && exhaustion > trigger {
+        // Each occurrence pays its share of the cap, up to what is left of the cap.
+        let denom = exhaustion - trigger;
+        let period = |totals: &[f64], pay: &mut [f64]| {
+            let mut used = 0.0_f64;
+            let mut max_v = 0.0_f64;
+            for (p_out, &tot) in pay.iter_mut().zip(totals.iter()) {
+                let raw = ((tot - trigger) / denom).clamp(0.0, 1.0) * cap;
+                let rem = (cap - used).max(0.0);
+                let p = raw.min(rem);
+                *p_out = p;
+                used += p;
+                if p > max_v {
+                    max_v = p;
                 }
             }
-        }
-    }
-    (ev, ann, mx)
+            (used, max_v, 0.0)
+        };
+        eval_term_trials(g, subject, want_ev, parallel, None::<&NoStage>, &period)
+    } else if ttype == "SECOND_EVENT" {
+        // Pays the cap when two or more occurrences reach the trigger, split evenly across them.
+        let period = |totals: &[f64], pay: &mut [f64]| {
+            let hits = totals.iter().filter(|&&tot| tot >= trigger).count();
+            if hits < 2 {
+                pay.fill(0.0);
+                return (0.0, 0.0, 0.0);
+            }
+            let each = cap / (hits as f64);
+            for (p_out, &tot) in pay.iter_mut().zip(totals.iter()) {
+                *p_out = if tot >= trigger { each } else { 0.0 };
+            }
+            (cap, each, 0.0)
+        };
+        eval_term_trials(g, subject, want_ev, parallel, None::<&NoStage>, &period)
+    } else {
+        // BINARY: the first occurrence of the trial that reaches the trigger pays the cap.
+        let period = |totals: &[f64], pay: &mut [f64]| {
+            pay.fill(0.0);
+            match totals.iter().position(|&tot| tot >= trigger) {
+                Some(hit) => {
+                    pay[hit] = cap;
+                    (cap, cap, 0.0)
+                }
+                None => (0.0, 0.0, 0.0),
+            }
+        };
+        eval_term_trials(g, subject, want_ev, parallel, None::<&NoStage>, &period)
+    };
+    (
+        out.ev.unwrap_or_default(),
+        out.ann,
+        if want_mx { out.mx } else { Vec::new() },
+    )
 }
 
 /// True when a node of the plan needs the per-trial row ranges and the occurrence grouping.
@@ -649,6 +689,8 @@ fn plan_needs_grouping(plan: &DagPlan) -> bool {
                     | DagNodeOp::LossSizeFilter { .. }
                     | DagNodeOp::IlwOption { .. }
             )
+            // An additive uplift load is added once per occurrence.
+            || matches!(n.op, DagNodeOp::Uplift { additive_load, .. } if additive_load != 0.0)
     })
 }
 
@@ -829,7 +871,8 @@ impl SharedTable {
 fn eval_dag_sorted(
     plan: &DagPlan,
     trial_ids: &[u32],
-    event_ids: &[u64],
+    // Not read here: every node that needs occurrences takes them from `grouping`.
+    _event_ids: &[u64],
     day_of_year: &[u16],
     rp_ids: &[i32],
     base_losses: &[f64],
@@ -1248,7 +1291,7 @@ fn eval_dag_sorted(
                         src_s,
                         *min_loss,
                         *max_loss,
-                        false,
+                        parallel_inner,
                     );
                     out_ev = StreamRef::Owned(Arc::new(filtered));
                 }
@@ -1269,10 +1312,32 @@ fn eval_dag_sorted(
                     let src_s = combined_ref.as_ref().unwrap().as_slice();
                     let f = *factor;
                     let add = *additive_load;
-                    let lifted: Vec<f64> = src_s
-                        .iter()
-                        .map(|&v| if v > 0.0 { (v * f + add).max(0.0) } else { 0.0 })
-                        .collect();
+                    let lifted: Vec<f64> = if add == 0.0 {
+                        // A plain factor is the same per row and per occurrence.
+                        src_s.iter().map(|&v| uplift_row(v, f, 0.0)).collect()
+                    } else {
+                        // The load is added once per occurrence and shared across its rows.
+                        eval_rows_trials(
+                            grouping.ok_or_else(missing_grouping)?,
+                            n_rows,
+                            parallel_inner,
+                            &|s: usize,
+                              e: usize,
+                              nocc: usize,
+                              row_occ: &[u32],
+                              dst: &mut [f64],
+                              sc: &mut OccScratch| {
+                                if nocc == 0 {
+                                    for (d, &v) in dst.iter_mut().zip(src_s[s..e].iter()) {
+                                        *d = uplift_row(v, f, add);
+                                    }
+                                } else {
+                                    dst.copy_from_slice(&src_s[s..e]);
+                                    uplift_additive_rows(dst, row_occ, nocc, f, add, &mut sc.totals);
+                                }
+                            },
+                        )
+                    };
                     out_ev = StreamRef::Owned(Arc::new(lifted));
                 }
                 DagNodeOp::FxConversion { rate } => {
@@ -1300,17 +1365,20 @@ fn eval_dag_sorted(
                 } => {
                     let src_s = combined_ref.as_ref().unwrap().as_slice();
                     let need_mx_here = node.keep_mx || mx_consumers[nid] > 0;
+                    // The per-row payouts are only built when this node keeps them or another
+                    // node reads them.
+                    let need_ev_here = node.keep_ev || remaining_uses[nid] > 0;
                     let (ev, ann, mx) = eval_ilw_option(
                         src_s,
                         trial_ids,
-                        day_of_year,
-                        event_ids,
                         grouping.ok_or_else(missing_grouping)?,
                         *trigger,
                         *exhaustion,
                         *cap,
                         trigger_type,
+                        need_ev_here,
                         need_mx_here,
+                        parallel_inner,
                     );
                     out_ev = StreamRef::Owned(Arc::new(ev));
                     out_ann = Some(ann);
@@ -1995,5 +2063,253 @@ mod tests {
         assert!((occ_fx_fused_ev[0] - 5.0).abs() < 1e-9);
         assert!((occ_fx_fused_ev[1] - 5.0).abs() < 1e-9);
     }
-}
 
+    // ── Occurrence-level stages and ILW, against brute force ────────────────────────────
+
+    fn test_node(id: &str, op: DagNodeOp, source: Option<usize>, keep: bool) -> DagNodePlan {
+        DagNodePlan {
+            node_id: id.into(),
+            edges: source
+                .map(|s| {
+                    vec![DagEdgePlan {
+                        source: s,
+                        sign: 1.0,
+                        weight: 1.0,
+                    }]
+                })
+                .unwrap_or_default(),
+            op,
+            keep_ann: keep,
+            keep_rip: false,
+            keep_ev: keep,
+            keep_mx: keep,
+        }
+    }
+
+    /// A seeded table: 60 trials, occurrences of 1 to 4 rows, sorted by (trial, day, event id).
+    /// Rows of one occurrence share the day and sit in different region-perils.
+    #[allow(clippy::type_complexity)]
+    fn split_table() -> (Vec<u32>, Vec<u64>, Vec<u16>, Vec<i32>, Vec<f64>, usize) {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let num_trials = 60usize;
+        let (mut tr, mut ev, mut dy, mut rp, mut ls) = (vec![], vec![], vec![], vec![], vec![]);
+        for t in 1..=num_trials as u32 {
+            let n_occ = (next() % 7) as u16;
+            for k in 0..n_occ {
+                // Days grow inside the trial; every other occurrence shares the day of the
+                // one before it, so day ties are covered too.
+                let day = 10 + 40 * (k / 2);
+                let event = 1000 * (t as u64) + k as u64;
+                let rows = 1 + (next() % 4) as i32;
+                for r in 0..rows {
+                    tr.push(t);
+                    ev.push(event);
+                    dy.push(day);
+                    rp.push(r);
+                    ls.push(1.0 + (next() % 4000) as f64 / 100.0);
+                }
+            }
+        }
+        (tr, ev, dy, rp, ls, num_trials)
+    }
+
+    /// Row lists of the occurrences of each trial, in table order (the table is sorted).
+    fn brute_occurrences(tr: &[u32], ev: &[u64], dy: &[u16], num_trials: usize) -> Vec<Vec<Vec<usize>>> {
+        let mut out: Vec<Vec<Vec<usize>>> = vec![Vec::new(); num_trials];
+        for i in 0..tr.len() {
+            let t = (tr[i] - 1) as usize;
+            let same = i > 0 && tr[i - 1] == tr[i] && ev[i - 1] == ev[i] && dy[i - 1] == dy[i];
+            if same {
+                out[t].last_mut().unwrap().push(i);
+            } else {
+                out[t].push(vec![i]);
+            }
+        }
+        out
+    }
+
+    fn find<'a>(pairs: &'a [(String, Vec<f64>)], id: &str) -> &'a [f64] {
+        &pairs.iter().find(|(k, _)| k == id).unwrap().1
+    }
+
+    fn assert_close(got: &[f64], want: &[f64], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-9, "{what}: row {i}: got {g}, want {w}");
+        }
+    }
+
+    #[test]
+    fn test_ilw_triggers_match_brute_force_per_occurrence() {
+        let (tr, ev, dy, rp, ls, num_trials) = split_table();
+        let occs = brute_occurrences(&tr, &ev, &dy, num_trials);
+        let (trigger, exhaustion, cap) = (45.0, 95.0, 20.0);
+        let kinds = ["BINARY", "PRO_RATA", "SECOND_EVENT"];
+        let mut nodes = vec![test_node(
+            "src",
+            DagNodeOp::LossSource {
+                zero: false,
+                allowed_rp_ids: None,
+                external_idx: None,
+            },
+            None,
+            false,
+        )];
+        for kind in kinds {
+            nodes.push(test_node(
+                kind,
+                DagNodeOp::IlwOption {
+                    trigger,
+                    exhaustion,
+                    cap,
+                    trigger_type: kind.into(),
+                },
+                Some(0),
+                true,
+            ));
+        }
+        let plan = DagPlan { nodes };
+
+        for parallel in [false, true] {
+            let out = eval_dag_core(&plan, &tr, &ev, &dy, &rp, &ls, num_trials, &[], parallel).unwrap();
+            for kind in kinds {
+                let mut want_ev = vec![0.0; ls.len()];
+                let mut want_ann = vec![0.0; num_trials];
+                let mut want_mx = vec![0.0; num_trials];
+                for (t, trial) in occs.iter().enumerate() {
+                    let totals: Vec<f64> = trial.iter().map(|rows| rows.iter().map(|&i| ls[i]).sum()).collect();
+                    let hits = totals.iter().filter(|&&x| x >= trigger).count();
+                    let mut used = 0.0;
+                    let mut paid_first = false;
+                    for (rows, &tot) in trial.iter().zip(totals.iter()) {
+                        let pay = match kind {
+                            "PRO_RATA" => {
+                                let raw: f64 = ((tot - trigger) / (exhaustion - trigger)).clamp(0.0, 1.0) * cap;
+                                raw.min((cap - used).max(0.0))
+                            }
+                            "SECOND_EVENT" => {
+                                if hits >= 2 && tot >= trigger {
+                                    cap / hits as f64
+                                } else {
+                                    0.0
+                                }
+                            }
+                            _ => {
+                                if tot >= trigger && !paid_first {
+                                    paid_first = true;
+                                    cap
+                                } else {
+                                    0.0
+                                }
+                            }
+                        };
+                        used += pay;
+                        if pay > want_mx[t] {
+                            want_mx[t] = pay;
+                        }
+                        for &i in rows {
+                            want_ev[i] = pay * ls[i] / tot;
+                        }
+                    }
+                    want_ann[t] = if kind == "SECOND_EVENT" && hits >= 2 { cap } else { used };
+                }
+                assert!(want_ann.iter().any(|&a| a > 0.0), "{kind}: nothing triggers");
+                assert_close(find(&out.events, kind), &want_ev, &format!("{kind} per-row parallel={parallel}"));
+                assert_close(find(&out.annual, kind), &want_ann, &format!("{kind} annual parallel={parallel}"));
+                assert_close(find(&out.occurrence, kind), &want_mx, &format!("{kind} largest parallel={parallel}"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_fused_size_filter_and_additive_uplift_act_on_the_occurrence() {
+        let (tr, ev, dy, rp, ls, num_trials) = split_table();
+        let occs = brute_occurrences(&tr, &ev, &dy, num_trials);
+        let (min_loss, max_loss, factor, load) = (20.0, 90.0, 1.2, 6.0);
+        let occ = OccXlParams {
+            occ_limit: 40.0,
+            occ_attachment: 25.0,
+            occ_franchise: 0.0,
+            reinstatements: Some(1.0),
+            rip_rate: 0.0,
+            deposit_premium: 0.0,
+            placed_share: 1.0,
+        };
+
+        // Brute force: size filter on the occurrence total, then the load once per occurrence.
+        let mut want_stream = vec![0.0; ls.len()];
+        for trial in &occs {
+            for rows in trial {
+                let tot: f64 = rows.iter().map(|&i| ls[i]).sum();
+                if tot < min_loss || tot > max_loss {
+                    continue;
+                }
+                let scaled: f64 = rows.iter().map(|&i| ls[i] * factor).sum();
+                for &i in rows {
+                    want_stream[i] = ls[i] * factor + load * (ls[i] * factor / scaled);
+                }
+            }
+        }
+        // A per-row filter or a per-row load would give another stream.
+        let per_row: Vec<f64> = ls
+            .iter()
+            .map(|&v| if (min_loss..=max_loss).contains(&v) { v * factor + load } else { 0.0 })
+            .collect();
+        assert!(per_row.iter().zip(want_stream.iter()).any(|(a, b)| (a - b).abs() > 1e-6));
+
+        let build = |keep_stages: bool| DagPlan {
+            nodes: vec![
+                test_node(
+                    "src",
+                    DagNodeOp::LossSource {
+                        zero: false,
+                        allowed_rp_ids: None,
+                        external_idx: None,
+                    },
+                    None,
+                    false,
+                ),
+                test_node(
+                    "lsf",
+                    DagNodeOp::LossSizeFilter {
+                        min_loss,
+                        max_loss: Some(max_loss),
+                    },
+                    Some(0),
+                    keep_stages,
+                ),
+                test_node(
+                    "upl",
+                    DagNodeOp::Uplift {
+                        factor,
+                        additive_load: load,
+                    },
+                    Some(1),
+                    keep_stages,
+                ),
+                test_node("occ", DagNodeOp::OccXl { params: occ.clone() }, Some(2), true),
+            ],
+        };
+        for parallel in [false, true] {
+            // Stages kept: nothing is fused, every node runs on its own.
+            let unfused = eval_dag_core(&build(true), &tr, &ev, &dy, &rp, &ls, num_trials, &[], parallel).unwrap();
+            assert_close(find(&unfused.events, "upl"), &want_stream, "unfused uplift stream");
+            // Stages not kept: both are fused into the layer's per-trial pass.
+            let fused = eval_dag_core(&build(false), &tr, &ev, &dy, &rp, &ls, num_trials, &[], parallel).unwrap();
+            for (name, a, b) in [
+                ("per-row", find(&fused.events, "occ"), find(&unfused.events, "occ")),
+                ("annual", find(&fused.annual, "occ"), find(&unfused.annual, "occ")),
+                ("largest", find(&fused.occurrence, "occ"), find(&unfused.occurrence, "occ")),
+            ] {
+                assert_close(a, b, &format!("fused vs unfused {name} parallel={parallel}"));
+            }
+            assert!(find(&fused.annual, "occ").iter().any(|&a| a > 0.0));
+        }
+    }
+}

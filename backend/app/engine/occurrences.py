@@ -179,6 +179,34 @@ def build_occurrence_index(
     return OccurrenceIndex(n, row_occ, occ_trial)
 
 
+def uplift_occurrence_rows(
+    index: OccurrenceIndex,
+    values: np.ndarray,
+    factor: float,
+    additive_load: float,
+) -> np.ndarray:
+    """`UPLIFT` node on a loss stream: scale, add the load once per occurrence, floor at zero.
+
+    Each positive row is scaled by `factor`. The additive load belongs to the occurrence, not
+    to the row: it is added once and shared across the occurrence's positive rows in proportion
+    to their scaled loss (evenly when the scaled losses are all zero). Rows with no positive
+    loss become zero and take no share. An occurrence with one row gets
+    `max(v * factor + additive_load, 0)`. The Rust kernel holds the same rule in
+    `engine/src/occurrence.rs` (`uplift_additive_rows`).
+    """
+    vals = np.asarray(values, dtype=np.float64)
+    live = vals > 0.0
+    if additive_load == 0.0 or index.row_occ is None:
+        # A plain factor is the same per row and per occurrence, and on a plain table every
+        # row is its own occurrence.
+        return np.where(live, np.maximum(vals * factor + additive_load, 0.0), 0.0)
+    scaled = np.where(live, vals * factor, 0.0)
+    total = index.per_row(index.totals(scaled))
+    n_live = index.per_row(index.totals(live.astype(np.float64)))
+    share = np.where(total > 0.0, scaled / np.where(total > 0.0, total, 1.0), 1.0 / np.maximum(n_live, 1.0))
+    return np.where(live, np.maximum(scaled + additive_load * share, 0.0), 0.0)
+
+
 # One index per table, keyed by the identity of its key columns. A column that is replaced
 # gives a new key, and an entry is dropped as soon as any of its columns is freed. The sample
 # check guards against a column that was edited in place.
