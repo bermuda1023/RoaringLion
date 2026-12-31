@@ -126,7 +126,10 @@ export interface ContractFull extends ProgrammeDeal {
   portfolioSnapshotDate?: string | null;
   hoursClause: number;
   attachment: number;
+  /** Display only: premium-weighted brokerage across the counted layers, worked out on read. */
   brokeragePct: number;
+  /** The contract rate as typed. A layer with no rate of its own prices at this rate. */
+  contractBrokeragePct?: number | null;
   frontingFeePct: number;
   customTags: string[];
   exposureEclipseProgrammeId?: string | null;

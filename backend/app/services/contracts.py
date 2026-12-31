@@ -17,9 +17,10 @@ from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_session
 from app.db.models import ContractNoteRecord, ContractRecord, DeskPreferenceRecord, IssuedProgrammeIdRecord, SimSetRecord
-from app.engine.pricing_link import deployed_capital_m
+from app.engine.pricing_link import _node_brokerage_pct, deployed_capital_m
 from app.services.our_share import layer_hundred, layer_our_amount, programme_our_amount
 from app.models.domain import (
+    MAX_BROKERAGE_PCT,
     GraphEdgeSpec,
     GraphNodeSpec,
     GraphSpec,
@@ -1082,6 +1083,7 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
     profile_data = _profile_payload(r.profile_json)
     profile = _profile_from_payload(profile_data)
     broker = coalesce_programme_broker(r.broker, profile_data) or (r.broker or "")
+    graph = _graph_from_stored_json(r.graph_json, r.programme_id, r.programme_name)
     return ContractFull(
         programme_id=r.programme_id,
         chain_id=r.chain_id,
@@ -1115,7 +1117,9 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         attachment=r.attachment,
         deposit_premium=r.deposit_premium,
         rol=r.rol,
-        brokerage_pct=r.brokerage_pct,
+        # The stored column is the contract rate as typed. The blended figure is display only.
+        brokerage_pct=blended_brokerage_pct(r, graph),
+        contract_brokerage_pct=r.brokerage_pct,
         fronting_fee_pct=r.fronting_fee_pct,
         collateral_required=r.collateral_required,
         currency=r.currency,
@@ -1128,7 +1132,7 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         perils=_deserialize_peril_codes(r.perils_json),
         custom_tags=json.loads(r.custom_tags_json),
         uplift_set=_uplift_from_stored_json(r.uplift_set_json, r.programme_id),
-        graph=_graph_from_stored_json(r.graph_json, r.programme_id, r.programme_name),
+        graph=graph,
         ilw_spec=json.loads(r.ilw_spec_json) if r.ilw_spec_json else None,
         profile=profile,
         version=r.version,
@@ -1196,7 +1200,8 @@ def contract_to_programme_deal(
         deposit_premium=c.deposit_premium,
         limit=c.limit,
         rol=c.rol,
-        brokerage_pct=c.brokerage_pct,
+        # The deal carries the contract rate as typed: it is the fallback the rule function uses.
+        brokerage_pct=contract_brokerage_rate(c),
         collateral_required=c.collateral_required,
         region_perils=c.region_perils,
         perils=c.perils,
@@ -1360,9 +1365,14 @@ def graph_layers(
     sim_set_id: str | None = None,
     contracts: list | None = None,
     estimated_signed_line: float | None = None,
+    is_hedge: bool = False,
 ) -> list[ContractLayer]:
     """Financial-terms nodes of a programme graph presented as contract layers (limits at 100%).
-    Each layer carries its own price, lines, brokerage and RARC; contract values are defaults."""
+    Each layer carries its own price, lines, brokerage and RARC; contract values are defaults.
+
+    `default_brokerage` is the contract rate as typed. `is_hedge` says the deal buys protection;
+    a hedge layer shows 0% brokerage and a net premium equal to its premium, as every profit
+    screen prices it."""
     out: list[ContractLayer] = []
     used_codes: set[str] = set()
     assigned_codes: dict[str, str] = {}
@@ -1471,8 +1481,11 @@ def graph_layers(
             raw_written = _opt_float(p.get("authorizedLine"))
         written = raw_written if raw_written is not None else max(default_written, signed)
         est_signed = _opt_float(p.get("estimatedSignedLine"))
-        brokerage_val = _opt_float(p.get("brokeragePct"))
-        brokerage = default_brokerage if brokerage_val is None else brokerage_val
+        # Same rule function as every profit screen: own rate, else the contract rate, 0 on a hedge.
+        brokerage = _node_brokerage_pct(node, is_hedge=is_hedge, default_brokerage=default_brokerage)
+        if is_hedge:
+            # A hedge pays no brokerage, so there is nothing to type here.
+            editable = [f for f in editable if f != "brokeragePct"]
         rarc_pct = _opt_float(p.get("rarcPct"))
         hundred_limit, hundred_premium = layer_hundred(node)
         if hundred_limit is not None:
@@ -1556,13 +1569,14 @@ def contract_layers(c: ContractFull, *, all_contracts: list[ContractFull] | None
         c.graph,
         c.written_line,
         c.signed_line,
-        default_brokerage=c.brokerage_pct,
+        default_brokerage=contract_brokerage_rate(c),
         programme_id=c.programme_id,
         pricing_link_map=link_map,
         deal_status=c.status,
         sim_set_id=c.sim_set_id,
         contracts=all_contracts,
         estimated_signed_line=c.estimated_signed_line,
+        is_hedge=is_hedge_direction(c.direction),
     )
 
 
@@ -1830,8 +1844,8 @@ def apply_layer_updates(
         ):
             if val is not None and not 0.0 <= val <= 1.0:
                 raise ValueError(f"{node.label}: {name} must be between 0% and 100%")
-        if u.brokerage_pct is not None and not 0.0 <= u.brokerage_pct <= 0.9:
-            raise ValueError(f"{node.label}: brokerage must be between 0% and 90%")
+        if u.brokerage_pct is not None and not 0.0 <= u.brokerage_pct <= MAX_BROKERAGE_PCT:
+            raise ValueError(f"{node.label}: brokerage must be between 0% and {MAX_BROKERAGE_PCT:.0%}")
         if u.rol is not None and not 0.0 <= u.rol <= 5.0:
             raise ValueError(f"{node.label}: ROL must be between 0% and 500%")
         if u.rarc_pct is not None and not -100.0 <= u.rarc_pct <= 500.0:
@@ -1897,7 +1911,75 @@ def apply_layer_updates(
     return graph
 
 
-def _active_rollup_layers(rec: ContractRecord, graph: GraphSpec) -> list[ContractLayer]:
+def contract_brokerage_rate(c: Any) -> float:
+    """The contract rate as typed, read from a `ContractFull`.
+
+    `ContractFull.brokerage_pct` is the blended display figure, so the fallback for a layer with
+    no rate of its own must come from `contract_brokerage_pct`. An object built by hand without
+    it has only the one number, and that number is used."""
+    typed = getattr(c, "contract_brokerage_pct", None)
+    if typed is None:
+        typed = getattr(c, "brokerage_pct", 0.0)
+    try:
+        return float(typed or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+# Last blended rate per programme, with everything it was worked out from. Reading the book
+# lists every contract many times a second; an unchanged contract reuses its figure.
+_BLEND_MEMO: dict[str, tuple[tuple[Any, ...], float]] = {}
+
+
+def blended_brokerage_pct(rec: ContractRecord, graph: GraphSpec) -> float:
+    """Premium-weighted brokerage over the layers that count in the deal total. Display only.
+
+    Each layer's rate comes from the one rule function (own rate, else the contract rate, 0 on a
+    hedge). The result is worked out when a contract is read and is never written back, so
+    it cannot leak into the contract rate. With no counted premium it is the rate a layer with
+    no rate of its own would get."""
+    inputs = (
+        rec.graph_json,
+        rec.brokerage_pct,
+        str(rec.direction),
+        str(rec.status),
+        rec.written_line,
+        rec.signed_line,
+    )
+    memo = _BLEND_MEMO.get(rec.programme_id)
+    if memo is not None and memo[0] == inputs:
+        return memo[1]
+    value = _blended_brokerage_uncached(rec, graph)
+    _BLEND_MEMO[rec.programme_id] = (inputs, value)
+    return value
+
+
+def _blended_brokerage_uncached(rec: ContractRecord, graph: GraphSpec) -> float:
+    fallback = _node_brokerage_pct(
+        None,
+        is_hedge=is_hedge_direction(rec.direction),
+        default_brokerage=rec.brokerage_pct,
+    )
+    try:
+        layers = _active_rollup_layers(rec, graph, check_loss_data=False)
+    except Exception:
+        # A stored graph the layer list cannot read must not stop the contract from loading.
+        # The figure is display only, so show the contract rate.
+        return fallback
+    premium = sum(l.deposit_premium for l in layers)
+    if premium <= 0:
+        return fallback
+    return round(sum(l.deposit_premium * l.brokerage_pct for l in layers) / premium, 6)
+
+
+def _active_rollup_layers(
+    rec: ContractRecord,
+    graph: GraphSpec,
+    *,
+    check_loss_data: bool = True,
+) -> list[ContractLayer]:
+    """Layers that count in the deal totals. `check_loss_data=False` skips the loss-file look-up
+    for callers that only need premium and rates."""
     nodes_by_id = {n.node_id: n for n in graph.nodes}
     all_layers = [
         l for l in graph_layers(
@@ -1907,7 +1989,8 @@ def _active_rollup_layers(rec: ContractRecord, graph: GraphSpec) -> list[Contrac
             default_brokerage=rec.brokerage_pct,
             programme_id=rec.programme_id,
             deal_status=rec.status,
-            sim_set_id=rec.sim_set_id,
+            sim_set_id=rec.sim_set_id if check_loss_data else None,
+            is_hedge=is_hedge_direction(rec.direction),
         )
         if l.limit and layer_counts_in_bound_totals(
             rec.status,
@@ -1940,9 +2023,13 @@ def _sync_profile_rarc_from_layers(
 
 def _roll_up_layers(rec: ContractRecord, graph: GraphSpec, *, clear_rarc_if_empty: bool = False) -> None:
     """Programme totals follow the layers: summed 100% limit/premium, limit-weighted lines,
-    premium-weighted brokerage, and line-size-weighted RARC. When the graph has explicit Pricing
+    and line-size-weighted RARC. When the graph has explicit Pricing
     Output -> CMS links for this programme, only those linked CMS layers roll up into contract
-    totals (unlinked exploratory canvas layers stay out of the booked totals)."""
+    totals (unlinked exploratory canvas layers stay out of the booked totals).
+
+    The contract brokerage rate is NOT rolled up. It is what the user typed and it is the
+    fallback for layers with no rate of their own, so a save must never replace it with an
+    average. The blended rate shown on screens is worked out on read by `blended_brokerage_pct`."""
     layers = _active_rollup_layers(rec, graph)
     total_limit = sum(l.limit or 0.0 for l in layers)
     if total_limit <= 0:
@@ -1956,8 +2043,6 @@ def _roll_up_layers(rec: ContractRecord, graph: GraphSpec, *, clear_rarc_if_empt
     rec.rol = round(rec.deposit_premium / total_limit, 6)
     rec.written_line = by_limit(lambda l: l.written_line)
     rec.signed_line = by_limit(lambda l: l.signed_line)
-    if rec.deposit_premium > 0:
-        rec.brokerage_pct = round(sum(l.deposit_premium * l.brokerage_pct for l in layers) / rec.deposit_premium, 6)
     attachments = [l.attachment for l in layers if l.attachment is not None]
     if attachments:
         rec.attachment = min(attachments)
@@ -3355,6 +3440,20 @@ class ContractStore:
                 data.pop("is_inwards_retro", None)
 
             explicit_stage = data.pop("workflow_stage", None)
+            # Contract brokerage rate (the fallback for layers with no rate of their own).
+            # `contract_brokerage_pct` is the explicit name. `brokerage_pct` sets it too, except
+            # when it only repeats the blended display figure this API returned: a client that
+            # reads a contract and saves it back must not swap the typed rate for a derived one.
+            typed_rate = data.pop("contract_brokerage_pct", None)
+            legacy_rate = data.pop("brokerage_pct", None)
+            if typed_rate is None and legacy_rate is not None:
+                shown = blended_brokerage_pct(
+                    rec, _graph_from_stored_json(rec.graph_json, rec.programme_id, rec.programme_name)
+                )
+                if abs(float(legacy_rate) - shown) > 5e-7:
+                    typed_rate = legacy_rate
+            if typed_rate is not None:
+                rec.brokerage_pct = float(typed_rate)
             for k, v in data.items():
                 if k == "custom_tags":
                     rec.custom_tags_json = json.dumps(v)

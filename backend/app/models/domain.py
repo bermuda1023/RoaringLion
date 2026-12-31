@@ -22,6 +22,11 @@ from .enums import (
     ViewOfRisk,
 )
 
+# The one upper bound for a brokerage rate (fraction of premium). The lower bound is 0.
+# Request models and the shared rule function both use this, so no screen can price
+# with a rate another screen would reject or clamp.
+MAX_BROKERAGE_PCT = 0.9
+
 
 class BreadcrumbStep(CamelModel):
     entity_type: str
@@ -457,6 +462,9 @@ class LayerAllocationRow(CamelModel):
     el: float | None = None
     no_loss_data: bool = False
     expected_rip: float
+    # Brokerage paid on this layer's line premium ($M, 0 on a hedge). None on a row saved
+    # before this field existed. premium - brokerage + expected_rip - el = expected_profit.
+    brokerage: float | None = None
     expected_profit: float | None = None
     standalone_tvar_250: float
     euler_cotvar_250: float

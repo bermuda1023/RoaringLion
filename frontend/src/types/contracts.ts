@@ -279,6 +279,8 @@ export interface LayerAllocationRow {
   el: number | null;
   noLossData?: boolean;
   expectedRip: number;
+  /** Brokerage on this layer's line premium, $M. 0 on a hedge. Missing on older saved results. */
+  brokerage?: number | null;
   expectedProfit?: number | null;
   standaloneTvar250: number;
   eulerCotvar250: number;

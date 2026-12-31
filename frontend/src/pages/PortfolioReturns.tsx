@@ -207,7 +207,10 @@ export function PortfolioReturnsView({
         expectedRip += row.expectedRip;
         standaloneTvar += m.standaloneTvar;
         eulerCotvar += m.eulerCotvar;
-        expectedProfit += row.expectedProfit ?? (row.premium + row.expectedRip - (row.el ?? 0));
+        // The rollup sends each row's profit. This fallback is only for an older saved result,
+        // and it takes brokerage off like every other profit figure.
+        expectedProfit +=
+          row.expectedProfit ?? (row.premium - (row.brokerage ?? 0) + row.expectedRip - (row.el ?? 0));
         return {
           row,
           standaloneTvar: m.standaloneTvar,
