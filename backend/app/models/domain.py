@@ -433,6 +433,8 @@ class DagEvalResponse(CamelModel):
     cache_misses: int = 0
     views: dict[str, list[NodeViewMetrics]]
     manifest: RunManifest
+    # Plain-word warnings the user must see, e.g. a loss table whose currency was assumed.
+    warnings: list[str] = Field(default_factory=list)
 
 
 class LayerCotvarPoint(CamelModel):
