@@ -7,10 +7,12 @@ and never echo raw secrets back to the browser.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from datetime import datetime, timezone
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -245,9 +247,110 @@ def get_default_exposure_source() -> Literal["RMS", "AIR"]:
         return "RMS"
 
 
+_BLOCKED_METADATA_HOSTS = frozenset({
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.goog",
+    "100.100.100.200",
+    "fd00:ec2::254",
+})
+
+
+def _validate_endpoint_destination(raw: str, *, field_name: str, require_http_url: bool = False) -> str:
+    clean = (raw or "").strip()
+    if not clean:
+        return ""
+    host_part = clean
+    if "://" in clean:
+        parsed = urlsplit(clean)
+        scheme = (parsed.scheme or "").lower()
+        if require_http_url and scheme not in {"https", "http"}:
+            raise ValueError(f"{field_name} must use https:// or http:// (got '{scheme}://').")
+        if not require_http_url and scheme not in {"https", "http", "mssql+pyodbc"}:
+            raise ValueError(f"{field_name} uses unsupported URI scheme '{scheme}://'.")
+        host_part = (parsed.hostname or "").strip()
+    else:
+        if require_http_url:
+            raise ValueError(f"{field_name} must be a valid https:// (or internal http://) URL.")
+        # SQL Server `host,1433` or `host\instance`
+        host_part = clean.split(",", 1)[0].split("\\", 1)[0].split(":", 1)[0].strip()
+
+    low_host = host_part.lower().strip("[]")
+    if low_host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"{field_name} cannot target cloud instance metadata endpoints.")
+    try:
+        ip = ipaddress.ip_address(low_host)
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            raise ValueError(f"{field_name} cannot target link-local, unspecified, or multicast IP addresses.")
+    except ValueError as exc:
+        if "cannot target" in str(exc):
+            raise
+    return clean
+
+
+def _guard_host_change_secret(
+    *,
+    label: str,
+    prev_host: str,
+    new_host: str,
+    prev_secret: str,
+    new_secret_supplied: bool,
+    clear_secret: bool,
+) -> None:
+    p_h = (prev_host or "").strip().lower().rstrip("/")
+    n_h = (new_host or "").strip().lower().rstrip("/")
+    if p_h and n_h and p_h != n_h and (prev_secret or "").strip() and not new_secret_supplied and not clear_secret:
+        raise ValueError(f"Re-enter the {label} credential (or clear it) when changing its target host/URL.")
+
+
 def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelConnectionsOut:
+    from app.services.rdm_connector import RdmSchemaMapping, validate_odbc_driver
+    from app.services.secret_redaction import invalidate_preference_secret_cache
+
     prev = _load_raw_doc()
     now = datetime.now(timezone.utc).isoformat()
+
+    clean_air_host = _validate_endpoint_destination(req.air_host, field_name="airHost")
+    clean_air_sql = _validate_endpoint_destination(req.air_sql_server_uri, field_name="airSqlServerUri")
+    clean_syn_url = _validate_endpoint_destination(
+        req.synergy_token_url, field_name="synergyTokenUrl", require_http_url=True
+    )
+    clean_rms_url = _validate_endpoint_destination(req.rms_base_url, field_name="rmsBaseUrl", require_http_url=True)
+    clean_rdm_host = _validate_endpoint_destination(req.rms_rdm_host, field_name="rmsRdmHost")
+    clean_rdm_driver = validate_odbc_driver(req.rms_rdm_driver)
+
+    _guard_host_change_secret(
+        label="AIR Touchstone",
+        prev_host=str(prev.get("air_host") or ""),
+        new_host=clean_air_host,
+        prev_secret=str(prev.get("air_password") or ""),
+        new_secret_supplied=bool((req.air_password or "").strip()),
+        clear_secret=req.clear_air_password,
+    )
+    _guard_host_change_secret(
+        label="Verisk Synergy Studio",
+        prev_host=str(prev.get("synergy_token_url") or ""),
+        new_host=clean_syn_url,
+        prev_secret=str(prev.get("synergy_client_secret") or ""),
+        new_secret_supplied=bool((req.synergy_client_secret or "").strip()),
+        clear_secret=req.clear_synergy_secret,
+    )
+    _guard_host_change_secret(
+        label="RMS IRP",
+        prev_host=str(prev.get("rms_base_url") or ""),
+        new_host=clean_rms_url,
+        prev_secret=str(prev.get("rms_api_key") or ""),
+        new_secret_supplied=bool((req.rms_api_key or "").strip()),
+        clear_secret=req.clear_rms_api_key,
+    )
+    _guard_host_change_secret(
+        label="RMS RDM",
+        prev_host=str(prev.get("rms_rdm_host") or ""),
+        new_host=clean_rdm_host,
+        prev_secret=str(prev.get("rms_rdm_password") or ""),
+        new_secret_supplied=bool((req.rms_rdm_password or "").strip()),
+        clear_secret=req.clear_rms_rdm_password,
+    )
 
     air_pw = "" if req.clear_air_password else ((req.air_password or "").strip() or str(prev.get("air_password") or ""))
     syn_sec = (
@@ -258,19 +361,20 @@ def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelC
     rms_key = "" if req.clear_rms_api_key else ((req.rms_api_key or "").strip() or str(prev.get("rms_api_key") or ""))
     rdm_pw = "" if req.clear_rms_rdm_password else ((req.rms_rdm_password or "").strip() or str(prev.get("rms_rdm_password") or ""))
     prev_overrides = prev.get("rms_rdm_schema_overrides") if isinstance(prev.get("rms_rdm_schema_overrides"), dict) else {}
-    rdm_overrides = (
-        {str(k).strip(): str(v).strip() for k, v in req.rms_rdm_schema_overrides.items() if str(k).strip() and str(v).strip()}
-        if req.rms_rdm_schema_overrides is not None
-        else dict(prev_overrides)
-    )
+    if req.rms_rdm_schema_overrides is not None:
+        rdm_overrides = {
+            str(k).strip(): str(v).strip()
+            for k, v in req.rms_rdm_schema_overrides.items()
+            if str(k).strip() and str(v).strip()
+        }
+    else:
+        rdm_overrides = dict(prev_overrides)
     if rdm_overrides:
-        from app.services.rdm_connector import RdmSchemaMapping
-
         # Validate SQL table/column override identifiers immediately on save
         RdmSchemaMapping.from_overrides(rdm_overrides)
 
     doc = {
-        "air_host": req.air_host.strip(),
+        "air_host": clean_air_host,
         "air_endpoint_path": req.air_endpoint_path.strip() or "/FEP/AirServiceFacade.svc",
         "air_re_endpoint_path": req.air_re_endpoint_path.strip() or "/FEP/VeriskServiceFacade.svc",
         "air_auth_mode": req.air_auth_mode,
@@ -280,22 +384,22 @@ def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelC
         "air_business_unit_sid": max(1, int(req.air_business_unit_sid)),
         "air_sql_instance_sid": max(1, int(req.air_sql_instance_sid)),
         "air_verify_ssl": bool(req.air_verify_ssl),
-        "air_sql_server_uri": req.air_sql_server_uri.strip(),
-        "synergy_token_url": req.synergy_token_url.strip(),
+        "air_sql_server_uri": clean_air_sql,
+        "synergy_token_url": clean_syn_url,
         "synergy_client_id": req.synergy_client_id.strip(),
         "synergy_client_secret": syn_sec,
         "synergy_scope": req.synergy_scope.strip(),
-        "rms_base_url": req.rms_base_url.strip(),
+        "rms_base_url": clean_rms_url,
         "rms_tenant": req.rms_tenant.strip(),
         "rms_auth_mode": req.rms_auth_mode,
         "rms_client_id": req.rms_client_id.strip(),
         "rms_api_key": rms_key,
-        "rms_rdm_host": req.rms_rdm_host.strip(),
+        "rms_rdm_host": clean_rdm_host,
         "rms_rdm_database": req.rms_rdm_database.strip(),
         "rms_rdm_auth_mode": req.rms_rdm_auth_mode,
         "rms_rdm_username": req.rms_rdm_username.strip(),
         "rms_rdm_password": rdm_pw,
-        "rms_rdm_driver": req.rms_rdm_driver.strip() or "ODBC Driver 18 for SQL Server",
+        "rms_rdm_driver": clean_rdm_driver,
         "rms_rdm_encrypt": bool(req.rms_rdm_encrypt),
         "rms_rdm_trust_server_cert": bool(req.rms_rdm_trust_server_cert),
         "rms_rdm_default_perspective": req.rms_rdm_default_perspective,
@@ -309,6 +413,8 @@ def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelC
         "default_exposure_source": "AIR" if req.default_exposure_source == "AIR" else "RMS",
         "updated_at": now,
     }
+    public_before = _to_out(prev).model_dump(by_alias=True) if prev else None
+    public_after = _to_out(doc).model_dump(by_alias=True)
     with get_session() as db:
         rec = db.get(DeskPreferenceRecord, CAT_MODEL_CONN_PREF_KEY)
         if rec is None:
@@ -316,7 +422,16 @@ def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelC
             db.add(rec)
         else:
             rec.value_json = json.dumps(doc)
+        from app.services.audit_trail import record_settings_change
+
+        record_settings_change(
+            db,
+            summary="Cat model connection settings saved",
+            before=public_before,
+            after=public_after,
+        )
         db.commit()
+    invalidate_preference_secret_cache()
     if req.primary_rollup_vendor in ("RMS", "AIR"):
         try:
             from app.models.enums import ModelVendor
@@ -338,10 +453,21 @@ def save_cat_model_connections(req: CatModelConnectionsSaveRequest) -> CatModelC
 
 
 def resolve_touchstone_config() -> TouchstoneConfig:
-    """Resolve TouchstoneConfig from saved Settings DB first, falling back to environment variables."""
+    """Resolve TouchstoneConfig from saved Settings DB first, falling back to environment variables.
+
+    Environment secrets never follow a DB-overridden URL onto an untrusted host.
+    """
     env_cfg = TouchstoneConfig.from_env()
     doc = _load_raw_doc()
-    host = str(doc.get("air_host") or "").strip() or env_cfg.host
+    doc_host = str(doc.get("air_host") or "").strip()
+    host = doc_host or env_cfg.host
+    doc_syn_url = str(doc.get("synergy_token_url") or "").strip()
+    syn_url = doc_syn_url or env_cfg.synergy_token_url
+    allow_env_syn_secret = not doc_syn_url or (
+        bool(env_cfg.synergy_token_url) and doc_syn_url.rstrip("/").lower() == env_cfg.synergy_token_url.rstrip("/").lower()
+    )
+    doc_syn_sec = str(doc.get("synergy_client_secret") or "").strip()
+    syn_sec = doc_syn_sec or (env_cfg.synergy_client_secret if allow_env_syn_secret else "")
     return TouchstoneConfig(
         host=host,
         endpoint_path=str(doc.get("air_endpoint_path") or "").strip() or env_cfg.endpoint_path,
@@ -349,14 +475,16 @@ def resolve_touchstone_config() -> TouchstoneConfig:
         sql_instance_sid=int(doc.get("air_sql_instance_sid") or env_cfg.sql_instance_sid or 1),
         license_uid=str(doc.get("air_license_uid") or "").strip() or env_cfg.license_uid,
         verify_ssl=bool(doc.get("air_verify_ssl", env_cfg.verify_ssl)),
-        synergy_token_url=str(doc.get("synergy_token_url") or "").strip() or env_cfg.synergy_token_url,
+        synergy_token_url=syn_url,
         synergy_client_id=str(doc.get("synergy_client_id") or "").strip() or env_cfg.synergy_client_id,
-        synergy_client_secret=str(doc.get("synergy_client_secret") or "").strip() or env_cfg.synergy_client_secret,
+        synergy_client_secret=syn_sec,
         synergy_scope=str(doc.get("synergy_scope") or "").strip() or env_cfg.synergy_scope,
     )
 
 
 def test_cat_model_connection(target: str) -> CatModelConnectionTestResponse:
+    from app.services.secret_redaction import scrub_text
+
     cfg = resolve_touchstone_config()
     doc = _load_raw_doc()
 
@@ -370,6 +498,7 @@ def test_cat_model_connection(target: str) -> CatModelConnectionTestResponse:
                 detail="Enter your Touchstone server host (e.g. touchstone.company.internal) and save to test live connectivity.",
             )
         try:
+            _validate_endpoint_destination(cfg.host, field_name="airHost")
             client = VeriskTouchstoneClient(TouchstoneConfig(**{**cfg.__dict__, "timeout_s": 8.0}))
             client.call("GetBusinessUnits", {})
             return CatModelConnectionTestResponse(
@@ -385,7 +514,7 @@ def test_cat_model_connection(target: str) -> CatModelConnectionTestResponse:
                 ok=False,
                 mode="live",
                 message=f"Could not reach Touchstone endpoint ({cfg.service_url}).",
-                detail=str(exc),
+                detail=scrub_text(str(exc)),
             )
 
     if target == "AIR_SYNERGY":
@@ -398,6 +527,7 @@ def test_cat_model_connection(target: str) -> CatModelConnectionTestResponse:
                 detail="Enter Token URL, Client ID, and Client Secret from apicatalog.verisk.com.",
             )
         try:
+            _validate_endpoint_destination(cfg.synergy_token_url, field_name="synergyTokenUrl", require_http_url=True)
             auth = SynergyStudioAuthClient(TouchstoneConfig(**{**cfg.__dict__, "timeout_s": 8.0}))
             auth.get_bearer_token(force_refresh=True)
             return CatModelConnectionTestResponse(
@@ -412,7 +542,7 @@ def test_cat_model_connection(target: str) -> CatModelConnectionTestResponse:
                 ok=False,
                 mode="live",
                 message="Synergy Studio OAuth 2.0 token request failed.",
-                detail=str(exc),
+                detail=scrub_text(str(exc)),
             )
 
     if target == "RMS_RDM":
@@ -421,8 +551,15 @@ def test_cat_model_connection(target: str) -> CatModelConnectionTestResponse:
         return test_rms_rdm_connection(doc)
 
     # RMS_IRP
-    rms_url = str(doc.get("rms_base_url") or os.environ.get("RMS_IRP_BASE_URL") or "").strip()
-    rms_key = str(doc.get("rms_api_key") or os.environ.get("RMS_IRP_API_KEY") or "").strip()
+    doc_rms_url = str(doc.get("rms_base_url") or "").strip()
+    env_rms_url = (os.environ.get("RMS_IRP_BASE_URL") or "").strip()
+    rms_url = doc_rms_url or env_rms_url
+    allow_env_rms_key = not doc_rms_url or (
+        bool(env_rms_url) and doc_rms_url.rstrip("/").lower() == env_rms_url.rstrip("/").lower()
+    )
+    rms_key = str(doc.get("rms_api_key") or "").strip() or (
+        (os.environ.get("RMS_IRP_API_KEY") or "").strip() if allow_env_rms_key else ""
+    )
     if not rms_url:
         return CatModelConnectionTestResponse(
             target=target,
@@ -432,7 +569,8 @@ def test_cat_model_connection(target: str) -> CatModelConnectionTestResponse:
             detail="Add your Moody's RMS IRP URL and API Key when ready.",
         )
     try:
-        with httpx.Client(timeout=8.0) as hc:
+        _validate_endpoint_destination(rms_url, field_name="rmsBaseUrl", require_http_url=True)
+        with httpx.Client(timeout=8.0, follow_redirects=False) as hc:
             headers = {"Authorization": f"Bearer {rms_key}"} if rms_key else {}
             resp = hc.get(rms_url, headers=headers)
             return CatModelConnectionTestResponse(
@@ -447,5 +585,5 @@ def test_cat_model_connection(target: str) -> CatModelConnectionTestResponse:
             ok=False,
             mode="live",
             message=f"Could not reach RMS IRP endpoint ({rms_url}).",
-            detail=str(exc),
+            detail=scrub_text(str(exc)),
         )

@@ -11,6 +11,7 @@ from app.db.models import DeskPreferenceRecord
 from app.models.common import CamelModel
 from app.services.secret_redaction import (
     collect_secret_values,
+    invalidate_preference_secret_cache,
     is_secret_field,
     looks_masked,
     mask_secret,
@@ -54,11 +55,34 @@ def _public_value(pref_key: str, value: Any) -> Any:
     return redact_preference(pref_key, value)
 
 
+# Internal governance / validated-schema records stored in `desk_preferences` that MUST NEVER
+# be read, overwritten, or deleted through the generic `/api/preferences` endpoint.
+PROTECTED_SYSTEM_PREFERENCE_KEYS = frozenset({
+    "cat_model_connections",
+    "kraken_region_taxonomy_v1",
+    "fund_assumptions",
+})
+
+
+def is_protected_system_preference(pref_key: str) -> bool:
+    clean = (pref_key or "").strip().lower()
+    return clean.startswith("kraken_license_") or clean in PROTECTED_SYSTEM_PREFERENCE_KEYS
+
+
+def _assert_preference_key_permitted(pref_key: str) -> None:
+    if is_protected_system_preference(pref_key):
+        raise PermissionError(
+            f"Preference key '{pref_key}' is a protected governance store and cannot be accessed via /api/preferences."
+        )
+
+
 def list_preferences() -> dict[str, Any]:
     with get_session() as db:
         rows = db.query(DeskPreferenceRecord).all()
         out: dict[str, Any] = {}
         for row in rows:
+            if is_protected_system_preference(row.pref_key):
+                continue
             out[row.pref_key] = _public_value(row.pref_key, _decode(row.value_json))
         return out
 
@@ -67,6 +91,7 @@ def get_preference(pref_key: str) -> PreferenceOut | None:
     clean = pref_key.strip()
     if not clean:
         return None
+    _assert_preference_key_permitted(clean)
     with get_session() as db:
         row = db.get(DeskPreferenceRecord, clean)
         if row is None:
@@ -97,6 +122,7 @@ def save_preference(pref_key: str, value: Any) -> PreferenceOut:
     clean = pref_key.strip()
     if not clean:
         raise ValueError("Preference key is required")
+    _assert_preference_key_permitted(clean)
     from app.services.llm_router import AI_SETTINGS_PREF_KEY, save_ai_settings_preference
 
     if clean == AI_SETTINGS_PREF_KEY:
@@ -135,6 +161,7 @@ def save_preference(pref_key: str, value: Any) -> PreferenceOut:
             )
         db.commit()
         db.refresh(row)
+        invalidate_preference_secret_cache()
         return PreferenceOut(pref_key=row.pref_key, value=_public_value(row.pref_key, to_store), updated_at=row.updated_at)
 
 
@@ -142,10 +169,12 @@ def delete_preference(pref_key: str) -> bool:
     clean = pref_key.strip()
     if not clean:
         return False
+    _assert_preference_key_permitted(clean)
     with get_session() as db:
         row = db.get(DeskPreferenceRecord, clean)
         if row is None:
             return False
         db.delete(row)
         db.commit()
+        invalidate_preference_secret_cache()
         return True

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
-import { fetchJson, postJson, putJson } from '../api/client';
+import { apiUrl, fetchJson, postJson, putJson } from '../api/client';
 
 export interface RegionDefinition {
   regionCode: string;
@@ -47,10 +47,12 @@ export function RegionTaxonomyPanel() {
   const taxQ = useQuery({
     queryKey: ['region-taxonomy'],
     queryFn: () => fetchJson<RegionTaxonomyConfig>('/api/settings/region-taxonomy'),
+    refetchOnWindowFocus: false,
   });
 
   const [active, setActive] = useState(false);
   const [regions, setRegions] = useState<RegionDefinition[]>([]);
+  const [dirty, setDirty] = useState(false);
   const [newCode, setNewCode] = useState('');
   const [newLabel, setNewLabel] = useState('');
   const [newCountry, setNewCountry] = useState('US');
@@ -65,17 +67,45 @@ export function RegionTaxonomyPanel() {
 
   useEffect(() => {
     const d = taxQ.data;
-    if (!d) return;
+    if (!d || dirty) return;
     setActive(Boolean(d.active));
     setRegions(d.regions ?? []);
-  }, [taxQ.data]);
+  }, [taxQ.data, dirty]);
 
   const invalidateBookQueries = () => {
     qc.invalidateQueries({ queryKey: ['portfolio'] });
     qc.invalidateQueries({ queryKey: ['deal-analytics'] });
     qc.invalidateQueries({ queryKey: ['dagEval'] });
     qc.invalidateQueries({ queryKey: ['dagEvalModel'] });
+    qc.invalidateQueries({ queryKey: ['model-yoy-ep'] });
+    qc.invalidateQueries({ queryKey: ['layerPerilCatEl'] });
+    qc.invalidateQueries({ queryKey: ['contractDossier'] });
+    qc.invalidateQueries({ queryKey: ['contractLayers'] });
+    qc.invalidateQueries({ queryKey: ['optimizerLayers'] });
+    qc.invalidateQueries({ queryKey: ['optimizerCandidates'] });
+    qc.invalidateQueries({ queryKey: ['contracts'] });
+    qc.invalidateQueries({ queryKey: ['programmes'] });
     qc.invalidateQueries({ queryKey: ['simSets'] });
+  };
+
+  const handleExportCsv = async () => {
+    try {
+      const resp = await fetch(apiUrl('/api/settings/region-taxonomy/export'));
+      if (!resp.ok) {
+        throw new Error(`CSV export failed (HTTP ${resp.status})`);
+      }
+      const blob = await resp.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objUrl;
+      link.download = 'kraken-region-taxonomy.csv';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objUrl);
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const saveMut = useMutation({
@@ -85,6 +115,7 @@ export function RegionTaxonomyPanel() {
         regions,
       }),
     onSuccess: (saved) => {
+      setDirty(false);
       qc.setQueryData(['region-taxonomy'], saved);
       invalidateBookQueries();
       setError(null);
@@ -103,6 +134,7 @@ export function RegionTaxonomyPanel() {
   const resetMut = useMutation({
     mutationFn: () => postJson<RegionTaxonomyConfig>('/api/settings/region-taxonomy/reset', {}),
     onSuccess: (resetCfg) => {
+      setDirty(false);
       qc.setQueryData(['region-taxonomy'], resetCfg);
       setActive(resetCfg.active);
       setRegions(resetCfg.regions);
@@ -139,6 +171,7 @@ export function RegionTaxonomyPanel() {
         save: false,
       }),
     onSuccess: (res) => {
+      setDirty(true);
       setRegions(res.regions);
       setCsvOpen(false);
       setCsvText('');
@@ -162,6 +195,7 @@ export function RegionTaxonomyPanel() {
       .split(/[,;|\s]+/)
       .map(normCode)
       .filter(Boolean);
+    setDirty(true);
     setRegions([
       ...regions,
       {
@@ -184,6 +218,7 @@ export function RegionTaxonomyPanel() {
       .map(normCode)
       .filter(Boolean);
     if (!incoming.length) return;
+    setDirty(true);
     setRegions((prev) =>
       prev.map((r) =>
         r.regionCode === regionCode
@@ -196,6 +231,7 @@ export function RegionTaxonomyPanel() {
   };
 
   const removeArea = (regionCode: string, area: string) => {
+    setDirty(true);
     setRegions((prev) =>
       prev.map((r) =>
         r.regionCode === regionCode
@@ -206,6 +242,7 @@ export function RegionTaxonomyPanel() {
   };
 
   const deleteRegion = (regionCode: string) => {
+    setDirty(true);
     setRegions((prev) => prev.filter((r) => r.regionCode !== regionCode));
   };
 
@@ -216,9 +253,9 @@ export function RegionTaxonomyPanel() {
           Map native cat-model State / Area / CRESTA codes (e.g. <code>US-TX</code>, <code>US-LA</code>, <code>US-AL</code>) into your firm&apos;s Risk Committee regions (e.g. <code>US-GULF</code>). Raw area-level files stay untouched on disk so you can re-bucket anytime with zero cat-model reruns, while multi-state storms under the same EventID sum cleanly into one regional occurrence.
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <a className="btn btn-ghost" href="/api/settings/region-taxonomy/export" download="kraken-region-taxonomy.csv">
+          <button type="button" className="btn btn-ghost" onClick={handleExportCsv}>
             Export CSV
-          </a>
+          </button>
           <button type="button" className="btn btn-ghost" onClick={() => setCsvOpen((v) => !v)}>
             {csvOpen ? 'Close CSV Import' : 'Import CSV'}
           </button>
@@ -273,7 +310,10 @@ export function RegionTaxonomyPanel() {
           <input
             type="checkbox"
             checked={active}
-            onChange={(e) => setActive(e.target.checked)}
+            onChange={(e) => {
+              setDirty(true);
+              setActive(e.target.checked);
+            }}
             data-testid="region-taxonomy-active-toggle"
           />
           Activate Region Mapping
@@ -332,11 +372,12 @@ export function RegionTaxonomyPanel() {
                     type="text"
                     aria-label={`Label for ${r.regionCode}`}
                     value={r.label}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      setDirty(true);
                       setRegions((prev) =>
                         prev.map((item) => (item.regionCode === r.regionCode ? { ...item, label: e.target.value } : item)),
-                      )
-                    }
+                      );
+                    }}
                     style={{ width: 190, fontSize: 12.5 }}
                   />
                   {r.country && (
@@ -500,8 +541,8 @@ export function RegionTaxonomyPanel() {
                   </tr>
                 </thead>
                 <tbody>
-                  {previewResult.items.map((it) => (
-                    <tr key={it.sourceKey}>
+                  {previewResult.items.map((it, idx) => (
+                    <tr key={`${it.sourceKey}-${idx}`}>
                       <td style={{ fontFamily: 'var(--mono)' }}>{it.sourceKey}</td>
                       <td>
                         <strong>{it.mappedRegion}</strong> ({it.mappedRegionLabel})

@@ -50,7 +50,7 @@ _POSTGRES_POOL_RECYCLE = 1800
 
 
 def import_all_models() -> None:
-    """Register every ORM table on Base.metadata (49 tables across three modules)."""
+    """Register every ORM table on Base.metadata (50 tables across three modules)."""
     from app.db import models as _models  # noqa: F401
     from app.db import program_changes as _program_changes  # noqa: F401
     from app.services import program_watch_store as _program_watch_store  # noqa: F401
@@ -85,6 +85,18 @@ def engine_kwargs(url: str, env: dict[str, str] | None = None) -> dict:
 
 def init_engine(db_url: str | None = None):
     global _engine, _SessionLocal
+    try:
+        from app.services.secret_redaction import invalidate_preference_secret_cache
+
+        invalidate_preference_secret_cache()
+    except Exception:
+        pass
+    try:
+        from app.services.region_taxonomy import invalidate_region_taxonomy_cache
+
+        invalidate_region_taxonomy_cache()
+    except Exception:
+        pass
     url = db_url or get_database_url()
     import_all_models()
     _engine = create_engine(url, **engine_kwargs(url))

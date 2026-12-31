@@ -42,16 +42,24 @@ _COMPUTE_POST_EXACT: frozenset[str] = frozenset(
         "/api/portfolio/rollup/slice",
         "/api/portfolio/compare",
         "/api/portfolio/hedge-comparison",
+        "/api/business-plans/evaluate",
         "/api/optimizer/solve",
         "/api/optimizer/frontier",
+        "/api/optimizer/explore",
+        "/api/optimizer/tail-view",
+        "/api/optimizer/baseline",
+        "/api/optimizer/retro-ideas",
+        "/api/allocation/gross-net",
+        "/api/burn-cost/fit-pareto",
+        "/api/pricing/technical",
         "/api/ilw/price",
         "/api/deterministic/run",
         "/api/exposure/impact",
+        "/api/exposure/hurricanes/impact",
     }
 )
 
 _COMPUTE_POST_SUFFIXES: tuple[str, ...] = (
-    "/evaluate",
     "/deal-analytics",
     "/tail-basis",
     "/model-yoy-ep",
@@ -59,11 +67,19 @@ _COMPUTE_POST_SUFFIXES: tuple[str, ...] = (
     "/pricing-preview",
 )
 
-_ADMIN_PATH_PREFIXES: tuple[str, ...] = (
-    "/api/settings",
+# Paths requiring `admin` scope on ALL HTTP methods (including GET/HEAD).
+_ADMIN_ALL_METHODS_PREFIXES: tuple[str, ...] = (
+    "/api/preferences",
+    "/api/settings/cat-model-connections",
     "/api/cat-models/connections",
-    "/api/cat-models/master-catalog",
+    "/api/cat-models/rdm",
     "/api/ai/settings",
+)
+
+# Paths requiring `admin` scope on mutating methods (POST/PUT/PATCH/DELETE).
+_ADMIN_MUTATION_PREFIXES: tuple[str, ...] = (
+    "/api/settings",
+    "/api/cat-models/master-catalog",
     "/api/directory",
     "/api/master-catalog",
 )
@@ -87,6 +103,11 @@ class ApiKeyAuthResult:
     key_id: str = ""
     name: str = ""
     scopes: frozenset[str] = frozenset()
+    matched_entry: bool = False
+
+
+_ENV_CACHE_KEY: tuple[str, tuple[int, int] | None, str] | None = None
+_ENV_CACHE_ENTRIES: list[ApiKeyEntry] = []
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -168,51 +189,95 @@ def _parse_entries(raw_json: str) -> list[ApiKeyEntry]:
 
 
 def load_configured_api_keys(env: Mapping[str, str] | None = None) -> list[ApiKeyEntry]:
+    global _ENV_CACHE_KEY, _ENV_CACHE_ENTRIES
     source = env if env is not None else os.environ
-    entries: list[ApiKeyEntry] = []
     file_path = (source.get(API_KEYS_FILE_ENV) or "").strip()
-    if file_path:
-        p = Path(file_path)
-        if p.is_file():
-            try:
-                entries.extend(_parse_entries(p.read_text(encoding="utf-8")))
-            except OSError as exc:
-                logger.warning("Failed reading %s (%s): %s", API_KEYS_FILE_ENV, p, exc)
     inline_json = (source.get(API_KEYS_JSON_ENV) or "").strip()
+    file_sig: tuple[int, int] | None = None
+    if file_path:
+        try:
+            st = os.stat(file_path)
+            file_sig = (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            file_sig = None
+
+    cache_key = (file_path, file_sig, inline_json)
+    if env is None and _ENV_CACHE_KEY == cache_key:
+        return list(_ENV_CACHE_ENTRIES)
+
+    entries: list[ApiKeyEntry] = []
+    if file_path and file_sig is not None:
+        p = Path(file_path)
+        try:
+            entries.extend(_parse_entries(p.read_text(encoding="utf-8")))
+        except OSError as exc:
+            logger.warning("Failed reading %s (%s): %s", API_KEYS_FILE_ENV, p, exc)
     if inline_json:
         entries.extend(_parse_entries(inline_json))
+    if env is None:
+        _ENV_CACHE_KEY = cache_key
+        _ENV_CACHE_ENTRIES = list(entries)
     return entries
 
 
-def has_configured_api_keys(env: Mapping[str, str] | None = None) -> bool:
-    return any(e.enabled for e in load_configured_api_keys(env))
+def _is_entry_valid_now(entry: ApiKeyEntry, now: datetime) -> bool:
+    return entry.enabled and (entry.expires_at is None or now <= entry.expires_at)
 
 
-def extract_api_key_from_headers(headers: Mapping[str, str]) -> str | None:
-    """Extract a service API key from `Authorization: Bearer <token>` or `X-API-Key: <token>`."""
+def has_configured_api_keys(
+    env: Mapping[str, str] | None = None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    check_now = now if now is not None else datetime.now(timezone.utc)
+    return any(_is_entry_valid_now(e, check_now) for e in load_configured_api_keys(env))
+
+
+def extract_api_key_with_source(headers: Mapping[str, str]) -> tuple[str | None, str]:
+    """Extract `(token, source_header)` preferring explicit `X-API-Key` over `Authorization: Bearer`.
+
+    Preferring `X-API-Key` ensures programmatic callers behind an OIDC/OAuth2 reverse proxy
+    (which may inject `Authorization: Bearer <oidc-jwt>`) authenticate deterministically with
+    their Kraken service key.
+    """
+    x_key = (headers.get("x-api-key") or headers.get("X-API-Key") or "").strip()
+    if x_key:
+        return x_key, "x-api-key"
     auth_hdr = (headers.get("authorization") or headers.get("Authorization") or "").strip()
     if auth_hdr:
         parts = auth_hdr.split(None, 1)
         if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
-            return parts[1].strip()
-    x_key = (headers.get("x-api-key") or headers.get("X-API-Key") or "").strip()
-    if x_key:
-        return x_key
-    return None
+            return parts[1].strip(), "authorization"
+    return None, ""
+
+
+def extract_api_key_from_headers(headers: Mapping[str, str]) -> str | None:
+    """Extract a service API key from `X-API-Key: <token>` or `Authorization: Bearer <token>`."""
+    token, _source = extract_api_key_with_source(headers)
+    return token
 
 
 def required_scope_for_request(method: str, path: str) -> str:
     """Map an HTTP method + path to the minimum API key scope required."""
     m = method.upper()
     clean_path = (path or "/").rstrip("/") or "/"
+    if any(
+        clean_path == prefix or clean_path.startswith(prefix + "/")
+        for prefix in _ADMIN_ALL_METHODS_PREFIXES
+    ):
+        return "admin"
     if m in {"GET", "HEAD"}:
         return "read"
     if m == "DELETE":
         return "admin"
-    if any(clean_path.startswith(prefix) for prefix in _ADMIN_PATH_PREFIXES):
+    if any(
+        clean_path == prefix or clean_path.startswith(prefix + "/")
+        for prefix in _ADMIN_MUTATION_PREFIXES
+    ):
         return "admin"
     if m == "POST" and (
         clean_path in _COMPUTE_POST_EXACT
+        or (clean_path.startswith("/api/programmes/") and clean_path.endswith("/evaluate"))
         or any(clean_path.endswith(suffix) for suffix in _COMPUTE_POST_SUFFIXES)
     ):
         return "compute"
@@ -259,10 +324,24 @@ def verify_api_key(
     if matched is None:
         return ApiKeyAuthResult(authenticated=False, status_code=401, detail="Invalid API key.")
     if not matched.enabled:
-        return ApiKeyAuthResult(authenticated=False, status_code=403, detail="API key is disabled.")
+        return ApiKeyAuthResult(
+            authenticated=False,
+            status_code=403,
+            detail="API key is disabled.",
+            key_id=matched.key_id,
+            name=matched.name,
+            matched_entry=True,
+        )
     check_now = now if now is not None else datetime.now(timezone.utc)
     if matched.expires_at is not None and check_now > matched.expires_at:
-        return ApiKeyAuthResult(authenticated=False, status_code=401, detail="API key has expired.")
+        return ApiKeyAuthResult(
+            authenticated=False,
+            status_code=401,
+            detail="API key has expired.",
+            key_id=matched.key_id,
+            name=matched.name,
+            matched_entry=True,
+        )
 
     req_scope = required_scope_for_request(method, path)
     if not scope_permits(matched.scopes, req_scope):
@@ -273,6 +352,7 @@ def verify_api_key(
             key_id=matched.key_id,
             name=matched.name,
             scopes=matched.scopes,
+            matched_entry=True,
         )
 
     return ApiKeyAuthResult(
@@ -281,6 +361,7 @@ def verify_api_key(
         key_id=matched.key_id,
         name=matched.name,
         scopes=matched.scopes,
+        matched_entry=True,
     )
 
 
@@ -289,12 +370,20 @@ def api_key_actor_name(key_id: str) -> str:
     return f"api:{cleaned[:60]}"
 
 
-def summarize_api_keys_for_status(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+def summarize_api_keys_for_status(
+    env: Mapping[str, str] | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     """Safe, secret-free summary for `/api/system/deployment-status`."""
+    check_now = now if now is not None else datetime.now(timezone.utc)
     entries = load_configured_api_keys(env)
     active = [e for e in entries if e.enabled]
+    valid = [e for e in active if _is_entry_valid_now(e, check_now)]
     return {
-        "configured": len(active) > 0,
+        "configured": len(valid) > 0,
         "activeCount": len(active),
+        "validCount": len(valid),
+        "expiredCount": len(active) - len(valid),
         "totalCount": len(entries),
     }

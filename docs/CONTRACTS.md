@@ -47,7 +47,7 @@ Granular region-peril keys follow `<COUNTRY>-<SUB_REGION>-<PERIL>` (e.g. `US-FL-
 Columnar sorted by `(trial_id, day_of_year, event_id)`:
 - `trial_id`: `uint32` (1..N simulation years)
 - `event_id`: `uint64` (event identifier within `event_catalog_id`)
-- `day_of_year`: `uint16` (1..365)
+- `day_of_year`: `uint16` (1..366, supporting leap-year events)
 - `region_peril_key`: `string` (dictionary/integer-encoded in kernel)
 - `loss_amount`: `float64` stored in `$M` for cedent catalogues and `$B` for industry catalogues
 - `currency`: ISO 4217 (`USD`, `EUR`, `GBP`, `JPY`, ...)
@@ -64,7 +64,7 @@ Columnar sorted by `(trial_id, day_of_year, event_id)`:
 
 - Sources: `LOSS_SOURCE`, `PORTFOLIO_ROLLUP`, `INDUSTRY_INDEX_SOURCE`
 - Transforms & Filters: `REGION_PERIL_FILTER`, `DATE_WINDOW_FILTER`, `LOSS_SIZE_FILTER`, `EVENT_ORDER_FILTER`, `COMBINATION`, `UPLIFT`, `FX_CONVERSION`
-- Financial Terms: `OCC_XL`, `AGG_XL`, `QUOTA_SHARE`, `AGG_QUOTA_SHARE`, `SURPLUS_SHARE`, `STOP_LOSS`, `ILW_OPTION`, `GENERIC`
+- Financial Terms: `OCC_XL`, `AGG_XL`, `CASCADING_TOWER`, `QUOTA_SHARE`, `AGG_QUOTA_SHARE`, `SURPLUS_SHARE`, `STOP_LOSS`, `ILW_OPTION`, `GENERIC`
 - Outputs: `PRICING_OUTPUT`, `YELT_OUTPUT`, `EP_OUTPUT`
   - `PRICING_OUTPUT` params `contractId` / `layerNodeId` link a CMS contract layer; its premium, written/signed lines and brokerage are applied to the node's input loss stream (restated to 100% of the upstream layer's placed share). Without a link it prices the layer feeding it. Results are returned as `pricing` on the node metrics. The link is 1:1: a second Pricing Output cannot claim the same CMS layer. When a programme graph uses any explicit link (or an explicitly unlinked Pricing Output), only linked Pricing Outputs roll up into contract totals, portfolio, optimizer and retro allocation. A Pricing Output may link to another programme's CMS layer (a retro or hedge graph pricing an inwards layer). Portfolio rollup resolves that link only when the linked programme is inside the requested set: bound rollup does not pick up an `EXPIRED`, `DECLINED` or `NTU` programme through a link, and a slice that asks for expired deals still shows those deals. A programme's layer list shows only that programme's own layers. A canvas layer that only prices another programme stays off the list. A host layer that a Pricing Output on the same deal still prices stays on the list even if it also feeds a cross-programme Pricing Output. A bound rollup counts a layer only when a Pricing Output prices that same layer, and a host programme's bound list contains only layers priced on that same deal.
   - `GET /api/graph-templates` returns blank-canvas node types (`source: BLANK`, `placement: BLANK`) and, for a programme, one CMS suggestion per contracted layer (`source: CMS`). `placement` is `EXISTING_LAYER` for this programme's own layer node, or `NEW_COPY` for a prior-year layer and for a programme whose graph has no layer node yet. Each CMS layer suggestion includes exactly one `pricingOutput` (`nodeType: PRICING_OUTPUT`, `offset` `{x: 320, y: 0}`). `params.contractId` is the programme that owns the contracted layer. `params.layerNodeId` is that layer's node id when the layer already exists; a programme with no layer node yet omits it, and placing the suggestion writes the new layer id onto the Pricing Output so the pair is still 1:1. A prior-year `NEW_COPY` places a modelling layer on this canvas with an unlinked Pricing Output. It does not bind last year's CMS layer, so an expired prior programme cannot enter this year's book through that copy.

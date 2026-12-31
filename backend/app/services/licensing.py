@@ -177,8 +177,19 @@ def ed25519_sign(seed32: bytes, message: bytes) -> bytes:
     return r_bytes + s.to_bytes(32, "little")
 
 
+def is_valid_ed25519_public_key(raw: bytes) -> bool:
+    """True when `raw` is an on-curve 32-byte Ed25519 point outside the 8-torsion small subgroup."""
+    if len(raw) != 32:
+        return False
+    try:
+        pt = _decode_point(raw)
+    except ValueError:
+        return False
+    return _encode_point(_ed_mul(pt, 8)) != _encode_point(_NEUTRAL_EXT)
+
+
 def ed25519_verify(public_key32: bytes, message: bytes, signature64: bytes) -> bool:
-    """Verify 64-byte RFC 8032 Ed25519 signature against 32-byte public key."""
+    """Verify 64-byte RFC 8032 Ed25519 signature against 32-byte public key (rejects low-order keys)."""
     if len(public_key32) != 32 or len(signature64) != 64:
         return False
     s = int.from_bytes(signature64[32:64], "little")
@@ -188,6 +199,8 @@ def ed25519_verify(public_key32: bytes, message: bytes, signature64: bytes) -> b
         a_pt = _decode_point(public_key32)
         r_pt = _decode_point(signature64[:32])
     except ValueError:
+        return False
+    if _encode_point(_ed_mul(a_pt, 8)) == _encode_point(_NEUTRAL_EXT):
         return False
     k = int.from_bytes(hashlib.sha512(signature64[:32] + public_key32 + message).digest(), "little") % _L
     lhs = _ed_mul(_ed_mul(_BASE_EXT, s), 8)
@@ -259,36 +272,69 @@ def reset_license_runtime_state(*, clear_db: bool = False) -> None:
             pass
 
 
+def _read_db_clock_hwm() -> datetime | None:
+    stored = _read_pref_json(CLOCK_HWM_PREF_KEY).get("hwmUtc")
+    if isinstance(stored, str) and stored.strip():
+        try:
+            return _parse_iso_utc(stored)
+        except Exception:
+            return None
+    return None
+
+
 def _observe_clock_hwm(wall_now: datetime) -> tuple[datetime, bool]:
     """Return ``(effective_now, rollback_detected)`` using a persisted monotonic high-water mark."""
     global _CACHED_CLOCK_HWM, _LAST_HWM_DB_WRITE
     with _STATE_LOCK:
         if _CACHED_CLOCK_HWM is None:
-            stored = _read_pref_json(CLOCK_HWM_PREF_KEY).get("hwmUtc")
-            if isinstance(stored, str) and stored.strip():
-                try:
-                    _CACHED_CLOCK_HWM = _parse_iso_utc(stored)
-                except Exception:
-                    _CACHED_CLOCK_HWM = None
+            _CACHED_CLOCK_HWM = _read_db_clock_hwm()
 
         hwm = _CACHED_CLOCK_HWM
-        if hwm is not None:
-            if wall_now < hwm - timedelta(seconds=CLOCK_ROLLBACK_TOLERANCE_S):
-                return hwm, True
-            effective = max(wall_now, hwm)
-        else:
-            effective = wall_now
+        if hwm is not None and wall_now < hwm - timedelta(seconds=CLOCK_ROLLBACK_TOLERANCE_S):
+            return hwm, True
 
+        effective = max(wall_now, hwm) if hwm is not None else wall_now
         should_write = (
-            _CACHED_CLOCK_HWM is None
-            or _LAST_HWM_DB_WRITE is None
-            or effective >= _CACHED_CLOCK_HWM + timedelta(seconds=60)
+            _LAST_HWM_DB_WRITE is None
+            or effective >= _LAST_HWM_DB_WRITE + timedelta(seconds=60)
         )
-        _CACHED_CLOCK_HWM = effective
         if should_write:
+            # Re-read DB HWM before writing so multi-worker API pods never overwrite a higher sibling HWM.
+            db_hwm = _read_db_clock_hwm()
+            if db_hwm is not None:
+                if wall_now < db_hwm - timedelta(seconds=CLOCK_ROLLBACK_TOLERANCE_S):
+                    _CACHED_CLOCK_HWM = max(effective, db_hwm)
+                    return db_hwm, True
+                effective = max(effective, db_hwm)
+            _CACHED_CLOCK_HWM = effective
             _LAST_HWM_DB_WRITE = effective
             _write_pref_json(CLOCK_HWM_PREF_KEY, {"hwmUtc": effective.replace(microsecond=0).isoformat()})
+        else:
+            _CACHED_CLOCK_HWM = effective
         return effective, False
+
+
+def _merge_seats_from_db_locked(ref_now: datetime) -> dict[str, str]:
+    """Merge persisted seat timestamps from DB into `_CACHED_SEATS` so multi-worker pods never clobber seats."""
+    global _CACHED_SEATS
+    db_raw = _read_pref_json(ACTIVE_SEATS_PREF_KEY)
+    merged: dict[str, str] = dict(_CACHED_SEATS or {})
+    for raw_k, raw_v in db_raw.items():
+        uid = str(raw_k).strip().lower()
+        if not uid or not isinstance(raw_v, str):
+            continue
+        existing_ts = merged.get(uid)
+        if not existing_ts:
+            merged[uid] = raw_v
+        else:
+            try:
+                if _parse_iso_utc(raw_v) > _parse_iso_utc(existing_ts):
+                    merged[uid] = raw_v
+            except Exception:
+                pass
+    _CACHED_SEATS = merged
+    seats, _ = _load_pruned_seats_locked(ref_now)
+    return seats
 
 
 def _load_pruned_seats_locked(ref_now: datetime) -> tuple[dict[str, str], bool]:
@@ -316,9 +362,7 @@ def _load_pruned_seats_locked(ref_now: datetime) -> tuple[dict[str, str], bool]:
 def count_active_seats(*, now: datetime | None = None) -> int:
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     with _STATE_LOCK:
-        seats, changed = _load_pruned_seats_locked(ref_now)
-        if changed:
-            _write_pref_json(ACTIVE_SEATS_PREF_KEY, seats)
+        seats = _merge_seats_from_db_locked(ref_now)
         return len(seats)
 
 
@@ -328,7 +372,7 @@ def record_and_enforce_seat(
     *,
     now: datetime | None = None,
 ) -> int:
-    """Record a verified corporate SSO user against rolling 30-day active seats and enforce ``maxSeats``."""
+    """Record a verified corporate SSO user or service identity against rolling 30-day active seats."""
     uid = user_identity.strip().lower()
     if not uid:
         return count_active_seats(now=now)
@@ -336,20 +380,24 @@ def record_and_enforce_seat(
     with _STATE_LOCK:
         seats, changed = _load_pruned_seats_locked(ref_now)
         if uid not in seats:
-            if lic.enforced and lic.max_seats is not None and len(seats) >= lic.max_seats:
-                raise LicenseEntitlementError(
-                    f"Licensed seat limit reached ({len(seats)}/{lic.max_seats} active users in trailing {SEAT_WINDOW_DAYS}d).",
-                    code="SEAT_LIMIT_REACHED",
-                )
-            seats[uid] = ref_now.replace(microsecond=0).isoformat()
-            _LAST_SEAT_DB_WRITE[uid] = ref_now
-            _write_pref_json(ACTIVE_SEATS_PREF_KEY, seats)
-        else:
-            last_w = _LAST_SEAT_DB_WRITE.get(uid)
-            if changed or last_w is None or (ref_now - last_w) >= timedelta(hours=1):
+            # Refresh from DB before admitting a new seat so sibling pods share the global cap.
+            seats = _merge_seats_from_db_locked(ref_now)
+            if uid not in seats:
+                if lic.enforced and lic.max_seats is not None and len(seats) >= lic.max_seats:
+                    raise LicenseEntitlementError(
+                        f"Licensed seat limit reached ({len(seats)}/{lic.max_seats} active users in trailing {SEAT_WINDOW_DAYS}d).",
+                        code="SEAT_LIMIT_REACHED",
+                    )
                 seats[uid] = ref_now.replace(microsecond=0).isoformat()
                 _LAST_SEAT_DB_WRITE[uid] = ref_now
                 _write_pref_json(ACTIVE_SEATS_PREF_KEY, seats)
+                return len(seats)
+        last_w = _LAST_SEAT_DB_WRITE.get(uid)
+        if changed or last_w is None or (ref_now - last_w) >= timedelta(hours=1):
+            seats = _merge_seats_from_db_locked(ref_now)
+            seats[uid] = ref_now.replace(microsecond=0).isoformat()
+            _LAST_SEAT_DB_WRITE[uid] = ref_now
+            _write_pref_json(ACTIVE_SEATS_PREF_KEY, seats)
         return len(seats)
 
 
@@ -358,14 +406,29 @@ def record_and_enforce_seat(
 
 def required_feature_for_path(path: str) -> str | None:
     """Return the license feature key gating an API path, or None for core underwriting routes."""
-    p = (path or "").strip().lower()
+    p = ((path or "").strip().lower().rstrip("/")) or "/"
     if p.startswith("/api/optimizer"):
         return "optimizer"
-    if p.startswith("/api/exposure/live-weather") or p.startswith("/api/live-weather"):
+    if (
+        p == "/api/live"
+        or p.startswith("/api/live/")
+        or p.startswith("/api/exposure/live-weather")
+        or p.startswith("/api/live-weather")
+        or p.startswith("/api/exposure/overlays/live-storms")
+        or p.startswith("/api/exposure/overlays/recon")
+        or p.startswith("/api/exposure/overlays/wildfire")
+        or p.startswith("/api/exposure/overlays/flood")
+    ):
         return "live_weather"
     if p.startswith("/api/cat-models/book-revaluation"):
         return "shadow_revaluation"
-    if p.startswith("/api/cat-models") or p.startswith("/api/model-runs"):
+    if (
+        p.startswith("/api/cat-models")
+        or p.startswith("/api/model-runs")
+        or p.startswith("/api/settings/cat-model-connections")
+        or p.endswith("/model-recipe/execute")
+        or ("/program-changes/" in p and p.endswith("/rerun"))
+    ):
         return "cat_model_api"
     return None
 
@@ -374,7 +437,7 @@ def is_feature_permitted(lic: LicenseEvaluation, feature: str | None) -> bool:
     if not feature or not lic.enforced:
         return True
     norm = {f.strip().lower() for f in lic.features if f.strip()}
-    if not norm or "all" in norm:
+    if "all" in norm:
         return True
     return feature.strip().lower() in norm
 
@@ -466,8 +529,12 @@ def issue_license_token(
         "graceDays": max(0, int(grace_days)),
         "maxProgrammes": int(max_programmes) if max_programmes is not None else None,
         "maxSeats": int(max_seats) if max_seats is not None else None,
-        "deploymentModes": deployment_modes or ["onprem", "enterprise_cloud", "starter_cloud"],
-        "features": features or ["all"],
+        "deploymentModes": (
+            list(deployment_modes)
+            if deployment_modes is not None
+            else ["onprem", "enterprise_cloud", "starter_cloud"]
+        ),
+        "features": list(features) if features is not None else ["all"],
     }
     payload_bytes = json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
     payload_b64 = _b64u_encode(payload_bytes)
@@ -498,8 +565,14 @@ def resolve_public_key_bytes(env: Mapping[str, str] | None = None) -> bytes:
     if APPLIANCE_LOCKED:
         return bytes.fromhex(DEFAULT_VENDOR_PUBLIC_KEY_HEX.strip())
     source = os.environ if env is None else env
-    hex_str = (source.get(LICENSE_PUBLIC_KEY_ENV) or DEFAULT_VENDOR_PUBLIC_KEY_HEX).strip()
-    return bytes.fromhex(hex_str)
+    configured = (source.get(LICENSE_PUBLIC_KEY_ENV) or "").strip()
+    if configured:
+        return bytes.fromhex(configured)
+    if is_license_enforced(source):
+        raise ValueError(
+            "KRAKEN_LICENSE_PUBLIC_KEY must be explicitly set when KRAKEN_REQUIRE_LICENSE=1 on non-appliance builds."
+        )
+    return bytes.fromhex(DEFAULT_VENDOR_PUBLIC_KEY_HEX.strip())
 
 
 def verify_license(
@@ -573,8 +646,15 @@ def verify_license(
         )
 
     grace_days = max(0, int(claims.get("graceDays", 14) or 0))
-    modes = [str(m).strip().lower() for m in (claims.get("deploymentModes") or []) if str(m).strip()]
-    features = [str(f).strip() for f in (claims.get("features") or ["all"]) if str(f).strip()]
+    raw_modes = claims.get("deploymentModes")
+    modes_explicit = isinstance(raw_modes, list)
+    modes = [str(m).strip().lower() for m in (raw_modes if modes_explicit else []) if str(m).strip()]
+    raw_features = claims.get("features")
+    features = [
+        str(f).strip()
+        for f in (raw_features if isinstance(raw_features, list) else ["all"])
+        if str(f).strip()
+    ]
     max_prog = claims.get("maxProgrammes")
     max_seats = claims.get("maxSeats")
     common = dict(
@@ -589,12 +669,15 @@ def verify_license(
         features=features,
     )
 
-    if active_profile and modes and "all" not in modes and active_profile.lower() not in modes:
+    if active_profile and (
+        (modes_explicit and not modes)
+        or (modes and "all" not in modes and active_profile.lower() not in modes)
+    ):
         return LicenseEvaluation(
             enforced=enforced,
             permitted=False,
             status="MODE_NOT_PERMITTED",
-            reason=f"License does not authorize deployment profile '{active_profile}' (allowed: {', '.join(modes)}).",
+            reason=f"License does not authorize deployment profile '{active_profile}' (allowed: {', '.join(modes) or 'none'}).",
             **common,
         )
 

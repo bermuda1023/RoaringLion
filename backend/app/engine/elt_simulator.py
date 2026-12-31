@@ -262,7 +262,7 @@ def _simulate_elt_python_fallback(
                 f"ELT annual_rate ({rate}) exceeds maximum allowed rate ({max_rate:g} events/year)."
             )
         day = int(days[i])
-        if day < 1 or day > 365:
+        if day < 1 or day > 366:
             raise ValueError(
                 f"ELT EventID {int(event_ids[i])} has no day of year. "
                 "Vendor days are not defaulted to 240."
@@ -409,7 +409,7 @@ def simulate_elt_arrays_to_yelt(
     rp_arr = np.ascontiguousarray(rp_ids, dtype=np.int32)
 
     if allow_non_seasonal_days and len(dy_arr) > 0:
-        missing_mask = (dy_arr < 1) | (dy_arr > 365)
+        missing_mask = (dy_arr < 1) | (dy_arr > 366)
         if np.any(missing_mask):
             for idx in np.flatnonzero(missing_mask).tolist():
                 dy_arr[idx] = deterministic_non_seasonal_day(event_catalog_id, int(ev_arr[idx]))

@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 import numpy as np
 import roaring_lion_engine as rle
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import Field
 
 from app.engine.slice_runner import (
@@ -27,6 +27,7 @@ from app.engine.slice_runner import (
     evaluate_portfolio_rollup,
     evaluate_programme_dag,
 )
+from app.services.calc_dispatch import dispatch_portfolio_rollup
 from app.models.common import CamelModel
 from app.models.domain import (
     DagEvalResponse,
@@ -47,7 +48,13 @@ from app.models.enums import (
     ViewOfRisk,
 )
 from app.models.phase1 import ContractFull
-from app.services.api_keys import summarize_api_keys_for_status
+from app.services.api_keys import (
+    extract_api_key_from_headers,
+    has_configured_api_keys,
+    scope_permits,
+    summarize_api_keys_for_status,
+    verify_api_key,
+)
 from app.services.contracts import ContractStore, contract_to_programme_deal
 from app.services.heavy_eval import heavy_eval
 from app.services.lineage import LineageRegistry
@@ -149,6 +156,10 @@ def create_public_api_router(
     ind_sim_id: str,
     get_auth_mode: Callable[[], str],
     openapi_enabled: bool,
+    get_master_yelt: Callable[[], Any] | None = None,
+    get_book_yelts: Callable[[list[ProgrammeDeal], str], dict[str, Any]] | None = None,
+    make_unl_resolver: Callable[..., Any] | None = None,
+    unl_snapshot_loader: Callable[[], Any] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["v1 · Headless Engine"])
 
@@ -178,6 +189,11 @@ def create_public_api_router(
         summary="Stateless DAG pricing calculation (no database writes)",
     )
     def v1_calculate_dag(req: StatelessDagCalculateRequest) -> DagEvalResponse:
+        if len(req.graph.nodes) > 500 or len(req.graph.edges) > 2000:
+            raise HTTPException(
+                status_code=422,
+                detail="Stateless DAG exceeds maximum allowed size (500 nodes / 2,000 edges).",
+            )
         try:
             yelt = sim_store.get_yelt(req.sim_set_id)
         except KeyError as exc:
@@ -228,6 +244,7 @@ def create_public_api_router(
             uplift_set=uplift_set,
             graph=req.graph,
         )
+        dedup_views = list(dict.fromkeys(req.views or [ViewOfRisk.UNADJUSTED, ViewOfRisk.ADJUSTED]))
         ephemeral_lineage = LineageRegistry(persist=False)
         try:
             with heavy_eval():
@@ -235,7 +252,7 @@ def create_public_api_router(
                     ephemeral,
                     yelt,
                     ephemeral_lineage,
-                    views=req.views or [ViewOfRisk.UNADJUSTED, ViewOfRisk.ADJUSTED],
+                    views=dedup_views,
                     industry_yelt=industry_yelt,
                     compute_metrics=True,
                     need_events=False,
@@ -250,9 +267,15 @@ def create_public_api_router(
         summary="Stateless EP / VaR / TVaR / OEP / AEP calculation in Rust",
     )
     def v1_calculate_ep(req: StatelessEpRequest) -> StatelessEpResponse:
-        rps = [float(rp) for rp in (req.return_periods or DEFAULT_RETURN_PERIODS)]
-        if not rps or any((not np.isfinite(rp)) or rp <= 1.0 for rp in rps):
-            raise HTTPException(status_code=422, detail="All returnPeriods must be finite numbers > 1.0.")
+        raw_rps = req.return_periods if req.return_periods is not None else DEFAULT_RETURN_PERIODS
+        if len(raw_rps) > 128:
+            raise HTTPException(status_code=422, detail="At most 128 returnPeriods may be requested per call.")
+        rps = [float(rp) for rp in raw_rps]
+        if not rps or any((not np.isfinite(rp)) or rp <= 1.0 or rp > 1_000_000.0 for rp in rps):
+            raise HTTPException(
+                status_code=422,
+                detail="All returnPeriods must be finite numbers in (1.0, 1,000,000.0].",
+            )
 
         if req.trial_losses is not None and req.sim_set_id:
             raise HTTPException(status_code=422, detail="Specify either simSetId or trialLosses, not both.")
@@ -260,10 +283,19 @@ def create_public_api_router(
             raise HTTPException(status_code=422, detail="Provide either simSetId or trialLosses.")
 
         if req.trial_losses is not None:
-            vec = np.ascontiguousarray(req.trial_losses, dtype=np.float64)
-            if vec.size == 0 or not np.all(np.isfinite(vec)):
-                raise HTTPException(status_code=422, detail="trialLosses must be a non-empty list of finite numbers.")
-            raw = json.loads(rle.ep_stats(vec, rps))
+            if len(req.trial_losses) == 0 or len(req.trial_losses) > 1_000_000:
+                raise HTTPException(
+                    status_code=422,
+                    detail="trialLosses must contain between 1 and 1,000,000 finite numbers.",
+                )
+            with heavy_eval():
+                vec = np.ascontiguousarray(req.trial_losses, dtype=np.float64)
+                if not np.all(np.isfinite(vec)):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="trialLosses must be a non-empty list of finite numbers.",
+                    )
+                raw = json.loads(rle.ep_stats(vec, rps))
             return StatelessEpResponse(
                 source="trial_losses",
                 num_trials=int(vec.size),
@@ -414,9 +446,19 @@ def create_public_api_router(
         response_model=PortfolioRollupResponse,
         summary="Run Rust-batched portfolio rollup with Euler Co-TVaR and EP splits",
     )
-    def v1_portfolio_rollup(req: V1PortfolioRollupRequest) -> PortfolioRollupResponse:
+    def v1_portfolio_rollup(req: V1PortfolioRollupRequest, request: Request) -> PortfolioRollupResponse:
         from app.services.fund_assumptions import rollup_rate_kwargs
         from app.services.master_catalog import resolve_master_sim_set_id
+
+        if req.persist_manifest and has_configured_api_keys():
+            presented = extract_api_key_from_headers(request.headers)
+            if presented:
+                key_res = verify_api_key(presented, method="POST", path="/api/v1/portfolio/rollup")
+                if key_res.authenticated and not scope_permits(key_res.scopes, "write"):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=f"API key '{key_res.key_id}' lacks required scope 'write' for persistManifest=true.",
+                    )
 
         all_contracts = contract_store.list_contracts()
         all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
@@ -429,31 +471,55 @@ def create_public_api_router(
             selected = [
                 all_deals[c.programme_id]
                 for c in all_contracts
-                if c.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS)
+                if c.status == ProgrammeStatus.BOUND
             ]
 
-        master_sim_id = resolve_master_sim_set_id(base_sim_id)
-        try:
-            yelt = sim_store.get_yelt(master_sim_id)
-        except KeyError:
-            yelt = sim_store.get_yelt(base_sim_id)
+        if get_master_yelt is not None:
+            yelt = get_master_yelt()
+        else:
+            master_sim_id = resolve_master_sim_set_id(base_sim_id)
+            try:
+                yelt = sim_store.get_yelt(master_sim_id)
+            except KeyError:
+                yelt = sim_store.get_yelt(base_sim_id)
         try:
             ind_yelt = sim_store.get_yelt(ind_sim_id)
         except KeyError:
             ind_yelt = None
 
-        yelt_by_sim_id: dict[str, Any] = {}
-        for deal in all_deals.values():
-            sid = (deal.sim_set_id or "").strip()
-            if sid and sid != yelt.sim_set_id and sid != ind_sim_id and sid not in yelt_by_sim_id:
-                try:
-                    yelt_by_sim_id[sid] = sim_store.get_book_yelt(sid)
-                except KeyError:
-                    pass
+        if get_book_yelts is not None:
+            yelt_by_sim_id = get_book_yelts(list(all_deals.values()), yelt.sim_set_id)
+        else:
+            yelt_by_sim_id = {}
+            for deal in all_deals.values():
+                sid = (deal.sim_set_id or "").strip()
+                if sid and sid != yelt.sim_set_id and sid != ind_sim_id and sid not in yelt_by_sim_id:
+                    try:
+                        yelt_by_sim_id[sid] = sim_store.get_book_yelt(sid)
+                    except KeyError:
+                        pass
 
-        rates = rollup_rate_kwargs()
         run_lineage = lineage if req.persist_manifest else LineageRegistry(persist=False)
+        unl_resolver = make_unl_resolver() if make_unl_resolver is not None else None
         try:
+            if unl_resolver is not None:
+                return dispatch_portfolio_rollup(
+                    portfolio_id=req.portfolio_id,
+                    portfolio_name=req.portfolio_name,
+                    programmes=selected,
+                    yelt=yelt,
+                    view=req.view,
+                    total_capital=req.total_capital,
+                    lineage=run_lineage,
+                    all_programmes=all_deals,
+                    industry_yelt=ind_yelt,
+                    portfolio_unl_resolver=unl_resolver,
+                    include_hedges=req.include_hedges,
+                    unl_snapshot_loader=unl_snapshot_loader,
+                    unl_yelt=yelt,
+                    yelt_by_sim_id=yelt_by_sim_id or None,
+                )
+            rates = rollup_rate_kwargs()
             with heavy_eval():
                 return evaluate_portfolio_rollup(
                     portfolio_id=req.portfolio_id,
@@ -466,7 +532,7 @@ def create_public_api_router(
                     all_programmes=all_deals,
                     industry_yelt=ind_yelt,
                     include_hedges=req.include_hedges,
-                    yelt_by_sim_id=yelt_by_sim_id,
+                    yelt_by_sim_id=yelt_by_sim_id or None,
                     **rates,
                 )
         except ValueError as exc:

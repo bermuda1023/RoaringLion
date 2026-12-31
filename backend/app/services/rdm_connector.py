@@ -9,7 +9,8 @@ Design invariants:
   RiskLink RDM conventions (`rdm_anls`, `rdm_elt`, `rdm_plt`, `rdm_event`, `rdm_area`) and
   can be overridden in Settings (`rms_rdm_schema_overrides`) as soon as a carrier's exact
   RDM schema documentation is supplied — zero code changes required.
-- Strict SQL identifier validation (`^[A-Za-z_][A-Za-z0-9_.\[\]]{0,127}$`) plus
+- Strict SQL identifier validation (`^[A-Za-z_][A-Za-z0-9_]{0,63}$` per part, max 2 parts
+  `schema.table` for tables and 1 part for columns, no brackets or SQL keywords) plus
   parameterized values prevent SQL injection across every generated query.
 - Columnar Arrow/NumPy ingest (`ingest_rdm_elt_table`, `ingest_rdm_plt_table`) preserves
   raw Area/State keys (`US-TX-EQ`, `US-LA-WS`, ...) on disk so the firm's Region Mapping
@@ -59,17 +60,69 @@ from app.services.region_taxonomy import (
     preview_region_mapping,
 )
 
-_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\[\]]{0,127}$")
+_SQL_PART_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_FORBIDDEN_SQL_KEYWORDS = frozenset({
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "DROP",
+    "ALTER",
+    "EXEC",
+    "EXECUTE",
+    "UNION",
+    "WHERE",
+    "FROM",
+    "JOIN",
+    "CREATE",
+    "TRUNCATE",
+    "GRANT",
+    "REVOKE",
+    "OPENROWSET",
+    "OPENDATASOURCE",
+    "XP_CMDSHELL",
+})
+
+ALLOWED_RDM_ODBC_DRIVERS = frozenset({
+    "ODBC Driver 18 for SQL Server",
+    "ODBC Driver 17 for SQL Server",
+    "ODBC Driver 13 for SQL Server",
+    "SQL Server",
+    "FreeTDS",
+})
+
+_SEASONAL_PERILS = frozenset({"WS", "CS", "SCS", "WT", "WF", "FL"})
 
 
-def validate_sql_identifier(value: str, *, field_name: str) -> str:
-    clean = (value or "").strip()
-    if not clean or not _SQL_IDENT_RE.match(clean):
+def validate_odbc_driver(driver: str) -> str:
+    clean = (driver or "").strip() or "ODBC Driver 18 for SQL Server"
+    if clean not in ALLOWED_RDM_ODBC_DRIVERS:
         raise ValueError(
-            f"Invalid SQL identifier for {field_name}: '{value}'. "
-            "Use letters, digits, underscores, dots, or SQL Server brackets only."
+            f"Unsupported ODBC driver '{driver}'. Allowed drivers: {', '.join(sorted(ALLOWED_RDM_ODBC_DRIVERS))}."
         )
     return clean
+
+
+def validate_sql_identifier(value: str, *, field_name: str, allow_schema: bool | None = None) -> str:
+    """Validate SQL table/column identifiers strictly without brackets or cross-DB 3-part names."""
+    clean = (value or "").strip()
+    if not clean:
+        raise ValueError(f"Invalid SQL identifier for {field_name}: empty value.")
+    is_table = allow_schema if allow_schema is not None else field_name.endswith("_table")
+    parts = clean.split(".")
+    max_parts = 2 if is_table else 1
+    if len(parts) > max_parts:
+        raise ValueError(
+            f"Invalid SQL identifier for {field_name}: '{value}'. "
+            f"{'Use table or schema.table (max 2 parts).' if is_table else 'Column identifiers cannot contain dots.'}"
+        )
+    for part in parts:
+        if not _SQL_PART_RE.match(part) or part.upper() in _FORBIDDEN_SQL_KEYWORDS:
+            raise ValueError(
+                f"Invalid SQL identifier for {field_name}: '{value}'. "
+                "Use unquoted ASCII letters, digits, and underscores only (no brackets, quotes, spaces, or SQL keywords)."
+            )
+    return ".".join(parts)
 
 
 class RdmSchemaMapping(CamelModel):
@@ -137,16 +190,24 @@ class RdmPullRequest(CamelModel):
     name: str = ""
     event_catalog_id: str = "RMS_RDM_CATALOG"
     peril: str = "EQ"
+    country: str = "US"
     perspective: Literal["GU", "GR", "RL", "RP", "PF", "SS"] = "RL"
     table_kind: Literal["ELT", "PLT"] = "ELT"
     granularity: Literal["AREA", "STATE", "CRESTA", "PORTFOLIO"] = "STATE"
     loss_unit: Literal["USD", "USD_K", "USD_M", "USD_B"] = "USD"
     currency: str = "USD"
     num_trials: int = VENDOR_ELT_TRIALS
-    assign_non_seasonal_days: bool = True
+    assign_non_seasonal_days: bool | None = None
     reconcile_area_to_all: bool = False
     dry_run: bool = False
     schema_overrides: dict[str, str] | None = None
+
+
+def effective_assign_non_seasonal_days(req: RdmPullRequest) -> bool:
+    """Resolve non-seasonal day assignment (module function so Cython 3 + Pydantic v2 stay 100% compatible)."""
+    if req.assign_non_seasonal_days is not None:
+        return bool(req.assign_non_seasonal_days)
+    return (req.peril or "").strip().upper() not in _SEASONAL_PERILS
 
 
 class RdmSchemaStatusResponse(CamelModel):
@@ -164,6 +225,11 @@ class RdmSchemaStatusResponse(CamelModel):
 def build_rdm_elt_query(schema: RdmSchemaMapping, *, include_area: bool = True) -> str:
     """Parameterized SQL Server query extracting area-level or portfolio-level ELT from RDM."""
     area_select = f", e.{schema.area_col} AS area_code" if include_area else ""
+    area_filter = (
+        f" AND e.{schema.area_col} IS NOT NULL AND UPPER(LTRIM(RTRIM(e.{schema.area_col}))) NOT IN ('ALL', '')"
+        if include_area
+        else f" AND UPPER(LTRIM(RTRIM(e.{schema.area_col}))) = 'ALL'"
+    )
     return (
         f"SELECT e.{schema.event_id_col} AS event_id, "
         f"e.{schema.mean_loss_col} AS mean_loss, "
@@ -174,12 +240,18 @@ def build_rdm_elt_query(schema: RdmSchemaMapping, *, include_area: bool = True) 
         f"FROM {schema.elt_table} AS e "
         f"WHERE e.{schema.analysis_id_col} = :analysis_id "
         f"AND e.{schema.perspective_col} = :perspective"
+        f"{area_filter}"
     )
 
 
 def build_rdm_plt_query(schema: RdmSchemaMapping, *, include_area: bool = True) -> str:
     """Parameterized SQL Server query extracting area-level or portfolio-level PLT from RDM."""
     area_select = f", p.{schema.area_col} AS area_code" if include_area else ""
+    area_filter = (
+        f" AND p.{schema.area_col} IS NOT NULL AND UPPER(LTRIM(RTRIM(p.{schema.area_col}))) NOT IN ('ALL', '')"
+        if include_area
+        else f" AND UPPER(LTRIM(RTRIM(p.{schema.area_col}))) = 'ALL'"
+    )
     day_expr = (
         f"DATEPART(dayofyear, p.{schema.day_col})"
         if "DATE" in schema.day_col.upper()
@@ -194,10 +266,23 @@ def build_rdm_plt_query(schema: RdmSchemaMapping, *, include_area: bool = True) 
         f"FROM {schema.plt_table} AS p "
         f"WHERE p.{schema.analysis_id_col} = :analysis_id "
         f"AND p.{schema.perspective_col} = :perspective"
+        f"{area_filter}"
     )
 
 
-def build_rdm_rate_query(schema: RdmSchemaMapping) -> str:
+def build_rdm_rate_query(schema: RdmSchemaMapping, *, include_day: bool = False) -> str:
+    if include_day and schema.day_col:
+        day_expr = (
+            f"DATEPART(dayofyear, r.{schema.day_col})"
+            if "DATE" in schema.day_col.upper()
+            else f"r.{schema.day_col}"
+        )
+        return (
+            f"SELECT r.{schema.event_id_col} AS event_id, "
+            f"r.{schema.rate_col} AS rate, "
+            f"{day_expr} AS day_of_year "
+            f"FROM {schema.event_rate_table} AS r"
+        )
     return (
         f"SELECT r.{schema.event_id_col} AS event_id, "
         f"r.{schema.rate_col} AS rate "
@@ -244,6 +329,7 @@ def ingest_rdm_elt_table(
     all_elt_table: pa.Table | None = None,
     allow_non_seasonal_days: bool = True,
     default_country: str = "US",
+    num_trials: int = VENDOR_ELT_TRIALS,
     seed: int = 42,
 ) -> SimSetDetail:
     """Ingest a columnar PyArrow ELT (optionally area/state-level) directly through Rust Rayon.
@@ -328,6 +414,10 @@ def ingest_rdm_elt_table(
         allow_non_seasonal_days=allow_non_seasonal_days,
     )
 
+    if not 1 <= int(num_trials) <= 1_000_000:
+        raise CatalogueError("numTrials must be between 1 and 1,000,000.")
+    eff_trials = int(num_trials)
+
     sim_id = f"sim-rdm-{uuid.uuid4().hex[:8]}"
     deal_seed = int(uuid.uuid4().hex[:8], 16)
     table, theoretical_aal = simulate_elt_arrays_to_yelt(
@@ -343,7 +433,7 @@ def ingest_rdm_elt_table(
         days=dy_arr,
         rp_ids=rp_ids,
         region_peril_keys=key_list,
-        num_trials=VENDOR_ELT_TRIALS,
+        num_trials=eff_trials,
         currency=currency,
         seed=seed,
         deal_seed=deal_seed,
@@ -384,7 +474,7 @@ def ingest_rdm_elt_table(
             days=all_dy,
             rp_ids=np.zeros(len(all_ev), dtype=np.int32),
             region_peril_keys=[all_key],
-            num_trials=VENDOR_ELT_TRIALS,
+            num_trials=eff_trials,
             currency=currency,
             seed=seed,
             deal_seed=deal_seed,
@@ -410,7 +500,7 @@ def ingest_rdm_elt_table(
             input_hashes={"rdm_elt": canonical_hash({"rows": elt_table.num_rows, "catalog": event_catalog_id})},
             parameters={
                 "source": "RMS_RDM",
-                "num_trials": VENDOR_ELT_TRIALS,
+                "num_trials": eff_trials,
                 "event_catalog_id": event_catalog_id,
                 "loss_unit": unit,
                 "area_keys": key_list,
@@ -424,6 +514,8 @@ def ingest_rdm_elt_table(
             breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=table.content_hash)],
         )
         db.commit()
+    if int(rec.num_trials) != BOOK_TRIALS:
+        sim_store.ensure_book_view(sim_id)
 
     from app.services.sim_sets import _loss_file_models
 
@@ -481,8 +573,8 @@ def ingest_rdm_plt_table(
     loss_raw = _arrow_col_float(plt_table, "loss", default=-1.0)
     if np.any(~np.isfinite(loss_raw)) or np.any(loss_raw < 0.0):
         raise CatalogueError("RDM PLT contains negative or non-finite loss values.")
-    if np.any(dy_arr < 1) or np.any(dy_arr > 365):
-        raise CatalogueError("RDM PLT day_of_year values must be between 1 and 365.")
+    if np.any(dy_arr < 1) or np.any(dy_arr > 366):
+        raise CatalogueError("RDM PLT day_of_year values must be between 1 and 366.")
 
     resolved_trials = resolve_num_trials(declared=num_trials, trial_ids=tr_arr.tolist())
     losses = np.ascontiguousarray(loss_raw * scale, dtype=np.float64)
@@ -595,12 +687,18 @@ def _escape_odbc_val(val: str) -> str:
 
 
 def _build_mssql_connection_string(doc: dict[str, Any]) -> str:
-    host = str(doc.get("rms_rdm_host") or os.environ.get("RMS_RDM_HOST") or "").strip()
+    env_host = (os.environ.get("RMS_RDM_HOST") or "").strip()
+    doc_host = str(doc.get("rms_rdm_host") or "").strip()
+    host = doc_host or env_host
     database = str(doc.get("rms_rdm_database") or os.environ.get("RMS_RDM_DATABASE") or "").strip()
-    driver = str(doc.get("rms_rdm_driver") or "ODBC Driver 18 for SQL Server").strip()
+    driver = validate_odbc_driver(str(doc.get("rms_rdm_driver") or "ODBC Driver 18 for SQL Server"))
     auth_mode = str(doc.get("rms_rdm_auth_mode") or "KERBEROS_AD").strip().upper()
-    username = str(doc.get("rms_rdm_username") or os.environ.get("RMS_RDM_USERNAME") or "").strip()
-    password = str(doc.get("rms_rdm_password") or os.environ.get("RMS_RDM_PASSWORD") or "").strip()
+    doc_user = str(doc.get("rms_rdm_username") or "").strip()
+    doc_pw = str(doc.get("rms_rdm_password") or "").strip()
+    # Only transmit env-var SQL credentials when talking to the env-configured host.
+    allow_env_creds = not doc_host or (bool(env_host) and doc_host.lower() == env_host.lower())
+    username = doc_user or ((os.environ.get("RMS_RDM_USERNAME") or "").strip() if allow_env_creds else "")
+    password = doc_pw or ((os.environ.get("RMS_RDM_PASSWORD") or "").strip() if allow_env_creds else "")
     encrypt = "yes" if bool(doc.get("rms_rdm_encrypt", True)) else "no"
     trust_cert = "yes" if bool(doc.get("rms_rdm_trust_server_cert", False)) else "no"
 
@@ -713,11 +811,14 @@ def pull_from_rms_rdm(
     )
     rate_sql = build_rdm_rate_query(schema)
     tax = load_region_taxonomy()
-    sample_preview = preview_region_mapping(
-        RegionMappingPreviewRequest(
-            keys=[f"US-TX-{req.peril}", f"US-LA-{req.peril}", f"US-AL-{req.peril}", f"US-FL-{req.peril}"]
-        )
+    ctry = (req.country or "US").strip().upper() or "US"
+    eff_non_seasonal = effective_assign_non_seasonal_days(req)
+    sample_keys = (
+        [f"US-TX-{req.peril}", f"US-LA-{req.peril}", f"US-AL-{req.peril}", f"US-FL-{req.peril}"]
+        if ctry == "US"
+        else [f"{ctry}-ALL-{req.peril}"]
     )
+    sample_preview = preview_region_mapping(RegionMappingPreviewRequest(keys=sample_keys))
 
     host = str(doc.get("rms_rdm_host") or os.environ.get("RMS_RDM_HOST") or "").strip()
     database = str(doc.get("rms_rdm_database") or os.environ.get("RMS_RDM_DATABASE") or "").strip()
@@ -730,6 +831,7 @@ def pull_from_rms_rdm(
             "tableKind": req.table_kind,
             "granularity": req.granularity,
             "perspective": req.perspective,
+            "assignNonSeasonalDays": eff_non_seasonal,
             "sql": sql,
             "rateSql": rate_sql,
             "schemaMapping": schema.model_dump(by_alias=True),
@@ -753,17 +855,24 @@ def pull_from_rms_rdm(
     sql_odbc = sql.replace(":analysis_id", "?").replace(":perspective", "?")
     display_name = req.name.strip() or f"RMS RDM #{req.analysis_id} ({req.peril} {req.perspective})"
 
+    max_rows_cap = 25_000_000
+
     def _fetch_arrow(cn, query: str, params: tuple[Any, ...]) -> pa.Table:
         cur = cn.cursor()
         cur.execute(query, params)
         cols = [desc[0] for desc in cur.description]
         str_cols = {"area_code", "region_peril_key", "peril"}
-        int_cols = {"event_id", "trial_id", "day_of_year"}
+        uint64_cols = {"event_id"}
+        int_cols = {"trial_id", "day_of_year"}
         tables: list[pa.Table] = []
+        seen_rows = 0
         while True:
             rows = cur.fetchmany(50_000)
             if not rows:
                 break
+            seen_rows += len(rows)
+            if seen_rows > max_rows_cap:
+                raise ValueError(f"RDM query exceeded {max_rows_cap:,} row safety cap; narrow perspective or analysisId.")
             col_lists = list(zip(*rows))
             arr_map: dict[str, pa.Array] = {}
             for col_name, col_vals in zip(cols, col_lists):
@@ -772,6 +881,16 @@ def pull_from_rms_rdm(
                         ["" if v is None else str(v) for v in col_vals],
                         type=pa.string(),
                     )
+                elif col_name in uint64_cols:
+                    parsed_u64: list[int] = []
+                    for v in col_vals:
+                        if v is None:
+                            raise ValueError("RDM result contains NULL event_id.")
+                        iv = int(v)
+                        if iv < 0:
+                            raise ValueError(f"RDM result contains negative event_id ({iv}).")
+                        parsed_u64.append(iv)
+                    arr_map[col_name] = pa.array(parsed_u64, type=pa.uint64())
                 elif col_name in int_cols:
                     arr_map[col_name] = pa.array(
                         [
@@ -790,7 +909,14 @@ def pull_from_rms_rdm(
             tables.append(pa.table(arr_map))
         if not tables:
             return pa.table({
-                c: pa.array([], type=pa.string() if c in str_cols else (pa.int64() if c in int_cols else pa.float64()))
+                c: pa.array(
+                    [],
+                    type=(
+                        pa.string()
+                        if c in str_cols
+                        else (pa.uint64() if c in uint64_cols else (pa.int64() if c in int_cols else pa.float64()))
+                    ),
+                )
                 for c in cols
             })
         return pa.concat_tables(tables) if len(tables) > 1 else tables[0]
@@ -798,7 +924,10 @@ def pull_from_rms_rdm(
     with pyodbc.connect(conn_str, timeout=30) as cn:
         main_tbl = _fetch_arrow(cn, sql_odbc, (int(req.analysis_id), req.perspective))
         if req.table_kind == "ELT":
-            rate_tbl = _fetch_arrow(cn, rate_sql, ())
+            try:
+                rate_tbl = _fetch_arrow(cn, build_rdm_rate_query(schema, include_day=True), ())
+            except Exception:
+                rate_tbl = _fetch_arrow(cn, rate_sql, ())
             all_tbl = None
             if req.reconcile_area_to_all and include_area:
                 all_sql = build_rdm_elt_query(schema, include_area=False).replace(":analysis_id", "?").replace(":perspective", "?")
@@ -815,7 +944,9 @@ def pull_from_rms_rdm(
                 vendor="RMS",
                 rate_table=rate_tbl if rate_tbl.num_rows > 0 else None,
                 all_elt_table=all_tbl,
-                allow_non_seasonal_days=req.assign_non_seasonal_days,
+                allow_non_seasonal_days=eff_non_seasonal,
+                default_country=ctry,
+                num_trials=req.num_trials,
             )
         else:
             detail = ingest_rdm_plt_table(
@@ -829,6 +960,7 @@ def pull_from_rms_rdm(
                 loss_unit=req.loss_unit,
                 currency=req.currency,
                 vendor="RMS",
+                default_country=ctry,
             )
 
     return {

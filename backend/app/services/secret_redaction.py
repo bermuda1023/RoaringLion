@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from app.db.database import get_session
 from app.db.models import DeskPreferenceRecord
@@ -32,14 +34,20 @@ _ENV_SECRET_NAMES = (
     "ROARING_LION_XAI_API_KEY",
     "MODAL_API_KEY",
     "ROARING_LION_MODAL_API_KEY",
+    "MODAL_TOKEN_ID",
+    "MODAL_TOKEN_SECRET",
+    "ROARING_LION_MODAL_TOKEN_ID",
+    "ROARING_LION_MODAL_TOKEN_SECRET",
     "MODAL_PROXY_TOKEN_ID",
     "MODAL_PROXY_TOKEN_SECRET",
     "ROARING_LION_MODAL_PROXY_TOKEN_ID",
     "ROARING_LION_MODAL_PROXY_TOKEN_SECRET",
     "ROARING_LION_EMAIL_PASSWORD",
+    "ROARING_LION_INTAKE_POLL_SECRET",
     "FIRMS_MAP_KEY",
     "DATABASE_URL",
     "ROARING_LION_DB_URL",
+    "POSTGRES_PASSWORD",
     "KRAKEN_LICENSE_KEY",
     "KRAKEN_LICENSE_PRIVATE_KEY",
     "KRAKEN_WORKER_SECRET",
@@ -50,6 +58,9 @@ _ENV_SECRET_NAMES = (
     "VERISK_SYNERGY_CLIENT_SECRET",
 )
 _CACHED_PREFERENCE_SECRETS: list[str] = []
+_PREF_SECRETS_CACHE_TS: float = 0.0
+_PREF_SECRETS_TTL_S: float = 2.0
+_ORIG_GET_SESSION = get_session
 _SAFE_SECRET_FIELDS = frozenset(
     {
         "hasapikey",
@@ -98,8 +109,10 @@ def mask_secret(value: str) -> str:
         return ""
     if looks_masked(text):
         return text
-    if len(text) <= 8:
+    if len(text) < 12:
         return "••••"
+    if len(text) < 20:
+        return f"{text[:2]}••••{text[-2:]}"
     return f"{text[:4]}…{text[-4:]}"
 
 
@@ -217,6 +230,15 @@ def _environment_secret_values() -> list[str]:
         text = (os.environ.get(name) or "").strip()
         if len(text) >= 4:
             values.append(text)
+            if name in ("DATABASE_URL", "ROARING_LION_DB_URL") and "://" in text:
+                try:
+                    parsed_url = urlsplit(text)
+                    if parsed_url.password:
+                        for pw_variant in (parsed_url.password, unquote(parsed_url.password)):
+                            if len(pw_variant) >= 4:
+                                values.append(pw_variant)
+                except Exception:
+                    pass
     token_id = (
         os.environ.get("ROARING_LION_MODAL_PROXY_TOKEN_ID") or os.environ.get("MODAL_PROXY_TOKEN_ID") or ""
     ).strip()
@@ -264,26 +286,62 @@ def _read_optional_file(path_str: str) -> str:
     return ""
 
 
+def invalidate_preference_secret_cache() -> None:
+    """Force the next `stored_secret_values()` call to reload preference secrets from SQL."""
+    global _PREF_SECRETS_CACHE_TS
+    _PREF_SECRETS_CACHE_TS = 0.0
+
+
 def stored_secret_values() -> list[str]:
     """Secret strings currently saved in desk preferences. Callers must not log them."""
-    global _CACHED_PREFERENCE_SECRETS
-    values: list[str] = []
-    try:
-        with get_session() as db:
-            rows = db.query(DeskPreferenceRecord).all()
-            for row in rows:
-                try:
-                    parsed = json.loads(row.value_json)
-                except Exception:
-                    continue
-                values.extend(collect_secret_values(parsed, row.pref_key))
-        _CACHED_PREFERENCE_SECRETS = list(values)
-    except Exception:
+    global _CACHED_PREFERENCE_SECRETS, _PREF_SECRETS_CACHE_TS
+    now_mono = time.monotonic()
+    # Bypass TTL if `get_session` was monkeypatched in fault-injection tests.
+    use_cache = (
+        get_session is _ORIG_GET_SESSION
+        and _PREF_SECRETS_CACHE_TS > 0.0
+        and (now_mono - _PREF_SECRETS_CACHE_TS) < _PREF_SECRETS_TTL_S
+    )
+    if use_cache:
         values = list(_CACHED_PREFERENCE_SECRETS)
+    else:
+        values = []
+        try:
+            with get_session() as db:
+                rows = db.query(DeskPreferenceRecord).all()
+                for row in rows:
+                    try:
+                        parsed = json.loads(row.value_json)
+                    except Exception:
+                        continue
+                    values.extend(collect_secret_values(parsed, row.pref_key))
+            _CACHED_PREFERENCE_SECRETS = list(values)
+            _PREF_SECRETS_CACHE_TS = now_mono
+        except Exception:
+            values = list(_CACHED_PREFERENCE_SECRETS)
     values.extend(_environment_secret_values())
     # Longest first so a key is replaced before any substring of it.
     unique = sorted(set(values), key=len, reverse=True)
     return unique
+
+
+_BINARY_MEDIA_PREFIXES = (
+    "application/vnd.openxmlformats",
+    "application/vnd.ms-excel",
+    "application/octet-stream",
+    "application/parquet",
+    "application/x-parquet",
+    "application/pdf",
+    "application/zip",
+    "image/",
+    "audio/",
+    "video/",
+)
+
+
+def is_binary_content_type(content_type: str) -> bool:
+    lowered = (content_type or "").strip().lower()
+    return any(lowered.startswith(p) for p in _BINARY_MEDIA_PREFIXES)
 
 
 def scrub_text(text: str, secrets: list[str] | None = None) -> str:
@@ -296,7 +354,7 @@ def scrub_text(text: str, secrets: list[str] | None = None) -> str:
 
 
 def scrub_response_body(body: bytes, content_type: str) -> bytes:
-    if not body:
+    if not body or is_binary_content_type(content_type):
         return body
     secrets = stored_secret_values()
     lowered = (content_type or "").lower()

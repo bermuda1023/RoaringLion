@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+import time
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
@@ -28,12 +29,13 @@ from app.services.calc_dispatch import execute_calc_payload
 from app.services.http_worker import (
     NonceReplayGuard,
     PayloadTooLargeError,
-    WORKER_SECRET_ENV,
     WORKER_SHARED_STORAGE_ENV,
+    compute_hmac_signature,
     is_valid_nonce,
     max_compressed_wire_bytes,
     max_worker_clock_skew_s,
     pack_wire_body,
+    resolve_worker_secret,
     unpack_wire_body,
     verify_hmac_signature,
 )
@@ -61,7 +63,7 @@ async def worker_security_headers(request: Request, call_next):
     return response
 
 
-async def _read_verified_payload(request: Request) -> dict:
+async def _read_verified_payload(request: Request) -> tuple[dict, str, str]:
     content_length = request.headers.get("content-length")
     comp_cap = max_compressed_wire_bytes()
     if content_length:
@@ -71,29 +73,43 @@ async def _read_verified_payload(request: Request) -> dict:
         except ValueError:
             pass
 
-    raw_body = await request.body()
-    if len(raw_body) > comp_cap:
-        raise HTTPException(status_code=413, detail="Worker request exceeds compressed size limit.")
+    chunks: list[bytes] = []
+    seen = 0
+    async for chunk in request.stream():
+        seen += len(chunk)
+        if seen > comp_cap:
+            raise HTTPException(status_code=413, detail="Worker request exceeds compressed size limit.")
+        chunks.append(chunk)
+    raw_body = b"".join(chunks)
 
-    secret = (os.environ.get(WORKER_SECRET_ENV) or "").strip()
+    secret = resolve_worker_secret()
     require_secret = APPLIANCE_LOCKED or (
         (os.environ.get("KRAKEN_REQUIRE_WORKER_SECRET") or "").strip().lower()
         in {"1", "true", "yes", "on"}
     )
     if require_secret and not secret:
-        raise HTTPException(status_code=503, detail="Worker shared secret is required but not configured.")
+        raise HTTPException(
+            status_code=503,
+            detail="Worker shared secret is required (non-placeholder KRAKEN_WORKER_SECRET) but not configured.",
+        )
+    nonce = (request.headers.get("x-kraken-nonce") or "").strip()
     if secret:
         sig = request.headers.get("x-kraken-signature")
+        path_sig = request.headers.get("x-kraken-path-signature")
         ts = request.headers.get("x-kraken-timestamp")
-        nonce = request.headers.get("x-kraken-nonce")
         if not ts or not is_valid_nonce(nonce) or not verify_hmac_signature(
             secret, raw_body, sig, timestamp=ts, nonce=nonce
         ):
             raise HTTPException(status_code=401, detail="Invalid, expired, or missing worker HMAC signature.")
-        if not _NONCE_GUARD.check_and_record(nonce or "", ttl_s=float(max_worker_clock_skew_s() * 2)):
+        if path_sig is not None:
+            path_bound = request.url.path.encode("utf-8") + b"\n" + raw_body
+            if not verify_hmac_signature(secret, path_bound, path_sig, timestamp=ts, nonce=nonce):
+                raise HTTPException(status_code=401, detail="Worker HMAC signature does not match request path.")
+        if not _NONCE_GUARD.check_and_record(nonce, ttl_s=float(max_worker_clock_skew_s() * 2)):
             raise HTTPException(status_code=401, detail="Replayed worker request nonce detected.")
     try:
-        return unpack_wire_body(raw_body, content_encoding=request.headers.get("content-encoding"))
+        parsed = unpack_wire_body(raw_body, content_encoding=request.headers.get("content-encoding"))
+        return parsed, secret, nonce
     except PayloadTooLargeError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as exc:
@@ -138,29 +154,32 @@ def worker_health() -> dict:
         "heavyConcurrency": prof.heavy_concurrency,
         "solverEngineRev": SOLVER_ENGINE_REV,
         "retroEngineRev": RETRO_ENGINE_REV,
-        "hmacAuthEnabled": bool((os.environ.get(WORKER_SECRET_ENV) or "").strip()),
+        "hmacAuthEnabled": bool(resolve_worker_secret()),
         "antiReplayNonceEnabled": True,
         "sharedStorageEnabled": (os.environ.get(WORKER_SHARED_STORAGE_ENV) or "").strip().lower() in {"1", "true", "yes", "on"},
     }
 
 
+def _signed_worker_response(packed: bytes, *, secret: str, req_nonce: str) -> Response:
+    hdrs = {"Content-Encoding": "gzip"}
+    if secret and req_nonce:
+        resp_ts = str(int(time.time()))
+        hdrs["X-Kraken-Response-Timestamp"] = resp_ts
+        hdrs["X-Kraken-Response-Signature"] = compute_hmac_signature(
+            secret, packed, timestamp=resp_ts, nonce=req_nonce
+        )
+    return Response(content=packed, media_type="application/json", headers=hdrs)
+
+
 @worker_app.post("/internal/v1/optimizer")
 async def run_optimizer(request: Request) -> Response:
-    payload = await _read_verified_payload(request)
+    payload, secret, req_nonce = await _read_verified_payload(request)
     packed = await asyncio.to_thread(_run_optimizer_bounded, payload)
-    return Response(
-        content=packed,
-        media_type="application/json",
-        headers={"Content-Encoding": "gzip"},
-    )
+    return _signed_worker_response(packed, secret=secret, req_nonce=req_nonce)
 
 
 @worker_app.post("/internal/v1/calc")
 async def run_calc(request: Request) -> Response:
-    payload = await _read_verified_payload(request)
+    payload, secret, req_nonce = await _read_verified_payload(request)
     packed = await asyncio.to_thread(_run_calc_bounded, payload)
-    return Response(
-        content=packed,
-        media_type="application/json",
-        headers={"Content-Encoding": "gzip"},
-    )
+    return _signed_worker_response(packed, secret=secret, req_nonce=req_nonce)

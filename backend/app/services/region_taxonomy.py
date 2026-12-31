@@ -24,6 +24,7 @@ import csv
 import io
 import json
 import re
+import time
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -234,21 +235,53 @@ def _validate_regions(raw_regions: list[RegionDefinition]) -> list[RegionDefinit
     return cleaned
 
 
+_TAXONOMY_CACHE_VALUE: RegionTaxonomyConfig | None = None
+_TAXONOMY_CACHE_TS: float = 0.0
+_TAXONOMY_CACHE_TTL_S: float = 2.0
+
+
+def invalidate_region_taxonomy_cache() -> None:
+    global _TAXONOMY_CACHE_VALUE, _TAXONOMY_CACHE_TS
+    _TAXONOMY_CACHE_VALUE = None
+    _TAXONOMY_CACHE_TS = 0.0
+
+
+def region_taxonomy_signature(taxonomy: RegionTaxonomyConfig | None = None) -> str:
+    """Fast deterministic cache-key token for active region mappings (`'inactive'` when off)."""
+    tax = taxonomy if taxonomy is not None else load_region_taxonomy()
+    if not tax.active:
+        return "inactive"
+    return canonical_hash(
+        {
+            "active": True,
+            "v": tax.version,
+            "regions": [(r.region_code, list(r.areas)) for r in tax.regions],
+        }
+    )[:16]
+
+
 def load_region_taxonomy() -> RegionTaxonomyConfig:
     """Load persisted firm region taxonomy, falling back to inactive default template."""
+    global _TAXONOMY_CACHE_VALUE, _TAXONOMY_CACHE_TS
     override = _TAXONOMY_OVERRIDE.get()
     if override is not None:
         return override
+    now_mono = time.monotonic()
+    if _TAXONOMY_CACHE_VALUE is not None and (now_mono - _TAXONOMY_CACHE_TS) < _TAXONOMY_CACHE_TTL_S:
+        return _TAXONOMY_CACHE_VALUE
     try:
         with get_session() as db:
             rec = db.get(DeskPreferenceRecord, REGION_TAXONOMY_PREF_KEY)
             if rec is None or not rec.value_json:
-                return RegionTaxonomyConfig(
+                cfg = RegionTaxonomyConfig(
                     active=False,
                     regions=default_region_definitions(),
                     source="default",
                     version=1,
                 )
+                _TAXONOMY_CACHE_VALUE = cfg
+                _TAXONOMY_CACHE_TS = now_mono
+                return cfg
             parsed = json.loads(rec.value_json)
             if not isinstance(parsed, dict):
                 raise ValueError("Invalid taxonomy JSON")
@@ -258,7 +291,7 @@ def load_region_taxonomy() -> RegionTaxonomyConfig:
                 if isinstance(raw_regions, list)
                 else default_region_definitions()
             )
-            return RegionTaxonomyConfig(
+            cfg = RegionTaxonomyConfig(
                 active=bool(parsed.get("active", False)),
                 regions=regions,
                 source="saved",
@@ -266,6 +299,9 @@ def load_region_taxonomy() -> RegionTaxonomyConfig:
                 updated_by=str(parsed.get("updated_by") or ""),
                 version=max(1, int(parsed.get("version") or 1)),
             )
+            _TAXONOMY_CACHE_VALUE = cfg
+            _TAXONOMY_CACHE_TS = now_mono
+            return cfg
     except Exception:
         return RegionTaxonomyConfig(
             active=False,
@@ -277,6 +313,7 @@ def load_region_taxonomy() -> RegionTaxonomyConfig:
 
 def save_region_taxonomy(req: RegionTaxonomySaveRequest) -> RegionTaxonomyConfig:
     cleaned = _validate_regions(req.regions)
+    invalidate_region_taxonomy_cache()
     prev = load_region_taxonomy()
     actor = current_identity()
     actor_name = ((actor.name or actor.system_job) if actor else "") or "desk"
@@ -296,14 +333,25 @@ def save_region_taxonomy(req: RegionTaxonomySaveRequest) -> RegionTaxonomyConfig
             db.add(DeskPreferenceRecord(pref_key=REGION_TAXONOMY_PREF_KEY, value_json=json.dumps(doc)))
         else:
             rec.value_json = json.dumps(doc)
+        from app.services.audit_trail import record_settings_change
+
+        record_settings_change(
+            db,
+            summary=f"Region taxonomy saved ({'active' if req.active else 'inactive'}, {len(cleaned)} regions)",
+            before={"active": prev.active, "version": prev.version, "regionCount": len(prev.regions)},
+            after={"active": bool(req.active), "version": next_ver, "regionCount": len(cleaned)},
+        )
         db.commit()
 
-    # Invalidate downstream DAG & rollup caches immediately so new region rollups take effect
+    invalidate_region_taxonomy_cache()
+    # Invalidate downstream DAG, Deal Analytics & rollup caches immediately so new region rollups take effect
     try:
         from app.engine.slice_runner import clear_dag_cache
         from app.services.calc_cache import mark_results_stale
+        from app.services.deal_analytics_cache import clear_deal_analytics_cache
 
         clear_dag_cache()
+        clear_deal_analytics_cache()
         mark_results_stale()
     except Exception:
         pass
@@ -319,16 +367,28 @@ def save_region_taxonomy(req: RegionTaxonomySaveRequest) -> RegionTaxonomyConfig
 
 
 def reset_region_taxonomy() -> RegionTaxonomyConfig:
+    prev = load_region_taxonomy()
     with get_session() as db:
         rec = db.get(DeskPreferenceRecord, REGION_TAXONOMY_PREF_KEY)
         if rec is not None:
             db.delete(rec)
+            from app.services.audit_trail import record_settings_change
+
+            record_settings_change(
+                db,
+                summary="Region taxonomy reset to default starter template",
+                before={"active": prev.active, "version": prev.version},
+                after={"active": False, "version": 1},
+            )
             db.commit()
+    invalidate_region_taxonomy_cache()
     try:
         from app.engine.slice_runner import clear_dag_cache
         from app.services.calc_cache import mark_results_stale
+        from app.services.deal_analytics_cache import clear_deal_analytics_cache
 
         clear_dag_cache()
+        clear_deal_analytics_cache()
         mark_results_stale()
     except Exception:
         pass
@@ -607,7 +667,7 @@ def aggregate_yelt_by_taxonomy(
         "total_events": int(len(agg_ls)),
         "sum_loss": round(float(agg_ls.sum()), 4),
     })
-    return YeltTable(
+    out_yelt = YeltTable(
         sim_set_id=out_sid,
         name=name or f"{yelt.name} (Firm Regions)",
         event_catalog_id=yelt.event_catalog_id,
@@ -620,7 +680,9 @@ def aggregate_yelt_by_taxonomy(
         losses=agg_ls,
         content_hash=chash,
         region_peril_keys=new_keys,
+        peril_vendor_map=dict(yelt.peril_vendor_map) if getattr(yelt, "peril_vendor_map", None) else None,
     )
+    return out_yelt
 
 
 def preview_region_mapping(req: RegionMappingPreviewRequest) -> RegionMappingPreviewResponse:

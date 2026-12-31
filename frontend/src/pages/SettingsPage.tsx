@@ -174,12 +174,21 @@ function CatModelConnectionsPanel() {
   const [rmsRdmUsername, setRmsRdmUsername] = useState('');
   const [rmsRdmPassword, setRmsRdmPassword] = useState('');
   const [rmsRdmDriver, setRmsRdmDriver] = useState('ODBC Driver 18 for SQL Server');
+  const [rmsRdmEncrypt, setRmsRdmEncrypt] = useState(true);
+  const [rmsRdmTrustServerCert, setRmsRdmTrustServerCert] = useState(false);
   const [rmsRdmDefaultPerspective, setRmsRdmDefaultPerspective] = useState<'GU' | 'GR' | 'RL' | 'RP' | 'PF' | 'SS'>('RL');
   const [rmsRdmDefaultGranularity, setRmsRdmDefaultGranularity] = useState<'AREA' | 'STATE' | 'CRESTA' | 'PORTFOLIO'>('STATE');
   const [rmsRdmEltTable, setRmsRdmEltTable] = useState('');
   const [rmsRdmPltTable, setRmsRdmPltTable] = useState('');
   const [rmsRdmRateTable, setRmsRdmRateTable] = useState('');
   const [rmsRdmAreaCol, setRmsRdmAreaCol] = useState('');
+  const [rmsRdmExtraOverrides, setRmsRdmExtraOverrides] = useState<Record<string, string>>({});
+  const [rdmPullAnalysisId, setRdmPullAnalysisId] = useState('');
+  const [rdmPullName, setRdmPullName] = useState('');
+  const [rdmPullPeril, setRdmPullPeril] = useState<'EQ' | 'WS' | 'CS' | 'WT' | 'WF'>('EQ');
+  const [rdmPullTableKind, setRdmPullTableKind] = useState<'ELT' | 'PLT'>('ELT');
+  const [rdmPullReconcileAll, setRdmPullReconcileAll] = useState(false);
+  const [rdmPullResult, setRdmPullResult] = useState<Record<string, unknown> | null>(null);
   const [primaryRollupVendor, setPrimaryRollupVendor] = useState<'RMS' | 'AIR'>('RMS');
   const [defaultExposureSource, setDefaultExposureSource] = useState<'RMS' | 'AIR'>('RMS');
 
@@ -217,6 +226,8 @@ function CatModelConnectionsPanel() {
     setRmsRdmAuthMode(d.rmsRdmAuthMode === 'SQL_LOGIN' ? 'SQL_LOGIN' : 'KERBEROS_AD');
     setRmsRdmUsername(d.rmsRdmUsername || '');
     setRmsRdmDriver(d.rmsRdmDriver || 'ODBC Driver 18 for SQL Server');
+    setRmsRdmEncrypt(d.rmsRdmEncrypt ?? true);
+    setRmsRdmTrustServerCert(d.rmsRdmTrustServerCert ?? false);
     setRmsRdmDefaultPerspective(d.rmsRdmDefaultPerspective || 'RL');
     setRmsRdmDefaultGranularity(d.rmsRdmDefaultGranularity || 'STATE');
     const ov = d.rmsRdmSchemaOverrides || {};
@@ -224,6 +235,19 @@ function CatModelConnectionsPanel() {
     setRmsRdmPltTable(ov.pltTable || ov.plt_table || '');
     setRmsRdmRateTable(ov.eventRateTable || ov.event_rate_table || '');
     setRmsRdmAreaCol(ov.areaCol || ov.area_col || '');
+    const uiKeys = new Set([
+      'eltTable',
+      'elt_table',
+      'pltTable',
+      'plt_table',
+      'eventRateTable',
+      'event_rate_table',
+      'areaCol',
+      'area_col',
+    ]);
+    setRmsRdmExtraOverrides(
+      Object.fromEntries(Object.entries(ov).filter(([k, v]) => !uiKeys.has(k) && Boolean(v))),
+    );
     setPrimaryRollupVendor(d.primaryRollupVendor === 'AIR' ? 'AIR' : 'RMS');
     setDefaultExposureSource(d.defaultExposureSource === 'AIR' ? 'AIR' : 'RMS');
   }, [connQ.data]);
@@ -257,16 +281,21 @@ function CatModelConnectionsPanel() {
         rmsRdmUsername,
         rmsRdmPassword: rmsRdmPassword || null,
         rmsRdmDriver,
+        rmsRdmEncrypt,
+        rmsRdmTrustServerCert,
         rmsRdmDefaultPerspective,
         rmsRdmDefaultGranularity,
-        rmsRdmSchemaOverrides: Object.fromEntries(
-          [
-            ['eltTable', rmsRdmEltTable.trim()],
-            ['pltTable', rmsRdmPltTable.trim()],
-            ['eventRateTable', rmsRdmRateTable.trim()],
-            ['areaCol', rmsRdmAreaCol.trim()],
-          ].filter(([, v]) => Boolean(v)),
-        ),
+        rmsRdmSchemaOverrides: {
+          ...rmsRdmExtraOverrides,
+          ...Object.fromEntries(
+            [
+              ['eltTable', rmsRdmEltTable.trim()],
+              ['pltTable', rmsRdmPltTable.trim()],
+              ['eventRateTable', rmsRdmRateTable.trim()],
+              ['areaCol', rmsRdmAreaCol.trim()],
+            ].filter(([, v]) => Boolean(v)),
+          ),
+        },
         primaryRollupVendor,
         defaultExposureSource,
       }),
@@ -303,6 +332,27 @@ function CatModelConnectionsPanel() {
         { target },
       ),
     onSuccess: (res) => setTestResult(res),
+  });
+
+  const rdmPullMut = useMutation({
+    mutationFn: (dryRun: boolean) =>
+      postJson<Record<string, unknown>>('/api/cat-models/rdm/pull', {
+        analysisId: Number(rdmPullAnalysisId) || 0,
+        name: rdmPullName.trim(),
+        peril: rdmPullPeril,
+        perspective: rmsRdmDefaultPerspective,
+        tableKind: rdmPullTableKind,
+        granularity: rmsRdmDefaultGranularity,
+        reconcileAreaToAll: rdmPullReconcileAll,
+        dryRun,
+      }),
+    onSuccess: (res) => {
+      setRdmPullResult(res);
+      if (res.mode === 'live') {
+        qc.invalidateQueries({ queryKey: ['simSets'] });
+        qc.invalidateQueries({ queryKey: ['sim-sets'] });
+      }
+    },
   });
 
   const d = connQ.data;
@@ -720,12 +770,17 @@ function CatModelConnectionsPanel() {
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>ODBC Driver</span>
-            <input
-              type="text"
+            <select
               aria-label="RMS RDM ODBC Driver"
               value={rmsRdmDriver}
               onChange={(e) => setRmsRdmDriver(e.target.value)}
-            />
+            >
+              <option value="ODBC Driver 18 for SQL Server">ODBC Driver 18 for SQL Server</option>
+              <option value="ODBC Driver 17 for SQL Server">ODBC Driver 17 for SQL Server</option>
+              <option value="ODBC Driver 13 for SQL Server">ODBC Driver 13 for SQL Server</option>
+              <option value="SQL Server">SQL Server</option>
+              <option value="FreeTDS">FreeTDS</option>
+            </select>
           </label>
           {rmsRdmAuthMode === 'SQL_LOGIN' && (
             <>
@@ -754,6 +809,24 @@ function CatModelConnectionsPanel() {
             </>
           )}
         </div>
+        <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 10, fontSize: 12 }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <input
+              type="checkbox"
+              checked={rmsRdmEncrypt}
+              onChange={(e) => setRmsRdmEncrypt(e.target.checked)}
+            />
+            Encrypt SQL Server TLS Connection
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <input
+              type="checkbox"
+              checked={rmsRdmTrustServerCert}
+              onChange={(e) => setRmsRdmTrustServerCert(e.target.checked)}
+            />
+            Trust Self-Signed Internal SQL Server Certificate
+          </label>
+        </div>
         <details style={{ marginTop: 10 }}>
           <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--text-muted)' }}>
             Advanced RDM Schema Table &amp; Column Overrides (Optional)
@@ -776,6 +849,91 @@ function CatModelConnectionsPanel() {
               <input type="text" value={rmsRdmAreaCol} onChange={(e) => setRmsRdmAreaCol(e.target.value)} placeholder="AREACODE" />
             </label>
           </div>
+        </details>
+        <details style={{ marginTop: 10 }}>
+          <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--text-muted)' }}>
+            Direct Pull Analysis from RMS RDM (Area/State ELT or PLT)
+          </summary>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 8, marginTop: 8, fontSize: 12 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>RDM Analysis ID (ANLSID)</span>
+              <input
+                type="number"
+                min={1}
+                value={rdmPullAnalysisId}
+                onChange={(e) => setRdmPullAnalysisId(e.target.value)}
+                placeholder="e.g. 4058"
+              />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Loss Set Name (optional)</span>
+              <input
+                type="text"
+                value={rdmPullName}
+                onChange={(e) => setRdmPullName(e.target.value)}
+                placeholder="RMS 24.0 US EQ Nationwide"
+              />
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Peril</span>
+              <select value={rdmPullPeril} onChange={(e) => setRdmPullPeril(e.target.value as 'EQ' | 'WS' | 'CS' | 'WT' | 'WF')}>
+                <option value="EQ">EQ — Earthquake</option>
+                <option value="WS">WS — Windstorm / Hurricane</option>
+                <option value="CS">CS — Convective Storm</option>
+                <option value="WT">WT — Winterstorm</option>
+                <option value="WF">WF — Wildfire</option>
+              </select>
+            </label>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>RDM Result Table</span>
+              <select value={rdmPullTableKind} onChange={(e) => setRdmPullTableKind(e.target.value as 'ELT' | 'PLT')}>
+                <option value="ELT">ELT (Rust Rayon 100k Sim)</option>
+                <option value="PLT">PLT / HD Period Loss Table</option>
+              </select>
+            </label>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: 8 }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+              <input
+                type="checkbox"
+                checked={rdmPullReconcileAll}
+                onChange={(e) => setRdmPullReconcileAll(e.target.checked)}
+              />
+              Reconcile Area Losses to Portfolio ALL Row
+            </label>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={rdmPullMut.isPending || !rdmPullAnalysisId}
+              onClick={() => rdmPullMut.mutate(true)}
+            >
+              Preview SQL Plan (Dry Run)
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={rdmPullMut.isPending || !rdmPullAnalysisId}
+              onClick={() => rdmPullMut.mutate(false)}
+            >
+              {rdmPullMut.isPending ? 'Pulling…' : 'Pull into Loss Catalog'}
+            </button>
+          </div>
+          {rdmPullMut.isError && (
+            <div className="error-banner" style={{ marginTop: 8 }}>
+              {String((rdmPullMut.error as Error).message)}
+            </div>
+          )}
+          {rdmPullResult && (
+            <div className="card" style={{ marginTop: 8, padding: 8, fontSize: 11.5 }}>
+              <div>
+                <strong>[{String(rdmPullResult.mode || '').toUpperCase()}]</strong>{' '}
+                {String(rdmPullResult.message || 'RDM pull completed.')}
+              </div>
+              {typeof rdmPullResult.sql === 'string' && (
+                <pre style={{ margin: '6px 0 0', whiteSpace: 'pre-wrap', fontSize: 11 }}>{rdmPullResult.sql}</pre>
+              )}
+            </div>
+          )}
         </details>
       </div>
     </section>

@@ -123,6 +123,15 @@ def is_valid_nonce(raw: str | None) -> bool:
     return all(ch.isalnum() or ch in "-_" for ch in text)
 
 
+def resolve_worker_secret(env: Mapping[str, str] | None = None) -> str:
+    """Return configured shared worker HMAC secret, rejecting `.env.example` `CHANGE_ME*` placeholders."""
+    source = _resolve_env(env)
+    raw = (source.get(WORKER_SECRET_ENV) or "").strip()
+    if not raw or raw.upper().startswith("CHANGE_ME"):
+        return ""
+    return raw
+
+
 def is_http_worker_configured(env: Mapping[str, str] | None = None) -> bool:
     source = os.environ if env is None else env
     url = (source.get(WORKER_URL_ENV) or "").strip()
@@ -334,22 +343,24 @@ def invoke_http_worker(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Send a compressed, timestamped & nonce-signed HMAC compute job to ``kraken-worker``."""
-    source = os.environ if env is None else env
+    source = _resolve_env(env)
     base_url = (source.get(WORKER_URL_ENV) or "").strip().rstrip("/")
     if not base_url:
         raise RuntimeError("KRAKEN_WORKER_URL is not configured")
-    secret = (source.get(WORKER_SECRET_ENV) or "").strip()
+    secret = resolve_worker_secret(source)
     try:
         timeout_s = float((source.get(WORKER_TIMEOUT_ENV) or "").strip() or DEFAULT_WORKER_TIMEOUT_S)
     except ValueError:
         timeout_s = DEFAULT_WORKER_TIMEOUT_S
 
+    clean_ep = "/" + endpoint_path.lstrip("/")
     wire_bytes = pack_wire_body(payload)
     headers: dict[str, str] = {
         "Content-Type": "application/json",
         "Content-Encoding": "gzip",
         "Accept-Encoding": "gzip",
     }
+    nonce = ""
     if secret:
         ts = str(int(time.time()))
         nonce = secrets.token_hex(16)
@@ -358,19 +369,50 @@ def invoke_http_worker(
         headers["X-Kraken-Signature"] = compute_hmac_signature(
             secret, wire_bytes, timestamp=ts, nonce=nonce
         )
+        headers["X-Kraken-Path-Signature"] = compute_hmac_signature(
+            secret, clean_ep.encode("utf-8") + b"\n" + wire_bytes, timestamp=ts, nonce=nonce
+        )
 
-    url = f"{base_url}/{endpoint_path.lstrip('/')}"
+    url = f"{base_url}{clean_ep}"
+    comp_cap = max_compressed_wire_bytes(source)
+    decomp_cap = max_decompressed_wire_bytes(source)
     if _CUSTOM_TRANSPORT_DISPATCHER is not None:
         status_code, resp_bytes = _CUSTOM_TRANSPORT_DISPATCHER(url, wire_bytes, headers, timeout_s)
         resp_encoding = "gzip" if resp_bytes[:2] == b"\x1f\x8b" else ""
     else:
         with httpx.Client(timeout=timeout_s) as client:
-            resp = client.post(url, content=wire_bytes, headers=headers)
-            status_code = resp.status_code
-            resp_bytes = resp.content
-            resp_encoding = resp.headers.get("content-encoding", "")
+            with client.stream("POST", url, content=wire_bytes, headers=headers) as resp:
+                status_code = resp.status_code
+                resp_encoding = resp.headers.get("content-encoding", "")
+                resp_sig = resp.headers.get("x-kraken-response-signature")
+                resp_ts = resp.headers.get("x-kraken-response-timestamp")
+                # Note: `resp.iter_raw()` reads compressed wire bytes before httpx auto-gunzip
+                raw_chunks: list[bytes] = []
+                seen = 0
+                for piece in resp.iter_raw():
+                    seen += len(piece)
+                    if seen > comp_cap:
+                        raise PayloadTooLargeError(
+                            f"Compressed worker response exceeded safety cap ({comp_cap} bytes)."
+                        )
+                    raw_chunks.append(piece)
+                resp_bytes = b"".join(raw_chunks)
+                if status_code < 400 and secret:
+                    if not resp_sig or not resp_ts or not verify_hmac_signature(
+                        secret,
+                        resp_bytes,
+                        resp_sig,
+                        timestamp=resp_ts,
+                        nonce=nonce,
+                    ):
+                        raise RuntimeError("Kraken compute worker response failed HMAC authenticity check.")
 
     if status_code >= 400:
         raise RuntimeError(f"Kraken compute worker returned HTTP {status_code}")
 
-    return unpack_wire_body(resp_bytes, content_encoding=resp_encoding)
+    return unpack_wire_body(
+        resp_bytes,
+        content_encoding=resp_encoding,
+        max_compressed_bytes=comp_cap,
+        max_decompressed_bytes=decomp_cap,
+    )

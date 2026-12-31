@@ -34,7 +34,7 @@ import type { GraphNodeSpec, GraphSpec, GraphTemplate, ProgrammeDeal } from '../
 import { applyCmsLayerSuggestion, claimedPricingLinks, SUGGESTED_FROM_PARAM } from '../utils/cmsLayerSuggestion';
 import { nodeAccent } from '../utils/nodeAccent';
 import { connectNodes, removeEdge } from '../utils/pricingBind';
-import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource, type LossFileRef } from '../utils/filterOptions';
+import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource, type FilterRegionTaxonomy, type LossFileRef } from '../utils/filterOptions';
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
 import { fmtMoneyB, fmtMoneyM, fmtNum, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
 import { canvasLossIsUnknown } from '../utils/layerRollup';
@@ -195,6 +195,18 @@ export function StructuringStudio({
   }, [selectedProg.programmeId, selectedProg.graph.version]);
 
   const simSetsQ = useQuery({ queryKey: ['simSets'], queryFn: () => api.listSimSets() });
+  const regionTaxQ = useQuery({
+    queryKey: ['region-taxonomy'],
+    queryFn: async () => {
+      try {
+        return await fetchJson<FilterRegionTaxonomy>('/api/settings/region-taxonomy');
+      } catch {
+        return null;
+      }
+    },
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
   const modelRunsQ = useQuery({
     queryKey: ['modelRuns'],
     queryFn: () =>
@@ -2113,7 +2125,13 @@ export function StructuringStudio({
                     return Array.from(found).sort((a, b) => a.localeCompare(b));
                   })();
 
-                  const choices = filterChoices(draftGraph, selectedNode.nodeId, simFiles, selectedProg.simSetId);
+                  const choices = filterChoices(
+                    draftGraph,
+                    selectedNode.nodeId,
+                    simFiles,
+                    selectedProg.simSetId,
+                    regionTaxQ.data,
+                  );
                   const selectedFilter = { zones: selZones, perils: selPerils, regionPerils: selRps };
                   const offered = offeredFilterChoices(choices, selectedFilter);
                   const outside = selectionOutsideSource(choices, selectedFilter);

@@ -27,10 +27,6 @@ import shutil
 import subprocess
 import sys
 
-from Cython.Build import cythonize
-from setuptools import Distribution, Extension
-from setuptools.command.build_ext import build_ext
-
 # Directories whose modules are compiled to native stripped C-extension (.so) binaries
 NATIVE_SO_PACKAGES = ("engine", "exposure", "adapters", "services")
 
@@ -55,12 +51,20 @@ def _patch_appliance_licensing(backend_dir: Path, vendor_public_key: str, *, all
         raw_key = bytes.fromhex(key)
         if len(raw_key) != 32:
             raise RuntimeError("KRAKEN_VENDOR_PUBLIC_KEY must be exactly 64 hex chars (32-byte Ed25519 public key)")
-        # Validate that the public key lies on the Ed25519 curve before baking it into the binary
+        # Validate that the public key lies on the Ed25519 curve, is non-torsion, and is not the dev placeholder key
         sys.path.insert(0, str(backend_dir))
         try:
-            from app.services.licensing import _decode_point
+            from app.services.licensing import DEFAULT_VENDOR_PUBLIC_KEY_HEX, is_valid_ed25519_public_key
 
-            _decode_point(raw_key)
+            if not allow_dev_key and key.lower() == DEFAULT_VENDOR_PUBLIC_KEY_HEX.strip().lower():
+                raise RuntimeError(
+                    "Refusing to bake placeholder DEFAULT_VENDOR_PUBLIC_KEY_HEX into customer appliance "
+                    "(pass --allow-dev-key ONLY for internal CI smoke tests)."
+                )
+            if not is_valid_ed25519_public_key(raw_key):
+                raise RuntimeError(
+                    "KRAKEN_VENDOR_PUBLIC_KEY is not a valid prime-order Ed25519 public key (off-curve or low-order torsion point)."
+                )
         finally:
             if sys.path and sys.path[0] == str(backend_dir):
                 sys.path.pop(0)
@@ -101,6 +105,10 @@ def _collect_targets(app_dir: Path) -> tuple[list[Path], list[Path]]:
 def _compile_native_extensions(backend_dir: Path, so_targets: list[Path]) -> None:
     if not so_targets:
         return
+    from Cython.Build import cythonize
+    from setuptools import Distribution, Extension
+    from setuptools.command.build_ext import build_ext
+
     extensions: list[Extension] = []
     for py_file in so_targets:
         rel_no_ext = py_file.relative_to(backend_dir).with_suffix("")

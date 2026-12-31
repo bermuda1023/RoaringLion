@@ -42,9 +42,7 @@ jobs:
             appliance:
               - 'Dockerfile.appliance'
               - 'backend/scripts/compile_appliance.py'
-              - 'backend/app/services/licensing.py'
-              - 'backend/app/worker_app.py'
-              - 'backend/app/main.py'
+              - 'backend/app/**'
               - 'backend/pyproject.toml'
               - 'engine/**'
               - '.github/workflows/ci.yml'

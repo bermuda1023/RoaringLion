@@ -148,6 +148,8 @@ def _structural_key(
     other_fits: dict[str, list[dict[str, Any]]],
     primary_vendor: str,
 ) -> str:
+    from app.services.region_taxonomy import region_taxonomy_signature
+
     payload = {
         "subject": _programme_sig(subject),
         "book": [_programme_sig(p) for p in sorted(book, key=lambda item: item.programme_id)],
@@ -157,6 +159,7 @@ def _structural_key(
         "yeltMap": [[k, _yelt_hash(v)] for k, v in sorted((yelt_by_sim_id or {}).items())],
         "bookYeltMap": [[k, _yelt_hash(v)] for k, v in sorted((book_yelt_by_sim_id or {}).items())],
         "primaryVendor": primary_vendor,
+        "regionTaxonomy": region_taxonomy_signature(),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()

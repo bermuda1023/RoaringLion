@@ -1822,7 +1822,10 @@ def create_extended_router(
 
     @router.get("/api/preferences/{pref_key}", response_model=PreferenceOut)
     def read_preference(pref_key: str) -> PreferenceOut:
-        found = get_preference(pref_key)
+        try:
+            found = get_preference(pref_key)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         if found is None:
             return PreferenceOut(pref_key=pref_key, value=None)
         return found
@@ -1831,12 +1834,17 @@ def create_extended_router(
     def write_preference(pref_key: str, body: PreferenceWrite) -> PreferenceOut:
         try:
             return save_preference(pref_key, body.value)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.delete("/api/preferences/{pref_key}")
     def remove_preference(pref_key: str) -> dict[str, Any]:
-        return {"deleted": delete_preference(pref_key), "prefKey": pref_key}
+        try:
+            return {"deleted": delete_preference(pref_key), "prefKey": pref_key}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @router.post("/api/intake/parse-slip", response_model=SlipIntakeDraft)
     def parse_slip(payload: SlipTextPayload) -> SlipIntakeDraft:
@@ -3216,7 +3224,10 @@ def create_extended_router(
 
     @router.post("/api/sim-sets/{sim_set_id}/aggregate-regions")
     def post_aggregate_sim_set_regions(sim_set_id: str, payload: dict | None = None) -> dict:
+        from app.db.models import SimSetRecord
+        from app.engine.trial_map import BOOK_TRIALS
         from app.models.domain import BreadcrumbStep
+        from app.services.lineage import canonical_hash
         from app.services.region_taxonomy import aggregate_yelt_by_taxonomy, load_region_taxonomy
 
         body = payload or {}
@@ -3225,8 +3236,24 @@ def create_extended_router(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"Simulation Set {sim_set_id} not found") from exc
         tax = load_region_taxonomy()
+        if not tax.active and not bool(body.get("allowInactive", False)):
+            raise HTTPException(
+                status_code=422,
+                detail="Region Mapping Taxonomy is inactive. Activate Region Mapping in Settings -> Region Mapping before generating a derived regional SimSet.",
+            )
+        with get_session() as db:
+            src_rec = db.get(SimSetRecord, sim_set_id)
+            is_industry = bool(src_rec.is_industry_catalog) if src_rec is not None else False
         custom_name = str(body.get("name") or "").strip() or f"{src_yelt.name} (Firm Regions)"
-        new_sid = f"sim-reg-{sim_set_id[-8:]}-{tax.version}"
+        hash_tag = canonical_hash(
+            {
+                "src": sim_set_id,
+                "src_hash": src_yelt.content_hash,
+                "tax_v": tax.version,
+                "regions": [(r.region_code, list(r.areas)) for r in tax.regions],
+            }
+        )[:8]
+        new_sid = f"sim-reg-{hash_tag}-v{tax.version}"
         agg_yelt = aggregate_yelt_by_taxonomy(src_yelt, taxonomy=tax, sim_set_id=new_sid, name=custom_name)
         detail = sim_store.register_derived(
             agg_yelt,
@@ -3240,7 +3267,10 @@ def create_extended_router(
                 )
             ],
             parameters={"source_sim_set_id": sim_set_id, "region_taxonomy_version": tax.version},
+            is_industry=is_industry,
         )
+        if not is_industry and int(detail.num_trials) != BOOK_TRIALS:
+            sim_store.ensure_book_view(detail.sim_set_id)
         return detail.model_dump(by_alias=True)
 
     # ── RMS RDM / Results Database Direct-Pull Schema & Execution ──

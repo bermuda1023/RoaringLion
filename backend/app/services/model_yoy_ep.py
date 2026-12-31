@@ -395,24 +395,49 @@ def _eval_node_ep_splits(
         if share > 1e-8 and abs(share - 1.0) > 1e-9:
             ev_100 = ev_100 / share
 
+    from app.services.region_taxonomy import remap_keys_for_ep_splits
+
     ev_contig = np.ascontiguousarray(ev_100, dtype=np.float64)
     trials_contig = np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32)
     eids_contig = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
     rps_contig = np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)
     norm_keys = _normalize_rp_keys(rp_keys_for(yelt))
+    mapped_keys, region_names, rp_lut, _extra_labels = remap_keys_for_ep_splits(norm_keys)
+    if rp_lut is not None and len(rps_contig) > 0:
+        safe_idx = np.clip(rps_contig, 0, max(len(rp_lut) - 1, 0))
+        eff_rps = np.ascontiguousarray(
+            np.where((rps_contig >= 0) & (rps_contig < len(rp_lut)), rp_lut[safe_idx], rps_contig),
+            dtype=np.int32,
+        )
+    else:
+        eff_rps = rps_contig
     num_trials = max(1, int(yelt.num_trials))
 
-    raw = json.loads(
-        rle.portfolio_ep_splits(
-            ev_contig,
-            trials_contig,
-            eids_contig,
-            rps_contig,
-            num_trials,
-            return_periods,
-            norm_keys,
+    if region_names is not None:
+        raw = json.loads(
+            rle.portfolio_ep_splits(
+                ev_contig,
+                trials_contig,
+                eids_contig,
+                eff_rps,
+                num_trials,
+                return_periods,
+                mapped_keys,
+                region_names,
+            )
         )
-    )
+    else:
+        raw = json.loads(
+            rle.portfolio_ep_splits(
+                ev_contig,
+                trials_contig,
+                eids_contig,
+                eff_rps,
+                num_trials,
+                return_periods,
+                mapped_keys,
+            )
+        )
 
     total_aal = round(float(np.sum(ev_contig)) / float(num_trials), 4)
     # Compute total SD & max_year from annual sums per trial for completeness

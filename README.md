@@ -99,8 +99,9 @@ PYTHONPATH=. uvicorn app.main:app --reload --port 8000
 
 > **Migrating an existing local SQLite database to PostgreSQL:**
 > ```bash
-> DATABASE_URL="postgresql+psycopg://user:pass@host:5432/kraken" \
->   python backend/scripts/migrate_sqlite_to_postgres.py --sqlite-path backend/data/roaring_lion.db
+> python backend/scripts/migrate_sqlite_to_postgres.py \
+>   --sqlite-url sqlite:///backend/data/roaring_lion.db \
+>   --postgres-url "postgresql+psycopg://user:pass@host:5432/kraken"
 > ```
 
 ### 3. Install & Start Frontend Workbench (`:5173`)

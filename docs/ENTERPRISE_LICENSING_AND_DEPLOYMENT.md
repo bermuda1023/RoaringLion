@@ -116,9 +116,9 @@ Every `KRL1.<payload>.<sig>` certificate enforces four runtime controls offline 
 
 1. **Feature Route Gating (`features` claim):** Passing `--features all` (default) unlocks every module. Restricting `features` gates specific API route families (`HTTP 403` with `licenseStatus: "FEATURE_NOT_LICENSED"`):
    - `optimizer` → `/api/optimizer/*`
-   - `live_weather` → `/api/exposure/live-weather/*` and `/api/live-weather/*`
+   - `live_weather` → `/api/live/*`, `/api/exposure/live-weather/*`, `/api/live-weather/*`, and `/api/exposure/overlays/{live-storms,recon,wildfire,flood}`
    - `shadow_revaluation` → `/api/cat-models/book-revaluation`
-   - `cat_model_api` → `/api/cat-models/*` and `/api/model-runs/*`
+   - `cat_model_api` → `/api/cat-models/*`, `/api/model-runs/*`, `/api/settings/cat-model-connections*`, `/api/programmes/*/model-recipe/execute`, and `/api/program-changes/*/rerun`
    - Core underwriting routes (Programs, Burn & Claims, Structuring Studio, Portfolio Returns, Exposure Map, Exports) remain accessible under any valid license.
 2. **Central Programme Cap (`maxProgrammes` claim):** Enforced centrally inside `ContractStore.create_contract` and `enforce_programme_cap`, covering every creation path (`/api/contracts`, `/api/ilw/promote`, `/api/contracts/{id}/renew`, and `/api/submissions/{id}/confirm`). Exceeding the cap returns `HTTP 403` (`PROGRAMME_CAP_REACHED`).
 3. **Rolling 30-Day Active Seat Cap (`maxSeats` claim):** Under `KRAKEN_AUTH_MODE=trusted_proxy`, verified SSO user identities are tracked in a rolling 30-day window (`SEAT_WINDOW_DAYS = 30`, persisted in `DeskPreferenceRecord`). New users beyond `maxSeats` receive `HTTP 403` (`SEAT_LIMIT_REACHED`).
@@ -128,7 +128,7 @@ Every `KRL1.<payload>.<sig>` certificate enforces four runtime controls offline 
 Exempt from license/auth blocking so load balancers and SIEM monitors can always inspect appliance state without leaking secrets. Its top-level `status` reports:
 - `"ok"` — license is `VALID` / `GRACE_PERIOD` (or dev unenforced) **and** authentication posture is properly configured.
 - `"license_blocked"` — license is `MISSING`, `INVALID_FORMAT`, `INVALID_SIGNATURE`, `EXPIRED`, `CLOCK_ROLLBACK`, or `MODE_NOT_PERMITTED`.
-- `"auth_unconfigured"` — `APPLIANCE_LOCKED=True` with no valid proxy trust (`KRAKEN_AUTH_PROXY_SECRET` / `KRAKEN_TRUSTED_PROXY_CIDRS`) and `KRAKEN_ALLOW_UNAUTHENTICATED_LAN` off, or `KRAKEN_AUTH_MODE=trusted_proxy` with neither secret nor CIDR allowlist set.
+- `"auth_unconfigured"` — `APPLIANCE_LOCKED=True` with no valid proxy trust (non-placeholder `KRAKEN_AUTH_PROXY_SECRET` / `KRAKEN_TRUSTED_PROXY_CIDRS`), no valid non-expired `KRAKEN_API_KEYS_JSON` / `KRAKEN_API_KEYS_FILE`, and `KRAKEN_ALLOW_UNAUTHENTICATED_LAN` off; or `KRAKEN_AUTH_MODE=trusted_proxy` / `api_key` missing its required credentials. When routing traffic through the bundled `web` Nginx container (`docker-compose.onprem.yml` / `docker-compose.cloud.yml`), always anchor `trusted_proxy` with `KRAKEN_AUTH_PROXY_SECRET` rather than Docker bridge CIDRs alone.
 
 ---
 
@@ -144,7 +144,8 @@ Exempt from license/auth blocking so load balancers and SIEM monitors can always
 | `KRAKEN_TRIM_MEMORY` | Profile-scaled | Forces glibc `malloc_trim` after heavy evals (`true` on `<8 GB`, `false` on high-RAM `onprem`/`enterprise_cloud`). |
 | `KRAKEN_LICENSE_KEY` | *(required in appliance)* | Signed offline Ed25519 certificate `KRL1.<payload>.<signature>`. |
 | `KRAKEN_REQUIRE_LICENSE` | `0` (forced `1` in appliance) | Enables license verification in non-appliance builds (`APPLIANCE_LOCKED=True` ignores overrides). |
-| `KRAKEN_AUTH_MODE` | `none` (`trusted_proxy` in customer bundle) | Set `trusted_proxy` for Entra ID / Okta / ALB OIDC reverse-proxy SSO identity verification. |
+| `KRAKEN_AUTH_MODE` | `none` (`trusted_proxy` in customer bundle) | Set `trusted_proxy` for Entra ID / Okta / ALB OIDC reverse-proxy SSO, or `api_key` for headless service-key engine operation (`/api/v1/*`). |
+| `KRAKEN_API_KEYS_FILE` / `KRAKEN_API_KEYS_JSON` | *(unset)* | Scoped SHA-256 service API keys (`read`, `compute`, `write`, `admin`) for `KRAKEN_AUTH_MODE=api_key` or hybrid SSO + programmatic access. |
 | `KRAKEN_AUTH_USER_HEADER` | `X-Auth-Request-User` | Header injected by the trusted SSO reverse proxy carrying the authenticated user identity. |
 | `KRAKEN_AUTH_PROXY_SECRET` | *(unset)* | Shared secret injected by the reverse proxy as `X-Kraken-Proxy-Secret` (verified constant-time). |
 | `KRAKEN_TRUSTED_PROXY_CIDRS` | *(unset)* | Comma-separated IP/CIDR allowlist of trusted reverse-proxy socket peers (e.g. `10.0.1.0/24`). |

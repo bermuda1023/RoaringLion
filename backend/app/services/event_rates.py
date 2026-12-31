@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+import re
 
 import numpy as np
 import pyarrow as pa
@@ -24,6 +25,8 @@ from app.engine.elt_simulator import deterministic_non_seasonal_day
 from app.services.loss_catalogue import (
     CatalogueError,
     maybe_decompress_gzip,
+    peek_csv_event_col_override,
+    polars_series_to_u64,
     validate_csv_not_truncated,
 )
 
@@ -33,7 +36,7 @@ _DAY_COLS = {"day_of_year", "day", "doy", "event_day", "eventday"}
 
 
 def _norm_col(name: str) -> str:
-    return "".join(ch if ch.isalnum() else "_" for ch in name.strip().lower()).strip("_")
+    return re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
 
 
 def _find(header: list[str], candidates: set[str]) -> str | None:
@@ -72,11 +75,13 @@ def _parse_event_rate_arrays(
         df = pl.read_parquet(io.BytesIO(data))
     else:
         validate_csv_not_truncated(data)
+        ev_overrides = peek_csv_event_col_override(data, _EVENT_COLS)
         try:
             df = pl.read_csv(
                 io.BytesIO(data),
                 infer_schema_length=10_000,
                 truncate_ragged_lines=False,
+                schema_overrides=ev_overrides or None,
             )
         except Exception as exc:
             raise CatalogueError(f"Event-rate CSV could not be parsed cleanly: {exc}") from exc
@@ -96,18 +101,17 @@ def _parse_event_rate_arrays(
     if df.height == 0:
         raise CatalogueError("The event-rate table has no rows.")
 
+    ev_u64 = polars_series_to_u64(df[event_col], label="Event-rate table")
+    if df[rate_col].null_count() > 0:
+        raise CatalogueError("Event-rate table has a blank or null Rate.")
     try:
-        ev_arr = df[event_col].cast(pl.Float64).to_numpy()
-        rt_arr = df[rate_col].cast(pl.Float64).to_numpy()
+        rt_arr = df[rate_col].cast(pl.Float64, strict=True).to_numpy()
     except Exception as exc:
-        raise CatalogueError("Event-rate table has a non-numeric EventID or Rate.") from exc
+        raise CatalogueError("Event-rate table has a non-numeric Rate.") from exc
 
-    if np.any(~np.isfinite(ev_arr)) or np.any(ev_arr < 0):
-        raise CatalogueError("Event-rate table has an invalid or blank EventID.")
     if np.any(~np.isfinite(rt_arr)) or np.any(rt_arr < 0):
         raise CatalogueError("Event-rate table has a negative, NaN, or non-finite Rate.")
 
-    ev_u64 = np.ascontiguousarray(ev_arr.astype(np.uint64), dtype=np.uint64)
     rt_f64 = np.ascontiguousarray(rt_arr, dtype=np.float64)
 
     if day_col:
@@ -118,8 +122,8 @@ def _parse_event_rate_arrays(
         if np.any(~np.isfinite(day_f)):
             raise CatalogueError("Event-rate table has a NaN or infinite Day.")
         nonzero_days = day_f[day_f != 0.0]
-        if len(nonzero_days) > 0 and (np.any(nonzero_days < 1) or np.any(nonzero_days > 365)):
-            raise CatalogueError("Event-rate table Day must be between 1 and 365.")
+        if len(nonzero_days) > 0 and (np.any(nonzero_days < 1) or np.any(nonzero_days > 366)):
+            raise CatalogueError("Event-rate table Day must be between 1 and 366.")
         dy_i16 = np.ascontiguousarray(day_f.astype(np.int16), dtype=np.int16)
     else:
         dy_i16 = np.zeros(len(ev_u64), dtype=np.int16)
@@ -307,7 +311,7 @@ def join_event_rates_arrays(
     dy_arr = np.array(days, dtype=np.uint16, copy=True)
 
     need_rate = (~np.isfinite(rt_arr)) | (rt_arr <= 0.0)
-    need_day = (dy_arr < 1) | (dy_arr > 365)
+    need_day = (dy_arr < 1) | (dy_arr > 366)
 
     tbl = load_event_rate_arrays(catalog_id) if (np.any(need_rate) or np.any(need_day)) else None
     if np.any(need_rate) and tbl is None:
@@ -347,7 +351,7 @@ def join_event_rates_arrays(
             if np.any(fill_d):
                 dy_arr[fill_d] = t_dy[safe_pos[fill_d]].astype(np.uint16)
 
-    still_no_day = (dy_arr < 1) | (dy_arr > 365)
+    still_no_day = (dy_arr < 1) | (dy_arr > 366)
     if np.any(still_no_day):
         if allow_non_seasonal_days:
             for idx in np.flatnonzero(still_no_day).tolist():

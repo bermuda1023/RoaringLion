@@ -7,6 +7,7 @@ import gc
 import io
 import json
 import os
+import re
 import uuid
 from collections import OrderedDict
 from pathlib import Path
@@ -92,15 +93,23 @@ def _vmeta_path(parquet_path: Path) -> Path:
 
 
 def write_yelt_parquet(table: YeltTable, path: Path) -> None:
+    """Write a YELT Parquet file atomically via a temporary sibling file + `os.replace`.
+
+    Guarantees read-only shared-storage compute workers (`/data:ro`) never observe a
+    partially written Parquet file or incomplete footer.
+    """
     n = int(len(table.losses))
     chunk = 250_000
     writer = None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:10]}.tmp")
     group_losses = getattr(table, "group_losses", None) or {}
     valid_groups = {
         str(k): np.asarray(v, dtype=np.float64)
         for k, v in group_losses.items()
         if str(k) and len(v) == n
     }
+    succeeded = False
     try:
         for start in range(0, max(n, 1), chunk):
             end = min(n, start + chunk) if n else 0
@@ -115,21 +124,30 @@ def write_yelt_parquet(table: YeltTable, path: Path) -> None:
                 cols[f"{_GROUP_COL_PREFIX}{g_name}"] = pa.array(g_arr[start:end], type=pa.float64())
             pa_table = pa.table(cols)
             if writer is None:
-                writer = pq.ParquetWriter(path, pa_table.schema, compression="zstd")
+                writer = pq.ParquetWriter(tmp_path, pa_table.schema, compression="zstd")
             if n:
                 writer.write_table(pa_table)
             del pa_table
             pa.default_memory_pool().release_unused()
             if not n:
                 break
+        if writer is not None:
+            writer.close()
+            writer = None
+        os.replace(tmp_path, path)
+        succeeded = True
     finally:
         if writer is not None:
             writer.close()
+        if not succeeded and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
     pvm = getattr(table, "peril_vendor_map", None)
     vm_path = _vmeta_path(path)
     try:
         if isinstance(pvm, dict) and pvm:
-            vm_path.write_text(json.dumps({"peril_vendor_map": dict(pvm)}), encoding="utf-8")
+            tmp_vm = vm_path.with_name(f".{vm_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            tmp_vm.write_text(json.dumps({"peril_vendor_map": dict(pvm)}), encoding="utf-8")
+            os.replace(tmp_vm, vm_path)
         elif vm_path.exists():
             vm_path.unlink(missing_ok=True)
     except Exception:
@@ -517,6 +535,22 @@ class SimSetStore:
             _trim_memory()
         return book_id
 
+    def count_visible_sim_sets(self) -> tuple[int, int]:
+        """Lightweight `(non_industry_count, industry_count)` for `/api/health` without JSON parsing."""
+        with get_session() as db:
+            rows = db.query(SimSetRecord.sim_set_id, SimSetRecord.is_industry_catalog).all()
+        non_ind = 0
+        ind = 0
+        for sid, is_ind in rows:
+            s = str(sid or "")
+            if is_book_sim_set_id(s) or s.startswith("sim-vmerge-") or s.startswith("sim-shadow-"):
+                continue
+            if is_ind:
+                ind += 1
+            else:
+                non_ind += 1
+        return non_ind, ind
+
     def list_sim_sets(self, *, industry_only: bool | None = None) -> list[SimSetDetail]:
         with get_session() as db:
             q = db.query(SimSetRecord)
@@ -580,8 +614,10 @@ class SimSetStore:
         peril: str | None = None,
         vendor: str | None = None,
         loss_unit: str | None = None,
+        allow_non_seasonal_days: bool = False,
     ) -> SimSetDetail:
         import polars as pl
+        from app.services.loss_catalogue import peek_csv_event_col_override, polars_series_to_u64
 
         raw_bytes, filename = maybe_decompress_gzip(raw_bytes, filename)
         header_unit = None
@@ -597,11 +633,15 @@ class SimSetStore:
         elif len(raw_bytes) > 2 * 1024 * 1024:
             # Fast columnar Polars CSV reader for large 2MB-500MB vendor YELTs/PLTs
             validate_csv_not_truncated(raw_bytes)
+            ev_overrides = peek_csv_event_col_override(
+                raw_bytes, {"event_id", "eventid", "event", "evt_id"}, explicit_col=event_col
+            )
             try:
                 df = pl.read_csv(
                     io.BytesIO(raw_bytes),
                     infer_schema_length=10_000,
                     truncate_ragged_lines=False,
+                    schema_overrides=ev_overrides or None,
                 )
             except Exception as exc:
                 raise CatalogueError(f"CSV could not be parsed cleanly (check for truncated or ragged rows): {exc}") from exc
@@ -662,10 +702,17 @@ class SimSetStore:
                 "Use one catalogue length."
             )
 
+        if df[trial_col].null_count() > 0 or df[loss_col].null_count() > 0:
+            raise CatalogueError(
+                "trial_id, event_id, or loss values could not be read as numbers. "
+                "Fix blank or text cells and upload the full catalogue again."
+            )
         try:
-            trial_ids = df[trial_col].cast(pl.Int64).to_numpy()
-            event_ids = df[event_col].cast(pl.UInt64).to_numpy()
-            raw_losses = df[loss_col].cast(pl.Float64).to_numpy()
+            trial_ids = df[trial_col].cast(pl.Int64, strict=True).to_numpy()
+            event_ids = polars_series_to_u64(df[event_col], label="YELT")
+            raw_losses = df[loss_col].cast(pl.Float64, strict=True).to_numpy()
+        except CatalogueError:
+            raise
         except Exception as exc:
             raise CatalogueError(
                 "trial_id, event_id, or loss values could not be read as numbers. "
@@ -676,26 +723,39 @@ class SimSetStore:
         if day_name is None:
             day_name = find_named_col(header, {"day_of_year", "day", "doy", "event_day", "eventday"})
         if day_name is None:
-            from app.services.event_rates import load_event_rate_table
+            from app.engine.elt_simulator import deterministic_non_seasonal_day
+            from app.services.event_rates import load_event_rate_arrays
 
-            rate_table = load_event_rate_table(event_catalog_id)
-            if rate_table is None:
+            rate_arrays = load_event_rate_arrays(event_catalog_id)
+            if rate_arrays is None and not allow_non_seasonal_days:
                 raise CatalogueError(
-                    "A day_of_year column is required (1–365), or an event-info table with Day for this catalogue. "
+                    "A day_of_year column is required (1–366), or an event-info table with Day for this catalogue. "
                     "A missing day is not filled in."
                 )
-            event_ids_for_day = df[event_col].cast(pl.UInt64).to_numpy()
-            filled: list[int] = []
-            for event_id in event_ids_for_day:
-                info = rate_table.get(int(event_id))
-                if not info or not info[1]:
+            filled_days = np.zeros(len(event_ids), dtype=np.int64)
+            if rate_arrays is not None and len(rate_arrays[0]) > 0:
+                t_ev, _t_rt, t_dy = rate_arrays
+                pos = np.searchsorted(t_ev, event_ids)
+                in_b = pos < len(t_ev)
+                safe_p = np.where(in_b, pos, 0)
+                hit = in_b & (t_ev[safe_p] == event_ids) & (t_dy[safe_p] > 0)
+                if np.any(hit):
+                    filled_days[hit] = t_dy[safe_p[hit]].astype(np.int64)
+            missing_day = filled_days <= 0
+            if np.any(missing_day):
+                if allow_non_seasonal_days:
+                    for idx in np.flatnonzero(missing_day).tolist():
+                        filled_days[idx] = deterministic_non_seasonal_day(event_catalog_id, int(event_ids[idx]))
+                else:
+                    first_missing_eid = int(event_ids[int(np.flatnonzero(missing_day)[0])])
                     raise CatalogueError(
-                        f"EventID {int(event_id)} has no day of year on the file or the event-info table."
+                        f"EventID {first_missing_eid} has no day of year on the file or the event-info table."
                     )
-                filled.append(int(info[1]))
-            days = np.asarray(filled, dtype=np.int64)
+            days = filled_days
         else:
-            days = df[day_name].cast(pl.Int64).to_numpy()
+            if df[day_name].null_count() > 0:
+                raise CatalogueError("day_of_year column contains blank or null values.")
+            days = df[day_name].cast(pl.Int64, strict=True).to_numpy()
 
         declared_region = (region or "").strip()
         declared_peril = (peril or "").strip()
@@ -841,23 +901,31 @@ class SimSetStore:
         seed: int = 42,
         event_col: str = "",
         loss_col: str = "",
+        sd_indep_col: str | None = None,
+        sd_corr_col: str | None = None,
+        max_loss_col: str | None = None,
         day_col: str | None = None,
         region_peril_col: str | None = None,
         allow_non_seasonal_days: bool = False,
     ) -> SimSetDetail:
         """Columnar Polars/PyArrow + Rust Rayon ELT ingest (handles 450k-row EQ & 3M+ SCS ELTs)."""
         import polars as pl
+        from app.services.loss_catalogue import peek_csv_event_col_override, polars_series_to_u64
 
         data, clean_name = maybe_decompress_gzip(raw_bytes, filename or "")
         if clean_name.lower().endswith(".parquet"):
             df = pl.read_parquet(io.BytesIO(data))
         else:
             validate_csv_not_truncated(data)
+            ev_overrides = peek_csv_event_col_override(
+                data, {"event_id", "eventid", "event", "evt_id"}, explicit_col=event_col
+            )
             try:
                 df = pl.read_csv(
                     io.BytesIO(data),
                     infer_schema_length=10_000,
                     truncate_ragged_lines=False,
+                    schema_overrides=ev_overrides or None,
                 )
             except Exception as exc:
                 raise CatalogueError(f"ELT CSV could not be parsed cleanly: {exc}") from exc
@@ -877,21 +945,33 @@ class SimSetStore:
             find_named_col(header, MEAN_COL_ALIASES) or find_named_col(header, LOSS_COL_ALIASES)
         )
         rate_name = find_named_col(header, {"annual_rate", "rate", "frequency", "freq", "annual_frequency"})
-        sdi_name = find_named_col(
-            header,
-            {
-                "sd_indep", "sdi", "std_indep", "sd_independent", "stddevi",
-                "standard_deviation_independent", "independent_standard_deviation",
-            },
+        sdi_name = (
+            sd_indep_col
+            if sd_indep_col and sd_indep_col in df.columns
+            else find_named_col(
+                header,
+                {
+                    "sd_indep", "sdi", "std_indep", "sd_independent", "stddevi",
+                    "standard_deviation_independent", "independent_standard_deviation",
+                },
+            )
         )
-        sdc_name = find_named_col(
-            header,
-            {
-                "sd_corr", "sdc", "std_corr", "sd_correlated", "stddevc",
-                "standard_deviation_correlated", "correlated_standard_deviation",
-            },
+        sdc_name = (
+            sd_corr_col
+            if sd_corr_col and sd_corr_col in df.columns
+            else find_named_col(
+                header,
+                {
+                    "sd_corr", "sdc", "std_corr", "sd_correlated", "stddevc",
+                    "standard_deviation_correlated", "correlated_standard_deviation",
+                },
+            )
         )
-        cap_name = find_named_col(header, {"max_loss", "exp_value", "exposure", "max_payout"})
+        cap_name = (
+            max_loss_col
+            if max_loss_col and max_loss_col in df.columns
+            else find_named_col(header, {"max_loss", "exp_value", "exposure", "max_payout"})
+        )
         dy_name = day_col if day_col and day_col in df.columns else find_named_col(
             header, {"day_of_year", "day", "doy", "event_day", "eventday"}
         )
@@ -915,26 +995,29 @@ class SimSetStore:
 
         unit = resolve_loss_unit(declared=loss_unit, header_unit=header_unit, column_unit=column_unit)
 
+        ev_arr = polars_series_to_u64(df[ev_name], label="ELT")
+        if df[val_name].null_count() > 0:
+            raise CatalogueError("ELT contains blank or null Loss values.")
         try:
-            ev_f = df[ev_name].cast(pl.Float64).to_numpy()
-            mean_raw = df[val_name].cast(pl.Float64).to_numpy()
+            mean_raw = df[val_name].cast(pl.Float64, strict=True).to_numpy()
         except Exception as exc:
             raise CatalogueError(
                 "ELT EventID or Loss values could not be read as numbers. Fix blank or text cells and upload again."
             ) from exc
 
-        if np.any(~np.isfinite(ev_f)) or np.any(ev_f < 0):
-            raise CatalogueError("ELT contains invalid, blank, or negative EventID values.")
         if np.any(~np.isfinite(mean_raw)) or np.any(mean_raw < 0):
             raise CatalogueError("ELT contains negative, NaN, or non-finite Loss values.")
 
         scale = convert_to_stored(1.0, unit, industry=is_industry_catalog)
-        ev_arr = np.ascontiguousarray(ev_f.astype(np.uint64), dtype=np.uint64)
         mean_arr = np.ascontiguousarray(mean_raw * scale, dtype=np.float64)
 
         if rate_name:
+            if df[rate_name].null_count() > 0:
+                raise CatalogueError("ELT Rate column has blank or null values.")
             try:
-                rate_arr = np.ascontiguousarray(df[rate_name].cast(pl.Float64).to_numpy(), dtype=np.float64)
+                rate_arr = np.ascontiguousarray(
+                    df[rate_name].cast(pl.Float64, strict=True).to_numpy(), dtype=np.float64
+                )
             except Exception as exc:
                 raise CatalogueError("ELT Rate column has non-numeric values.") from exc
             if np.any(~np.isfinite(rate_arr)) or np.any(rate_arr < 0):
@@ -989,8 +1072,8 @@ class SimSetStore:
             if np.any(~np.isfinite(dy_f)):
                 raise CatalogueError("ELT day_of_year contains NaN or non-finite values.")
             nz_dy = dy_f[dy_f != 0.0]
-            if len(nz_dy) > 0 and (np.any(nz_dy < 1) or np.any(nz_dy > 365)):
-                raise CatalogueError("ELT day_of_year values must be between 1 and 365.")
+            if len(nz_dy) > 0 and (np.any(nz_dy < 1) or np.any(nz_dy > 366)):
+                raise CatalogueError("ELT day_of_year values must be between 1 and 366.")
             dy_arr = np.ascontiguousarray(dy_f.astype(np.uint16), dtype=np.uint16)
         else:
             dy_arr = np.zeros(len(ev_arr), dtype=np.uint16)
@@ -1016,15 +1099,17 @@ class SimSetStore:
             )
         elif area_name and declared_peril:
             raw_area_col = df[area_name].cast(pl.Utf8).fill_null("")
+            raw_country_tok = declared_region.split("-", 1)[0].strip().upper() if declared_region else ""
+            country_pfx = raw_country_tok if (len(raw_country_tok) == 2 and raw_country_tok.isalpha()) else "US"
             key_list = []
             key_map = {}
             rp_list_idx: list[int] = []
             for a_raw in raw_area_col.to_list():
                 a_clean = str(a_raw).strip().upper()
                 if not a_clean:
-                    a_clean = declared_region or "ALL"
+                    a_clean = declared_region or f"{country_pfx}-ALL"
                 if "-" not in a_clean and len(a_clean) == 2 and a_clean.isalpha():
-                    k_str = f"US-{a_clean}-{declared_peril}"
+                    k_str = f"{country_pfx}-{a_clean}-{declared_peril}"
                 else:
                     k_str = f"{a_clean}-{declared_peril}"
                 require_known_region_peril(k_str, row_label="ELT area-peril")
@@ -1064,7 +1149,7 @@ class SimSetStore:
         if w:
             warnings.append(w)
 
-        norm_headers = {"".join(ch if ch.isalnum() else "_" for ch in h.strip().lower()).strip("_") for h in header}
+        norm_headers = {re.sub(r"[^a-z0-9]+", "_", h.strip().lower()).strip("_") for h in header}
         rms_vendor_cols = {
             "standard_deviation_independent",
             "standard_deviation_correlated",

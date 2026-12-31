@@ -1228,6 +1228,8 @@ def evaluate_programme_dag(
                 cache_misses += len(topo)
                 continue
 
+        from app.services.region_taxonomy import region_taxonomy_signature
+
         pvm_sig = sorted((getattr(yelt, "peril_vendor_map", None) or {}).items())
         view_source_hash = canonical_hash({
             "sim_set": yelt.content_hash,
@@ -1235,6 +1237,7 @@ def evaluate_programme_dag(
             "vendor": eval_vendor,
             "pvm": pvm_sig,
             "uplift": programme.uplift_set.content_hash if view == ViewOfRisk.ADJUSTED else "UNADJ",
+            "tax": region_taxonomy_signature(),
         })
 
         node_event_streams: dict[str, np.ndarray] = {}

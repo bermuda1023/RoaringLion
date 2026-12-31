@@ -30,24 +30,52 @@ def layer_in_scope(
     region: str | None = None,
     region_peril_key: str | None = None,
 ) -> bool:
-    """True when a layer's region-peril keys meet the constraint scope."""
+    """True when a layer's region-peril keys meet the constraint scope (including active Firm Region mappings)."""
     peril_code = clean_code(peril)
     region_code = clean_code(region)
     legacy = clean_code(region_peril_key)
+    if not peril_code and not region_code and not legacy:
+        return True
+
+    from app.services.region_taxonomy import (
+        build_area_lookup,
+        expand_zone_filters_split,
+        load_region_taxonomy,
+        resolve_region_peril,
+    )
+
+    tax = load_region_taxonomy()
     if peril_code or region_code:
+        full_zones: set[str] = set()
+        bare_only: set[str] = set()
+        if region_code:
+            full_zones, bare_only = expand_zone_filters_split([region_code], taxonomy=tax)
         for key in region_perils:
             parsed = split_region_peril(key)
             if parsed is None:
                 continue
             reg, per = parsed
-            if peril_code and per != peril_code:
+            if peril_code and per.upper() != peril_code.upper():
                 continue
-            if region_code and reg != region_code:
-                continue
+            if region_code:
+                reg_up = reg.upper()
+                country = reg_up.split("-", 1)[0]
+                if not (reg_up in full_zones or reg_up in bare_only or country in full_zones):
+                    continue
             return True
         return False
+
     if legacy:
-        return legacy in region_perils
+        if legacy in region_perils:
+            return True
+        if tax.active:
+            lookup = build_area_lookup(tax.regions)
+            legacy_up = legacy.upper()
+            for key in region_perils:
+                mapped = resolve_region_peril(key, tax.regions, lookup=lookup).mapped_region_peril
+                if mapped and mapped.upper() == legacy_up:
+                    return True
+        return False
     return True
 
 

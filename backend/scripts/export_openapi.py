@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 
 def main() -> int:
@@ -30,17 +31,25 @@ def main() -> int:
     if str(backend_dir) not in sys.path:
         sys.path.insert(0, str(backend_dir))
 
-    # Ensure OpenAPI docs are enabled during export regardless of host env
-    os.environ.pop("KRAKEN_DISABLE_OPENAPI_DOCS", None)
-
-    from app.main import app
-
-    schema = app.openapi()
     out_path = Path(args.out)
     if not out_path.is_absolute():
         out_path = repo_root / out_path
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(schema, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+
+    # Export OpenAPI schema cleanly inside an isolated ephemeral SQLite directory without
+    # connecting to live DATABASE_URL or seeding 100k-trial synthetic catalogues.
+    with tempfile.TemporaryDirectory(prefix="kraken-openapi-") as tmp_dir:
+        os.environ.pop("KRAKEN_DISABLE_OPENAPI_DOCS", None)
+        os.environ.pop("DATABASE_URL", None)
+        os.environ.pop("ROARING_LION_DB_URL", None)
+        os.environ["ROARING_LION_DATA_DIR"] = tmp_dir
+        os.environ["KRAKEN_OPENAPI_EXPORT_ONLY"] = "1"
+
+        from app.main import app
+
+        schema = app.openapi()
+        out_path.write_text(json.dumps(schema, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+
     print(f"Exported OpenAPI {schema.get('openapi', '3.1.0')} ({len(schema.get('paths', {}))} paths) -> {out_path}")
     return 0
 

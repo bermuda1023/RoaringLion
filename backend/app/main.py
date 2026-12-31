@@ -15,8 +15,7 @@ from typing import Any
 
 import numpy as np
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.db.database import init_engine
 from app.exposure.stored_exposure import purge_synthetic_exposure_databases
@@ -115,6 +114,7 @@ from app.routes_public_api import create_public_api_router
 from app.services.api_keys import (
     api_key_actor_name,
     extract_api_key_from_headers,
+    extract_api_key_with_source,
     has_configured_api_keys,
     summarize_api_keys_for_status,
     verify_api_key,
@@ -261,6 +261,12 @@ def _custom_openapi() -> dict[str, Any]:
 app.openapi = _custom_openapi  # type: ignore[method-assign]
 
 _LICENSE_EXEMPT_PATHS = frozenset({"/api/health", "/api/system/deployment-status"})
+_OPENAPI_DOC_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
+
+
+def _is_placeholder_secret(raw: str) -> bool:
+    clean = (raw or "").strip()
+    return not clean or clean.upper().startswith("CHANGE_ME")
 
 
 def _apply_security_headers(request: Request, response: Response, request_id: str) -> None:
@@ -313,7 +319,8 @@ def _is_auth_configured() -> bool:
 
     mode = _active_auth_mode()
     if mode == "trusted_proxy":
-        has_secret = bool((os.environ.get("KRAKEN_AUTH_PROXY_SECRET") or "").strip())
+        raw_secret = (os.environ.get("KRAKEN_AUTH_PROXY_SECRET") or "").strip()
+        has_secret = not _is_placeholder_secret(raw_secret)
         has_cidrs = bool(_trusted_proxy_networks())
         return has_secret or has_cidrs
     if mode == "api_key":
@@ -325,13 +332,14 @@ def _is_auth_configured() -> bool:
 
 def _verify_trusted_proxy_origin(request: Request) -> tuple[bool, int, str]:
     """Verify request genuinely arrived via the configured corporate SSO reverse proxy."""
-    proxy_secret = (os.environ.get("KRAKEN_AUTH_PROXY_SECRET") or "").strip()
+    raw_secret = (os.environ.get("KRAKEN_AUTH_PROXY_SECRET") or "").strip()
+    proxy_secret = "" if _is_placeholder_secret(raw_secret) else raw_secret
     proxy_nets = _trusted_proxy_networks()
     if not proxy_secret and not proxy_nets:
         return (
             False,
             503,
-            "KRAKEN_AUTH_MODE=trusted_proxy requires KRAKEN_AUTH_PROXY_SECRET or KRAKEN_TRUSTED_PROXY_CIDRS.",
+            "KRAKEN_AUTH_MODE=trusted_proxy requires a non-placeholder KRAKEN_AUTH_PROXY_SECRET or KRAKEN_TRUSTED_PROXY_CIDRS.",
         )
     if proxy_secret:
         hdr_secret = (request.headers.get("x-kraken-proxy-secret") or "").strip()
@@ -348,19 +356,43 @@ def _verify_trusted_proxy_origin(request: Request) -> tuple[bool, int, str]:
     return True, 200, ""
 
 
-def _cors_headers_for_origin(origin: str | None) -> dict[str, str]:
-    """Return strict CORS headers for error responses, never reflecting untrusted origins when allowlisted."""
+def _effective_cors_origins() -> list[str]:
+    """Determine allowed CORS origins dynamically.
+
+    - Explicit `CORS_ALLOW_ORIGINS` always wins.
+    - When unset on locked appliances, authenticated deployments (`trusted_proxy`/`api_key`),
+      or enterprise profiles (`onprem`/`enterprise_cloud`), fail closed (`[]`) so arbitrary
+      cross-origin callers never receive `Access-Control-Allow-Credentials: true`.
+    - Only unauthenticated `starter_cloud` dev/test mode defaults to `["*"]`.
+    """
+    from app.services.licensing import APPLIANCE_LOCKED
+    from app.services.runtime_profile import resolve_profile_name
+
     env_raw = [o.strip() for o in (os.environ.get("CORS_ALLOW_ORIGINS") or "").split(",") if o.strip()]
-    allowed = env_raw if env_raw else _CORS_ALLOW_ORIGINS
+    if env_raw:
+        return env_raw
+    if (
+        APPLIANCE_LOCKED
+        or _active_auth_mode() != "none"
+        or resolve_profile_name() in {"onprem", "enterprise_cloud"}
+    ):
+        return []
+    return ["*"]
+
+
+def _cors_headers_for_origin(origin: str | None) -> dict[str, str]:
+    """Return strict CORS headers, never reflecting untrusted origins when allowlisted or locked."""
+    allowed = _effective_cors_origins()
     if not origin:
         return {"Access-Control-Allow-Origin": "*"} if allowed == ["*"] else {}
     if allowed == ["*"] or origin in allowed:
         return {
             "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Credentials": "true",
+            "Access-Control-Expose-Headers": "X-Request-ID",
             "Vary": "Origin",
         }
-    return {"Vary": "Origin"}
+    return {"Vary": "Origin"} if allowed else {}
 
 
 def _validate_sso_identity(raw: str) -> str:
@@ -417,17 +449,22 @@ async def enterprise_governance_middleware(request: Request, call_next):
     # 2. Authentication & Actor Identity (fails closed on locked appliances unless configured)
     auth_mode = _active_auth_mode()
     name: str | None = None
-    presented_api_key = extract_api_key_from_headers(request.headers)
+    presented_api_key, key_source = extract_api_key_with_source(request.headers)
     api_keys_enabled = has_configured_api_keys()
+    is_openapi_doc_get = (
+        not _DISABLE_OPENAPI
+        and method in {"GET", "HEAD"}
+        and request.url.path in _OPENAPI_DOC_PATHS
+    )
 
     if auth_mode == "api_key":
-        if not is_exempt:
+        if not is_exempt and not (is_openapi_doc_get and presented_api_key is None):
             if not api_keys_enabled:
                 return JSONResponse(
                     status_code=503,
                     content={
                         "detail": (
-                            "KRAKEN_AUTH_MODE=api_key requires configured keys in "
+                            "KRAKEN_AUTH_MODE=api_key requires valid non-expired keys in "
                             "KRAKEN_API_KEYS_JSON or KRAKEN_API_KEYS_FILE."
                         ),
                         "authMode": auth_mode,
@@ -437,6 +474,14 @@ async def enterprise_governance_middleware(request: Request, call_next):
             if not key_res.authenticated:
                 return JSONResponse(status_code=key_res.status_code, content={"detail": key_res.detail})
             name = api_key_actor_name(key_res.key_id)
+            if lic is not None and lic.enforced and lic.max_seats is not None:
+                try:
+                    record_and_enforce_seat(name, lic)
+                except LicenseEntitlementError as exc:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": str(exc), "licenseStatus": exc.code},
+                    )
     elif auth_mode == "trusted_proxy":
         if not is_exempt:
             used_api_key = False
@@ -445,10 +490,20 @@ async def enterprise_governance_middleware(request: Request, call_next):
                 if key_res.authenticated:
                     name = api_key_actor_name(key_res.key_id)
                     used_api_key = True
-                elif key_res.status_code == 403:
-                    return JSONResponse(status_code=403, content={"detail": key_res.detail})
+                    if lic is not None and lic.enforced and lic.max_seats is not None:
+                        try:
+                            record_and_enforce_seat(name, lic)
+                        except LicenseEntitlementError as exc:
+                            return JSONResponse(
+                                status_code=403,
+                                content={"detail": str(exc), "licenseStatus": exc.code},
+                            )
+                elif key_res.status_code == 403 or key_res.matched_entry or key_source == "x-api-key":
+                    # Never fall through to SSO when an explicit X-API-Key was supplied or when
+                    # the token matched a configured (disabled/expired/under-scoped) Kraken key.
+                    return JSONResponse(status_code=key_res.status_code, content={"detail": key_res.detail})
                 else:
-                    # Unknown Bearer token may be a corporate OIDC JWT forwarded by OAuth2-Proxy/Entra.
+                    # Unknown Authorization: Bearer token may be an OIDC JWT forwarded by OAuth2-Proxy/Entra.
                     # Only fall through when the request genuinely originates from the trusted SSO proxy.
                     ok_proxy_probe, _, _ = _verify_trusted_proxy_origin(request)
                     primary_hdr_probe = (
@@ -498,6 +553,14 @@ async def enterprise_governance_middleware(request: Request, call_next):
             if not key_res.authenticated:
                 return JSONResponse(status_code=key_res.status_code, content={"detail": key_res.detail})
             name = api_key_actor_name(key_res.key_id)
+            if lic is not None and lic.enforced and lic.max_seats is not None:
+                try:
+                    record_and_enforce_seat(name, lic)
+                except LicenseEntitlementError as exc:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": str(exc), "licenseStatus": exc.code},
+                    )
         elif not is_exempt and APPLIANCE_LOCKED and not _allow_unauthenticated_lan():
             if api_keys_enabled:
                 return JSONResponse(
@@ -560,7 +623,7 @@ async def _fund_assumptions_unread(_request: Request, exc: FundAssumptionsReadEr
 @app.exception_handler(Exception)
 async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Ensure unexpected 500s still return JSON + strict CORS headers without reflecting untrusted origins."""
-    from app.services.licensing import LicenseEntitlementError
+    from app.services.licensing import APPLIANCE_LOCKED, LicenseEntitlementError
 
     if isinstance(exc, LicenseEntitlementError):
         return JSONResponse(
@@ -575,7 +638,10 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
         scrub_text(f"{type(exc).__name__}: {exc}"),
     )
     headers = _cors_headers_for_origin(request.headers.get("origin"))
-    detail = scrub_text(f"Internal server error: {type(exc).__name__}: {exc}")
+    if APPLIANCE_LOCKED:
+        detail = "Internal server error. Reference X-Request-ID in appliance logs."
+    else:
+        detail = scrub_text(f"Internal server error: {type(exc).__name__}: {exc}")
     return JSONResponse(
         status_code=500,
         content={"detail": detail},
@@ -586,6 +652,8 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
 @app.middleware("http")
 async def _redact_secrets_middleware(request: Request, call_next):
     """Strip stored secrets from every response body and apply S&P 500 security & correlation headers."""
+    from app.services.secret_redaction import is_binary_content_type
+
     raw_req_id = (request.headers.get("x-request-id") or "").strip()
     req_id = (
         raw_req_id[:64]
@@ -593,10 +661,37 @@ async def _redact_secrets_middleware(request: Request, call_next):
         else uuid.uuid4().hex
     )
     response = await call_next(request)
+    content_type = response.headers.get("content-type", "")
+    is_keepalive_stream = response.headers.get("x-accel-buffering", "").strip().lower() == "no"
+
+    if is_keepalive_stream or is_binary_content_type(content_type):
+        orig_iter = response.body_iterator
+        binary_stream = is_binary_content_type(content_type)
+
+        async def _stream_iter():
+            async for chunk in orig_iter:
+                raw_chunk = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+                if binary_stream or not raw_chunk or raw_chunk.strip() == b"":
+                    yield raw_chunk
+                else:
+                    yield scrub_response_body(raw_chunk, content_type)
+
+        headers = dict(response.headers)
+        if not binary_stream:
+            headers.pop("content-length", None)
+        out = StreamingResponse(
+            _stream_iter(),
+            status_code=response.status_code,
+            headers=headers,
+            media_type=response.media_type,
+            background=response.background,
+        )
+        _apply_security_headers(request, out, req_id)
+        return out
+
     body = b""
     async for chunk in response.body_iterator:
-        body += chunk
-    content_type = response.headers.get("content-type", "")
+        body += chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
     redacted = scrub_response_body(body, content_type)
     headers = dict(response.headers)
     headers.pop("content-length", None)
@@ -611,15 +706,62 @@ async def _redact_secrets_middleware(request: Request, call_next):
     return out
 
 
-# Register CORSMiddleware after @app.middleware("http") hooks so CORS wraps outermost (including 403/422 early returns)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_CORS_ALLOW_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["X-Request-ID"],
-)
+class _DynamicEnterpriseCORSMiddleware:
+    """Dynamic ASGI CORS layer that fails closed on locked appliances & authenticated modes when unset."""
+
+    def __init__(self, app_inner: Any) -> None:
+        self.app = app_inner
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = (scope.get("method") or "GET").upper()
+        req_headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in (scope.get("headers") or [])
+        }
+        origin = req_headers.get("origin")
+        ac_req_method = req_headers.get("access-control-request-method")
+
+        if method == "OPTIONS" and origin and ac_req_method is not None:
+            cors_hdrs = _cors_headers_for_origin(origin)
+            if "Access-Control-Allow-Origin" in cors_hdrs:
+                req_hdr_list = req_headers.get("access-control-request-headers", "")
+                cors_hdrs["Access-Control-Allow-Methods"] = "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT"
+                cors_hdrs["Access-Control-Max-Age"] = "600"
+                if req_hdr_list:
+                    cors_hdrs["Access-Control-Allow-Headers"] = req_hdr_list
+                status_code = 200
+                body = b"OK"
+            else:
+                status_code = 400
+                body = b"Disallowed CORS origin"
+            cors_hdrs["Content-Type"] = "text/plain; charset=utf-8"
+            cors_hdrs["Content-Length"] = str(len(body))
+            raw_hdrs = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in cors_hdrs.items()]
+            await send({"type": "http.response.start", "status": status_code, "headers": raw_hdrs})
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        cors_extra = _cors_headers_for_origin(origin) if origin else {}
+
+        async def _send_with_cors(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start" and cors_extra:
+                existing = list(message.get("headers") or [])
+                present = {k.decode("latin-1").lower() for k, _ in existing}
+                for hk, hv in cors_extra.items():
+                    if hk.lower() not in present:
+                        existing.append((hk.lower().encode("latin-1"), hv.encode("latin-1")))
+                message = {**message, "headers": existing}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_cors)
+
+
+# Register dynamic CORS middleware after @app.middleware("http") hooks so CORS wraps outermost
+app.add_middleware(_DynamicEnterpriseCORSMiddleware)
 
 # Initialize persistent SQLite/Postgres store + Parquet simulation-set catalog
 init_engine()
@@ -627,13 +769,21 @@ SIM_STORE = SimSetStore()
 CONTRACT_STORE = ContractStore()
 LINEAGE = LineageRegistry(persist=True)
 
-_base_yelt, _ind_yelt = SIM_STORE.ensure_seeded(num_trials=100_000)
-CONTRACT_STORE.ensure_seeded(default_sim_set_id=_base_yelt.sim_set_id)
-purge_synthetic_exposure_databases()
+if (os.environ.get("KRAKEN_OPENAPI_EXPORT_ONLY") or "").strip() == "1":
+    from app.engine.sim_generator import blank_yelt
 
-# Convenience aliases kept for Phase 0 tests compatibility
-SIM_SETS = {_base_yelt.sim_set_id: _base_yelt, _ind_yelt.sim_set_id: _ind_yelt}
-PROGRAMMES = {c.programme_id: contract_to_programme_deal(c) for c in CONTRACT_STORE.list_contracts()}
+    _base_yelt = blank_yelt(num_trials=10)
+    _base_yelt.sim_set_id = "sim-synth-cat-v1-100k"
+    _ind_yelt = blank_yelt(num_trials=10)
+    _ind_yelt.sim_set_id = "ind-synth-cat-v1-100k"
+    SIM_SETS = {_base_yelt.sim_set_id: _base_yelt, _ind_yelt.sim_set_id: _ind_yelt}
+    PROGRAMMES: dict[str, ProgrammeDeal] = {}
+else:
+    _base_yelt, _ind_yelt = SIM_STORE.ensure_seeded(num_trials=100_000)
+    CONTRACT_STORE.ensure_seeded(default_sim_set_id=_base_yelt.sim_set_id)
+    purge_synthetic_exposure_databases()
+    SIM_SETS = {_base_yelt.sim_set_id: _base_yelt, _ind_yelt.sim_set_id: _ind_yelt}
+    PROGRAMMES = {c.programme_id: contract_to_programme_deal(c) for c in CONTRACT_STORE.list_contracts()}
 
 
 def _sync_memory_aliases() -> None:
@@ -664,14 +814,14 @@ def _compute_bound_gross_loss_vector(view: ViewOfRisk) -> np.ndarray:
 def health() -> dict:
     from app.services.optimizer_dispatch import optimizer_compute_status
 
-    sims = SIM_STORE.list_sim_sets()
-    contracts = CONTRACT_STORE.list_contracts()
+    non_ind_sims, ind_sims = SIM_STORE.count_visible_sim_sets()
+    total_programmes = CONTRACT_STORE.count_all_contracts()
     return {
         "status": "ok",
         "engine": "roaring_lion_engine (rust-rayon)",
-        "simSetsLoaded": len([s for s in sims if not s.is_industry_catalog]),
-        "industryCatalogsLoaded": len([s for s in sims if s.is_industry_catalog]),
-        "programmesLoaded": len(contracts),
+        "simSetsLoaded": non_ind_sims,
+        "industryCatalogsLoaded": ind_sims,
+        "programmesLoaded": total_programmes,
         "optimizerCompute": optimizer_compute_status(),
     }
 
@@ -703,7 +853,7 @@ def system_deployment_status() -> dict:
         page_calc_remote = False
 
     dialect = getattr(getattr(db_mod._engine, "dialect", None), "name", "unknown")
-    contracts = CONTRACT_STORE.list_contracts()
+    total_programmes = CONTRACT_STORE.count_all_contracts()
     live_programmes = CONTRACT_STORE.count_customer_contracts()
     auth_ok = _is_auth_configured()
     overall = "ok" if (lic.permitted and auth_ok) else ("license_blocked" if not lic.permitted else "auth_unconfigured")
@@ -733,7 +883,7 @@ def system_deployment_status() -> dict:
             "dbMaxOverflow": prof.db_max_overflow,
         },
         "usage": {
-            "totalProgrammes": len(contracts),
+            "totalProgrammes": total_programmes,
             "customerProgrammes": live_programmes,
             "activeSeats": count_active_seats(),
         },
@@ -883,17 +1033,21 @@ async def ingest_loss_file(
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
     from app.models.intake import IntakeFileKind
     from app.services.intake_parsers import classify_modelling_header
+    from app.services.loss_catalogue import maybe_decompress_gzip
 
+    if len(raw) > 250_000_000:
+        raise HTTPException(status_code=413, detail="Upload exceeds 250 MB compressed limit")
     try:
-        fast_kind, fast_cols = classify_modelling_header(raw, file.filename or "upload.csv")
+        decomp_raw, decomp_filename = maybe_decompress_gzip(raw, file.filename or "upload.csv")
+        fast_kind, fast_cols = classify_modelling_header(decomp_raw, decomp_filename)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if fast_kind == IntakeFileKind.ELT:
         def _ingest_elt_fast() -> SimSetDetail:
             return SIM_STORE.ingest_elt_bytes(
-                raw_bytes=raw,
-                filename=file.filename or "upload.csv",
+                raw_bytes=decomp_raw,
+                filename=decomp_filename,
                 name=name,
                 event_catalog_id=event_catalog_id,
                 currency=currency,
@@ -905,6 +1059,9 @@ async def ingest_loss_file(
                 is_industry_catalog=is_industry_catalog,
                 event_col=event_col or fast_cols.get("event_col") or "",
                 loss_col=loss_col or fast_cols.get("loss_col") or "",
+                sd_indep_col=fast_cols.get("sd_indep_col"),
+                sd_corr_col=fast_cols.get("sd_corr_col"),
+                max_loss_col=fast_cols.get("max_loss_col"),
                 day_col=day_col or fast_cols.get("day_col"),
                 region_peril_col=region_peril_col or fast_cols.get("region_peril_col"),
                 allow_non_seasonal_days=bool(assign_non_seasonal_days),
@@ -927,8 +1084,8 @@ async def ingest_loss_file(
 
     def _ingest_yelt() -> SimSetDetail:
         return SIM_STORE.ingest_yelt_bytes(
-            raw_bytes=raw,
-            filename=file.filename or "upload.csv",
+            raw_bytes=decomp_raw,
+            filename=decomp_filename,
             name=name,
             event_catalog_id=event_catalog_id,
             num_trials=num_trials if num_trials not in (None, 0) else None,
@@ -945,6 +1102,7 @@ async def ingest_loss_file(
             peril=peril,
             vendor=vendor,
             loss_unit=loss_unit or fast_cols.get("loss_unit"),
+            allow_non_seasonal_days=bool(assign_non_seasonal_days),
         )
 
     try:
@@ -2325,6 +2483,10 @@ app.include_router(
         ind_sim_id=_ind_yelt.sim_set_id,
         get_auth_mode=_active_auth_mode,
         openapi_enabled=not _DISABLE_OPENAPI,
+        get_master_yelt=_active_master_yelt,
+        get_book_yelts=_book_yelts_for_deals,
+        make_unl_resolver=_make_portfolio_unl_resolver,
+        unl_snapshot_loader=_book_snapshot,
     )
 )
 

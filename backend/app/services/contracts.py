@@ -2611,6 +2611,11 @@ class ContractStore:
             if changed_any:
                 db.commit()
 
+    def count_all_contracts(self) -> int:
+        """Fast SQL count of all stored programmes without deserializing graph/profile JSON."""
+        with get_session() as db:
+            return int(db.query(ContractRecord).count())
+
     def count_customer_contracts(self) -> int:
         """Fast SQL count of non-demo customer programmes (excludes startup seeded_demo rows)."""
         with get_session() as db:
@@ -2929,7 +2934,43 @@ class ContractStore:
             snapshot_date = payload.inception_date or f"{payload.treaty_year}-01-01"
 
         owns_session = session is None
-        db = session if session is not None else get_session()
+        with self._write_lock:
+            db = session if session is not None else get_session()
+            return self._create_contract_locked(
+                db=db,
+                owns_session=owns_session,
+                payload=payload,
+                lineage=lineage,
+                direction=direction,
+                structure=structure,
+                instrument=instrument,
+                sim_set_id=sim_set_id,
+                snapshot_date=snapshot_date,
+                _existing_contracts=_existing_contracts,
+                commit=commit,
+                record_lineage=record_lineage,
+                allow_empty_layers=allow_empty_layers,
+                _enforce_license=_enforce_license,
+            )
+
+    def _create_contract_locked(
+        self,
+        *,
+        db: Any,
+        owns_session: bool,
+        payload: ContractCreate,
+        lineage: LineageRegistry,
+        direction: ContractDirection,
+        structure: StructureType,
+        instrument: InstrumentType,
+        sim_set_id: str,
+        snapshot_date: str | None,
+        _existing_contracts: list[ContractFull] | None,
+        commit: bool,
+        record_lineage: bool,
+        allow_empty_layers: bool,
+        _enforce_license: bool,
+    ) -> ContractFull:
         try:
             if _enforce_license:
                 from app.services.licensing import enforce_programme_cap
@@ -4306,6 +4347,15 @@ class ContractStore:
         lineage: LineageRegistry,
     ) -> ContractFull | None:
         """Clone an existing programme into the next underwriting year, linked via prior_contract_id + shared chain_id."""
+        with self._write_lock:
+            return self._renew_programme_locked(programme_id, req, lineage)
+
+    def _renew_programme_locked(
+        self,
+        programme_id: str,
+        req: RenewProgrammeRequest,
+        lineage: LineageRegistry,
+    ) -> ContractFull | None:
         with get_session() as db:
             src = db.get(ContractRecord, programme_id)
             if not src:

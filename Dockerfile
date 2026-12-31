@@ -42,7 +42,8 @@ COPY backend/pyproject.toml /app/backend/pyproject.toml
 COPY backend/alembic.ini /app/backend/alembic.ini
 COPY backend/alembic /app/backend/alembic
 COPY backend/app /app/backend/app
-COPY backend/scripts /app/backend/scripts
+COPY backend/scripts/migrate_sqlite_to_postgres.py /app/backend/scripts/migrate_sqlite_to_postgres.py
+COPY backend/scripts/export_openapi.py /app/backend/scripts/export_openapi.py
 COPY bench/results.json /app/bench/results.json
 
 RUN pip install --no-cache-dir /tmp/wheels/*.whl \
@@ -52,8 +53,7 @@ RUN pip install --no-cache-dir /tmp/wheels/*.whl \
 ENV PYTHONPATH=/app/backend \
     ROARING_LION_DATA_DIR=/data \
     PORT=8000 \
-    MALLOC_ARENA_MAX=2 \
-    RAYON_NUM_THREADS=1
+    MALLOC_ARENA_MAX=2
 
 RUN mkdir -p /data
 

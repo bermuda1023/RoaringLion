@@ -216,9 +216,12 @@ def encode_yelt(
 
                 with get_session() as db:
                     rec = db.get(SimSetRecord, yelt.sim_set_id)
+                    rec_hash = (rec.content_hash or "").strip() if rec is not None else ""
+                    yelt_hash = (yelt.content_hash or "").strip()
                     if (
                         rec is not None
-                        and (rec.content_hash or "") == (yelt.content_hash or "")[:32]
+                        and bool(rec_hash)
+                        and (rec_hash == yelt_hash or rec_hash == yelt_hash[: len(rec_hash)])
                         and Path(rec.parquet_path).resolve() == candidate
                     ):
                         hash_verified = True
@@ -293,7 +296,11 @@ def decode_yelt(spec: dict[str, Any], *, env: Mapping[str, str] | None = None) -
 
         with _REMOTE_YELT_CACHE_LOCK:
             base_table = next(
-                (v for (sid, nt, _), v in _REMOTE_YELT_CACHE.items() if sid == _BUILTIN_BASE_SIM_ID and nt == num_trials),
+                (
+                    v
+                    for key_t, v in _REMOTE_YELT_CACHE.items()
+                    if len(key_t) >= 2 and key_t[0] == _BUILTIN_BASE_SIM_ID and key_t[1] == num_trials
+                ),
                 None,
             )
         if base_table is None:
@@ -311,6 +318,9 @@ def decode_yelt(spec: dict[str, Any], *, env: Mapping[str, str] | None = None) -
     if kind == "shared_parquet":
         from app.services.http_worker import worker_shared_data_dir
 
+        sim_set_id = str(spec.get("sim_set_id") or "").strip()
+        if not sim_set_id or not _SAFE_SIM_ID_RE.match(sim_set_id):
+            raise ValueError(f"Invalid shared Parquet sim_set_id: '{sim_set_id}'.")
         raw_rel = str(spec.get("parquet_rel_path") or "").strip()
         rel_p = Path(raw_rel)
         if (
@@ -319,20 +329,41 @@ def decode_yelt(spec: dict[str, Any], *, env: Mapping[str, str] | None = None) -
             or ".." in rel_p.parts
             or len(rel_p.parts) != 2
             or rel_p.parts[0] != "sim_sets"
-            or rel_p.suffix.lower() != ".parquet"
+            or rel_p.name != f"{sim_set_id}.parquet"
         ):
             raise ValueError(f"Invalid shared Parquet reference path: '{raw_rel}'.")
         shared_root = worker_shared_data_dir(env).resolve()
-        target = (shared_root / rel_p).resolve()
+        raw_dir = shared_root / "sim_sets"
+        raw_target = shared_root / rel_p
+        if raw_dir.is_symlink() or raw_target.is_symlink():
+            raise ValueError(f"Symlink shared Parquet reference is not permitted: '{raw_rel}'.")
+        target = raw_target.resolve()
         if not target.is_relative_to(shared_root) or not target.is_file():
             raise ValueError(
                 f"Shared Parquet file '{raw_rel}' is missing or outside worker shared storage root."
             )
 
-        sim_set_id = str(spec["sim_set_id"])
+        st = target.stat()
         num_trials = int(spec["num_trials"])
         content_hash = str(spec["content_hash"])
-        cache_key = (sim_set_id, num_trials, content_hash)
+        rp_keys_raw = spec.get("region_peril_keys")
+        rp_keys = [str(k) for k in rp_keys_raw] if isinstance(rp_keys_raw, list) and rp_keys_raw else None
+        pvm_raw = spec.get("peril_vendor_map")
+        pvm = (
+            {str(k).upper(): str(v).upper() for k, v in pvm_raw.items() if k and v}
+            if isinstance(pvm_raw, dict) and pvm_raw
+            else None
+        )
+        pvm_sig = tuple(sorted(pvm.items())) if pvm else ()
+        cache_key = (
+            sim_set_id,
+            num_trials,
+            content_hash,
+            int(st.st_mtime_ns),
+            int(st.st_size),
+            tuple(rp_keys or ()),
+            pvm_sig,
+        )
         cached = _remote_cache_get(cache_key)
         if cached is not None:
             return cached
@@ -348,14 +379,6 @@ def decode_yelt(spec: dict[str, Any], *, env: Mapping[str, str] | None = None) -
                 g_key = col_name[5:]
                 if g_key:
                     decoded_groups[g_key] = np.ascontiguousarray(pa_table[col_name].to_numpy(), dtype=np.float64)
-        rp_keys_raw = spec.get("region_peril_keys")
-        rp_keys = [str(k) for k in rp_keys_raw] if isinstance(rp_keys_raw, list) and rp_keys_raw else None
-        pvm_raw = spec.get("peril_vendor_map")
-        pvm = (
-            {str(k).upper(): str(v).upper() for k, v in pvm_raw.items() if k and v}
-            if isinstance(pvm_raw, dict) and pvm_raw
-            else None
-        )
         loaded_tbl = YeltTable(
             sim_set_id=sim_set_id,
             name=str(spec["name"]),
@@ -671,6 +694,7 @@ def _modal_inflight_key(payload: dict[str, Any], *, env: Mapping[str, str] | Non
             "fits": payload.get("experience_fits"),
             "progs": prog_vers,
             "plans": sorted((payload.get("planned_books") or {}).keys()),
+            "region_tax": payload.get("region_taxonomy"),
         }
     )
 

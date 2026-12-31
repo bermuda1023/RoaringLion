@@ -1565,12 +1565,15 @@ const MANUAL_SECTIONS: ManualSection[] = [
               <td><strong>HTTP 503 — Enterprise Auth Unconfigured</strong></td>
               <td>
                 Compiled customer appliances fail closed until corporate SSO reverse-proxy trust (
-                <code>KRAKEN_AUTH_MODE=trusted_proxy</code> with <code>KRAKEN_AUTH_PROXY_SECRET</code> and/or{' '}
-                <code>KRAKEN_TRUSTED_PROXY_CIDRS</code>) is configured.
+                <code>KRAKEN_AUTH_MODE=trusted_proxy</code> with non-placeholder <code>KRAKEN_AUTH_PROXY_SECRET</code>{' '}
+                and/or <code>KRAKEN_TRUSTED_PROXY_CIDRS</code>) or headless service API keys (
+                <code>KRAKEN_AUTH_MODE=api_key</code> with <code>KRAKEN_API_KEYS_FILE</code> /{' '}
+                <code>KRAKEN_API_KEYS_JSON</code>) are configured.
               </td>
               <td>
-                Configure your Entra ID / Okta / ALB OIDC proxy settings in <code>.env</code> (or set{' '}
-                <code>KRAKEN_ALLOW_UNAUTHENTICATED_LAN=1</code> only for isolated single-desk evaluations) and restart.
+                Configure your Entra ID / Okta / ALB OIDC proxy settings or scoped service API keys in{' '}
+                <code>.env</code> (or set <code>KRAKEN_ALLOW_UNAUTHENTICATED_LAN=1</code> only for isolated single-desk
+                evaluations) and restart.
               </td>
             </tr>
           </tbody>

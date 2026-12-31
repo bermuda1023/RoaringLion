@@ -38,6 +38,14 @@ pub fn compute_ep_stats(values: &[f64], return_periods: &[f64]) -> SummaryStats 
     sorted.par_sort_unstable_by(|a, b| b.total_cmp(a)); // descending: index 0 is worst trial
     let max_val = sorted[0];
 
+    let mut prefix = Vec::with_capacity(n + 1);
+    prefix.push(0.0_f64);
+    let mut running = 0.0_f64;
+    for &v in &sorted {
+        running += v;
+        prefix.push(running);
+    }
+
     let ep_points = return_periods
         .iter()
         .map(|&rp| {
@@ -45,7 +53,7 @@ pub fn compute_ep_stats(values: &[f64], return_periods: &[f64]) -> SummaryStats 
             // Exact tail count k = max(1, round(p * N)) for TVaR, index k-1 for VaR
             let k = ((p * nf).round() as usize).clamp(1, n);
             let var_val = sorted[k - 1];
-            let tvar_val = sorted[..k].iter().sum::<f64>() / (k as f64);
+            let tvar_val = prefix[k] / (k as f64);
             EpPoint {
                 return_period: rp,
                 probability: p,

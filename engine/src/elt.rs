@@ -403,7 +403,7 @@ pub fn simulate_elt_beta_parallel_core(
             ));
         }
         let day = days[i];
-        if day < 1 || day > 365 {
+        if day < 1 || day > 366 {
             return Err(format!(
                 "ELT EventID {} has no day of year. Vendor days are not defaulted to 240.",
                 event_ids[i]

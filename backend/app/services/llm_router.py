@@ -660,6 +660,9 @@ def save_ai_settings(req: AiSettingsUpdateRequest) -> AiSettingsOut:
             after={key: raw.get(key) for key in _public_ai_keys},
         )
         db.commit()
+    from app.services.secret_redaction import invalidate_preference_secret_cache
+
+    invalidate_preference_secret_cache()
     return get_ai_settings()
 
 

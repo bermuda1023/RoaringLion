@@ -48,7 +48,7 @@ python -c 'import secrets, hashlib; k="krk_"+secrets.token_urlsafe(32); print("K
   {
     "id": "svc-databricks-pricing",
     "name": "Databricks Quant Desk",
-    "keySha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "keySha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
     "scopes": ["read", "compute"],
     "enabled": true,
     "expiresAt": "2028-12-31T23:59:59Z"
@@ -56,7 +56,7 @@ python -c 'import secrets, hashlib; k="krk_"+secrets.token_urlsafe(32); print("K
   {
     "id": "svc-policy-admin-sync",
     "name": "Guidewire / Duck Creek Sync",
-    "keySha256": "8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918",
+    "keySha256": "3b4f9e2a7c8d1e5f6a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f",
     "scopes": ["read", "compute", "write"],
     "enabled": true
   }
@@ -71,10 +71,10 @@ Present the key using either header:
 
 | Scope | Permitted Operations |
 |---|---|
-| `read` | All `GET` / `HEAD` endpoints (`/api/v1/meta`, `/api/v1/contracts`, `/api/sim-sets`, exports, lineage) |
-| `compute` | All analytical `POST` compute routes (`/api/v1/calculate/dag`, `/api/v1/calculate/ep`, `/api/v1/portfolio/rollup`, `/api/portfolio/rollup*`, `/api/optimizer/solve`, `/api/programmes/*/evaluate`, `/api/programmes/*/deal-analytics`, `/api/ilw/price`, `/api/deterministic/run`) |
-| `write` | All `compute` routes + creating/updating contracts, uploading YELTs/ELTs, editing DAGs & uplifts |
-| `admin` | All scopes + `DELETE` operations and `/api/settings`, `/api/cat-models/connections`, `/api/directory`, `/api/master-catalog` mutations |
+| `read` | Non-admin `GET` / `HEAD` endpoints (`/api/v1/meta`, `/api/v1/contracts`, `/api/sim-sets`, `/api/settings/region-taxonomy`, exports, lineage) |
+| `compute` | All analytical `POST` compute routes (`/api/v1/calculate/dag`, `/api/v1/calculate/ep`, `/api/v1/portfolio/rollup` with `persistManifest=false`, `/api/portfolio/rollup*`, `/api/optimizer/solve`, `/api/optimizer/frontier`, `/api/optimizer/explore`, `/api/programmes/*/evaluate`, `/api/programmes/*/deal-analytics`, `/api/ilw/price`, `/api/deterministic/run`) |
+| `write` | All `compute` routes + creating/updating contracts, `persistManifest=true`, uploading YELTs/ELTs, editing DAGs & uplifts |
+| `admin` | All scopes + `DELETE` operations and `/api/preferences*`, `/api/settings/cat-model-connections*`, `/api/cat-models/rdm/*`, `/api/ai/settings*`, `/api/settings/*` mutations, `/api/directory`, `/api/master-catalog` |
 
 Every authenticated API key call is automatically stamped into audit logs and calculation manifests as `api:<key-id>`.
 
@@ -173,9 +173,9 @@ curl -sS -X POST https://kraken.internal/api/v1/calculate/ep \
 
 ### Workflow 4 — Ingest Vendor YELT / ELT or Pull Direct from RMS RDM
 
-- **Upload CSV / Gzip / Parquet YELT or ELT:** `POST /api/sim-sets/ingest/file` (multipart form with `file`, `name`, `vendor`, `loss_unit`, `num_trials`, optional `region`/`peril` and `event_rate_table_id`).
-- **Pull directly from RMS SQL Server RDM:** `POST /api/cat-models/rdm/pull` (streaming `pyodbc`/`pyarrow` batches into Rust Rayon ELT Beta simulation + licensee-configured Area-to-Region taxonomy).
-- **Configure Firm Region Mapping Taxonomy:** `GET / PUT /api/region-taxonomy` (map US states / vendor area codes into firm-defined regions like `US-GULF`, `US-SE`, `US-NE`).
+- **Upload CSV / Gzip / Parquet YELT or ELT:** `POST /api/sim-sets/ingest/file` (multipart form with `file`, `name`, `vendor`, `loss_unit`, `num_trials`, `event_catalog_id`, optional `region`/`peril`, `assign_non_seasonal_days`, and `event_rate_file`).
+- **Pull directly from RMS SQL Server RDM:** `POST /api/cat-models/rdm/pull` (`admin` scope; streaming `pyodbc`/`pyarrow` batches into Rust Rayon ELT Beta simulation + licensee-configured Area-to-Region taxonomy).
+- **Configure Firm Region Mapping Taxonomy:** `GET / PUT /api/settings/region-taxonomy` (map US states / vendor area codes into firm-defined regions like `US-GULF`, `US-SE`, `US-NE`).
 
 ### Workflow 5 — Rust-Batched Portfolio Rollup & HiGHS Portfolio Optimizer
 

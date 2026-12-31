@@ -25,6 +25,25 @@ export interface FilterChoiceSet {
   sourceLabels: string[];
 }
 
+export interface FilterTaxonomyRegion {
+  regionCode: string;
+  label?: string;
+  country?: string;
+  areas: string[];
+}
+
+export interface FilterRegionTaxonomy {
+  active?: boolean;
+  regions?: FilterTaxonomyRegion[];
+}
+
+function normRegionToken(raw: string): string {
+  return raw
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
 const PERIL_LABEL: Record<string, string> = {
   WS: 'WS (Windstorm)',
   EQ: 'EQ (Earthquake)',
@@ -123,6 +142,7 @@ export function filterChoices(
   filterId: string,
   simFiles: Record<string, LossFileRef[]>,
   programmeSimSetId: string,
+  taxonomy?: FilterRegionTaxonomy | null,
 ): FilterChoiceSet {
   const sources = upstreamSources(graph, filterId);
   const files = sources.flatMap((source) => lossFilesForSource(source.params, simFiles, programmeSimSetId));
@@ -133,6 +153,35 @@ export function filterChoices(
     zones.add(file.region);
     perils.add(file.peril);
     regionPerils.add(file.regionPeril || `${file.region}-${file.peril}`);
+  }
+  if (taxonomy?.active && Array.isArray(taxonomy.regions)) {
+    for (const reg of taxonomy.regions) {
+      const rc = normRegionToken(reg.regionCode || '');
+      if (!rc) continue;
+      const country = normRegionToken(reg.country || '');
+      const memberTokens = new Set<string>([rc]);
+      const bareStateTokens = new Set<string>();
+      for (const rawArea of reg.areas || []) {
+        const ac = normRegionToken(rawArea);
+        if (!ac) continue;
+        memberTokens.add(ac);
+        if (ac.includes('-')) {
+          const [pfx, sfx] = ac.split('-', 2);
+          if (pfx.length === 2 && sfx.length === 2 && /^[A-Z]{2}$/.test(sfx)) {
+            bareStateTokens.add(sfx);
+          }
+        } else if (country && ac.length === 2 && /^[A-Z]{2}$/.test(ac)) {
+          memberTokens.add(`${country}-${ac}`);
+        }
+      }
+      for (const file of files) {
+        const fileReg = normRegionToken(file.region);
+        if (memberTokens.has(fileReg) || bareStateTokens.has(fileReg)) {
+          zones.add(rc);
+          regionPerils.add(`${rc}-${file.peril}`);
+        }
+      }
+    }
   }
   return {
     zones: [...zones].sort(),

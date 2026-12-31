@@ -203,7 +203,7 @@ def normalize_unit(raw: str | None) -> str | None:
 def unit_from_header(col_name: str | None) -> str | None:
     if not col_name:
         return None
-    key = "".join(ch if ch.isalnum() else "_" for ch in col_name.strip().lower()).strip("_")
+    key = re.sub(r"[^a-z0-9]+", "_", col_name.strip().lower()).strip("_")
     return _HEADER_UNIT.get(key)
 
 
@@ -323,7 +323,65 @@ def parse_csv_rows(raw_bytes: bytes) -> tuple[list[str], list[dict[str, str]]]:
 
 
 def _norm_col(name: str) -> str:
-    return "".join(ch if ch.isalnum() else "_" for ch in name.strip().lower()).strip("_")
+    return re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
+
+
+def polars_series_to_u64(series: Any, *, label: str) -> Any:
+    """Convert a Polars Series of EventIDs to exact contiguous `np.uint64` without Float64 precision loss."""
+    import numpy as np
+    import polars as pl
+
+    if series.null_count() > 0:
+        raise CatalogueError(f"{label} contains blank or null EventID values.")
+    dt = series.dtype
+    if dt == pl.UInt64 or dt in (pl.UInt32, pl.UInt16, pl.UInt8):
+        return np.ascontiguousarray(series.cast(pl.UInt64, strict=True).to_numpy(), dtype=np.uint64)
+    if dt in (pl.Int64, pl.Int32, pl.Int16, pl.Int8, pl.Int128):
+        if bool((series < 0).any()):
+            raise CatalogueError(f"{label} contains negative EventID values.")
+        return np.ascontiguousarray(series.cast(pl.UInt64, strict=True).to_numpy(), dtype=np.uint64)
+    if dt in (pl.Utf8, pl.String):
+        cleaned = series.str.strip_chars().str.replace(r"^(\d+)\.0+$", "$1")
+        if cleaned.null_count() > 0 or bool((cleaned == "").any()):
+            raise CatalogueError(f"{label} contains blank EventID values.")
+        try:
+            u64 = cleaned.cast(pl.UInt64, strict=True)
+        except Exception as exc:
+            raise CatalogueError(f"{label} contains non-integer, negative, or out-of-range EventID values.") from exc
+        return np.ascontiguousarray(u64.to_numpy(), dtype=np.uint64)
+    if dt in (pl.Float64, pl.Float32):
+        arr = series.cast(pl.Float64).to_numpy()
+        if np.any(~np.isfinite(arr)) or np.any(arr < 0) or np.any(np.floor(arr) != arr):
+            raise CatalogueError(f"{label} contains non-integer, NaN, or negative EventID values.")
+        if np.any(arr > float(1 << 53)):
+            raise CatalogueError(
+                f"{label} contains floating-point EventIDs above 2^53; export EventID as integer/string."
+            )
+        return np.ascontiguousarray(arr.astype(np.uint64), dtype=np.uint64)
+    try:
+        u64 = series.cast(pl.UInt64, strict=True)
+        return np.ascontiguousarray(u64.to_numpy(), dtype=np.uint64)
+    except Exception as exc:
+        raise CatalogueError(f"{label} EventID column could not be parsed as unsigned 64-bit integers.") from exc
+
+
+def peek_csv_event_col_override(raw_csv: bytes, candidates: set[str], explicit_col: str = "") -> dict[str, Any]:
+    """Return `{event_col_header: pl.Utf8}` so Polars CSV reader never infers >i64::MAX EventIDs as Float64."""
+    import polars as pl
+
+    nl = raw_csv.find(b"\n")
+    first_line = (raw_csv[:nl] if nl != -1 else raw_csv[:16_384]).decode("utf-8-sig", errors="replace")
+    try:
+        raw_headers = next(csv.reader([first_line]))
+    except Exception:
+        return {}
+    overrides: dict[str, Any] = {}
+    exp_clean = (explicit_col or "").strip()
+    for raw_h in raw_headers:
+        stripped = raw_h.strip()
+        if (exp_clean and stripped == exp_clean) or (_norm_col(stripped) in candidates):
+            overrides[raw_h] = pl.Utf8
+    return overrides
 
 
 def find_named_col(header: Iterable[str], candidates: set[str]) -> str | None:
@@ -473,8 +531,8 @@ def check_yelt_arrays(
         stored.append(convert_to_stored(amount, unit, industry=industry))
     if days is not None:
         for i, day in enumerate(days):
-            if int(day) < 1 or int(day) > 365:
-                raise CatalogueError(f"day_of_year on row {i + 1} must be between 1 and 365.")
+            if int(day) < 1 or int(day) > 366:
+                raise CatalogueError(f"day_of_year on row {i + 1} must be between 1 and 366.")
     if region_perils is not None:
         for i, code in enumerate(region_perils):
             require_known_region_peril(code, row_label=f"Row {i + 1}")
