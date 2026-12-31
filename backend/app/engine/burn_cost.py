@@ -9,7 +9,7 @@ from typing import Any, Literal, Sequence
 from pydantic import Field, model_validator
 
 from app.engine.pricing_link import LAYER_NODE_TYPES, pricing_wired_layer_ids
-from app.engine.slice_runner import evaluate_deterministic_run, region_peril_reaches_layer
+from app.engine.slice_runner import evaluate_deterministic_run, programme_own_rp_keys, region_peril_reaches_layer
 from app.services.loss_files import load_sim_loss_files
 from app.engine.sim_generator import RP_TO_ID
 from app.models.common import CamelModel
@@ -190,14 +190,23 @@ class BurnEventRow(CamelModel):
     source_ref: str | None = None
 
 
-def canonical_region_peril(region: str, peril: str) -> str:
-    """Compose a structuring-filter region-peril key. Unknown pairs are rejected."""
+def canonical_region_peril(region: str, peril: str, known_keys: set[str] | None = None) -> str:
+    """Compose a structuring-filter region-peril key. Unknown pairs are rejected.
+
+    `known_keys` are the keys of the programme's own loss table (a state-level upload, say).
+    A key is accepted when it is a house key or one of those.
+    """
     key = f"{region.strip().upper()}-{peril.strip().upper()}"
-    if key not in RP_TO_ID:
-        raise ValueError(
-            f"Unknown region/peril '{key}'. Use a region and peril the structuring filter already offers."
-        )
-    return key
+    if key in RP_TO_ID:
+        return key
+    # Match the programme's own keys without regard to case, and return the table's spelling
+    # so the key lines up with the loss table and its filters.
+    own = {str(k).strip().upper(): str(k).strip() for k in (known_keys or ())}
+    if key in own:
+        return own[key]
+    raise ValueError(
+        f"Unknown region/peril '{key}'. Use a region and peril the structuring filter already offers."
+    )
 
 
 def _split_region_peril(key: str) -> tuple[str, str]:
@@ -241,14 +250,28 @@ def resolve_pcs_fields(
     return hit.pcs_id, "ESTIMATED"
 
 
-def resolve_as_if_events(events: list[AsIfBurnEventInput]) -> list[StoredAsIfEvent]:
-    """Validate region/peril codes and resolve PCS ids before the burn runs."""
+def resolve_as_if_events(
+    events: list[AsIfBurnEventInput],
+    programme: ProgrammeDeal | None = None,
+) -> list[StoredAsIfEvent]:
+    """Validate region/peril codes and resolve PCS ids before the burn runs.
+
+    With `programme`, the keys of that programme's own loss table are accepted on top of the
+    house list. They are only looked up when an event uses a key the house list does not have.
+    """
     from app.services.industry_pcs import industry_pcs_count
 
     catalogue_empty = industry_pcs_count() == 0
     resolved: list[StoredAsIfEvent] = []
+    own_keys: set[str] | None = None
     for index, ev in enumerate(events):
-        key = canonical_region_peril(ev.region, ev.peril)
+        if (
+            programme is not None
+            and own_keys is None
+            and f"{ev.region.strip().upper()}-{ev.peril.strip().upper()}" not in RP_TO_ID
+        ):
+            own_keys = programme_own_rp_keys(programme)
+        key = canonical_region_peril(ev.region, ev.peril, own_keys)
         region, peril = _split_region_peril(key)
         pcs_id, pcs_status = resolve_pcs_fields(
             ev.pcs_id,
@@ -688,7 +711,7 @@ def evaluate_burning_cost(
 
     catalogue_empty = industry_pcs_count() == 0
     manual = resolved_events if resolved_events is not None else (
-        resolve_as_if_events(req.events) if req.events is not None else None
+        resolve_as_if_events(req.events, programme) if req.events is not None else None
     )
     if manual is not None:
         source_events = [

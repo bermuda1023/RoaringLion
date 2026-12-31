@@ -16,6 +16,7 @@ import numpy as np
 from pydantic import Field
 
 from app.engine.experience_blend import cascading_tower_events_100
+from app.engine.occurrence_groups import occurrence_totals
 from app.engine.sim_generator import YeltTable, blank_yelt, rp_keys_for
 from app.engine.slice_runner import _PERIL_LABELS, _priced_placed_share, _rounded_ep_points
 from app.models.common import CamelModel
@@ -305,6 +306,22 @@ def _empty_ep_slice(key: str, label: str, return_periods: list[float]) -> ModelY
     )
 
 
+def _largest_occurrence_total(
+    row_losses: np.ndarray,
+    trial_ids: np.ndarray,
+    event_ids: np.ndarray,
+    day_of_year: np.ndarray,
+) -> float:
+    """Largest single-occurrence loss in the table, rounded for display.
+
+    Rows that share (trial, event id, day) are one occurrence and are added up first.
+    """
+    if len(row_losses) == 0:
+        return 0.0
+    _trials, totals = occurrence_totals(row_losses, trial_ids, event_ids, day_of_year)
+    return round(float(np.max(totals)), 4) if totals.size else 0.0
+
+
 def _eval_node_ep_splits(
     *,
     contract: Any,
@@ -448,7 +465,8 @@ def _eval_node_ep_splits(
         np.add.at(annual, trials_contig[valid_t] - 1, ev_contig[valid_t])
     total_sd = round(float(np.std(annual)), 4) if num_trials > 0 else 0.0
     total_max_year = round(float(np.max(annual)), 4) if num_trials > 0 else 0.0
-    total_max_occ = round(float(np.max(ev_contig)), 4) if len(ev_contig) > 0 else 0.0
+    # Largest occurrence, not largest row: one event split over several region rows counts once.
+    total_max_occ = _largest_occurrence_total(ev_contig, yelt.trial_ids, yelt.event_ids, yelt.day_of_year)
 
     total_slice = ModelYoyEpSlice(
         key="TOTAL",

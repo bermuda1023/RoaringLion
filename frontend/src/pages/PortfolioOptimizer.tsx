@@ -2367,7 +2367,7 @@ export function PortfolioOptimizer({
                               }
                             >
                               <option value="AEP">AEP — full-year total</option>
-                              <option value="OEP">OEP — largest event</option>
+                              <option value="OEP">OEP — sum of layer largest events</option>
                             </select>
                             <span data-testid={`constraint-tail-label-${idx}`} style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                               {tailConstraintLabel(c.measure, c.basis)}
@@ -2526,7 +2526,7 @@ export function PortfolioOptimizer({
                                 }
                               >
                                 <option value="AEP">AEP — full-year total</option>
-                                <option value="OEP">OEP — largest event</option>
+                                <option value="OEP">OEP — sum of layer largest events</option>
                               </select>
                               <span data-testid={`constraint-tail-label-${idx}`} style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                                 {tailConstraintLabel(c.metric === 'VAR' ? 'VAR' : 'TVAR', c.basis)}

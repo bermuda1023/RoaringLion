@@ -319,11 +319,22 @@ def _unbounded_tvar_bound() -> float:
     return float(highspy.kHighsInf)
 
 
+# What the solver's "OEP" basis really is. The optimizer keeps one largest-event vector per layer,
+# so the book figure is those vectors added up at the chosen lines. It is not the largest single
+# occurrence for the book: that needs every layer's loss on every occurrence, which the solver
+# does not hold. The figure is too high when layers pay on different events, and it can be too low
+# when a hedge recovers on a different event from the loss. The true per-occurrence book OEP is
+# the tail view (`POST /api/optimizer/tail-view`).
+OEP_BASIS_LABEL = "OEP (layer sum)"
+OEP_BASIS_DETAIL = "Sum of each layer's own largest event, not the book's largest event."
+
+
 class RocConstraint(CamelModel):
     metric: RocMetricType = "VAR"
     return_period: float | None = Field(default=10.0, ge=2.0, le=1000.0, allow_inf_nan=False)
     min_roc_pct: float = Field(default=0.0, ge=-100.0, le=200.0, allow_inf_nan=False)
-    # AEP is the full-year total the solver already uses. OEP is the largest event in each of those trials.
+    # AEP is the full-year total the solver already uses. OEP adds up each layer's own largest
+    # event in each of those trials (see OEP_BASIS_LABEL). It is not the book's largest occurrence.
     basis: Literal["AEP", "OEP"] = "AEP"
 
     @model_validator(mode="after")
@@ -347,6 +358,7 @@ class TvarCapConstraint(CamelModel):
     peril: str | None = None
     region: str | None = None
     # Default stays TVaR of the full-year total. VaR and OEP select another statistic of the same trials.
+    # OEP here is the sum of each layer's own largest event (see OEP_BASIS_LABEL).
     measure: Literal["TVAR", "VAR"] = "TVAR"
     basis: Literal["AEP", "OEP"] = "AEP"
 
@@ -2746,7 +2758,7 @@ def _roc_constraint_label(rc: RocConstraint) -> str:
         return "Min Expected RoC (%)"
     rp = int(round(float(rc.return_period or 10.0)))
     suffix = "TVaR" if rc.metric == "TVAR" else "VaR"
-    basis = "OEP " if rc.basis == "OEP" else ""
+    basis = f"{OEP_BASIS_LABEL} " if rc.basis == "OEP" else ""
     return f"Min 1-in-{rp} {basis}RoC ({suffix}) (%)"
 
 
@@ -2997,6 +3009,11 @@ def _scope_label(*, peril: str | None, region: str | None, region_peril_key: str
 
 
 def _loss_matrix_for(basis: str, mat: np.ndarray, occ_mat: np.ndarray | None) -> np.ndarray:
+    """Rows to weight for a tail statistic.
+
+    For OEP each row is that layer's own largest event per trial. Weighting and adding the rows
+    gives the sum of per-layer largest events, not the book's largest occurrence (OEP_BASIS_LABEL).
+    """
     if basis == "OEP" and occ_mat is not None and occ_mat.shape == mat.shape:
         return occ_mat
     return mat
@@ -3661,7 +3678,7 @@ def _build_highs_model(
     for tc, a_idx, z_start, _, inv_rp, _use_occ in extra_tvar_specs:
         scope = scope_phrase(peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key)
         if tc.basis == "OEP":
-            title = f"Max 1-in-{int(tc.return_period)} OEP TVaR{scope} ($M)"
+            title = f"Max 1-in-{int(tc.return_period)} {OEP_BASIS_LABEL} TVaR{scope} ($M)"
         else:
             title = f"Max 1-in-{int(tc.return_period)} TVaR{scope} ($M)"
         add_named_row(
@@ -7415,18 +7432,32 @@ def compute_optimizer_baseline(
                 cur_roc = oep_roc.get(idx, 0.0)
             else:
                 cur_roc = roc_var_by_rp.get(rpk, 0.0) if rc.metric == "VAR" else roc_tvar_by_rp.get(rpk, 0.0)
-            _add_ge(f"roc:{idx}", _roc_constraint_label(rc), cur_roc, float(rc.min_roc_pct), "%")
+            _add_ge(
+                f"roc:{idx}",
+                _roc_constraint_label(rc),
+                cur_roc,
+                float(rc.min_roc_pct),
+                "%",
+                detail=OEP_BASIS_DETAIL if rc.basis == "OEP" else "",
+            )
 
     for idx, tc in enumerate(req.tvar_caps):
         rpk = _rp_key(float(tc.return_period))
         scope = scope_phrase(peril=tc.peril, region=tc.region, region_peril_key=tc.region_peril_key)
         if tc.measure == "VAR" or tc.basis == "OEP":
             word = "VaR" if tc.measure == "VAR" else "TVaR"
-            basis = "OEP " if tc.basis == "OEP" else ""
+            basis = f"{OEP_BASIS_LABEL} " if tc.basis == "OEP" else ""
             lbl = f"Max 1-in-{rpk} {basis}{word}{scope}"
         else:
             lbl = f"Max 1-in-{rpk} TVaR{scope}"
-        _add_le(f"tvar:{idx}", lbl, cap_values.get(idx, 0.0), float(tc.max_tvar_m), "$M")
+        _add_le(
+            f"tvar:{idx}",
+            lbl,
+            cap_values.get(idx, 0.0),
+            float(tc.max_tvar_m),
+            "$M",
+            detail=OEP_BASIS_DETAIL if tc.basis == "OEP" else "",
+        )
 
     for idx, cap in enumerate(req.region_peril_caps):
         if cap.peril or cap.region or not cap.region_peril_key:
