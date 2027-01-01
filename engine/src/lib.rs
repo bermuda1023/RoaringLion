@@ -13,7 +13,7 @@ mod py_bindings {
     use crate::copula::{
         emit_mapped_years_core, iman_conover_sources_core, map_cross_vendor_groups_core,
         map_cross_vendor_perils_core, oep_aep_and_rps_occurrences_core, sort_yelt_parallel_core,
-        GroupCopulaSpec, PerilCopulaSpec,
+        GroupCopulaSpec, PerilCopulaSpec, RegionScaling,
     };
     use crate::dag::{eval_dag_core, eval_dags_batch_core, BatchDagInput, DagEvalOutput, DagPlan};
     use crate::elt::{
@@ -25,6 +25,7 @@ mod py_bindings {
         compute_loss_covariance_f32, compute_portfolio_ep_splits_occurrences,
         compute_portfolio_tvar_weighted_f32, eval_retro_cat_xl_batch_occurrences,
     };
+    use crate::occurrence::check_finite;
     use crate::terms::{
         apply_uplifts_and_thin_occurrences, apply_uplifts_and_thin_parallel,
         apply_uplifts_parallel, eval_agg_xl_occurrences,
@@ -164,6 +165,7 @@ mod py_bindings {
         let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
         let (ev, ann, mx, rip) = py
             .allow_threads(|| {
+                check_finite(l_slice)?;
                 eval_occ_xl_occurrences(t_slice, e_slice, d_slice, l_slice, num_trials, &params)
             })
             .map_err(value_err)?;
@@ -198,6 +200,7 @@ mod py_bindings {
         let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
         let (ev, ann, mx) = py
             .allow_threads(|| {
+                check_finite(l_slice)?;
                 eval_agg_xl_occurrences(t_slice, e_slice, d_slice, l_slice, num_trials, &params)
             })
             .map_err(value_err)?;
@@ -337,6 +340,7 @@ mod py_bindings {
         let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
         let (ev, ann, mx) = py
             .allow_threads(|| {
+                check_finite(l_slice)?;
                 eval_quota_share_occurrences(t_slice, e_slice, d_slice, l_slice, num_trials, &params)
             })
             .map_err(value_err)?;
@@ -370,6 +374,7 @@ mod py_bindings {
         let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
         let (ev, ann, mx) = py
             .allow_threads(|| {
+                check_finite(l_slice)?;
                 eval_surplus_share_occurrences(t_slice, e_slice, d_slice, l_slice, num_trials, &params)
             })
             .map_err(value_err)?;
@@ -399,6 +404,7 @@ mod py_bindings {
         let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
         let out = py
             .allow_threads(|| {
+                check_finite(l_slice)?;
                 eval_event_order_filter_occurrences(
                     t_slice, e_slice, d_slice, l_slice, num_trials, &params,
                 )
@@ -431,6 +437,7 @@ mod py_bindings {
         let d_slice = validate_day_slice(&day_of_year, e_slice.is_some(), l_slice.len())?;
         let (ev, ann, mx, rip) = py
             .allow_threads(|| {
+                check_finite(l_slice)?;
                 eval_cascading_occurrences(t_slice, e_slice, d_slice, l_slice, num_trials, &layers)
             })
             .map_err(value_err)?;
@@ -474,11 +481,13 @@ mod py_bindings {
         let e_slice = event_subject.as_slice()?;
         let ev_ids = validate_event_ids_slice(&event_ids, e_slice.len())?;
         let d_slice = validate_day_slice(&day_of_year, ev_ids.is_some(), e_slice.len())?;
-        let batches = py.allow_threads(|| {
-            eval_retro_cat_xl_batch_occurrences(
-                t_slice, ev_ids, d_slice, e_slice, num_trials, &specs,
-            )
-        });
+        let batches = py
+            .allow_threads(|| {
+                eval_retro_cat_xl_batch_occurrences(
+                    t_slice, ev_ids, d_slice, e_slice, num_trials, &specs,
+                )
+            })
+            .map_err(value_err)?;
         Ok(batches.into_iter().map(|v| v.into_pyarray_bound(py)).collect())
     }
 
@@ -905,6 +914,7 @@ mod py_bindings {
                     num_native_trials,
                     map_s,
                     scale,
+                    RegionScaling::Exact,
                 )
             })
             .map_err(PyErr::new::<pyo3::exceptions::PyValueError, _>)?;
@@ -1090,10 +1100,10 @@ mod py_bindings {
         let ls_s = losses.as_slice()?;
         let ev_s = validate_event_ids_slice(&event_ids, ls_s.len())?;
         let dy_s = validate_day_slice(&day_of_year, ev_s.is_some(), ls_s.len())?;
-        let out = py.allow_threads(|| {
+        py.allow_threads(|| {
             oep_aep_and_rps_occurrences_core(tr_s, ev_s, dy_s, ls_s, num_trials, &return_periods)
-        });
-        Ok(out)
+        })
+        .map_err(value_err)
     }
 
     #[pymodule]

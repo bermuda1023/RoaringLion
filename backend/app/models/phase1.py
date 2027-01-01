@@ -551,6 +551,8 @@ class EltRowInput(CamelModel):
     sd_corr: float = 0.0
     max_loss: float | None = None
     region_peril_key: str = ""
+    # A row sent without a day: the upload looks it up in the catalogue's event table, and
+    # puts the row on day 240 with a warning when the table has none (`SimSetStore.ingest_elt`).
     day_of_year: int = 240
 
 

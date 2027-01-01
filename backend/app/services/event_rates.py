@@ -333,6 +333,28 @@ def join_event_rates_arrays(
     allow_non_seasonal_days: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized O(M log E) join of missing rates and days via np.searchsorted."""
+    rates_out, days_out, _made_up = join_event_rates_with_day_source(
+        event_ids,
+        annual_rates,
+        days,
+        catalog_id=catalog_id,
+        require_vendor_day=require_vendor_day,
+        allow_non_seasonal_days=allow_non_seasonal_days,
+    )
+    return rates_out, days_out
+
+
+def join_event_rates_with_day_source(
+    event_ids: np.ndarray,
+    annual_rates: np.ndarray,
+    days: np.ndarray,
+    *,
+    catalog_id: str,
+    require_vendor_day: bool,
+    allow_non_seasonal_days: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`join_event_rates_arrays`, plus which rows got a day that neither the file nor the
+    event table states (one bool per row: the platform made it up)."""
     ev_arr = np.ascontiguousarray(event_ids, dtype=np.uint64)
     rt_arr = np.array(annual_rates, dtype=np.float64, copy=True)
     dy_arr = np.array(days, dtype=np.uint16, copy=True)
@@ -392,7 +414,7 @@ def join_event_rates_arrays(
         else:
             dy_arr[still_no_day] = 240
 
-    return rt_arr, dy_arr
+    return rt_arr, dy_arr, still_no_day
 
 
 def apply_event_rates(
@@ -401,14 +423,16 @@ def apply_event_rates(
     catalog_id: str,
     require_vendor_day: bool,
     allow_non_seasonal_days: bool = False,
-) -> None:
-    """Fill missing Rate and Day from the catalogue table. Mutates rows."""
+) -> np.ndarray:
+    """Fill missing Rate and Day from the catalogue table. Mutates rows.
+
+    Returns one bool per row: True where the day was made up by the platform."""
     if not rows:
-        return
+        return np.zeros(0, dtype=bool)
     ev = np.array([int(r.event_id) for r in rows], dtype=np.uint64)
     rt = np.array([float(r.annual_rate or 0.0) for r in rows], dtype=np.float64)
     dy = np.array([int(r.day_of_year or 0) for r in rows], dtype=np.uint16)
-    out_rt, out_dy = join_event_rates_arrays(
+    out_rt, out_dy, made_up = join_event_rates_with_day_source(
         ev,
         rt,
         dy,
@@ -419,3 +443,4 @@ def apply_event_rates(
     for row, rate_v, day_v in zip(rows, out_rt.tolist(), out_dy.tolist()):
         row.annual_rate = float(rate_v)
         row.day_of_year = int(day_v)
+    return made_up

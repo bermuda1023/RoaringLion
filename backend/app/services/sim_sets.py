@@ -25,6 +25,7 @@ from app.engine.elt_simulator import (
     elt_content_seed,
     elt_input_warnings,
     elt_rows_to_arrays,
+    made_up_day_warning,
     repeat_days_for,
     simulate_elt_arrays_to_yelt,
     simulate_elt_to_yelt,
@@ -45,7 +46,7 @@ from app.engine.trial_map import (
     sketch_overlap,
     year_map_hash,
 )
-from app.services.event_rates import apply_event_rates, join_event_rates_arrays
+from app.services.event_rates import apply_event_rates, join_event_rates_with_day_source
 from app.models.domain import BreadcrumbStep
 from app.models.enums import SimSetFormat
 from app.models.phase1 import EltIngestRequest, LossFileRecord, SimSetDetail
@@ -1541,7 +1542,7 @@ class SimSetStore:
             "exposure",
         }
         is_vendor_elt = bool(rate_name is None or (norm_headers & rms_vendor_cols))
-        rate_arr, dy_arr = join_event_rates_arrays(
+        rate_arr, dy_arr, made_up_days = join_event_rates_with_day_source(
             ev_arr,
             rate_arr,
             dy_arr,
@@ -1549,6 +1550,10 @@ class SimSetStore:
             require_vendor_day=is_vendor_elt,
             allow_non_seasonal_days=allow_non_seasonal_days,
         )
+        if not allow_non_seasonal_days:
+            day_note = made_up_day_warning(ev_arr, made_up_days)
+            if day_note:
+                warnings.append(day_note)
 
         sim_id = f"{'ind' if is_industry_catalog else 'sim'}-elt-{uuid.uuid4().hex[:8]}"
         # The per-deal seed comes from the ELT itself, so the same file always gives the same losses.
@@ -1575,6 +1580,8 @@ class SimSetStore:
             max_losses=cap_arr,
             rp_ids=rp_ids,
             region_peril_keys=key_list,
+            unit_scale=scale,
+            unit=unit,
         )
         warnings.extend(elt_warnings)
         table, theoretical_aal = simulate_elt_arrays_to_yelt(
@@ -1596,6 +1603,7 @@ class SimSetStore:
             deal_seed=deal_seed,
             allow_non_seasonal_days=allow_non_seasonal_days,
             repeat_days=repeat_days_for(allow_non_seasonal_days),
+            assigned_days=made_up_days,
         )
         if declared_region and declared_peril and len(key_list) == 1 and not rp_name and not area_name:
             uploaded = [loss_file(
@@ -1692,9 +1700,14 @@ class SimSetStore:
             convert_elt_row_units(row, unit, industry=req.is_industry_catalog)
             if declared_key and not (row.region_peril_key or "").strip():
                 row.region_peril_key = declared_key
+        # A day the caller left out is a missing day, not day 240: ask the event table first.
+        day_left_out = ["day_of_year" not in row.model_fields_set for row in converted]
         vendor_days = any(int(row.day_of_year or 0) < 1 for row in converted)
         missing_rate = any(float(row.annual_rate or 0.0) <= 0.0 for row in converted)
-        apply_event_rates(
+        for row, left_out in zip(converted, day_left_out):
+            if left_out:
+                row.day_of_year = 0
+        made_up_days = apply_event_rates(
             converted,
             catalog_id=req.event_catalog_id,
             require_vendor_day=vendor_days or missing_rate,
@@ -1703,6 +1716,10 @@ class SimSetStore:
         sim_id = f"{'ind' if req.is_industry_catalog else 'sim'}-elt-{uuid.uuid4().hex[:8]}"
         # The per-deal seed comes from the ELT itself, so the same rows always give the same losses.
         elt_arrays, elt_keys = elt_rows_to_arrays(converted)
+        if not allow_non_seasonal_days:
+            day_note = made_up_day_warning(elt_arrays["event_ids"], made_up_days)
+            if day_note:
+                warnings = [*warnings, day_note]
         deal_seed = elt_content_seed(
             event_catalog_id=req.event_catalog_id,
             seed=req.seed,
@@ -1719,6 +1736,8 @@ class SimSetStore:
             max_losses=elt_arrays["max_losses"],
             rp_ids=elt_arrays["rp_ids"],
             region_peril_keys=elt_keys,
+            unit_scale=convert_to_stored(1.0, unit, industry=req.is_industry_catalog),
+            unit=unit,
         )
         warnings = list(warnings) + elt_warnings
         table, theoretical_aal = simulate_elt_to_yelt(
@@ -1732,6 +1751,7 @@ class SimSetStore:
             deal_seed=deal_seed,
             allow_non_seasonal_days=allow_non_seasonal_days,
             repeat_days=repeat_days_for(allow_non_seasonal_days),
+            assigned_days=made_up_days,
         )
         if declared_region and declared_peril:
             uploaded = [loss_file(

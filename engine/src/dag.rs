@@ -22,8 +22,8 @@ use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::occurrence::{
-    eval_rows_trials, eval_term_trials, gather, loss_size_rows, max_occurrence_by_trial,
-    scatter_rows, scan_table, stable_trial_perm, uplift_additive_rows, uplift_row, NoStage,
+    check_finite, check_trial_ids, eval_rows_trials, eval_term_trials, gather, loss_size_rows,
+    max_occurrence_by_trial, scatter_rows, scan_table, stable_trial_perm, uplift_additive_rows, uplift_row, NoStage,
     OccGrouping, OccScratch,
 };
 use crate::terms::{
@@ -756,8 +756,11 @@ pub fn eval_dag_core_shared(
                 ext.len()
             ));
         }
+        check_finite(ext).map_err(|e| format!("External stream {ext_i}: {e}"))?;
     }
+    check_finite(base_losses)?;
     if !plan_needs_grouping(plan) {
+        check_trial_ids(trial_ids, num_trials)?;
         return eval_dag_sorted(
             plan,
             trial_ids,

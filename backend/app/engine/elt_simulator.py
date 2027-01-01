@@ -15,7 +15,8 @@ fallback. Supports 450k-row nationwide US EQ ELTs and multi-million-row SCS ELTs
 Rules (also in docs/CONTRACTS.md):
 
 - One occurrence is one `(trial, EventID, day)`. If an event lands in a trial more
-  than once, the first hit keeps the catalogue day and each repeat gets its own day.
+  than once, the first hit keeps the catalogue day and each repeat gets its own day
+  (one exception, for a day the platform had to make up: see `repeat_days_for`).
 - An event has one rate and one day. Rows that share an EventID are its regions and
   must carry the same rate and day.
 - An event split over several rows: each row keeps its own Beta (mean, SD =
@@ -31,11 +32,16 @@ Rules (also in docs/CONTRACTS.md):
 from __future__ import annotations
 
 import gc
+import glob
 import hashlib
+import logging
 import math
 import os
+import threading
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 import numpy as np
 import pyarrow as pa
@@ -52,6 +58,13 @@ try:
 except Exception:  # pragma: no cover - fallback when extension unavailable
     rle = None
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - not a POSIX system
+    fcntl = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
+
 VENDOR_ELT_TRIALS = 100_000
 # How repeat hits of one event in one trial are dated (see simulate_elt_to_yelt).
 REPEAT_OWN_DAY = "own_day"
@@ -62,16 +75,24 @@ def repeat_days_for(allow_non_seasonal_days: bool) -> str:
     """How an ELT ingest dates repeat hits of one event inside one trial.
 
     The rule is `"own_day"`: each repeat gets its own day, so two hits are two
-    occurrences. One case is left on the old dating: an upload that lets the
-    platform assign missing days (`assign_non_seasonal_days`). The existing test
+    occurrences. One case is left on the old dating: an event whose day was really
+    missing and was made up by the platform (`assign_non_seasonal_days`). So with the
+    flag set the caller must also pass `assigned_days`, the rows whose day was made up
+    (`join_event_rates_with_day_source`); events that came with a day keep the rule.
+    The existing test
     `test_rms_eq_gzip_csv_without_rate_or_day_ingests_via_rust_rayon_when_non_seasonal_opted_in`
     (tests/test_scale_elt_rdm_and_region_taxonomy.py) asserts that every hit of such
-    an event carries the assigned day, repeats included. For those uploads two hits
-    of one event in one trial are still merged into one occurrence downstream.
+    an event carries the assigned day, repeats included. For those events two hits
+    in one trial are still merged into one occurrence downstream.
     Once that assertion is changed, return `REPEAT_OWN_DAY` always.
     """
     return REPEAT_CATALOGUE_DAY if allow_non_seasonal_days else REPEAT_OWN_DAY
-MAX_ELT_ANNUAL_RATE = 1_000.0
+
+
+# One event can occur on at most 365 days of a year, and the number of hits in a year is
+# Poisson. At 250 a year the chance of more than 365 hits is about 1 in 10^11 per trial, so a
+# rate the cap lets through does not fail later on the day limit.
+MAX_ELT_ANNUAL_RATE = 250.0
 _CHUNK_ROWS = 250_000
 
 
@@ -114,8 +135,34 @@ def _occ_dir() -> Path:
 
 
 def _occ_path(event_catalog_id: str, seed: int, num_trials: int) -> Path:
-    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in event_catalog_id)[:80]
-    return _occ_dir() / f"{safe}_{seed}_{num_trials}.parquet"
+    """File of a catalogue's stored occurrences.
+
+    The name carries a hash of the exact catalogue id, so two ids that differ only in
+    special characters do not share a file. The readable part is cut by bytes, because
+    that is what a file system limits.
+    """
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in event_catalog_id)
+    safe = safe.encode("utf-8")[:80].decode("utf-8", errors="ignore")
+    tag = hashlib.sha256(event_catalog_id.encode("utf-8")).hexdigest()[:16]
+    return _occ_dir() / f"{safe}_{tag}_{seed}_{num_trials}.parquet"
+
+
+_occ_thread_lock = threading.Lock()
+
+
+@contextmanager
+def _occ_write_lock(path: Path) -> Iterator[None]:
+    """One writer at a time for a stored occurrence file, across threads and processes."""
+    with _occ_thread_lock:
+        if fcntl is None:  # pragma: no cover - not a POSIX system
+            yield
+            return
+        with open(path.with_name(f".{path.name}.lock"), "ab") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _norm_cdf(z: np.ndarray) -> np.ndarray:
@@ -228,10 +275,24 @@ def _load_occurrences(path: Path) -> dict[str, np.ndarray] | None:
     A file written before the rate and catalogue day were stored with each event
     is ignored: it cannot be checked against the ELT, and it may hold repeat hits
     that share a day. It is rebuilt (same trials and shocks) on the next save.
+
+    So is a file that cannot be read. The stored occurrences are only a shortcut: the
+    simulation gives the same answer without them, so a broken file must never stop
+    an upload.
     """
     if not path.exists():
         return None
-    table = pq.read_table(path)
+    try:
+        return _read_occurrences(path)
+    except Exception as exc:  # noqa: BLE001 - whatever is wrong with the file, rebuild it
+        logger.warning("Stored occurrence file %s cannot be read and will be rebuilt: %s", path.name, exc)
+        return None
+
+
+def _read_occurrences(path: Path) -> dict[str, np.ndarray] | None:
+    # The open handle keeps the version it opened, also when another upload replaces the file.
+    with open(path, "rb") as handle:
+        table = pq.read_table(handle)
     if "annual_rate" not in table.column_names or "catalog_day" not in table.column_names:
         return None
     return {
@@ -245,10 +306,16 @@ def _load_occurrences(path: Path) -> dict[str, np.ndarray] | None:
 
 
 def _save_occurrences(path: Path, occ: dict[str, np.ndarray]) -> None:
-    """Write the occurrences, sorted by EventID, through a temporary file."""
+    """Write the occurrences, sorted by EventID, through a temporary file of its own name.
+
+    Call it with `_occ_write_lock(path)` held: a temporary file of this path that is
+    found here was then left behind by a process that died, and is removed.
+    """
+    for left_over in path.parent.glob(f".{glob.escape(path.name)}.*.tmp"):
+        left_over.unlink(missing_ok=True)
     n = int(len(occ["trial_id"]))
     writer = None
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     done = False
     try:
         for start in range(0, max(n, 1), _CHUNK_ROWS):
@@ -323,6 +390,32 @@ def _drop_stale_occurrences(
         return occ, False
     keep = ~np.isin(ev, c_ev[stale])
     return {k: np.ascontiguousarray(v[keep]) for k, v in occ.items()}, True
+
+
+def _store_occurrences(
+    path: Path,
+    new_occ: dict[str, np.ndarray],
+    elt_events: np.ndarray,
+    elt_rates: np.ndarray,
+    elt_days: np.ndarray,
+) -> None:
+    """Add the occurrences just drawn to the stored file of the catalogue.
+
+    The file is read again under the lock, so what another upload stored since this one
+    started is kept. Each event is stored once; two uploads that drew the same event at the
+    same rate and day drew the same occurrences.
+    """
+    with _occ_write_lock(path):
+        occ, dropped = _drop_stale_occurrences(_load_occurrences(path), elt_events, elt_rates, elt_days)
+        if occ is not None and len(occ["event_id"]) > 0:
+            fresh = ~np.isin(new_occ["event_id"], occ["event_id"])
+            if not np.any(fresh) and not dropped:
+                return
+            occ = {k: np.concatenate([occ[k], new_occ[k][fresh]]) for k in new_occ}
+        else:
+            occ = new_occ
+        by_event = np.argsort(occ["event_id"], kind="stable")
+        _save_occurrences(path, {k: v[by_event] for k, v in occ.items()})
 
 
 def _index_occurrences_fast(occ: dict[str, np.ndarray]) -> dict[int, dict[str, np.ndarray]]:
@@ -485,6 +578,14 @@ def _elt_input_report_numpy(
     return int(cut.sum()), first_cut, int(below.sum()), first_below, stated, simulated
 
 
+_UNIT_WORDS = {
+    "USD": "whole currency units",
+    "USD_K": "thousands",
+    "USD_M": "millions",
+    "USD_B": "billions",
+}
+
+
 def elt_input_warnings(
     *,
     event_ids: np.ndarray,
@@ -495,11 +596,28 @@ def elt_input_warnings(
     max_losses: np.ndarray,
     rp_ids: np.ndarray | None = None,
     region_peril_keys: Sequence[str] | None = None,
+    unit_scale: float = 1.0,
+    unit: str | None = None,
 ) -> tuple[list[str], dict[str, float | int]]:
     """Plain-word warnings for the rows `elt_input_report` counts, naming the first one.
 
-    Ingest code shows these to the user and stores them with the upload.
+    Ingest code shows these to the user and stores them with the upload. The columns are in
+    stored units; `unit_scale` is the stored value of one unit of the file and `unit` the
+    file's declared loss unit, so the amounts are printed as the user wrote them. The
+    returned report stays in stored units.
     """
+    in_unit = f" Amounts are as in the file, in {_UNIT_WORDS.get(unit, unit)}." if unit else ""
+
+    def _amount(value: float) -> str:
+        v = float(value) / unit_scale
+        return f"{v:,.0f}" if abs(v) >= 1e6 else f"{v:,.6g}"
+
+    def _aal(value: float) -> str:
+        v = float(value) / unit_scale
+        if abs(v) >= 1e6:
+            return f"{v:,.0f}"
+        return f"{v:,.4f}" if abs(v) >= 1.0 or v == 0.0 else f"{v:.4g}"
+
     report = elt_input_report(annual_rates, mean_losses, sd_indep, sd_corr, max_losses)
 
     def _label(idx: int) -> str:
@@ -519,17 +637,17 @@ def elt_input_warnings(
         out.append(
             f"{n_sd:,} ELT row(s) have StdDevI + StdDevC larger than a loss between 0 and Exposure can have. "
             "They were simulated at the largest standard deviation that fits, not the one in the file. "
-            f"First: {_label(i)}: mean {mean:g}, StdDevI + StdDevC {asked:g}, Exposure {cap:g}, "
-            f"largest possible {_largest_sd(mean, cap):g}."
+            f"First: {_label(i)}: mean {_amount(mean)}, StdDevI + StdDevC {_amount(asked)}, "
+            f"Exposure {_amount(cap)}, largest possible {_amount(_largest_sd(mean, cap))}.{in_unit}"
         )
     n_cap = int(report["exposure_below_mean_rows"])
     if n_cap:
         i = int(report["first_exposure_below_mean_row"])
         out.append(
             f"{n_cap:,} ELT row(s) have Exposure below the mean loss. Their loss was capped at Exposure, "
-            f"so the simulation aims at an annual average loss of {float(report['simulated_aal']):,.4f}, "
-            f"not the {float(report['stated_aal']):,.4f} the ELT states. "
-            f"First: {_label(i)}: mean {float(mean_losses[i]):g}, Exposure {float(max_losses[i]):g}."
+            f"so the simulation aims at an annual average loss of {_aal(report['simulated_aal'])}, "
+            f"not the {_aal(report['stated_aal'])} the ELT states. "
+            f"First: {_label(i)}: mean {_amount(mean_losses[i])}, Exposure {_amount(max_losses[i])}.{in_unit}"
         )
     return out, report
 
@@ -869,6 +987,7 @@ def simulate_elt_arrays_to_yelt(
     deal_seed: int | None = None,
     allow_non_seasonal_days: bool = False,
     repeat_days: str = REPEAT_OWN_DAY,
+    assigned_days: np.ndarray | None = None,
 ) -> tuple[YeltTable, float]:
     """Simulate columnar NumPy ELT arrays into a canonical YeltTable using Rust Rayon.
 
@@ -878,9 +997,10 @@ def simulate_elt_arrays_to_yelt(
 
     `repeat_days`: `"own_day"` (the rule) gives each repeat hit of an event in one
     trial its own day. `"catalogue_day"` puts every hit back on the catalogue day,
-    which merges repeat hits into one occurrence downstream; see `repeat_days_for`
-    and `simulate_elt_to_yelt` for the two existing tests that keep it alive.
-    Product code passes `repeat_days=repeat_days_for(...)`.
+    which merges repeat hits into one occurrence downstream, but only for the events of
+    the rows marked in `assigned_days` (one bool per ELT row: the platform made up the
+    day). Left out, `"catalogue_day"` covers every event. See `repeat_days_for` and `simulate_elt_to_yelt` for the two existing tests that keep it alive. Product code
+    passes `repeat_days=repeat_days_for(...)` and `assigned_days`.
 
     The second value is the AAL the ELT states (sum of rate x mean). When a row has
     an exposure below its mean the simulation aims lower; `elt_input_warnings`
@@ -928,6 +1048,8 @@ def simulate_elt_arrays_to_yelt(
         if np.any(missing_mask):
             for idx in np.flatnonzero(missing_mask).tolist():
                 dy_arr[idx] = deterministic_non_seasonal_day(event_catalog_id, int(ev_arr[idx]))
+            if assigned_days is not None:
+                assigned_days = np.asarray(assigned_days, dtype=bool) | missing_mask
 
     catalog_seed = _catalog_seed(event_catalog_id, seed, num_trials)
     eff_deal_seed = int(deal_seed) & ((1 << 63) - 1)
@@ -993,24 +1115,20 @@ def simulate_elt_arrays_to_yelt(
         new_ev_arr = np.asarray(new_ev, dtype=np.uint64)
         # Rate and catalogue day of each new occurrence, so a later ELT can be checked against them.
         pos = np.searchsorted(elt_events, new_ev_arr) if len(new_ev_arr) else np.zeros(0, dtype=np.int64)
-        merged_occ = {
-            "trial_id": np.concatenate([ex_tr, np.asarray(new_tr, dtype=np.uint32)]),
-            "event_id": np.concatenate([ex_ev, new_ev_arr]),
-            "day_of_year": np.concatenate([ex_dy, np.asarray(new_dy, dtype=np.uint16)]),
-            "z_corr": np.concatenate([ex_zc, np.asarray(new_zc, dtype=np.float64)]),
-            "annual_rate": np.concatenate([
-                existing_occ["annual_rate"] if len(ex_ev) > 0 else np.zeros(0, dtype=np.float64),
-                elt_rates[pos],
-            ]),
-            "catalog_day": np.concatenate([
-                existing_occ["catalog_day"] if len(ex_ev) > 0 else np.zeros(0, dtype=np.uint16),
-                elt_days[pos],
-            ]),
+        new_occ = {
+            "trial_id": np.asarray(new_tr, dtype=np.uint32),
+            "event_id": new_ev_arr,
+            "day_of_year": np.asarray(new_dy, dtype=np.uint16),
+            "z_corr": np.asarray(new_zc, dtype=np.float64),
+            "annual_rate": elt_rates[pos],
+            "catalog_day": elt_days[pos],
         }
-        by_event = np.argsort(merged_occ["event_id"], kind="stable")
-        merged_occ = {k: v[by_event] for k, v in merged_occ.items()}
-        _save_occurrences(path, merged_occ)
-        merged_occ = None
+        try:
+            _store_occurrences(path, new_occ, elt_events, elt_rates, elt_days)
+        except OSError as exc:
+            # A shortcut for the next upload, not part of this answer.
+            logger.warning("Occurrences of catalogue %s were not stored: %s", event_catalog_id, exc)
+        new_occ = None
 
     trial_ids = np.ascontiguousarray(yelt_parts[0], dtype=np.uint32)
     out_event_ids = np.ascontiguousarray(yelt_parts[1], dtype=np.uint64)
@@ -1019,10 +1137,15 @@ def simulate_elt_arrays_to_yelt(
     losses = np.ascontiguousarray(yelt_parts[4], dtype=np.float64)
 
     if repeat_days == REPEAT_CATALOGUE_DAY:
-        if len(losses) > 0:
-            day_of_year = np.ascontiguousarray(
-                elt_days[np.searchsorted(elt_events, out_event_ids)], dtype=np.uint16
-            )
+        at_catalogue = np.ones(len(losses), dtype=bool)
+        if assigned_days is not None:
+            made_up = np.asarray(assigned_days, dtype=bool)
+            if made_up.shape != ev_arr.shape:
+                raise ValueError("assigned_days must have one value per ELT row.")
+            at_catalogue = np.isin(out_event_ids, ev_arr[made_up])
+        if np.any(at_catalogue):
+            day_of_year = day_of_year.copy()
+            day_of_year[at_catalogue] = elt_days[np.searchsorted(elt_events, out_event_ids[at_catalogue])]
             order = np.lexsort((losses, out_rp_ids, out_event_ids, day_of_year, trial_ids))
             trial_ids = np.ascontiguousarray(trial_ids[order])
             out_event_ids = np.ascontiguousarray(out_event_ids[order])
@@ -1072,6 +1195,19 @@ def _keys_for_rows(rows: Sequence[EltRowInput]) -> list[str]:
             seen.add(key)
             keys.append(key)
     return keys or list(REGION_PERILS)
+
+
+def made_up_day_warning(event_ids: np.ndarray, made_up: np.ndarray) -> str | None:
+    """Warning for rows whose day nobody stated and that were put on day 240, or None."""
+    n = int(np.count_nonzero(made_up))
+    if n == 0:
+        return None
+    first = int(np.flatnonzero(made_up)[0])
+    return (
+        f"{n:,} ELT row(s) state no day of year and the event table has none. They were put on day 240, "
+        "so a date window or a second-event term acts on that day, not on a real one. "
+        f"First: EventID {int(event_ids[first])}. Add the day to the file or the event table."
+    )
 
 
 def elt_rows_to_arrays(rows: Sequence[EltRowInput]) -> tuple[dict[str, np.ndarray], list[str]]:
@@ -1134,13 +1270,15 @@ def simulate_elt_to_yelt(
     deal_seed: int | None = None,
     allow_non_seasonal_days: bool = False,
     repeat_days: str = REPEAT_CATALOGUE_DAY,
+    assigned_days: np.ndarray | None = None,
 ) -> tuple[YeltTable, float]:
     """Simulate an ELT row list into a canonical YeltTable.
 
     Returns (yelt_table, theoretical_elt_aal).
 
     `repeat_days` MUST be passed by product code as `repeat_days_for(...)` (a test
-    in tests/test_math_gap_k3.py checks every call under backend/app). The default
+    in tests/test_math_gap_k3.py checks every call under backend/app), with
+    `assigned_days` beside it (see `simulate_elt_arrays_to_yelt`). The default
     here is the old `"catalogue_day"` for one reason only: the existing test
     `test_beta_su_is_deterministic_when_both_sds_are_zero_and_capped_at_exposure`
     (tests/test_air_rms_loss_tables.py) calls this function with defaults and
@@ -1161,6 +1299,7 @@ def simulate_elt_to_yelt(
         deal_seed=deal_seed,
         allow_non_seasonal_days=allow_non_seasonal_days,
         repeat_days=repeat_days,
+        assigned_days=assigned_days,
         **arrays,
     )
 

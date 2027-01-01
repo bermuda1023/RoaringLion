@@ -13,7 +13,9 @@ use std::f64::consts::PI;
 
 use rayon::prelude::*;
 
-use crate::occurrence::{trial_occurrences, GroupScratch, OccScratch};
+use crate::occurrence::{
+    check_finite, check_trial_ids, trial_occurrences, GroupScratch, OccScratch,
+};
 
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
@@ -264,6 +266,23 @@ fn expand_source_slots(rp_annual: &[f64], book_trials: usize) -> (Vec<i32>, f64)
     (slots, scale)
 }
 
+/// Largest change of loss size that `RegionScaling::WithinTolerance` accepts to keep a
+/// region-peril's AAL exact. `REGION_SCALE_TOLERANCE` in `backend/app/engine/trial_map.py` is
+/// the same number.
+pub const REGION_SCALE_TOLERANCE: f64 = 0.02;
+
+/// What to do with a region-peril whose AAL moves because native years are not used equally.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RegionScaling {
+    /// Always scale its losses so its AAL is exact.
+    Exact,
+    /// Scale only when the factor is within `REGION_SCALE_TOLERANCE` of 1. A region hit in a
+    /// few years only would otherwise have every loss resized (up to about double), which
+    /// moves an excess layer far more than the AAL drift it removes. Such a region keeps its
+    /// loss sizes and its AAL drifts.
+    WithinTolerance,
+}
+
 /// Emit whole native years onto `1..=source_year_for_dest.len()` destination trials in one pass.
 /// Input rows MUST be sorted ascending by `trial_ids`.
 ///
@@ -272,7 +291,8 @@ fn expand_source_slots(rp_annual: &[f64], book_trials: usize) -> (Vec<i32>, f64)
 /// quantile, which does not use them equally. Then each region-peril gets its own
 /// factor, so that its mapped AAL equals its native AAL; `scale` itself is only used
 /// for a region-peril with no mapped loss. One factor for the whole table would keep
-/// the total AAL but let each region drift by a few tenths of a percent.
+/// the total AAL but let each region drift by a few tenths of a percent. `scaling` says
+/// whether a factor far from 1 is used (see `RegionScaling`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn emit_mapped_years_core(
     trial_ids: &[u32],
@@ -284,6 +304,7 @@ pub fn emit_mapped_years_core(
     num_native_trials: usize,
     source_year_for_dest: &[i32],
     scale: f64,
+    scaling: RegionScaling,
 ) -> Result<
     (
         Vec<u32>,
@@ -383,10 +404,14 @@ pub fn emit_mapped_years_core(
         let nat = num_native_trials as f64;
         let book = book_trials as f64;
         let factor = |native_sum: f64, mapped_sum: f64| -> f64 {
-            if native_sum > 0.0 && mapped_sum > 0.0 {
+            let f = if native_sum > 0.0 && mapped_sum > 0.0 {
                 (native_sum / nat) / (mapped_sum / book)
             } else {
                 scale
+            };
+            match scaling {
+                RegionScaling::WithinTolerance if (f - 1.0).abs() > REGION_SCALE_TOLERANCE => 1.0,
+                _ => f,
             }
         };
         if (hi as i64) - (lo as i64) < (1 << 20) {
@@ -729,6 +754,7 @@ pub fn map_cross_vendor_groups_core(
                 num_native_trials,
                 &source_year_for_dest,
                 scale,
+                RegionScaling::WithinTolerance,
             )
         })
         .collect();
@@ -834,7 +860,7 @@ pub fn oep_aep_and_rps_with_events_core(
     losses: &[f64],
     num_trials: usize,
     return_periods: &[f64],
-) -> (f64, f64, Vec<(f64, f64, f64)>) {
+) -> Result<(f64, f64, Vec<(f64, f64, f64)>), String> {
     oep_aep_and_rps_occurrences_core(trial_ids, event_ids, None, losses, num_trials, return_periods)
 }
 
@@ -907,13 +933,20 @@ pub fn oep_aep_and_rps_occurrences_core(
     losses: &[f64],
     num_trials: usize,
     return_periods: &[f64],
-) -> (f64, f64, Vec<(f64, f64, f64)>) {
-    if num_trials == 0 {
-        return (
+) -> Result<(f64, f64, Vec<(f64, f64, f64)>), String> {
+    if num_trials == 0 && trial_ids.is_empty() {
+        return Ok((
             0.0,
             0.0,
             return_periods.iter().map(|&rp| (rp, 0.0, 0.0)).collect(),
-        );
+        ));
+    }
+    if trial_ids.len() != losses.len() {
+        return Err(format!(
+            "trial_ids length ({}) does not match losses length ({})",
+            trial_ids.len(),
+            losses.len()
+        ));
     }
     let mut oep = vec![0.0_f64; num_trials];
     let mut aep = vec![0.0_f64; num_trials];
@@ -925,18 +958,14 @@ pub fn oep_aep_and_rps_occurrences_core(
         match oep_aep_stream(trial_ids, eids, days, losses, &mut oep, &mut aep, &mut counts) {
             Some(total) => sum_loss = total,
             None => {
-                // Trial ids are not sorted, or some are outside 1..=num_trials. Rows with a
-                // trial id outside the range are left out of the trial figures (as before);
-                // the rest are put in trial order once, keeping their order inside a trial.
+                // Trial ids are not sorted, or one is outside 1..=num_trials, which is an
+                // error as in every other entry point. Otherwise the rows are put in trial
+                // order once, keeping their order inside a trial.
+                check_trial_ids(trial_ids, num_trials)?;
                 oep.fill(0.0);
                 aep.fill(0.0);
                 counts.fill(0);
-                let mut idx: Vec<u32> = (0..trial_ids.len() as u32)
-                    .filter(|&i| {
-                        let t = trial_ids[i as usize];
-                        t >= 1 && (t as usize) <= num_trials
-                    })
-                    .collect();
+                let mut idx: Vec<u32> = (0..trial_ids.len() as u32).collect();
                 idx.sort_by_key(|&i| trial_ids[i as usize]);
                 let t_s: Vec<u32> = idx.iter().map(|&i| trial_ids[i as usize]).collect();
                 let e_s: Vec<u64> = idx.iter().map(|&i| eids[i as usize]).collect();
@@ -957,8 +986,14 @@ pub fn oep_aep_and_rps_occurrences_core(
                 }
                 aep[ti] += l;
                 counts[ti] = counts[ti].saturating_add(1);
+            } else {
+                check_trial_ids(trial_ids, num_trials)?;
             }
         }
+    }
+    // One loss that is not a number makes the sum not a number, so this check costs nothing.
+    if !sum_loss.is_finite() {
+        check_finite(losses)?;
     }
 
     let aal = sum_loss / (num_trials as f64);
@@ -984,7 +1019,7 @@ pub fn oep_aep_and_rps_occurrences_core(
         })
         .collect();
 
-    (aal, multi_pct, rp_vals)
+    Ok((aal, multi_pct, rp_vals))
 }
 
 /// Single-pass OEP/AEP vectors, AAL, multi-event year %, and O(T) return-period quantiles.
@@ -994,7 +1029,7 @@ pub fn oep_aep_and_rps_core(
     losses: &[f64],
     num_trials: usize,
     return_periods: &[f64],
-) -> (f64, f64, Vec<(f64, f64, f64)>) {
+) -> Result<(f64, f64, Vec<(f64, f64, f64)>), String> {
     oep_aep_and_rps_with_events_core(trial_ids, None, losses, num_trials, return_periods)
 }
 
@@ -1069,7 +1104,7 @@ mod tests {
         assert!((og[0].iter().sum::<f64>() - sum_mapped * 0.5).abs() < 1e-9);
 
         // OEP/AEP check
-        let (aal, multi_pct, rps) = oep_aep_and_rps_core(&ot, &ol, 100, &[10.0, 50.0]);
+        let (aal, multi_pct, rps) = oep_aep_and_rps_core(&ot, &ol, 100, &[10.0, 50.0]).unwrap();
         assert!((aal - sum_native / 10.0).abs() < 1e-9);
         assert!(multi_pct >= 0.0);
         assert_eq!(rps.len(), 2);
@@ -1122,7 +1157,7 @@ mod tests {
 
         // Per-event OEP must see 120.0 (not 60.0) and 0% multi-event years (each year has 1 event).
         let (_aal, multi_pct, rps) =
-            oep_aep_and_rps_with_events_core(&ot, Some(&oe), &ol, 8, &[4.0]);
+            oep_aep_and_rps_with_events_core(&ot, Some(&oe), &ol, 8, &[4.0]).unwrap();
         assert!((rps[0].1 - 120.0).abs() < 1e-9, "OEP should be 120, got {}", rps[0].1);
         assert!((multi_pct - 0.0).abs() < 1e-9, "single multi-region event is 1 event/yr, got {multi_pct}%");
     }
@@ -1242,5 +1277,52 @@ mod tests {
             want.sort_unstable();
             assert_eq!(regs, want);
         }
+    }
+
+    #[test]
+    fn a_thinly_hit_region_keeps_its_loss_sizes_and_a_dense_one_keeps_its_aal() {
+        // 7 native years onto 10 book years: region 0 in every year, region 1 in one year.
+        let trials: Vec<u32> = (1..=7).chain(std::iter::once(7)).collect();
+        let mut order: Vec<usize> = (0..8).collect();
+        order.sort_by_key(|&i| trials[i]);
+        let t: Vec<u32> = order.iter().map(|&i| trials[i]).collect();
+        let rp: Vec<i32> = order.iter().map(|&i| i32::from(i == 7)).collect();
+        let loss: Vec<f64> = rp.iter().map(|&r| if r == 1 { 500.0 } else { 10.0 }).collect();
+        let ev: Vec<u64> = (1..=8).collect();
+        let day = vec![200u16; 8];
+        // Year 7 is used twice, years 1 and 2 twice, the rest once.
+        let map: Vec<i32> = vec![0, 0, 1, 1, 2, 3, 4, 5, 6, 6];
+        let run = |scaling| {
+            emit_mapped_years_core(&t, &ev, &day, &rp, &loss, &[], 7, &map, 0.9, scaling).unwrap()
+        };
+        let kept = run(RegionScaling::WithinTolerance);
+        for (r, l) in kept.3.iter().zip(kept.4.iter()) {
+            assert_eq!(*l, if *r == 1 { 500.0 } else { 10.0 });
+        }
+        let exact = run(RegionScaling::Exact);
+        let thin: f64 = exact.3.iter().zip(exact.4.iter()).filter(|(r, _)| **r == 1).map(|(_, l)| l).sum();
+        assert!((thin / 10.0 - 500.0 / 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn oep_refuses_trial_ids_outside_the_table_and_losses_that_are_not_numbers() {
+        let ev = [1u64, 2, 3, 4];
+        let day = [10u16, 20, 30, 40];
+        let ls = [30.0, 200.0, 99.0, 20.0];
+        for bad in [0u32, 7] {
+            let t = [1u32, bad, 3, 3];
+            for events in [Some(&ev[..]), None] {
+                let days = events.map(|_| &day[..]);
+                let err = oep_aep_and_rps_occurrences_core(&t, events, days, &ls, 3, &[10.0]);
+                assert!(err.unwrap_err().contains("row 1"), "{bad}");
+            }
+        }
+        let t = [1u32, 2, 3, 3];
+        for v in [f64::NAN, f64::INFINITY] {
+            let ls = [30.0, 200.0, v, 20.0];
+            let err = oep_aep_and_rps_occurrences_core(&t, Some(&ev), Some(&day), &ls, 3, &[10.0]);
+            assert!(err.unwrap_err().contains("loss at row 2"));
+        }
+        assert!(oep_aep_and_rps_occurrences_core(&[], None, None, &[], 0, &[10.0]).is_ok());
     }
 }

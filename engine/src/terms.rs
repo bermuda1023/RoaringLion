@@ -2,8 +2,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::occurrence::{
-    eval_filter_trials, eval_rows_trials, eval_term_trials, NoStage, OccScratch, SortedTable,
-    TermOutput, TrialGroups,
+    check_finite, eval_filter_trials, eval_rows_trials, eval_term_trials, NoStage, OccScratch,
+    SortedTable, TermOutput, TrialGroups,
 };
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -138,27 +138,55 @@ pub fn interpolate_curve(loss: f64, points: &[CurvePoint]) -> f64 {
     1.0
 }
 
+/// One uplift rule on a loss that is its own occurrence. `curve` gives the curve factor.
+#[inline(always)]
+fn apply_rule_scalar(loss: f64, rp_id: i32, r: &UpliftRule, curve: impl Fn(&UpliftRule) -> f64) -> f64 {
+    if r.region_peril_id != -1 && r.region_peril_id != rp_id {
+        return loss;
+    }
+    let mut out = loss * r.flat_severity_factor * curve(r) + r.additive_load;
+    if let Some(mn) = r.min_loss {
+        if out < mn {
+            out = mn;
+        }
+    }
+    if let Some(mx) = r.max_loss {
+        if out > mx {
+            out = mx;
+        }
+    }
+    out
+}
+
+/// Uplift rules on a loss that is its own occurrence.
+///
+/// Every severity curve of the rule set reads the same size: the loss as it stood when the
+/// first curve rule of the set was reached (whichever region that rule covers). So two curve
+/// rules never compound through the size. `uplift_occurrence_rows` holds the same rule.
 #[inline]
 pub fn apply_uplift_scalar(loss: f64, rp_id: i32, rules: &[UpliftRule]) -> f64 {
+    let (flat, curved) = split_at_first_curve(rules);
+    uplift_scalar(loss, rp_id, flat, curved)
+}
+
+/// The rules before the first curve rule, and that one with all rules after it.
+fn split_at_first_curve(rules: &[UpliftRule]) -> (&[UpliftRule], &[UpliftRule]) {
+    rules.split_at(rules.iter().position(|r| !r.curve_points.is_empty()).unwrap_or(rules.len()))
+}
+
+/// `apply_uplift_scalar` with the rules split once for the whole table.
+#[inline(always)]
+fn uplift_scalar(loss: f64, rp_id: i32, flat: &[UpliftRule], curved: &[UpliftRule]) -> f64 {
     if loss <= 0.0 {
         return 0.0;
     }
     let mut out = loss;
-    for r in rules {
-        if r.region_peril_id == -1 || r.region_peril_id == rp_id {
-            let curve_f = interpolate_curve(out, &r.curve_points);
-            out = out * r.flat_severity_factor * curve_f + r.additive_load;
-            if let Some(mn) = r.min_loss {
-                if out < mn {
-                    out = mn;
-                }
-            }
-            if let Some(mx) = r.max_loss {
-                if out > mx {
-                    out = mx;
-                }
-            }
-        }
+    for r in flat {
+        out = apply_rule_scalar(out, rp_id, r, |_| 1.0);
+    }
+    let curve_size = out;
+    for r in curved {
+        out = apply_rule_scalar(out, rp_id, r, |r| interpolate_curve(curve_size, &r.curve_points));
     }
     if out < 0.0 {
         0.0
@@ -636,10 +664,11 @@ pub fn frequency_keep_event(event_id: u64, factor: f64) -> bool {
 
 /// Parallel uplift evaluation across all YELT rows.
 pub fn apply_uplifts_parallel(losses: &[f64], rp_ids: &[i32], rules: &[UpliftRule]) -> Vec<f64> {
+    let (flat, curved) = split_at_first_curve(rules);
     losses
         .par_iter()
         .zip(rp_ids.par_iter())
-        .map(|(&l, &rp)| apply_uplift_scalar(l, rp, rules))
+        .map(|(&l, &rp)| uplift_scalar(l, rp, flat, curved))
         .collect()
 }
 
@@ -666,11 +695,12 @@ pub fn apply_uplifts_and_thin_parallel(
         return apply_uplifts_parallel(losses, rp_ids, rules);
     }
     let n = losses.len();
+    let (flat, curved) = split_at_first_curve(rules);
     (0..n)
         .into_par_iter()
         .map(|i| {
             let rp = rp_ids[i];
-            let mut v = apply_uplift_scalar(losses[i], rp, rules);
+            let mut v = uplift_scalar(losses[i], rp, flat, curved);
             if v != 0.0 {
                 let eid = event_ids[i];
                 for &(rule_rp, factor) in &thinning_rules {
@@ -698,7 +728,10 @@ fn rule_reads_size(r: &UpliftRule) -> bool {
 /// Uplift rules on the rows `s..e` of one mapped trial, written to `out`.
 ///
 /// A rule's size threshold is about the occurrence, not a single row. For each rule, in order:
-/// 1. The size of an occurrence is the current total of its rows (all region-perils).
+/// 1. The size of an occurrence is the total of its rows (all region-perils) as it stood when
+///    the first curve rule of the set was reached. Every later curve rule reads that same size,
+///    so curves keyed to different regions do not compound through the size and their order
+///    does not matter. Calibration relies on this: it writes one curve once per region key.
 /// 2. Every row the rule covers (its region-peril, or all rows for the wildcard) is multiplied
 ///    by `flat_severity_factor` times the curve factor read at that size.
 /// 3. The additive load is added once to the covered total of the occurrence, and `min_loss` /
@@ -715,7 +748,7 @@ fn uplift_occurrence_rows(
     out: &mut [f64],
     sc: &mut OccScratch,
 ) {
-    // Per occurrence: `size` is the current total of all its live rows, `covered` the total of
+    // Per occurrence: `size` is the total of all its live rows before any curve, `covered` the total of
     // the rows the rule covers after the factor, `covered_pos` the positive part of that, and
     // `count` the number of covered rows.
     let OccScratch {
@@ -727,17 +760,21 @@ fn uplift_occurrence_rows(
     } = sc;
     out.copy_from_slice(losses);
     let live = |j: usize| losses[j] > 0.0;
+    size.clear();
+    size.resize(nocc, 0.0);
+    let mut size_read = false;
     for r in rules {
+        if !size_read && !r.curve_points.is_empty() {
+            for j in 0..losses.len() {
+                if live(j) {
+                    size[row_occ[j] as usize] += out[j];
+                }
+            }
+            size_read = true;
+        }
         let covers = |j: usize| live(j) && (r.region_peril_id == -1 || r.region_peril_id == rp_ids[j]);
         if !(0..losses.len()).any(&covers) {
             continue;
-        }
-        size.clear();
-        size.resize(nocc, 0.0);
-        for j in 0..losses.len() {
-            if live(j) {
-                size[row_occ[j] as usize] += out[j];
-            }
         }
         covered.clear();
         covered.resize(nocc, 0.0);
@@ -820,8 +857,11 @@ pub fn apply_uplifts_and_thin_occurrences(
         ));
     }
     if !rules.iter().any(rule_reads_size) {
+        // A loss that is not a number stays one here, and the next term refuses it.
         return Ok(apply_uplifts_and_thin_parallel(losses, event_ids, rp_ids, rules));
     }
+    // Below, a row with no positive loss becomes zero, which would hide a NaN.
+    check_finite(losses)?;
     let tab = SortedTable::new(trial_ids, Some(event_ids), day_of_year, num_trials)?;
     let ls = tab.sorted_rows(losses);
     let rps = tab.sorted_rows(rp_ids);
@@ -837,6 +877,7 @@ pub fn apply_uplifts_and_thin_occurrences(
             }
         })
         .collect();
+    let (flat, curved) = split_at_first_curve(rules);
     let out = eval_rows_trials(
         &tab.groups(),
         n,
@@ -844,7 +885,7 @@ pub fn apply_uplifts_and_thin_occurrences(
         &|s: usize, e: usize, nocc: usize, row_occ: &[u32], dst: &mut [f64], sc: &mut OccScratch| {
             if nocc == 0 {
                 for (k, d) in dst.iter_mut().enumerate() {
-                    *d = apply_uplift_scalar(ls[s + k], rps[s + k], rules);
+                    *d = uplift_scalar(ls[s + k], rps[s + k], flat, curved);
                 }
             } else {
                 uplift_occurrence_rows(&ls[s..e], &rps[s..e], row_occ, nocc, rules, dst, sc);
@@ -1534,5 +1575,44 @@ mod tests {
         );
         assert!((big_ann[0] - 20.0).abs() < 1e-9);
         assert!((big_ev.iter().sum::<f64>() - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn curve_rules_of_one_set_read_the_size_before_any_curve() {
+        let curve = vec![
+            CurvePoint { loss_threshold: 100.0, factor: 1.0 },
+            CurvePoint { loss_threshold: 200.0, factor: 2.0 },
+        ];
+        let rule = |rp: i32, curve: &[CurvePoint], flat: f64| UpliftRule {
+            region_peril_id: rp,
+            flat_severity_factor: flat,
+            curve_points: curve.to_vec(),
+            additive_load: 0.0,
+            min_loss: None,
+            max_loss: None,
+            frequency_factor: None,
+        };
+        let run = |rules: &[UpliftRule], losses: &[f64], rps: &[i32]| {
+            let n = losses.len();
+            apply_uplifts_and_thin_occurrences(
+                losses, &vec![1; n], &vec![5; n], Some(&vec![200; n]), rps, rules, 1,
+            )
+            .unwrap()
+        };
+        // One storm, 60 in region 0 and 60 in region 1. Size 120 reads the factor 1.2.
+        for order in [[0, 1], [1, 0]] {
+            let rules: Vec<UpliftRule> = order.iter().map(|&r| rule(r, &curve, 1.0)).collect();
+            let out = run(&rules, &[60.0, 60.0], &[0, 1]);
+            assert!((out[0] - 72.0).abs() < 1e-12 && (out[1] - 72.0).abs() < 1e-12, "{out:?}");
+        }
+        // A flat rule in front of the curves is part of the size, one behind the first is not.
+        let out = run(&[rule(0, &[], 2.0), rule(0, &curve, 1.0), rule(1, &curve, 1.0)], &[60.0, 60.0], &[0, 1]);
+        assert!((out[0] - 120.0 * 1.8).abs() < 1e-12 && (out[1] - 60.0 * 1.8).abs() < 1e-12, "{out:?}");
+        // A lone row follows the same rule as the same loss held as two rows.
+        let rules = [rule(1, &curve, 1.0), rule(-1, &[], 1.5), rule(0, &curve, 1.0)];
+        let lone = run(&rules, &[120.0], &[0]);
+        let split = run(&rules, &[70.0, 50.0], &[0, 0]);
+        assert!((lone[0] - 120.0 * 1.5 * 1.2).abs() < 1e-12, "{lone:?}");
+        assert!((split[0] + split[1] - lone[0]).abs() < 1e-12, "{split:?}");
     }
 }

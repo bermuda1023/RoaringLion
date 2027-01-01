@@ -47,7 +47,7 @@ from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep
 from app.models.enums import SimSetFormat
 from app.models.phase1 import SimSetDetail
-from app.services.event_rates import join_event_rates_arrays, store_event_rate_arrays
+from app.services.event_rates import join_event_rates_with_day_source, store_event_rate_arrays
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.loss_catalogue import (
     CatalogueError,
@@ -416,7 +416,7 @@ def ingest_rdm_elt_table(
         key_list = [ck]
         rp_ids = np.zeros(elt_table.num_rows, dtype=np.int32)
 
-    rate_arr, dy_arr = join_event_rates_arrays(
+    rate_arr, dy_arr, made_up_days = join_event_rates_with_day_source(
         ev_arr,
         rate_arr,
         dy_arr,
@@ -454,6 +454,8 @@ def ingest_rdm_elt_table(
         max_losses=cap_arr,
         rp_ids=rp_ids,
         region_peril_keys=key_list,
+        unit_scale=scale,
+        unit=unit,
     )
     table, theoretical_aal = simulate_elt_arrays_to_yelt(
         sim_set_id=sim_id,
@@ -474,6 +476,7 @@ def ingest_rdm_elt_table(
         deal_seed=deal_seed,
         allow_non_seasonal_days=allow_non_seasonal_days,
         repeat_days=repeat_days_for(allow_non_seasonal_days),
+        assigned_days=made_up_days,
     )
 
     if all_elt_table is not None and all_elt_table.num_rows > 0:
@@ -488,7 +491,7 @@ def ingest_rdm_elt_table(
             if "day_of_year" in all_elt_table.column_names
             else np.zeros(all_elt_table.num_rows, dtype=np.uint16)
         )
-        all_rt, all_dy = join_event_rates_arrays(
+        all_rt, all_dy, all_made_up_days = join_event_rates_with_day_source(
             all_ev,
             all_rt,
             all_dy,
@@ -516,6 +519,7 @@ def ingest_rdm_elt_table(
             deal_seed=deal_seed,
             allow_non_seasonal_days=allow_non_seasonal_days,
             repeat_days=repeat_days_for(allow_non_seasonal_days),
+            assigned_days=all_made_up_days,
         )
         table = reconcile_area_yelt_to_portfolio_all(table, all_yelt)
 

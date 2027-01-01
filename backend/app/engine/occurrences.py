@@ -10,13 +10,20 @@ Without a day column the key is `(trial_id, event_id)` and the order inside a tr
 position of the first row.
 
 The Rust kernel holds the same rule in `engine/src/occurrence.rs`.
+
+Trial ids are 1-based. An id below 1, or above the trial count of a per-trial figure, is a
+`ValueError`, as in the kernel: such a row belongs to no year.
+
+Key columns (trial, event id, day) must never be edited in place once a table is built: make a
+new array instead. `occurrence_index` reuses the grouping of a table it has seen, and it only
+looks at a sample of the rows to notice an edit.
 """
 
 from __future__ import annotations
 
 import threading
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 import numpy as np
 
@@ -71,11 +78,19 @@ class OccurrenceIndex:
             self._trial_runs = (starts, t[starts])
         return self._trial_runs
 
+    def _check_trials_fit(self, num_trials: int) -> None:
+        if self.n_occ and int(self.occ_trial.max()) >= int(num_trials):
+            raise ValueError(
+                f"trial_id {int(self.occ_trial.max()) + 1} is outside 1..={int(num_trials)}; "
+                "the loss table and its trial count do not match"
+            )
+
     def max_by_trial(self, values: np.ndarray, num_trials: int) -> np.ndarray:
         """Largest occurrence total in each trial (never below zero)."""
         mx = np.zeros(int(num_trials), dtype=np.float64)
         if self.n_occ == 0 or num_trials <= 0:
             return mx
+        self._check_trials_fit(num_trials)
         tot = self.totals(values)
         starts, run_trial = self._runs()
         np.maximum.at(mx, run_trial, np.maximum.reduceat(tot, starts))
@@ -83,6 +98,7 @@ class OccurrenceIndex:
 
     def count_by_trial(self, num_trials: int) -> np.ndarray:
         """Number of occurrences in each trial."""
+        self._check_trials_fit(num_trials)
         return np.bincount(self.occ_trial, minlength=int(num_trials))
 
     def sorted_groups(self) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
@@ -118,6 +134,8 @@ def build_occurrence_index(
     t = np.asarray(trial_ids)
     n = int(t.shape[0])
     t0 = t.astype(np.int64) - 1
+    if n and int(t0.min()) < 0:
+        raise ValueError(f"trial_id {int(t0.min()) + 1} is below 1; trial ids count from 1")
     if event_ids is None or n <= 1:
         return OccurrenceIndex(n, None, t0)
     e = np.asarray(event_ids)
@@ -209,10 +227,16 @@ def uplift_occurrence_rows(
 
 # One index per table, keyed by the identity of its key columns. A column that is replaced
 # gives a new key, and an entry is dropped as soon as any of its columns is freed. The sample
-# check guards against a column that was edited in place.
+# check catches most columns that were edited in place, not all (see the module text).
+#
+# The garbage collector can free a column at any moment, also while this very thread is inside
+# `with _cache_lock`, and it then runs the column's callback on this thread. So the callback
+# must never wait for the lock: it puts the dead column on `_dead` and takes the lock only if
+# it is free. Whoever holds the lock next clears `_dead`.
 _CACHE_MAX = 16
 _cache: "OrderedDict[tuple[int, int, int], tuple[tuple, tuple, OccurrenceIndex]]" = OrderedDict()
 _cache_lock = threading.Lock()
+_dead: "deque[tuple[tuple[int, int, int], weakref.ref]]" = deque()
 
 
 def _sample(arr: np.ndarray | None) -> tuple:
@@ -225,9 +249,27 @@ def _sample(arr: np.ndarray | None) -> tuple:
     return (n, arr.dtype.str, arr[::step].tobytes(), arr[-1].item())
 
 
-def _drop(key: tuple[int, int, int]) -> None:
-    with _cache_lock:
-        _cache.pop(key, None)
+def _clear_dead() -> None:
+    """Drop the entries whose column was freed. The caller holds `_cache_lock`."""
+    while True:
+        try:
+            key, ref = _dead.popleft()
+        except IndexError:
+            return
+        entry = _cache.get(key)
+        # A new table can have been given the same key by now: drop only the dead one's entry.
+        if entry is not None and any(r is ref for r in entry[0]):
+            del _cache[key]
+
+
+def _drop(key: tuple[int, int, int], ref: weakref.ref) -> None:
+    """A cached column was freed. Never waits (see the note above `_cache`)."""
+    _dead.append((key, ref))
+    if _cache_lock.acquire(blocking=False):
+        try:
+            _clear_dead()
+        finally:
+            _cache_lock.release()
 
 
 def occurrence_index(
@@ -242,6 +284,7 @@ def occurrence_index(
     key = (id(trial_ids), id(event_ids), id(day_of_year))
     stamp = (_sample(trial_ids), _sample(event_ids), _sample(day_of_year))
     with _cache_lock:
+        _clear_dead()
         hit = _cache.get(key)
         if hit is not None:
             refs, old_stamp, index = hit
@@ -252,10 +295,11 @@ def occurrence_index(
             _cache.pop(key, None)
     index = build_occurrence_index(trial_ids, event_ids, day_of_year)
     try:
-        refs = tuple(None if col is None else weakref.ref(col, lambda _r, k=key: _drop(k)) for col in cols)
+        refs = tuple(None if col is None else weakref.ref(col, lambda r, k=key: _drop(k, r)) for col in cols)
     except TypeError:
         return index
     with _cache_lock:
+        _clear_dead()
         _cache[key] = (refs, stamp, index)
         while len(_cache) > _CACHE_MAX:
             _cache.popitem(last=False)

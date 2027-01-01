@@ -8,7 +8,7 @@ from pydantic import Field, field_validator
 
 from app.db.database import get_session
 from app.db.models import SimSetRecord
-from app.engine.trial_map import BOOK_MAPPER_VERSION, BOOK_TRIALS, is_book_sim_set_id
+from app.engine.trial_map import BOOK_MAPPER_VERSION, BOOK_TRIALS, REGION_SCALE_RULE, is_book_sim_set_id
 from app.models.common import CamelModel
 from app.models.enums import ModelVendor
 from app.services.lineage import canonical_hash
@@ -205,6 +205,7 @@ def master_config_signature(
     return canonical_hash(
         {
             "mapper_version": BOOK_MAPPER_VERSION,
+            "region_scale_rule": REGION_SCALE_RULE,
             "vendor": settings.master_catalog_vendor.value,
             "master_sim_set_id": resolved_master_sim_set_id,
             "master_content_hash": master_content_hash,

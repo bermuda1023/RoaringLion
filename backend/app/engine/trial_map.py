@@ -13,7 +13,9 @@ How a table gets onto the book years (`map_cross_vendor_to_master`):
   never split, and the table's own annual-loss distribution is unchanged.
 - When N divides 100,000 each native year is used 100000/N times. When it does not,
   years are taken evenly along the ranking of annual loss (each year floor or
-  floor + 1 times) and each region-peril is scaled once so its AAL equals native.
+  floor + 1 times) and each region-peril is scaled once so its AAL equals native, if that
+  takes a factor within `REGION_SCALE_TOLERANCE` of 1. A region hit in a few years only would
+  need more; it keeps its loss sizes and its AAL drift is reported (`region_scaling`).
 - Region-perils that share an occurrence form a link group. A link group with a
   master match is tied to the master's annual loss by a Gaussian copula at one rho
   (the loss-weighted average of its keys' settings, default 0.70). Groups with no
@@ -39,6 +41,11 @@ from app.services.lineage import canonical_hash
 BOOK_TRIALS = 100_000
 BOOK_ID_SUFFIX = "-b100k"
 DEFAULT_OVERLAP_RHO = 0.70
+# Largest change of loss size accepted to keep a region-peril's AAL exact (see
+# `region_scaling`). `REGION_SCALE_TOLERANCE` in engine/src/copula.rs is the same number.
+REGION_SCALE_TOLERANCE = 0.02
+# Part of the signature of a stored book view: views made by another scaling rule are rebuilt.
+REGION_SCALE_RULE = f"factor-within-{REGION_SCALE_TOLERANCE:g}-else-keep-loss-sizes"
 
 
 def book_sim_set_id(native_id: str) -> str:
@@ -1085,10 +1092,25 @@ def book_view_report(
 
     `appliedRho` is the one rho of the key's link group (0 when the key is not tied to the
     master). `configuredRho` is the per-key setting or the default, shown so a difference is visible.
+
+    `lossScale` is what the key's losses are multiplied by in the book view and `aalDrift` is
+    how far its book AAL is from its native AAL (0.1 = 10% higher), see `region_scaling`.
+    `keysWithAalDrift` lists the keys whose AAL is not kept.
     """
     master_keys, _ = _master_key_view(master, year_map.book_trials)
     rows: list[dict] = []
     untied: list[str] = []
+    drifting: list[str] = []
+    n = int(table.num_trials)
+    scaling: dict[str, tuple[float, float]] = {}
+    if table.losses.size and n != year_map.book_trials and year_map.book_trials % n != 0:
+        factor, drift = region_scaling(
+            table.rp_ids, table.losses, table.trial_ids, year_map.source_year_for_dest, n
+        )
+        keys = rp_keys_for(table)
+        scaling = {
+            keys[i] if i < len(keys) else f"RP-{i}": (float(factor[i]), float(drift[i])) for i in range(factor.size)
+        }
     for raw in table_rp_keys_present(table):
         nk = normalise_rp_key(raw)
         entry = year_map.key_links.get(nk)
@@ -1119,6 +1141,11 @@ def book_view_report(
                 "note": "This key was not in the tables the catalogue year map was built from. "
                 "It moves with the catalogue's years and has no tie of its own to the master.",
             }
+        scale, aal_drift = scaling.get(raw, (1.0, 0.0))
+        row["lossScale"] = round(scale, 8)
+        row["aalDrift"] = round(aal_drift, 6)
+        if abs(aal_drift) > 1e-9:
+            drifting.append(raw)
         if row["appliedRho"] <= 0.0:
             untied.append(raw)
         rows.append(row)
@@ -1130,7 +1157,38 @@ def book_view_report(
         "masterSimSetId": year_map.master_id,
         "keys": rows,
         "keysNotTiedToMaster": untied,
+        "keysWithAalDrift": drifting,
     }
+
+
+def region_scaling(
+    rp_ids: np.ndarray, losses: np.ndarray, trial_ids: np.ndarray, source_year_for_dest: np.ndarray, num_native: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """`(factor, drift)` per region-peril id for a table moved with `source_year_for_dest`.
+
+    When the native trial count does not divide the book, native years are not all used the
+    same number of times, so a region's average annual loss (AAL) moves. `factor` is what its
+    losses are multiplied by. It makes the AAL exact when that takes at most
+    `REGION_SCALE_TOLERANCE`; otherwise it is 1, because a single loss must not change size
+    (up to about double) only because its region is hit in a few years. `drift` is the
+    region's book AAL over its native AAL, less 1, after the factor: 0 where the AAL is exact,
+    -1 where no year that hits the region was used.
+    """
+    n_rp = int(rp_ids.max()) + 1 if rp_ids.size else 0
+    uses = np.bincount(source_year_for_dest, minlength=num_native).astype(np.float64)
+    rp = rp_ids.astype(np.int64)
+    native_aal = np.bincount(rp, weights=losses, minlength=n_rp) / num_native
+    book_aal = np.bincount(
+        rp, weights=losses * uses[trial_ids.astype(np.int64) - 1], minlength=n_rp
+    ) / int(source_year_for_dest.shape[0])
+    factor = np.ones(n_rp, dtype=np.float64)
+    hit = book_aal > 0.0
+    wanted = np.divide(native_aal, book_aal, out=np.ones(n_rp, dtype=np.float64), where=hit)
+    near = hit & (np.abs(wanted - 1.0) <= REGION_SCALE_TOLERANCE)
+    factor[near] = wanted[near]
+    drift = np.divide(book_aal * factor, native_aal, out=np.ones(n_rp, dtype=np.float64), where=native_aal > 0.0) - 1.0
+    drift[near] = 0.0
+    return factor, drift
 
 
 def _apply_year_map(native: YeltTable, year_map: BookYearMap, *, out_id: str, out_name: str, master_hash: str) -> YeltTable:
@@ -1194,20 +1252,16 @@ def _apply_year_map(native: YeltTable, year_map: BookYearMap, *, out_id: str, ou
             emitted_gl = {gk: np.ascontiguousarray(src_gl[gk][row_idx], dtype=np.float64) for gk in gl_keys}
 
     # When N does not divide the book, native years are not all used the same number of
-    # times. Scale each region-peril so its average annual loss equals the native one.
+    # times. Scale each region-peril so its average annual loss equals the native one, unless
+    # that would resize its losses by more than `REGION_SCALE_TOLERANCE` (see `region_scaling`).
     scale_by_rp: dict[str, float] = {}
     if losses.size and n != book_trials and book_trials % n != 0:
-        n_rp = int(max(int(src_rps.max()), int(rp_ids.max()))) + 1
-        native_sum = np.bincount(src_rps.astype(np.int64), weights=src_losses, minlength=n_rp)
-        book_sum = np.bincount(rp_ids.astype(np.int64), weights=losses, minlength=n_rp)
-        factor = np.ones(n_rp, dtype=np.float64)
-        ok = book_sum > 0.0
-        factor[ok] = (native_sum[ok] / n) / (book_sum[ok] / book_trials)
+        factor, _drift = region_scaling(src_rps, src_losses, src_trials, source_year_for_dest, n)
         row_factor = factor[rp_ids]
         losses = losses * row_factor
         emitted_gl = {gk: g * row_factor for gk, g in emitted_gl.items()}
         keys = rp_keys_for(native)
-        for idx in np.flatnonzero(ok).tolist():
+        for idx in np.flatnonzero(np.bincount(rp_ids.astype(np.int64), minlength=factor.size)).tolist():
             scale_by_rp[keys[idx] if 0 <= idx < len(keys) else f"RP-{idx}"] = round(float(factor[idx]), 8)
 
     native_pvm = getattr(native, "peril_vendor_map", None)

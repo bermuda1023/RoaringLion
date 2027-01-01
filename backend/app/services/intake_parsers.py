@@ -24,6 +24,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from app.engine.elt_simulator import MAX_ELT_ANNUAL_RATE
 from app.engine.sim_generator import REGION_PERILS
 from app.services.loss_catalogue import (
     CatalogueError,
@@ -54,7 +55,6 @@ MAX_EXCEL_ROWS_PER_SHEET = 2_000
 MAX_EXCEL_COLS = 30
 MAX_TEXT_CHARS = 120_000
 MAX_ELT_ROWS = 5_000_000
-MAX_ELT_ANNUAL_RATE = 1_000.0
 MAX_ELT_EXPECTED_EVENTS = 100_000_000
 MIN_YELT_TRIALS = 1
 MAX_YELT_TRIALS = 1_000_000

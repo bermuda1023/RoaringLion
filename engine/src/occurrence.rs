@@ -63,9 +63,7 @@ pub fn scan_table(
     while i < n {
         let t = trial_ids[i];
         if t == 0 || (t as usize) > num_trials {
-            return Err(format!(
-                "trial_id {t} at row {i} is outside 1..={num_trials}; the loss table and its trial count do not match"
-            ));
+            return Err(bad_trial_id(t, i, num_trials));
         }
         let mut j = i + 1;
         if look {
@@ -115,6 +113,64 @@ pub fn scan_table(
         sorted,
         needs_map: needs_map && sorted,
     })
+}
+
+fn bad_trial_id(t: u32, row: usize, num_trials: usize) -> String {
+    format!(
+        "trial_id {t} at row {row} is outside 1..={num_trials}; the loss table and its trial count do not match"
+    )
+}
+
+/// True when `flag` is true for any block of the column. The two checks below are written
+/// without a branch or a float compare so the compiler tests several values at a time: they
+/// run on every call and must cost next to nothing.
+#[inline]
+fn any_block<T, F>(vals: &[T], flag: F) -> bool
+where
+    T: Sync,
+    F: Fn(&[T]) -> bool + Sync,
+{
+    if vals.len() >= PARALLEL_BUILD_MIN_ROWS {
+        vals.par_chunks(1 << 16).any(|c| flag(c))
+    } else {
+        flag(vals)
+    }
+}
+
+/// Error when a trial id is outside `1..=num_trials`: such a row cannot be placed in any trial.
+/// For entry points that do not go through `scan_table`.
+pub fn check_trial_ids(trial_ids: &[u32], num_trials: usize) -> Result<(), String> {
+    let outside = |t: u32| t == 0 || (t as usize) > num_trials;
+    let hit = if num_trials < (1 << 31) {
+        let nt = num_trials as u32;
+        // `t - 1` or `nt - t` wraps into the top half of the number range exactly when `t` is
+        // 0 or above `nt`.
+        any_block(trial_ids, |c| {
+            c.iter().fold(0u32, |acc, &t| acc | t.wrapping_sub(1) | nt.wrapping_sub(t)) >> 31 != 0
+        })
+    } else {
+        trial_ids.contains(&0)
+    };
+    if !hit {
+        return Ok(());
+    }
+    let i = trial_ids.iter().position(|&t| outside(t)).unwrap_or(0);
+    Err(bad_trial_id(trial_ids[i], i, num_trials))
+}
+
+/// Error when a loss is NaN or infinite. Such a value has no meaning as a loss, and left in it
+/// either spreads to every total or is skipped by a comparison.
+pub fn check_finite(losses: &[f64]) -> Result<(), String> {
+    // `v - v` is +0 (all bits clear) for every finite number and NaN for NaN and infinity.
+    let hit = any_block(losses, |c| c.iter().fold(0u64, |acc, v| acc | (v - v).to_bits()) != 0);
+    if !hit {
+        return Ok(());
+    }
+    let i = losses.iter().position(|v| !v.is_finite()).unwrap_or(0);
+    Err(format!(
+        "loss at row {i} is {}; every loss must be a finite number",
+        losses[i]
+    ))
 }
 
 /// True when rows `s..e` (one trial) are one row per occurrence, already in (day, event id)
@@ -1451,5 +1507,37 @@ mod tests {
             }
         }
         assert!(a.trial_nocc.iter().any(|&n| n == 0) && a.trial_nocc.iter().any(|&n| n > 0));
+    }
+
+    #[test]
+    fn checks_find_the_first_bad_row_and_pass_every_good_value() {
+        let n = PARALLEL_BUILD_MIN_ROWS + 5_000;
+        for len in [7usize, n] {
+            let good: Vec<f64> = (0..len)
+                .map(|i| match i % 5 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => f64::MAX,
+                    3 => f64::MIN,
+                    _ => f64::MIN_POSITIVE / 2.0,
+                })
+                .collect();
+            assert!(check_finite(&good).is_ok());
+            for v in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut bad = good.clone();
+                bad[len - 2] = v;
+                let want = format!("loss at row {} is", len - 2);
+                assert!(check_finite(&bad).unwrap_err().contains(&want));
+            }
+            let ids: Vec<u32> = (0..len as u32).map(|i| i % 3 + 1).collect();
+            assert!(check_trial_ids(&ids, 3).is_ok());
+            for t in [0u32, 4, 1 << 31, (1 << 31) + 1, u32::MAX] {
+                let mut bad = ids.clone();
+                bad[len - 2] = t;
+                let want = format!("trial_id {t} at row {}", len - 2);
+                assert!(check_trial_ids(&bad, 3).unwrap_err().contains(&want));
+            }
+        }
+        assert!(check_trial_ids(&[], 0).is_ok() && check_trial_ids(&[1], 0).is_err());
     }
 }

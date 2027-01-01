@@ -1,7 +1,9 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::occurrence::{scan_table, GroupScratch, LazyGroups, OccScratch, TrialGroups};
+use crate::occurrence::{
+    check_finite, check_trial_ids, scan_table, GroupScratch, LazyGroups, OccScratch, TrialGroups,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpPoint {
@@ -275,6 +277,7 @@ pub fn compute_portfolio_ep_splits_occurrences(
         }
     }
     if num_trials == 0 || return_periods.is_empty() {
+        check_trial_ids(trial_ids, num_trials)?;
         return Ok(PortfolioEpSplits {
             curve: zero_curve(return_periods),
             by_region: vec![],
@@ -314,18 +317,19 @@ pub fn compute_portfolio_ep_splits_occurrences(
     let mut any = false;
 
     for i in 0..events.len() {
+        let trial_id = trial_ids[i];
+        if trial_id == 0 || (trial_id as usize) > num_trials {
+            // A row that belongs to no trial is an error, not a dropped loss.
+            check_trial_ids(trial_ids, num_trials)?;
+        }
         let loss = events[i];
         if loss == 0.0 {
             continue;
         }
-        let trial_id = trial_ids[i];
-        if trial_id == 0 {
-            continue;
+        if !loss.is_finite() {
+            check_finite(events)?;
         }
         let trial = (trial_id as usize) - 1;
-        if trial >= num_trials {
-            continue;
-        }
         any = true;
         let raw_rp = rp_ids[i];
         let rp_idx = if raw_rp >= 0 && (raw_rp as usize) < region_peril_keys.len() {
@@ -806,7 +810,7 @@ pub fn eval_retro_cat_xl_batch_parallel_with_events(
     event_subject: &[f64],
     num_trials: usize,
     specs: &[(f64, f64, f64)],
-) -> Vec<Vec<f64>> {
+) -> Result<Vec<Vec<f64>>, String> {
     eval_retro_cat_xl_batch_occurrences(trial_ids, event_ids, None, event_subject, num_trials, specs)
 }
 
@@ -821,17 +825,27 @@ pub fn eval_retro_cat_xl_batch_occurrences(
     event_subject: &[f64],
     num_trials: usize,
     specs: &[(f64, f64, f64)],
-) -> Vec<Vec<f64>> {
+) -> Result<Vec<Vec<f64>>, String> {
+    if trial_ids.len() != event_subject.len() {
+        return Err(format!(
+            "trial_ids length ({}) does not match losses length ({})",
+            trial_ids.len(),
+            event_subject.len()
+        ));
+    }
+    check_finite(event_subject)?;
     if num_trials == 0 || specs.is_empty() {
-        return vec![vec![0.0; num_trials]; specs.len()];
+        check_trial_ids(trial_ids, num_trials)?;
+        return Ok(vec![vec![0.0; num_trials]; specs.len()]);
     }
     let collapsed: Option<(Vec<u32>, Vec<f64>)> = match event_ids {
         Some(eids) if eids.len() == trial_ids.len() && eids.len() == event_subject.len() => {
             let days = day_of_year.filter(|d| d.len() == eids.len());
-            match scan_table(trial_ids, Some(eids), days, num_trials) {
+            // A trial id outside 1..=num_trials stops here with an error.
+            match scan_table(trial_ids, Some(eids), days, num_trials)? {
                 // Every trial already has one row per occurrence: read the table as it is.
-                Ok(scan) if scan.sorted && !scan.needs_map => None,
-                Ok(scan) if scan.sorted => {
+                scan if scan.sorted && !scan.needs_map => None,
+                scan if scan.sorted => {
                     let groups = LazyGroups {
                         offsets: &scan.offsets,
                         event_ids: Some(eids),
@@ -860,7 +874,7 @@ pub fn eval_retro_cat_xl_batch_occurrences(
                     }
                     Some((c_trials, c_losses))
                 }
-                // Trial ids not sorted, or outside 1..=num_trials: collapse by key instead.
+                // Trial ids not sorted: collapse by key instead.
                 _ => {
                     let mut index_map: std::collections::HashMap<(u32, u64, u16), usize> =
                         std::collections::HashMap::with_capacity(trial_ids.len());
@@ -885,7 +899,10 @@ pub fn eval_retro_cat_xl_batch_occurrences(
                 }
             }
         }
-        _ => None,
+        _ => {
+            check_trial_ids(trial_ids, num_trials)?;
+            None
+        }
     };
 
     let (eff_trials, eff_losses): (&[u32], &[f64]) = match &collapsed {
@@ -893,7 +910,7 @@ pub fn eval_retro_cat_xl_batch_occurrences(
         None => (trial_ids, event_subject),
     };
 
-    specs
+    let out = specs
         .par_iter()
         .map(|&(attachment, limit, annual_cap)| {
             let mut ann = vec![0.0_f64; num_trials];
@@ -912,7 +929,8 @@ pub fn eval_retro_cat_xl_batch_occurrences(
             }
             ann
         })
-        .collect()
+        .collect();
+    Ok(out)
 }
 
 /// Evaluate a batch of Cat XL occurrence retro covers `(attachment, limit, annual_cap)` in parallel
@@ -922,7 +940,7 @@ pub fn eval_retro_cat_xl_batch_parallel(
     event_subject: &[f64],
     num_trials: usize,
     specs: &[(f64, f64, f64)],
-) -> Vec<Vec<f64>> {
+) -> Result<Vec<Vec<f64>>, String> {
     eval_retro_cat_xl_batch_parallel_with_events(trial_ids, None, event_subject, num_trials, specs)
 }
 
@@ -1164,7 +1182,7 @@ mod tests {
             &subject,
             2,
             &[(100.0, 50.0, 100.0)],
-        );
+        ).unwrap();
         assert!((out[0][0] - 20.0).abs() < 1e-9);
         assert!((out[0][1] - 0.0).abs() < 1e-9);
     }

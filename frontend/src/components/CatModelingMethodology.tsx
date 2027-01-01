@@ -324,8 +324,9 @@ function ShortYltExpansionChart() {
       <figcaption>
         Example expanding 4 native years onto 8 book years (same logic as 10k, 20k, 25k, or 50k onto 100,000). Whole
         years move together so OEP and AEP match the native table identically. When native N does not divide 100,000, the
-        platform expands by empirical quantiles and scales once so mapped AAL equals native AAL for roll-up while standalone
-        pricing always remains on the native table.
+        platform expands by empirical quantiles and scales each region-peril once so mapped AAL equals native AAL for roll-up
+        (within 2%; a thinly hit region keeps its loss sizes instead) while standalone pricing always remains on the native
+        table.
       </figcaption>
     </figure>
   );
@@ -583,8 +584,10 @@ export function CatModelingMethodology() {
             Because every year’s events move together, EL, OEP, and AEP all remain exact while raw tiling artifacts vanish.
           </li>
           <li>
-            <strong>Non-divisor lengths:</strong> Native years expand onto 100,000 years by empirical quantiles and scale
-            once so mapped AAL equals native AAL for portfolio roll-up, while standalone pricing stays on the native table.
+            <strong>Non-divisor lengths:</strong> Native years expand onto 100,000 years by empirical quantiles. Each
+            region-peril is scaled once so mapped AAL equals native AAL for portfolio roll-up, when that takes at most 2%. A
+            region hit in a few years only keeps its loss sizes, and the drift of its AAL is reported. Standalone pricing
+            stays on the native table.
           </li>
         </ul>
         <ShortYltExpansionChart />

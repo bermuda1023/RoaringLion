@@ -1237,7 +1237,8 @@ def ingest_elt(req: EltIngestRequest) -> SimSetDetail:
     if not req.rows:
         raise HTTPException(status_code=422, detail="ELT must contain at least one event row")
     try:
-        detail = SIM_STORE.ingest_elt(req, LINEAGE)
+        # One heavy upload at a time, as on the file routes.
+        detail = run_exclusive(SIM_STORE.ingest_elt, req, LINEAGE)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     SIM_SETS[detail.sim_set_id] = SIM_STORE.get_yelt(detail.sim_set_id)
