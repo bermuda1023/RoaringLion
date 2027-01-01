@@ -1066,9 +1066,14 @@ def build_programme_tearsheet_excel(
             _set_cell(ws_marg, dr, 4, "Hedge: EL - Prem - RIP" if is_hedge else "Long: Prem - Brok + RIP - EL", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
             dr += 1
             r_elr = dr
-            _set_cell(ws_marg, dr, 1, "Expected Loss Ratio (ELR)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
+            _set_cell(ws_marg, dr, 1, "Upfront Loss Ratio (EL / Prem)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
             _set_cell(ws_marg, dr, 2, f"=IF(B{r_prem}>0,B{r_el}/B{r_prem},0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
             _set_cell(ws_marg, dr, 3, f"=IF(C{r_prem}>0,C{r_el}/C{r_prem},0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+            dr += 1
+            r_tlr = dr
+            _set_cell(ws_marg, dr, 1, "Total Loss Ratio (EL / (Prem + RIP))", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
+            _set_cell(ws_marg, dr, 2, f"=IF((B{r_prem}+B{r_rip})>0,B{r_el}/(B{r_prem}+B{r_rip}),0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+            _set_cell(ws_marg, dr, 3, f"=IF((C{r_prem}+C{r_rip})>0,C{r_el}/(C{r_prem}+C{r_rip}),0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
             dr += 2
 
             marg_refs["prem_full"] = f"'Marginal & RoC'!B{r_prem}"
@@ -1476,7 +1481,7 @@ def build_programme_tearsheet_excel(
     _set_cell(ws_exec, er, 4, "= EL - Prem - RIP" if is_hedge else "= Prem - Brok + RIP - EL", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
     er += 1
 
-    _set_cell(ws_exec, er, 1, "Expected Loss Ratio (ELR)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
+    _set_cell(ws_exec, er, 1, "Upfront Loss Ratio", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
     if full_basis_missing:
         _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     else:
@@ -1485,7 +1490,19 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_exec, er, 3, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     else:
         _set_cell(ws_exec, er, 3, f"=IF(C{r_eprem}>0,C{r_eel}/C{r_eprem},0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-    _set_cell(ws_exec, er, 4, "= Expected Loss / Premium", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
+    _set_cell(ws_exec, er, 4, "= Expected Loss / Deposit Premium", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
+    er += 1
+
+    _set_cell(ws_exec, er, 1, "Total Loss Ratio", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
+    if full_basis_missing:
+        _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    else:
+        _set_cell(ws_exec, er, 2, f"=IF((B{r_eprem}+B{r_erip})>0,B{r_eel}/(B{r_eprem}+B{r_erip}),0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    if line_loss_missing:
+        _set_cell(ws_exec, er, 3, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    else:
+        _set_cell(ws_exec, er, 3, f"=IF((C{r_eprem}+C{r_erip})>0,C{r_eel}/(C{r_eprem}+C{r_erip}),0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    _set_cell(ws_exec, er, 4, "= Expected Loss / (Deposit Premium + Expected RIP)", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
 
     _set_cell(ws_exec, er, 1, "Loss on Line (LOL)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)

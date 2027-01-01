@@ -329,7 +329,7 @@ export function ContractLayersEditor({
   });
   const programmeQ = useQuery({
     queryKey: ['programmes', programmeId, 'version'],
-    queryFn: () => fetchJson<ShareDeal & { version?: number; brokeragePct?: number }>(`/api/programmes/${programmeId}`),
+    queryFn: () => fetchJson<ShareDeal & { version?: number; brokeragePct?: number; contractBrokeragePct?: number | null }>(`/api/programmes/${programmeId}`),
   });
   const programmeVersion = programmeQ.data?.version;
 
@@ -1379,8 +1379,22 @@ export function ContractLayersEditor({
                               <b className="mono">{layer.layerId || layer.nodeId}</b>
                             </div>
                             <div>
-                              <span>Loss ratio</span>
-                              <b>{layer.noLossData ? 'unknown' : l.lossRatio == null ? '—' : fmtRatioPct(l.lossRatio, 1)}</b>
+                              <span>Loss ratio (Total / Upfront)</span>
+                              <b>
+                                {layer.noLossData
+                                  ? 'unknown'
+                                  : l.lossRatio == null
+                                    ? '—'
+                                    : (() => {
+                                        const upfrontLr =
+                                          l.expectedLoss != null && l.ourPremium != null && l.ourPremium > 1e-6
+                                            ? l.expectedLoss / l.ourPremium
+                                            : null;
+                                        return upfrontLr != null && Math.abs(upfrontLr - l.lossRatio) > 5e-4
+                                          ? `${fmtRatioPct(l.lossRatio, 1)} / ${fmtRatioPct(upfrontLr, 1)}`
+                                          : fmtRatioPct(l.lossRatio, 1);
+                                      })()}
+                              </b>
                             </div>
                             <div>
                               <span>Modelled EL (Adj)</span>

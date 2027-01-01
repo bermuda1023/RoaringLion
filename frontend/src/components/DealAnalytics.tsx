@@ -553,7 +553,20 @@ export function DealAnalytics({
               <div className="kpi-sub">
                 EL {data.noLossData ? 'unknown' : fmtMoneyM(shown.primary.pack.expectedLoss, 2)}
                 {!data.noLossData && shown.primary.pack.premium > 1e-6 && (
-                  <> · ELR {fmtPct((shown.primary.pack.expectedLoss / shown.primary.pack.premium) * 100, 1)}</>
+                  <>
+                    {' · '}Upfront LR {fmtPct((shown.primary.pack.expectedLoss / shown.primary.pack.premium) * 100, 1)}
+                    {shown.primary.pack.premium + (shown.primary.pack.expectedRip ?? 0) > 1e-6 && (
+                      <>
+                        {' · '}Total LR{' '}
+                        {fmtPct(
+                          (shown.primary.pack.expectedLoss /
+                            (shown.primary.pack.premium + (shown.primary.pack.expectedRip ?? 0))) *
+                            100,
+                          1,
+                        )}
+                      </>
+                    )}
+                  </>
                 )}
                 {' · '}premium {fmtMoneyM(shown.primary.pack.premium, 2)}
               </div>

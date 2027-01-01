@@ -5,6 +5,8 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 
 ## 1. Can give a wrong number
 
+> **Note on standard state-level cat modeling:** Normal single-vendor state/area runs with real `EventID`s aggregate cleanly on `(trial_id, event_id)` before layer terms, filters, and OEP, with Moody's RMS `sqrt(sum StdDevI^2) + sum StdDevC` secondary uncertainty and water-filling Exposure caps. The first four rows below apply only to **cross-vendor / non-100k YLT** book mapping or files with synthetic sequential event IDs.
+
 | What | When it happens | Effect |
 |---|---|---|
 | Two deals on one event catalogue are treated as two catalogues | Their event ids are only the year and a number (for example `year * 1000 + k`), their days say nothing (all day 1), and their losses differ. Nothing in the files shows they belong together | Combined 1-in-250 tail 13% to 22% too low. The Master Catalogue card on the Cat Models page names these tables. Load both with real event ids or real days |
@@ -69,5 +71,4 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 
 ## 5. Waiting for a decision
 
-- **Two loss ratios for one deal.** The contract page divides the loss by premium plus expected reinstatement premium, as the user manual says. Deal analytics and the Excel tear sheet divide by premium alone. One test deal shows 32.7% and 34.1%. Loss, premium and profit are the same.
 - **Screens that still print `$` for any currency:** saved optimizer runs and optimizer conflicts.

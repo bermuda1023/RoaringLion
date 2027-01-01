@@ -15,11 +15,22 @@ import type { FittedPerilModel } from './paretoMath';
 const SAMPLE_FITTED_MODEL: FittedPerilModel = {
   peril: 'WS',
   modelFamily: 'PARETO',
-  alpha: 1.8,
   thresholdM: 25,
-  annualFrequency: 0.45,
-  histYears: 20,
-  historicalLossesM: [30, 55, 80],
+  tailCapM: null,
+  annualFrequencyLambda: 0.45,
+  alpha: 1.8,
+  xi: null,
+  sigma: null,
+  mu: null,
+  numYears: 20,
+  trendedEvents: [
+    { year: 2010, lossM: 30 },
+    { year: 2017, lossM: 55 },
+    { year: 2022, lossM: 80 },
+  ],
+  catWeightPct: 100,
+  burnWeightPct: 0,
+  paretoWeightPct: 0,
 };
 
 const SAMPLE_CAT_ROW: CatElRow = {
