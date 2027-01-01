@@ -179,8 +179,8 @@ def _book_row(**overrides) -> dict:
     return row
 
 
-def test_engine_revisions_are_eight():
-    assert SOLVER_ENGINE_REV == 8
+def test_engine_revisions():
+    assert SOLVER_ENGINE_REV == 9
     assert RETRO_ENGINE_REV == 10
 
 

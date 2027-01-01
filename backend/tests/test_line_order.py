@@ -173,3 +173,16 @@ def test_a_deal_with_every_layer_at_zero_is_not_signed_whatever_the_contract_lin
     assert all(w == s > 0.0 for w, s in written)
     assert sum(r["ourPremium"] for r in rows) == pytest.approx(line["premium"], abs=2e-3)
     assert sum(r["expectedLoss"] for r in rows) == pytest.approx(line["expectedLoss"], abs=2e-3)
+
+
+def test_a_signed_line_on_a_quoted_hedge_beats_its_estimate():
+    from app.models.enums import ContractDirection, ProgrammeStatus
+    from app.services.business_planning import build_variance_layers
+    from tests.test_variance_bridge import _deal
+
+    hedge = _deal(
+        "hedge-signed", status=ProgrammeStatus.QUOTED, direction=ContractDirection.EXTERNAL_RETRO,
+        placed=0.3, limit=25.0, premium=4.0, estimated=0.5,
+    )
+    layer = build_variance_layers(hedge, None)[0]
+    assert (layer.current_share_pct, layer.our_limit_m, layer.our_premium_m) == (30.0, 7.5, -1.2)

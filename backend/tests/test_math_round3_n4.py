@@ -237,7 +237,10 @@ def test_every_contract_value_that_moves_a_layer_moves_its_cached_result(make):
     for line in (0.6, 0.1):  # the contract's signed line
         put(pid, contractSignedLine=line)
         check_warm_is_cold(pid, want_both(line))
-    for line in (0.2, 0.4):  # the contract's estimated line
+    put(pid, estimatedSignedLine=0.2)  # a signed line beats an estimate
+    check_warm_is_cold(pid, want_both(0.1))
+    put(pid, contractSignedLine=0.0)
+    for line in (0.2, 0.4):  # the contract's estimated line, while nothing is signed
         put(pid, estimatedSignedLine=line)
         check_warm_is_cold(pid, want_both(line))
     put(pid, contractBrokeragePct=0.2)
@@ -245,7 +248,9 @@ def test_every_contract_value_that_moves_a_layer_moves_its_cached_result(make):
     check_warm_is_cold(pid, want)
     put(pid, status="AUTHORIZED")
     check_warm_is_cold(pid, want)
-    put(pid, status="NTU")  # no longer a quote: the signed line counts, not the estimate
+    put(pid, status="NTU")  # no longer a quote: the signed line of zero counts, not the estimate
+    check_warm_is_cold(pid, want_both(0.0))
+    put(pid, contractSignedLine=0.1)
     check_warm_is_cold(pid, ref_money(A, 0.1) + ref_money(B, 0.1, rate=0.2))
     rules = [{"regionPerilKey": "US-TX-WS", "flatSeverityFactor": 1.25}]
     ok(client.put(f"/api/programmes/{pid}/uplifts", params={"expectedVersion": version(pid)}, json=rules))
@@ -386,21 +391,24 @@ def test_tear_sheet_uses_the_result_deal_analytics_already_has(make):
 
 
 @pytest.mark.parametrize(
-    "own,own_estimate,contract_estimate,row_line,block_line",
+    "own,own_estimate,contract_estimate,line",
     [
-        (None, None, 0.22, 0.22, 0.22),  # the contract's line never beats its own estimate
-        (None, 0.15, None, 0.15, 0.15),
-        (None, None, None, 0.35, 0.35),
-        (0.30, None, 0.22, 0.22, 0.30),  # the one stated exception: a signed line typed on a quoted layer
-        (0.30, 0.15, None, 0.15, 0.30),
+        (None, None, None, 0.35),  # the contract's signed line
+        (None, None, 0.22, 0.35),  # a signed line beats an estimate
+        (None, 0.15, None, 0.35),
+        (0.30, None, 0.22, 0.30),
+        (0.30, 0.15, None, 0.30),
+        (0.0, None, 0.22, 0.22),  # nothing signed: the estimate
+        (0.0, 0.15, 0.22, 0.15),
+        (0.0, None, None, 0.50),  # no estimate either: the written line
     ],
 )
-def test_loss_and_premium_of_a_row_use_one_share(make, own, own_estimate, contract_estimate, row_line, block_line):
+def test_loss_and_premium_of_a_row_use_one_share(make, own, own_estimate, contract_estimate, line):
     pid = make("N4 share", **({} if contract_estimate is None else {"estimatedSignedLine": contract_estimate}))
     set_params(pid, placedShare=own, estimatedSignedLine=own_estimate)
-    assert block_money(evaluate(pid)) == pytest.approx(want_both(block_line), abs=2e-4)
+    assert block_money(evaluate(pid)) == pytest.approx(want_both(line), abs=2e-4)
 
-    want = want_both(row_line)
+    want = want_both(line)
     rows = ok(client.get(f"/api/contracts/{pid}/layers"))
     assert "lossScale" not in rows[0]
     got = [sum(r[k] for r in rows) for k in ("expectedLoss", "ourPremium", "expectedRip", "expectedProfit")]

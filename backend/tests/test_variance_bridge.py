@@ -81,7 +81,7 @@ def test_quoted_hedge_layers_use_estimated_line_for_limit_and_premium():
         "hedge-q",
         status=ProgrammeStatus.QUOTED,
         direction=ContractDirection.EXTERNAL_RETRO,
-        placed=1.0,
+        placed=0.0,  # not signed yet
         limit=25.0,
         premium=4.0,
         estimated=0.5,
