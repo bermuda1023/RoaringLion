@@ -747,6 +747,9 @@ def test_free_question_without_provider_uses_stored_line_and_contribution(monkey
     monkeypatch.setattr("app.exposure.overlays.industry_rows_by_state", _boom)
     monkeypatch.setattr("app.exposure.hurricane_impact.county_geo", _boom)
     monkeypatch.setattr("app.exposure.catalog.anchor_state_tiv", _boom)
+    # The clock is held at mid-2026, so "last year" is 2025: a year with no Farmers deal in the seeded book.
+    asked_on = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr("app.services.kraken_platform_ask._now", lambda: asked_on)
 
     farmers = _create(
         "FarmersAsk",
@@ -778,7 +781,7 @@ def test_free_question_without_provider_uses_stored_line_and_contribution(monkey
     assert body["programmeId"] == farmers["programmeId"]
     assert "Data-only answer. No provider is configured" in body["answer"]
     assert "Location rows were not read." in body["answer"]
-    missing_year = datetime.now(timezone.utc).year - 1
+    missing_year = asked_on.year - 1
     assert f"No matching programme is stored for {missing_year}." in body["answer"]
     assert "Treaty year 2027." in body["answer"]
     assert "USD 85m" in body["answer"]

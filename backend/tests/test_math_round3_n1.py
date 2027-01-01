@@ -112,7 +112,21 @@ def saved_deal(sim: str | None, currency: str, limit: float, attachment: float, 
         },
     })
     assert res.status_code == 200, res.text
-    return res.json()["programmeId"]
+    SAVED.append(res.json()["programmeId"])
+    return SAVED[-1]
+
+
+SAVED: list[str] = []
+
+
+@pytest.fixture(scope="module", autouse=True)
+def deals_removed_at_the_end():
+    """Later test files read the whole book, so the deals saved here must not stay in it."""
+    yield
+    for pid in SAVED:
+        res = client.delete(f"/api/contracts/{pid}", params={"purgeCompletely": True, "forceBound": True})
+        assert res.status_code == 200, res.text
+    SAVED.clear()
 
 
 @pytest.fixture
