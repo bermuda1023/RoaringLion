@@ -78,7 +78,7 @@ export interface MoneyFormat {
   /** Column and field units: "$M" and "$B", or "EUR M" and "EUR B". */
   unitM: string;
   unitB: string;
-  fmtMoneyM: (value: number | null | undefined, decimals?: number, opts?: { signed?: boolean }) => string;
+  fmtMoneyM: (value: number | null | undefined, decimals?: number, opts?: { signed?: boolean; currency?: string | null }) => string;
   fmtMoneyB: (value: number | null | undefined, decimals?: number) => string;
 }
 
@@ -96,7 +96,7 @@ export function moneyIn(currency?: string | null): MoneyFormat {
       mark,
       unitM: `${mark}M`,
       unitB: `${mark}B`,
-      fmtMoneyM: (value, decimals = 2, opts) => fmtMoneyM(value, decimals, { ...opts, currency }),
+      fmtMoneyM: (value, decimals = 2, opts) => fmtMoneyM(value, decimals, { ...opts, currency: opts?.currency ?? currency }),
       fmtMoneyB: (value, decimals = 2) => fmtMoneyB(value, decimals, { currency }),
     };
     MONEY_FORMATS.set(mark, format);
