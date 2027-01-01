@@ -36,7 +36,8 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Optimizer run by deal instead of by layer, bound deal with one layer signed at 0% | Direct API call only; the screen runs by layer. Read from the code | Our premium too low for the loss |
 | Collateral stored on a deal does not follow a new estimate | An estimate typed on a deal that is not signed | It is worked out again at the next change of a layer, limit or line |
 | A slip with no line stated, added to a bound deal, is filed as signed 100% | The layer can then be bound without a warning | Enter the signed line before binding |
-| A slip that says "signed 20%" without the word line or share, or "signed line (est.) 20%", is filed at written 100% | Text slips. A bare "signed 100%" can mean the whole placement, so it is not read as our line | Type the line on the review card |
+| A slip that says "signed 20%" or "written 40%" without the word line or share, or "signed line (est.) 20%", is filed at written 100% | Text slips. A bare "signed 100%" can mean the whole placement, so it is not read as our line | Type the line on the review card |
+| A slip row that names another share before ours, such as "loss share 50% line 10%", is filed at the first one | Text slips | Correct the line on the review card |
 | A sheet that states signed 0% and written 0% is filed at written 100% | Always | Correct the written line on the review card |
 | Quota share rows in the Excel tear sheet show a limit of 0 | The quota share has only an event cap or no cap. Seen by the reviewer on a test deal | Read the limit on the layer page |
 | Optimizer run by deal, open surplus deal with two layers that state no limit | Direct API call only; the screen runs by layer | The deal's limit is counted once per layer, 160 where 80 is right |

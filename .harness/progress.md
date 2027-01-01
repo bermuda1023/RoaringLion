@@ -56,3 +56,8 @@ Harness installed in observe mode. Features start failing until verify.py proves
 - Did: the business plan, the assistant, the exposure pages, the deal-level optimizer and open towers now ask the one rule. A line nobody stated is stored as "not signed yet", not as signed 100%. An unsigned layer beside a signed one uses its estimate, else its own written line. A layer signed at 0% cannot be bound. The owner agreed to the edits of eight existing tests.
 - Broke: one existing test binds a deal that never had a line (`test_layer_no_loss_data.py::test_bind_warns_and_records_a_layer_bound_without_loss_data`). It fails until the owner agrees to give that test deal a signed line. Full run: 2,367 backend and 644 frontend tests passed; one test that counts background work failed on the busy machine and passes alone.
 - Next: the second review, the owner's yes on that one test, then `main`.
+
+## 2027-01-01 - F-026: line order, final
+- Did: a renewal keeps the estimated line, open mixed towers have one premium everywhere, the submission review shows written, estimated and signed lines, and slips are read line by line in bounded time. The owner agreed to the bind test's signed line. The reviewer passed it at the fifth look. Full runs: 2,393 backend and 645 frontend tests passed.
+- Broke: three first versions of the slip reading (slow on long spaces, lost long decimals, read "signed 100%" as our line); the reviewer found each before `main`. What is still open is in `docs/KNOWN_ISSUES.md`.
+- Next: changing a deal to or from ILW gives wrong losses, then F-001.
