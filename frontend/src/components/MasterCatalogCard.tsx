@@ -21,6 +21,7 @@ export interface MasterCatalogConfig {
   resolvedMasterSimSetId: string;
   resolvedMasterCatalogId: string;
   availableMasters: MasterCatalogCandidate[];
+  bookViews?: { simSetId: string; yearsNote?: string }[];
 }
 
 interface RhoRow {
@@ -102,6 +103,8 @@ export function MasterCatalogCard({ defaultCollapsed = false }: { defaultCollaps
     sort,
     (row, col) => (col === 'rho' ? row.rho : row.regionPeril),
   );
+
+  const ownYears = (cfgQ.data?.bookViews ?? []).filter((v) => v.yearsNote);
 
   return (
     <div className="card" data-testid="master-catalog-card" style={{ marginBottom: 14 }}>
@@ -302,6 +305,13 @@ export function MasterCatalogCard({ defaultCollapsed = false }: { defaultCollaps
           </tbody>
         </table>
       </div>
+
+      {ownYears.length > 0 && (
+        <div className="warning-banner" style={{ marginTop: 8 }} data-testid="master-catalog-own-years">
+          {ownYears[0].yearsNote} Tables: {ownYears.slice(0, 10).map((v) => v.simSetId).join(', ')}
+          {ownYears.length > 10 ? ` and ${ownYears.length - 10} more` : ''}.
+        </div>
+      )}
 
       {saveMut.isError && (
         <div className="error-banner" style={{ marginTop: 8 }}>

@@ -7,10 +7,10 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 
 | What | When it happens | Effect |
 |---|---|---|
-| A deal's main region is tied too loosely to the master table | The deal has one large region and a few small separate ones | Combined 1-in-250 tail 9% to 12% too low |
-| Two unrelated event catalogues are treated as one | Event ids contain the year number (for example `year * 1000 + k`) | Combined tail 10% to 16% too low |
-| The same file loaded for two deals is treated as two catalogues | The file has no event ids and no real dates | Combined tail 16% to 25% too low |
-| A small overlap between two catalogues is missed | 100,000 years with about 1 million events, and the large table is loaded first | 15% too low to 60% too high |
+| Two deals on one event catalogue are treated as two catalogues | Their event ids are only the year and a number (for example `year * 1000 + k`), their days say nothing (all day 1), and their losses differ. Nothing in the files shows they belong together | Combined 1-in-250 tail 13% to 22% too low. The Master Catalogue card on the Cat Models page names these tables. Load both with real event ids or real days |
+| A deal's main region gets no tie to the master table | A book of about 15 deals or more whose main regions are all different. Seen for one deal in two of three test books | Tail of that region with the master about 6% too low. `achievedRho` shows the tie reached |
+| Two unrelated event catalogues are treated as one | The year in the event ids is mixed in another way than in decimal digits (for example `year * 64 + k`) | Combined tail too low |
+| Small side regions of a deal move less with the master table than the setting asks | The deal has one large region and several small ones | Main regions are kept first. A region with 18% of a deal's loss reached 0.48 to 0.55 where 0.70 was asked |
 | `US-ALL-WS` leaves out a US region without notice | The region map gives that region a placeholder country of three letters or fewer, such as `N/A` or `TBD` | Industry loss cover priced too low (6.3 instead of 9.5 in one test). A blank country is refused correctly |
 | Industry loss covers booked from a quote before this update keep the wrong trigger type | Only deals made by a direct API call to `/api/ilw/promote`; no screen calls it | Recovery overstated. Book the deal again |
 | Saved uplifts from before this update | They were fitted with the old rules | Recalibrate them |
@@ -18,8 +18,6 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Aggregate layers in the layer-loss calibration | Always | The fit does not reach its target. The note on screen says so |
 | Reverse stress and backtest | The book holds outwards covers | Cover amounts are added with the same sign as inwards business |
 | Cascading tower whose tranches have different own lines | A quoted deal that also has an estimated line | The layer row's loss uses the first tranche's line. Found by reading the code, not tested |
-
-The first four are being worked on.
 
 ## 2. Can block a page
 
@@ -33,13 +31,15 @@ The first four are being worked on.
 
 ## 3. Speed and memory
 
-- Uploading regional deals that share a catalogue takes about 3 seconds each once there are 15 or more. It was about 0.15 seconds before the book view was corrected. Being worked on.
+- Uploading many deals on one event catalogue: about 0.6 seconds each when the deals cover the same regions. When every deal brings new regions, an upload that changes the shared year order takes about 3.5 to 5.5 seconds; others take about 0.3 seconds.
+- After the last upload, the shared year order can settle for up to about 10 seconds. Until then all deals use the older order together.
+- After this update every stored book view is built again once, on first use.
 - Portfolio pages on a book of 30 deals, each with its own loss table, peak at about 1.8 GB. Deal analytics peaks at about 2.4 GB, which is above the 2 GB of the default server.
 - One retro calculation in the kernel is 10% to 18% slower than before the checks on bad input were added.
 
 ## 4. Limits of the method
 
-- Five region groups tied to one master region at a correlation of 0.90 to 0.95 give a tail 5% to 11% too low.
+- Five region groups tied to one master region at a correlation of 0.90 to 0.95 give a tail 5% to 11% too low at 1-in-250, and up to 15% at 1-in-1000.
 - When many deals hold different events tied to one master region, they cannot all reach the tie that was asked for. The report shows the tie that was reached.
 - When a file has no dates and the platform fills them in, two hits of one event in one year are counted as one.
 - A vendor event list with no day on a row is accepted, with a warning.

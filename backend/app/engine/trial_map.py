@@ -2240,6 +2240,14 @@ class LossSample:
     complete: bool
 
 
+def _most_common_ratio(log_ratios: np.ndarray) -> tuple[float, int]:
+    """The log ratio that most events have, and how many have it."""
+    ratio = np.sort(log_ratios)
+    found = np.searchsorted(ratio, ratio + _SAME_LOSS, side="right") - np.arange(ratio.size)
+    at = int(np.argmax(found))
+    return float(ratio[at + int(found[at]) // 2]), int(found[at])
+
+
 def same_losses(a: LossSample, b: LossSample) -> bool:
     """True when two tables hold the same losses on the events they share, or losses with one ratio.
 
@@ -2252,15 +2260,17 @@ def same_losses(a: LossSample, b: LossSample) -> bool:
     if ia.size < 4:
         return False
     log_a, log_b = np.log(a.losses[ia]), np.log(b.losses)
-    ratio = np.sort(log_a - log_b[ib])
-    found = np.searchsorted(ratio, ratio + _SAME_LOSS, side="right") - np.arange(ratio.size)
-    at = int(np.argmax(found))
-    common = float(ratio[at + int(found[at]) // 2])  # the ratio most of the shared events have
+    common, _count = _most_common_ratio(log_a - log_b[ib])
     swapped = _swapped(log_b, b.place, np.random.default_rng(20_270_101))[ib]
     changed = np.abs(swapped - log_b[ib]) > _SAME_LOSS
     shared, chance = (
         float(np.count_nonzero(changed & (np.abs(log_a - x - common) <= _SAME_LOSS))) for x in (log_b[ib], swapped)
     )
+    if np.any(changed):
+        # The ratio was picked because it is the most common one. Among many events some ratio always
+        # comes up a number of times by luck, and the swapped losses show how many.
+        _ratio, by_luck = _most_common_ratio(log_a[changed] - swapped[changed])
+        chance = max(chance, (by_luck - 1) / 2.0)
     smaller = min(int(np.count_nonzero(s.keys <= cut)) for s in (a, b))
     return _more_than_chance(shared, chance, float(cut) / 2.0**64, lambda: shared / smaller)
 

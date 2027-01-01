@@ -371,6 +371,31 @@ def test_unrelated_busy_catalogues_with_counted_ids_stay_apart(per_year):
     assert tm.OccurrenceProbe(tabs[0]).same_catalogue(sketch, complete)
 
 
+def test_losses_of_large_unrelated_files_do_not_agree_by_luck():
+    """750,000 losses a file: some ratio of two losses always comes up many times by luck. Days are all 1."""
+    years = 50_000
+
+    def sample(t, k, loss):
+        one = np.ones(t.size, int)
+        return tm.OccurrenceProbe(_table(t, t * 1000 + k, one, one - 1, loss, ["US-FL-WS"], n=years)).loss_sample()
+
+    files = []
+    for j in (5, 6):
+        g = np.random.default_rng([1, j])
+        t = np.repeat(np.arange(1, years + 1), g.poisson(15.0, years))
+        k = np.arange(t.size) - np.searchsorted(t, t) + 1
+        files.append((t, k, np.exp(g.normal(11.0, 1.9, t.size))))
+    a, b = (sample(*f) for f in files)
+    assert not tm.same_losses(a, b)
+    assert not tm.same_losses(b, a)
+    # The same file at a 35% share, and a hundredth part of it, are still found.
+    t, k, loss = files[0]
+    part = np.random.default_rng(3).random(t.size) < 0.01
+    for other in (sample(t, k, loss * 0.35), sample(t[part], k[part], loss[part])):
+        assert tm.same_losses(a, other)
+        assert tm.same_losses(other, a)
+
+
 def test_which_tables_rank_does_not_depend_on_the_upload_order(book, master):
     """Four wind deals with a small quake region each, and a California deal: first or last."""
     store, put = book
