@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -111,9 +112,53 @@ class RowUnion:
         self.size += len(rp)
         return slice(start, self.size)
 
-    def table(self, losses: np.ndarray, content_hash: str) -> YeltTable:
-        """The union as a loss table. The base table itself when nothing was added."""
+    def place(self, table: YeltTable, rows: slice, behind: int) -> slice | np.ndarray:
+        """Where rows of `table` sit in the union. A row held from row `behind` on is used again.
+
+        The two views of one book add nearly the same rows. Holding them twice doubles the memory.
+        """
+        from app.services.portfolio_snapshot import _row_key_hash
+
+        def keys(cols: list[np.ndarray]) -> np.ndarray:
+            return _row_key_hash(SimpleNamespace(trial_ids=cols[0], event_ids=cols[1], day_of_year=cols[2]), cols[3], slice(None))
+
         base = self.base
+        parts = [(base.trial_ids[behind:], base.event_ids[behind:], base.day_of_year[behind:], base.rp_ids[behind:])]
+        size = len(base.trial_ids)
+        for part in self._parts:
+            if size >= behind:
+                parts.append(part)
+            size += len(part[0])
+        new = [table.trial_ids[rows], table.event_ids[rows], table.day_of_year[rows], self.key_ids(table, rows)]
+        held = [np.concatenate(cols) for cols in zip(*parts)]
+        if all(np.array_equal(have, want) for have, want in zip(held, new)):
+            return slice(behind, self.size)
+        if not len(held[0]):
+            return self.add(table, rows)
+        held_keys, new_keys = keys(held), keys(new)
+        order = np.argsort(held_keys, kind="stable")
+        pos = np.searchsorted(held_keys, new_keys, side="left", sorter=order)
+        hit = order[np.minimum(pos, len(order) - 1)]
+        found = np.ones(len(hit), dtype=bool)
+        for have, want in zip(held, new):
+            found &= have[hit] == want
+        spots = behind + hit
+        left = np.flatnonzero(~found)
+        if left.size:
+            spots[left] = np.arange(self.size, self.size + left.size)
+            self._parts.append((new[0][left], new[1][left], new[2][left], new[3][left]))
+            self.size += int(left.size)
+        return spots
+
+    def table(self, losses: np.ndarray, content_hash: str) -> YeltTable:
+        """The union as a loss table. Columns are not copied when nothing was added."""
+        base = self.base
+
+        def joined(first: np.ndarray, col: int, dtype: Any) -> np.ndarray:
+            if not self._parts:
+                return first.astype(dtype, copy=False)
+            return np.concatenate([first, *(p[col] for p in self._parts)], dtype=dtype, casting="unsafe")
+
         return SnapshotTable(
             # An id of its own, so a worker is sent these rows and not a reference to the master.
             sim_set_id=f"{base.sim_set_id}+snapshot",
@@ -121,10 +166,10 @@ class RowUnion:
             event_catalog_id=base.event_catalog_id,
             num_trials=int(base.num_trials),
             currency=base.currency,
-            trial_ids=np.concatenate([base.trial_ids, *(p[0] for p in self._parts)]).astype(np.uint32),
-            event_ids=np.concatenate([base.event_ids, *(p[1] for p in self._parts)]).astype(np.uint64),
-            day_of_year=np.concatenate([base.day_of_year, *(p[2] for p in self._parts)]).astype(np.uint16),
-            rp_ids=np.concatenate([base.rp_ids, *(p[3] for p in self._parts)]).astype(np.int32),
+            trial_ids=joined(base.trial_ids, 0, np.uint32),
+            event_ids=joined(base.event_ids, 1, np.uint64),
+            day_of_year=joined(base.day_of_year, 2, np.uint16),
+            rp_ids=joined(base.rp_ids, 3, np.int32),
             losses=losses,
             content_hash=content_hash,
             region_peril_keys=list(self.keys),
@@ -236,9 +281,12 @@ def align_snapshot_inputs(
         for node in graph.nodes
     )
 
-    union = RowUnion(base)
+    own_on_base = same_rows(yelt, base)
+    # Without rows of its own to add, the programme sits on the rows of the first snapshot as they are.
+    start = base if needs_own and not own_on_base else first
+    union = RowUnion(start)
     own_rows: slice | None = None
-    if same_rows(yelt, base):
+    if own_on_base:
         own_rows = slice(0, n_base)
     elif needs_own:
         if int(yelt.num_trials) != int(base.num_trials):
@@ -249,12 +297,13 @@ def align_snapshot_inputs(
                 "or use a loss table with the book's number of years."
             )
         own_rows = union.add(yelt, slice(None))
-    spots: dict[int, slice] = {}
+    behind = n_base if start is first else union.size
+    spots: dict[int, slice | np.ndarray] = {}
     for key, table in tables.items():
         table_base = getattr(table, "base", None) or table
         if not same_rows(table_base, base):
             raise ValueError("The portfolio snapshots of this programme sit on different master loss tables.")
-        spots[key] = union.add(table, slice(n_base, None)) if table is not table_base else slice(n_base, n_base)
+        spots[key] = union.place(table, slice(n_base, None), behind) if table is not table_base else slice(n_base, n_base)
 
     losses = np.zeros(union.size, dtype=np.float64)
     if own_rows is not None:
@@ -267,6 +316,7 @@ def align_snapshot_inputs(
             "snapshots": sorted(str(snap[1]) for snap in snaps.values()),
         }),
     )
+    table_out.base = base  # the real master, so its rows stay recognisable
     # The book snapshot is converted on its own. This is the currency of the programme's own rows.
     table_out.currency = yelt.currency
     if own_rows is not None:
@@ -279,7 +329,7 @@ def align_snapshot_inputs(
             table_out.group_losses = padded
 
     industry_out = industry_yelt
-    if industry_yelt is not None:
+    if industry_yelt is not None and any(n.node_type == NodeType.INDUSTRY_INDEX_SOURCE for n in graph.nodes):
         # The index has to sit on the same rows too. It has no loss on the added rows.
         at = own_rows if own_rows is not None else slice(0, n_base)
         if np.array_equal(industry_yelt.trial_ids, table_out.trial_ids[at]):
@@ -301,8 +351,11 @@ def align_snapshot_inputs(
         values = np.asarray(snap[0], dtype=np.float64)
         table = getattr(snap, "table", None)
         spot = spots[id(table if table is not None else yelt)]
+        if isinstance(spot, slice) and spot.stop == len(values) == union.size:
+            aligned[key] = (values, snap[1])  # already on these rows
+            continue
         out = np.zeros(union.size, dtype=np.float64)
         out[:n_base] = values[:n_base]
-        out[spot] = values[n_base:]
+        np.add.at(out, spot, values[n_base:])  # two rows of one key can share a spot
         aligned[key] = (out, snap[1])
     return table_out, industry_out, serve(aligned)

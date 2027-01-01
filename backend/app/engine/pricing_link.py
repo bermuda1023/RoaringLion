@@ -41,6 +41,7 @@ class PricingLink:
     is_hedge: bool = False
     rolls_up: bool = False
     warnings: list[str] = field(default_factory=list)
+    currency: str = ""  # currency of the contract that owns the layer; blank means the modelling programme's
 
 
 @dataclass(slots=True)
@@ -88,6 +89,8 @@ class RollupLayerEntry:
     # True when the reinstatement amounts were restated on the owner's premium, so they are in
     # the currency of the programme that owns the layer and not of the one that models it.
     rip_in_owner_currency: bool = False
+    # Rate from the owner's currency to the modelling programme's. Set when the entry is converted.
+    owner_mix_rate: float = 1.0
 
 
 def node_rip_cap_terms(node: Any, limit_1x: float, prem_1x: float) -> tuple[float | None, float]:
@@ -464,6 +467,17 @@ def _unit_rip_ratio(
     return max(0.0, float(np.mean(reinstated)) / occ_limit * rip_rate)
 
 
+def link_loss_rate(link: PricingLink, programme: Any) -> float:
+    """Multiplier from the modelling programme's currency to the one of the contract that owns the layer."""
+    from app.services.currency import fx_rate, normalise_currency
+
+    model_ccy = normalise_currency(getattr(programme, "currency", None))
+    owner_ccy = normalise_currency(link.currency)
+    if not model_ccy or not owner_ccy or model_ccy == owner_ccy:
+        return 1.0
+    return fx_rate(model_ccy, owner_ccy)
+
+
 def compute_pricing_economics(
     link: PricingLink,
     in_edges: list[Any],
@@ -478,8 +492,16 @@ def compute_pricing_economics(
 ) -> PricingEconomics:
     """Losses arriving at the node are already at the upstream layer's placed share; restate them at
     100% and re-apply the linked contract's signed line so a different contract can be priced
-    against the same modelled structure."""
+    against the same modelled structure.
+
+    The block is in the currency of the contract that owns the layer. The modelled loss is
+    converted to it at the plan rate."""
+    from app.services.currency import normalise_currency
+
     warnings = list(link.warnings)
+    model_ccy = normalise_currency(getattr(programme, "currency", None))
+    currency = normalise_currency(link.currency) or model_ccy
+    to_owner = link_loss_rate(link, programme)
     feeder_node_id, feeder_layer_code, feeder_label = _feeder_metadata(in_edges, nodes_by_id)
     upstream_share = 1.0
     upstream_premium: float | None = None
@@ -491,12 +513,18 @@ def compute_pricing_economics(
         upstream_share = share * e.sign * e.weight
         if link.source == "LINKED":
             lim, att = _layer_limit_attachment(src)
-            if (link.limit is not None and lim is not None and abs(link.limit - lim) > 1e-6) or (
-                link.attachment is not None and att is not None and abs(link.attachment - att) > 1e-6
+            lim = None if lim is None else lim * to_owner
+            if att is not None and src.node_type != NodeType.ILW_OPTION:  # an index trigger is never converted
+                att *= to_owner
+            # Terms typed in two currencies are rounded in each, so a hundredth is not a mismatch.
+            tol = 1e-6 if to_owner == 1.0 else 0.01
+            if (link.limit is not None and lim is not None and abs(link.limit - lim) > tol) or (
+                link.attachment is not None and att is not None and abs(link.attachment - att) > tol
             ):
+                unit = "" if to_owner == 1.0 else f" {currency}"
                 warnings.append(
-                    f"Linked layer is {_fmt_m(link.limit)} xs {_fmt_m(link.attachment)} but the modelled layer is "
-                    f"{_fmt_m(lim)} xs {_fmt_m(att)}; losses follow the graph."
+                    f"Linked layer is {_fmt_m(link.limit)} xs {_fmt_m(link.attachment)}{unit} but the modelled layer is "
+                    f"{_fmt_m(lim)} xs {_fmt_m(att)}{unit}; losses follow the graph."
                 )
     elif len(in_edges) > 1:
         warnings.append("Several inputs feed this node; their combined loss is treated as 100% of the linked layer.")
@@ -504,9 +532,10 @@ def compute_pricing_economics(
         warnings.append("Nothing is connected to this node yet.")
 
     scale = link.signed_line / upstream_share if upstream_share > 0 else 0.0
-    rip_scale = scale
+    # A reinstatement premium restated on the owner's premium is already in the owner's currency.
+    rip_scale = scale * to_owner
     if upstream_premium and upstream_premium > 0:
-        rip_scale *= link.premium / upstream_premium
+        rip_scale = scale * (link.premium / upstream_premium)
 
     our_premium = link.premium * link.signed_line
     model_loss = float(np.mean(ann)) * scale
@@ -532,8 +561,14 @@ def compute_pricing_economics(
             model_loss,
             float(link.signed_line),
             active_vendor=getattr(programme, "active_model_view", None),
-        )
+            # A mix saved under the owner's layer is already in the owner's currency.
+            rates={link.contract_id: 1.0 / to_owner} if link.contract_id else None,
+        ) * to_owner
+        model_loss *= to_owner
         max_rip_1x, per_loss = node_rip_cap_terms(feeder_src, float(link.limit or 0.0), float(link.premium or 0.0))
+        if max_rip_1x is not None and feeder_src.node_type == NodeType.CASCADING_TOWER and upstream_premium:
+            # A tower states its cap on its own premiums. Restate it like the paid amounts.
+            max_rip_1x *= link.premium / upstream_premium
         max_rip_line = None if max_rip_1x is None else max_rip_1x * float(link.signed_line)
         exp_rip = economics_expected_rip(
             raw_exp_rip,
@@ -544,6 +579,9 @@ def compute_pricing_economics(
             view=view,
             is_hedge=bool(link.is_hedge),
         )
+    else:
+        model_loss *= to_owner
+        exp_loss = model_loss
     income = our_premium + exp_rip
     if link.is_hedge:
         # Buying protection: we pay premium + RIP and receive expected recoveries (exp_loss)
@@ -556,7 +594,7 @@ def compute_pricing_economics(
         net_premium = our_premium - brokerage
         profit = income - brokerage - exp_loss
         combined_ratio = ((exp_loss + brokerage) / income) if income > 0 else None
-    our_tvar = tvar_250 * scale
+    our_tvar = tvar_250 * scale * to_owner
     rol = _ratio(link.premium, link.limit)
     # Rate change reads this. It stays on the modelled mean, not the experience mix.
     loss_on_line = _ratio(model_loss / link.signed_line, link.limit) if link.signed_line > 0 else None
@@ -596,6 +634,7 @@ def compute_pricing_economics(
 
     return PricingEconomics(
         source=link.source,
+        currency=currency,
         contract_id=link.contract_id,
         contract_code=link.contract_code,
         contract_name=link.contract_name,

@@ -20,6 +20,7 @@ from app.db.database import get_session
 from app.db.models import BusinessPlanRecord
 from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import evaluate_portfolio_rollup
+from app.services.calc_cache import mark_results_stale
 from app.services.calc_dispatch import dispatch_portfolio_comparison
 from app.services.currency import book_currency, fx_rate, programme_currency, shown_currency
 from app.services.fund_assumptions import rollup_rate_kwargs
@@ -1063,6 +1064,7 @@ class BusinessPlanStore:
             rec.spec_json = spec_json
             rec.content_hash = chash
             db.commit()
+            mark_results_stale()  # a hedge in the book can be written on this plan
             db.refresh(rec)
             return self._to_out(rec)
 
@@ -1073,6 +1075,7 @@ class BusinessPlanStore:
                 return False
             db.delete(rec)
             db.commit()
+            mark_results_stale()
             return True
 
 

@@ -17,6 +17,7 @@ from app.services.calc_dispatch import dispatch_portfolio_rollup
 from app.models.common import CamelModel
 from app.models.domain import ProgrammeDeal
 from app.models.enums import LinkType, ViewOfRisk
+from app.services.currency import book_currency, shown_currency
 from app.services.lineage import LineageRegistry, canonical_hash
 
 
@@ -76,6 +77,8 @@ class BranchDiffResponse(CamelModel):
     branch_collateral: float
     delta_collateral: float
     branch_manifest_id: str
+    # Both sides and every delta are in this currency, the baseline book's.
+    currency: str = "USD"
 
 
 def apply_branch_overrides(programmes: list[ProgrammeDeal], branch: BranchOut) -> list[ProgrammeDeal]:
@@ -187,6 +190,8 @@ class BranchService:
         lineage: LineageRegistry,
         yelt_by_sim_id: dict[str, YeltTable] | None = None,
     ) -> BranchDiffResponse:
+        # One currency for both sides: a branch that drops deals may be left with one currency of its own.
+        currency = book_currency((p.currency for p in baseline_programmes), fallback=shown_currency(yelt.currency))
         base_res = dispatch_portfolio_rollup(
             portfolio_id=branch.parent_portfolio_id,
             portfolio_name="Bound Baseline",
@@ -196,6 +201,7 @@ class BranchService:
             total_capital=total_capital,
             lineage=lineage,
             yelt_by_sim_id=yelt_by_sim_id,
+            target_currency=currency,
         )
         branch_progs = apply_branch_overrides(baseline_programmes, branch)
         br_res = dispatch_portfolio_rollup(
@@ -207,6 +213,7 @@ class BranchService:
             total_capital=total_capital,
             lineage=lineage,
             yelt_by_sim_id=yelt_by_sim_id,
+            target_currency=currency,
         )
         return BranchDiffResponse(
             branch_id=branch.branch_id,
@@ -225,4 +232,5 @@ class BranchService:
             branch_collateral=br_res.deployed_collateral,
             delta_collateral=round(br_res.deployed_collateral - base_res.deployed_collateral, 4),
             branch_manifest_id=br_res.manifest.manifest_id,
+            currency=currency,
         )

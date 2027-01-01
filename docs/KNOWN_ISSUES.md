@@ -1,0 +1,56 @@
+# Known issues
+
+What is still wrong, limited or not decided in the modelling and portfolio code, as of 1 January 2027.
+Each item was seen in a test, unless it says otherwise. Written rules are in `docs/CONTRACTS.md`.
+
+## 1. Can give a wrong number
+
+| What | When it happens | Effect |
+|---|---|---|
+| A deal's main region is tied too loosely to the master table | The deal has one large region and a few small separate ones | Combined 1-in-250 tail 9% to 12% too low |
+| Two unrelated event catalogues are treated as one | Event ids contain the year number (for example `year * 1000 + k`) | Combined tail 10% to 16% too low |
+| The same file loaded for two deals is treated as two catalogues | The file has no event ids and no real dates | Combined tail 16% to 25% too low |
+| A small overlap between two catalogues is missed | 100,000 years with about 1 million events, and the large table is loaded first | 15% too low to 60% too high |
+| `US-ALL-WS` leaves out a US region without notice | The region map gives that region a placeholder country of three letters or fewer, such as `N/A` or `TBD` | Industry loss cover priced too low (6.3 instead of 9.5 in one test). A blank country is refused correctly |
+| Industry loss covers booked from a quote before this update keep the wrong trigger type | Only deals made by a direct API call to `/api/ilw/promote`; no screen calls it | Recovery overstated. Book the deal again |
+| Saved uplifts from before this update | They were fitted with the old rules | Recalibrate them |
+| Claims typed before this update on a deal not in dollars | They were stored as dollars | Type them again |
+| Aggregate layers in the layer-loss calibration | Always | The fit does not reach its target. The note on screen says so |
+| Reverse stress and backtest | The book holds outwards covers | Cover amounts are added with the same sign as inwards business |
+| Cascading tower whose tranches have different own lines | A quoted deal that also has an estimated line | The layer row's loss uses the first tranche's line. Found by reading the code, not tested |
+
+The first four are being worked on.
+
+## 2. Can block a page
+
+| What | When it happens | Way round |
+|---|---|---|
+| An industry loss cover on its own loss table is saved, and the portfolio pages then refuse to run. The message does not name the deal | Structure set to ILW on a bound deal that has its own table | Use the industry table for that deal |
+| The same, for a pro-rata cover whose exhaustion is below its trigger | Direct API call to promote | Correct the exhaustion |
+| A retro cover on a state the book really holds is refused | The deals in the book have an empty region list | Fill in the region list on those deals |
+| A region filter that matches no loss stops the book run | The region map or a loss table changed after the filter was saved | The message names the deals. This is on purpose: the other choice is a silent zero |
+| Comparing deals in different currencies is refused | Slice and compare screens | None yet |
+
+## 3. Speed and memory
+
+- Uploading regional deals that share a catalogue takes about 3 seconds each once there are 15 or more. It was about 0.15 seconds before the book view was corrected. Being worked on.
+- Portfolio pages on a book of 30 deals, each with its own loss table, peak at about 1.8 GB. Deal analytics peaks at about 2.4 GB, which is above the 2 GB of the default server.
+- One retro calculation in the kernel is 10% to 18% slower than before the checks on bad input were added.
+
+## 4. Limits of the method
+
+- Five region groups tied to one master region at a correlation of 0.90 to 0.95 give a tail 5% to 11% too low.
+- When many deals hold different events tied to one master region, they cannot all reach the tie that was asked for. The report shows the tie that was reached.
+- When a file has no dates and the platform fills them in, two hits of one event in one year are counted as one.
+- A vendor event list with no day on a row is accepted, with a warning.
+- When a layer is priced on another programme, the owner's page shows its own figures or a note, and the book uses the other programme's loss. The two can differ when the loss tables differ.
+
+## 5. Waiting for a decision
+
+- **Fund capital.** The optimizer and the gross-to-net card read it in the book's currency. Every other page reads it in dollars. The optimizer page says so.
+- **A quoted layer with both a signed and an estimated line.** The signed line is used on the pricing page and the estimated line elsewhere. A test holds this in place.
+- **Screens that still print `$` for any currency:** the gross-to-net card, revaluation, saved optimizer runs and optimizer conflicts.
+
+## 6. Tests
+
+- `test_kraken_ask.py::test_free_question_without_provider_uses_stored_line_and_contribution` asks about "last year", so it fails from 1 January 2027. The code it checks has not changed.

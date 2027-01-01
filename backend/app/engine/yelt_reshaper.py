@@ -1714,7 +1714,7 @@ def calibrate_uplift_curve(
             current_adjusted_aep=round(_rp_value(cur_aep_vec, rp) * fx, 3),
             proposed_adjusted_aep=round(_rp_value(prop_aep_vec, rp) * fx, 3),
         )
-        for rp in RESHA_RPS
+        for rp in sorted({*RESHA_RPS, *target_by_rp})
     ]
     layer_rows: list[CalibrateLayerRow] = []
     if mode_used == "LAYER_EL":

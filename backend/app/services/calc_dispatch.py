@@ -49,6 +49,7 @@ from app.engine.slice_runner import (
     evaluate_programme_dag,
 )
 from app.models.deal_analytics import DealAnalyticsResponse, TailBasisView
+from app.services.currency import CurrencyError
 from app.services.loss_files import RegionFilterError
 from app.models.domain import (
     DagEvalResponse,
@@ -60,6 +61,8 @@ from app.models.domain import (
 )
 from app.models.enums import NodeType, ViewOfRisk
 from app.services.fund_assumptions import rollup_rate_kwargs
+from app.services.calc_cache import no_result_reuse
+from app.services.http_worker import WorkerPayloadError
 from app.services.lineage import LineageRegistry
 from app.engine.experience_blend import (
     bind_experience_fits,
@@ -464,7 +467,7 @@ def bound_gross_loss_vector(
                 compute_metrics=False,
                 need_events=False,
             )
-        except RegionFilterError as exc:
+        except (RegionFilterError, CurrencyError) as exc:
             raise book_filter_error(
                 ((p, _resolve_prog_yelt(p, yelt, yelt_by_sim_id, industry_yelt)) for p in bound), exc
             ) from exc
@@ -501,7 +504,10 @@ def execute_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
     raw_tax = payload.get("region_taxonomy")
     tax_token = bind_region_taxonomy(raw_tax) if isinstance(raw_tax, dict) else None
     try:
-        return _run_calc_payload(payload)
+        # A save clears the result cache of the API process only. Here a stored result could
+        # have been built with another region map, loss-file list or fit than this job carries.
+        with no_result_reuse():
+            return _run_calc_payload(payload)
     finally:
         if tax_token is not None:
             reset_region_taxonomy_binding(tax_token)
@@ -577,6 +583,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 portfolio_unl_resolver=_resolver_from_payload(payload, yelt),
                 include_hedges=bool(payload.get("include_hedges", True)),
                 yelt_by_sim_id=yelt_by_sim_id,
+                target_currency=payload.get("target_currency"),
                 collateral_yield_pct=float(payload.get("collateral_yield_pct", 0.0) or 0.0),
                 management_fee_pct=float(payload.get("management_fee_pct", 0.0) or 0.0),
                 performance_fee_pct=float(payload.get("performance_fee_pct", 0.0) or 0.0),
@@ -734,7 +741,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
         )
         return {"operation": operation, "result": _encode_array(total), "manifests": []}
 
-    raise ValueError(f"Unknown calc operation: {operation!r}")
+    raise WorkerPayloadError(f"Unknown calc operation: {operation!r}")
 
 
 def dispatch_programme_dag(
@@ -841,6 +848,7 @@ def dispatch_portfolio_rollup(
     management_fee_pct: float | None = None,
     performance_fee_pct: float | None = None,
     performance_hurdle_pct: float | None = None,
+    target_currency: str | None = None,
 ) -> PortfolioRollupResponse:
     rates = _page_fund_rates(collateral_yield_pct, management_fee_pct, performance_fee_pct, performance_hurdle_pct)
 
@@ -858,6 +866,7 @@ def dispatch_portfolio_rollup(
             portfolio_unl_resolver=portfolio_unl_resolver,
             include_hedges=include_hedges,
             yelt_by_sim_id=yelt_by_sim_id,
+            target_currency=target_currency,
             **rates,
         )
 
@@ -874,6 +883,7 @@ def dispatch_portfolio_rollup(
             "all_programmes": _dump_deal_map(all_programmes),
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             "include_hedges": include_hedges,
+            "target_currency": target_currency,
             **rates,
             **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, programmes, portfolio_unl_resolver),
         }

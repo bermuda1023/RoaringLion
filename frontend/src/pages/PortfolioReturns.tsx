@@ -317,10 +317,12 @@ export function PortfolioReturnsView({
   const active: PortfolioRollupResponse = mode === 'without' ? withoutHedges : withHedges;
   const includeHedgesForExport = mode !== 'without';
   const deployedCapitalM = active.deployedCollateral;
+  // The box is typed in dollars. The rollup states the same capital in the book's currency.
+  const fundCapitalM = active.totalCapital;
   const capitalUtilPct =
-    active.capitalUtilizationPct ?? (totalCapital > 0 ? (deployedCapitalM / totalCapital) * 100 : 0);
-  const capitalHeadroomM = active.capitalHeadroomM ?? totalCapital - deployedCapitalM;
-  const capitalExceeded = active.capitalExceeded ?? deployedCapitalM > totalCapital + 1e-6;
+    active.capitalUtilizationPct ?? (fundCapitalM > 0 ? (deployedCapitalM / fundCapitalM) * 100 : 0);
+  const capitalHeadroomM = active.capitalHeadroomM ?? fundCapitalM - deployedCapitalM;
+  const capitalExceeded = active.capitalExceeded ?? deployedCapitalM > fundCapitalM + 1e-6;
 
   const activeEpCurve: PortfolioEpPoint[] = active.epCurve ?? [];
   const grossEpCurve: PortfolioEpPoint[] = withoutHedges.epCurve ?? [];
@@ -504,7 +506,7 @@ export function PortfolioReturnsView({
                   <option value="UNADJUSTED">Unadjusted view</option>
                 </select>
                 <label style={{ color: 'var(--text-muted)', fontSize: 12 }}>
-                  Fund Capital ({unitM})
+                  Fund Capital ({moneyIn('USD').unitM})
                   <input
                     type="number"
                     min={1}
@@ -592,7 +594,7 @@ export function PortfolioReturnsView({
               <div className="error-banner" role="alert" data-testid="capital-exceeded-banner">
                 <strong>Capital Constraint Violation:</strong> Auto-calculated Deployed Capital (
                 <strong>{fmtMoneyM(deployedCapitalM, 2)}</strong>, Σ (Limit − Premium) × Line + Hedge Cost) exceeds Fund Capital (
-                <strong>{fmtMoneyM(totalCapital, 2)}</strong>) by{' '}
+                <strong>{fmtMoneyM(fundCapitalM, 2)}</strong>) by{' '}
                 <strong>{fmtMoneyM(Math.abs(capitalHeadroomM), 2)}</strong> ({fmtPct(capitalUtilPct, 1)} utilization).
                 Increase Fund Capital or reduce bound lines.
               </div>
@@ -623,7 +625,7 @@ export function PortfolioReturnsView({
                     ? `With hedges ${fmtMoneyM(withHedges.deployedCollateral, 2)}`
                     : `Long only ${fmtMoneyM(withoutHedges.deployedCollateral, 2)}`}
                   {' · '}
-                  {fmtPct(capitalUtilPct, 1)} of {fmtMoneyM(totalCapital, 0)} ·{' '}
+                  {fmtPct(capitalUtilPct, 1)} of {fmtMoneyM(fundCapitalM, 0)} ·{' '}
                   {capitalExceeded
                     ? `Over by ${fmtMoneyM(Math.abs(capitalHeadroomM), 1)}`
                     : `${fmtMoneyM(capitalHeadroomM, 1)} headroom`}

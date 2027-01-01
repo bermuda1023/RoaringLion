@@ -375,6 +375,8 @@ class PricingEconomics(CamelModel):
     """Contract-layer economics flowed through a Pricing Output node against its modelled loss stream."""
 
     source: str  # LINKED (contract chosen on the node) or UPSTREAM (layer feeding the node)
+    # Every money figure of this block is in this currency: the one of the contract that owns the layer.
+    currency: str = ""
     contract_id: str
     contract_code: str
     contract_name: str

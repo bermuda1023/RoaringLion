@@ -86,7 +86,7 @@ interface CalibrateUpliftResponse {
   note: string;
   frequencyFactor?: number | null;
   calibrationMode?: CalibrationMode;
-  /** Currency of the amounts above, and of the curve thresholds (the loss table's). */
+  /** The deal's currency: every amount above but the curve thresholds, which are in `curveCurrency` (the loss table's). */
   currency?: string | null;
   curveCurrency?: string | null;
 }
@@ -347,10 +347,10 @@ export function StudioPerilBlendPanel({
   draftSourceSig?: string;
   graphDirty?: boolean;
   locked?: boolean;
-  /** Currency of the loss table: the curve, its targets and the uplift knots are amounts in it. */
+  /** Currency of the loss table. Only the curve thresholds are amounts in it: targets and previews are in the deal's. */
   lossCurrency?: string;
 }) {
-  const { fmtMoneyM, unitM } = moneyIn(lossCurrency ?? programme.currency);
+  const { fmtMoneyM, unitM } = moneyIn(programme.currency);
   const qc = useQueryClient();
   const programmeId = programme.programmeId;
   const [open, setOpen] = useState(defaultOpen);
@@ -1309,7 +1309,7 @@ export function StudioPerilBlendPanel({
                 <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' }}>
                   {yeltPreview ? (
                     <>
-                      <span>AAL: <b>{fmtNum(yeltPreview.beforeAal, 2)} {yeltPreview.unitLabel}</b> → <b style={{ color: 'var(--accent)' }}>{fmtNum(yeltPreview.afterAal, 2)} {yeltPreview.unitLabel}</b></span>
+                      <span>AAL: <b>{fmtMoneyM(yeltPreview.beforeAal, 2)}</b> → <b style={{ color: 'var(--accent)' }}>{fmtMoneyM(yeltPreview.afterAal, 2)}</b></span>
                       <span>Events ({yeltPreview.regionPerilKey}): <b>{fmtInt(yeltPreview.beforeEvents)}</b> → <b>{fmtInt(yeltPreview.afterEvents)}</b></span>
                       {yeltPreview.beforeMultiEventYrPct != null && yeltPreview.afterMultiEventYrPct != null && (
                         <span>Multi-Event Yrs (≥2): <b>{fmtNum(yeltPreview.beforeMultiEventYrPct, 1)}%</b> → <b style={{ color: '#1d4ed8' }}>{fmtNum(yeltPreview.afterMultiEventYrPct, 1)}%</b></span>
@@ -1325,7 +1325,7 @@ export function StudioPerilBlendPanel({
                       <span>Proposed Adj AAL: <b style={{ color: 'var(--accent)' }}>{fmtMoneyM(previewData.proposedAdjustedAal, 2)}</b></span>
                       {previewData.curvePoints.length > 0 && (
                         <span style={{ color: 'var(--text-muted)' }}>
-                          Factors: {previewData.curvePoints.map((c) => `${fmtMoneyM(c.lossThreshold, 0)}→${c.factor.toFixed(2)}×`).join(', ')}
+                          Factors: {previewData.curvePoints.map((c) => `${fmtMoneyM(c.lossThreshold, 0, { currency: previewData.curveCurrency ?? lossCurrency })}→${c.factor.toFixed(2)}×`).join(', ')}
                           {previewData.curveCurrency && previewData.curveCurrency !== previewData.currency ? ` (thresholds in ${previewData.curveCurrency})` : ''}
                         </span>
                       )}
@@ -1352,7 +1352,7 @@ export function StudioPerilBlendPanel({
                 rows={unifiedPreviewRows}
                 peril={effectiveScopeKey}
                 seriesMode={chartSeriesMode}
-                currency={lossCurrency ?? programme.currency}
+                currency={programme.currency}
               />
 
               <div className="table-wrap">

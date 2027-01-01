@@ -401,7 +401,7 @@ def test_deal_rows_keep_one_id_per_key_in_the_shared_key_list():
     )
     bucket = da._empty_bucket(len(book.losses))
     da._accumulate_entry(bucket, entry, {"n": deal.losses.copy()}, deal, book)
-    values, _trials, _events, rps = bucket.extra_chunks[0]
+    values, _trials, _events, rps, _days = bucket.extra_chunks[0]
     assert int(rps.min()) >= 0  # nothing is unmapped
     shared = da._union_keys(book)
     got: dict[str, float] = {}

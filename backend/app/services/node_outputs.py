@@ -17,20 +17,22 @@ from app.models.enums import NodeType, is_hedge_direction
 from app.models.phase1 import ContractFull, ContractLayer
 from app.services.contracts import contract_layers
 from app.services.lineage import canonical_hash
-from app.services.our_share import layer_share
+from app.services.our_share import _placed_share, layer_share
 from app.services.spreadsheet_safety import csv_safe
 
 
 def _participation_line(contract: ContractFull, layer: ContractLayer) -> float:
     """The line the price uses: the same share rule as the layer list and every rollup.
 
-    One difference is kept: a quote that has both a signed and an estimated line on the layer is
-    priced here, as on the canvas, at the signed line."""
+    One difference is kept: a quoted layer that has a signed line of its own and an estimated
+    line is priced here, as on the canvas, at its signed line. `layer.signed_line` cannot tell:
+    it is filled from the contract when the layer has none."""
     node = next((item for item in contract.graph.nodes if item.node_id == layer.node_id), None)
     if node is None:
         return layer.signed_line
     share, basis, _label = layer_share(contract, node)
-    if share is None or (basis == "ESTIMATED_SIGNED" and layer.signed_line > 1e-12):
+    own = _placed_share(node)
+    if share is None or (basis == "ESTIMATED_SIGNED" and own is not None and own > 1e-12):
         return layer.signed_line
     return float(share)
 
@@ -53,6 +55,7 @@ def _link_from_layer(source: str, contract: ContractFull, layer: ContractLayer, 
         signed_line=_participation_line(contract, layer),
         brokerage_pct=layer.brokerage_pct,
         rolls_up=rolls_up,
+        currency=contract.currency,
     )
 
 

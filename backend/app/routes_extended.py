@@ -618,8 +618,9 @@ def create_extended_router(
                 yelt_by_sim_id=_yelts_for([*deals, *lookup.values()]) or None,
                 target_currency=currency,
             )
-        except ValueError:
-            return []
+        except ValueError as exc:
+            # A deal the user has to fix. An empty list here would show a book with no hedges.
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return [
             layer
             for layer in layers
@@ -680,8 +681,9 @@ def create_extended_router(
                 yelt_by_sim_id=_yelts_for([*deals, *lookup.values()]) or None,
                 target_currency=currency,
             )
-        except ValueError:
-            return []
+        except ValueError as exc:
+            # A deal the user has to fix. An empty list here would show a book with no hedges.
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         held = (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value)
         return [
             layer
@@ -2967,6 +2969,20 @@ def create_extended_router(
                 f"{row.limit:g} xs {row.attachment:g} (target {row.target_el:.4g}, fitted {row.proposed_el:.4g})"
                 for row in missed
             ) + ". An uplift curve can only multiply a loss by 0.2 to 5."
+        if fit.calibration_mode == "OEP" and not req.reset_to_unadjusted:
+            # The fit aims for the target after the blend weight, so that is what it is held to.
+            weight = req.blend_weight_pct / 100.0
+            asked = {p.return_period for p in req.target_rp_curve}
+            missed_oep = []
+            for row in fit.ep_preview:
+                if row.target_oep is None or row.return_period not in asked:
+                    continue
+                goal = (1.0 - weight) * row.unadjusted_oep + weight * row.target_oep
+                if abs(row.proposed_adjusted_oep - goal) > max(0.02 * goal, 1e-3):
+                    missed_oep.append(f"1-in-{row.return_period} (target {goal:.4g}, fitted {row.proposed_adjusted_oep:.4g})")
+            if missed_oep:
+                note += " Target not met within 2% for " + "; ".join(missed_oep)
+                note += ". An uplift curve can only multiply a loss by 0.2 to 5, and it is read at the size of the whole event."
         if table_ccy != deal_ccy:
             note += f" Curve thresholds are in {table_ccy}, the loss table's currency. Other amounts are in {deal_ccy}."
         return CalibrateUpliftResponse(

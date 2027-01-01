@@ -376,6 +376,7 @@ def convert_rollup_entries(entries: Iterable[Any], currency_of: dict[str, str], 
                 f"Layer '{entry.layer_name}' of programme {entry.programme_id} cannot be converted to the "
                 f"book currency {dst}: {exc}"
             ) from exc
+        entry.owner_mix_rate = term_rate / loss_rate
         if abs(term_rate - 1.0) > 1e-15:
             entry.limit_1x = float(entry.limit_1x) * term_rate
             entry.prem_1x = float(entry.prem_1x) * term_rate

@@ -1727,6 +1727,12 @@ export function PortfolioOptimizer({
                       onChange={(e) => setTotalCapital(Number(e.target.value))}
                       style={{ width: '100%', marginTop: 4 }}
                     />
+                    {mark !== '$' && (
+                      <span className="objective-definition" data-testid="fund-capital-currency-note">
+                        Read here in {currency}, this book’s currency. The Portfolio and Planning pages read the same
+                        number in $M.
+                      </span>
+                    )}
                   </label>
                   <div
                     className={`capital-readonly-box${currentCapitalExceeded ? ' exceeded' : ''}`}

@@ -36,6 +36,7 @@ from app.engine.pricing_link import (
     extract_rollup_layers,
     link_catalog_for_programmes,
     graph_uses_explicit_pricing_links,
+    link_loss_rate,
 )
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, rp_keys_for
 from app.engine.snapshot_table import align_snapshot_inputs, event_table, with_event_table
@@ -539,6 +540,14 @@ def _walk_fx_streams(
                     f"FX node '{name(nid)}' is fed by streams that were converted at different rates. "
                     "Give each stream its own FX node."
                 )
+            if {"LOSS", "SNAPSHOT"} <= kinds and table_ccy != snapshot_ccy:
+                # The rate already applied is 1 for both here, so it does not show the difference.
+                raise CurrencyError(
+                    f"FX node '{name(nid)}' is fed by streams in different currencies: our book is in "
+                    f"{snapshot_ccy} and the loss table "
+                    f"{'does not state its currency' if table_ccy == CURRENCY_NOT_STATED else f'is in {table_ccy}'}. "
+                    "Give each stream its own FX node."
+                )
             plan: dict[str, Any] = {"wired": True, "multiplier": 1.0}
             node_rate = 1.0
             if resolve_rates:
@@ -602,6 +611,18 @@ def _fx_node_plans(programme: ProgrammeDeal, yelt: YeltTable) -> dict[str, dict[
     except ValueError as exc:
         # Name the programme, so a book-level run says which deal holds the bad FX node.
         raise CurrencyError(f"{_deal_name(programme)}: {exc}") from exc
+
+
+def fx_node_faults(programme: Any, yelt: Any) -> list[str]:
+    """What the run would say of this programme's FX nodes, without running it. Empty when they are fine.
+
+    Reads the programme's id, name, currency and graph, and the table's currency, nothing else.
+    """
+    try:
+        _fx_node_plans(programme, yelt)
+    except ValueError as exc:
+        return [str(exc)]
+    return []
 
 
 def _deal_name(programme: Any) -> str:
@@ -1086,11 +1107,13 @@ def _filter_ids_or_every_fault(
 
 
 def book_filter_error(
-    deals: Iterable[tuple[ProgrammeDeal, YeltTable]], exc: RegionFilterError
-) -> RegionFilterError:
-    """One error that names every deal and layer of a book-level run whose filter keeps nothing.
+    deals: Iterable[tuple[ProgrammeDeal, YeltTable]], exc: RegionFilterError | CurrencyError
+) -> RegionFilterError | CurrencyError:
+    """One error that names every deal and layer of a book-level run with a fault the user must fix.
 
-    Called only after `exc` stopped the run, so a healthy book pays nothing for it.
+    The faults are a filter that keeps nothing and an FX node that cannot convert. The error is
+    of the same kind as `exc`. Called only after `exc` stopped the run, so a healthy book pays
+    nothing for it.
     """
     seen: set[str] = set()
     faults: list[str] = []
@@ -1099,10 +1122,11 @@ def book_filter_error(
             continue
         seen.add(programme.programme_id)
         faults.extend(_filter_faults(programme, yelt))
+        faults.extend(fx_node_faults(programme, yelt))
     first = str(exc)
-    if not any(fault in first for fault in faults):
+    if not any(fault in first or first in fault for fault in faults):
         faults.insert(0, first)
-    return RegionFilterError(" ".join(faults))
+    return type(exc)(" ".join(faults))
 
 
 def region_peril_reaches_layer(
@@ -1175,6 +1199,18 @@ def _priced_placed_share(node: Any, params: dict | None = None, programme: Any =
     if params is not None:
         return placed_share_or_error(params, where=str(getattr(node, "label", "") or "layer"))
     return priced_placed_share(node)
+
+
+def _applied_shares(node: Any, programme: Any) -> list[float] | None:
+    """Every share the kernel puts on this layer: part of the node cache key.
+
+    The share can come from the contract (signed, estimated or written line, status), so the
+    node's own params do not say what its losses were priced at. A tower has one per tranche."""
+    if node.node_type not in LAYER_NODE_TYPES:
+        return None
+    if node.node_type == NodeType.CASCADING_TOWER:
+        return [_priced_placed_share(node, params=l, programme=programme) for l in node.params.get("layers") or []]
+    return [_priced_placed_share(node, programme=programme)]
 
 
 def _priced_reinstatements(node: Any, params: dict | None = None) -> float | None:
@@ -1720,7 +1756,7 @@ def evaluate_programmes_batch_rust(
 ]:
     """Stream DAG evaluations of a book (see `_evaluate_programmes_batch`).
 
-    When one deal's region filter keeps nothing, the error names every deal and layer at fault
+    When one deal's region filter keeps nothing, or its FX node cannot convert, the error names every deal and layer at fault
     in the whole book, not only the first. `fault_scope` widens that list to deals the caller
     prices outside this batch.
     """
@@ -1732,8 +1768,9 @@ def evaluate_programmes_batch_rust(
             need_occurrence=need_occurrence,
             portfolio_unl_resolver=portfolio_unl_resolver,
         )
-    except RegionFilterError as exc:
-        scope = fault_scope if fault_scope is not None else ((job[0], job[1]) for job in jobs)
+    except (RegionFilterError, CurrencyError) as exc:
+        # A caller may let go of a job once it is priced (None). A priced deal has no fault to name.
+        scope = fault_scope if fault_scope is not None else ((job[0], job[1]) for job in jobs if job is not None)
         raise book_filter_error(scope, exc) from exc
 
 
@@ -2158,6 +2195,9 @@ def evaluate_programme_dag(
                 "upstream": upstream_sig,
                 "type": node.node_type.value,
                 "params": node.params,
+                "shares": _applied_shares(node, programme),
+                # Source pairs a filter picks from. They can come from the saved loss-file list.
+                "pairs": sorted(filter_universe.get(nid) or ()) if node.node_type == NodeType.REGION_PERIL_FILTER else None,
             })
             node_hashes[nid] = node_key
 
@@ -2761,6 +2801,13 @@ def evaluate_programme_dag(
     )
     breadcrumb.extend(fx_steps)
     input_hashes.update(fx_hashes)
+    for nid, link in (pricing_links or {}).items():
+        link_rate = link_loss_rate(link, programme)
+        if link_rate != 1.0:
+            from app.services.currency import FX_PLAN_PROFILE_ID, fx_tag as conversion_tag
+
+            input_hashes[f"fx_link:{nid}"] = conversion_tag(programme.currency, link.currency, link_rate)
+            input_hashes["fx_profile"] = FX_PLAN_PROFILE_ID
     if used_industry_yelt and industry_yelt is not None:
         breadcrumb.append(
             BreadcrumbStep(
@@ -3400,7 +3447,7 @@ def evaluate_portfolio_rollup(
                 need_events=False,
                 need_rollup_events=True,
             )
-        except RegionFilterError as exc:
+        except (RegionFilterError, CurrencyError) as exc:
             raise book_filter_error(book_tables, exc) from exc
         hedge_events = vecs["events"][view.value]
         if event_table(hedge_events, prog_yelt) is not prog_yelt:
@@ -3530,6 +3577,7 @@ def evaluate_portfolio_rollup(
                 share,
                 fits_by_programme,
                 active_vendor=entry_vendor,
+                rates={entry.programme_id: entry.owner_mix_rate},
             ) * entry_fx
             blend_delta = float(blended) - model_el
             max_rip_1x = getattr(entry, "max_rip_1x", None)

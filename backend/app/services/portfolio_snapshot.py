@@ -763,7 +763,7 @@ def make_snapshot_resolver(
         if extra_deals is not None:
             for extra in extra_deals():
                 catalog.setdefault(extra.programme_id, extra)
-        yelt_by_sim_id = load_yelt_by_sim_id(included) if load_yelt_by_sim_id is not None else None
+        yelt_by_sim_id = dict(load_yelt_by_sim_id(included)) if load_yelt_by_sim_id is not None else None
         result = compute_unl_portfolio_events(
             included,
             yelt,
@@ -773,6 +773,7 @@ def make_snapshot_resolver(
             industry_yelt=industry,
             scope_token=scope.cache_token(),
             yelt_by_sim_id=yelt_by_sim_id,
+            release_tables=True,
         )
         cache.put(key, result)
         return result
@@ -979,6 +980,7 @@ def compute_unl_portfolio_events(
     industry_yelt: YeltTable | None = None,
     scope_token: str = "",
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    release_tables: bool = False,
 ) -> tuple[np.ndarray, str]:
     """Sum event-level losses of the given programmes. Pass only the layers that stay in scope.
 
@@ -990,6 +992,9 @@ def compute_unl_portfolio_events(
     currency and then converted at the plan rate, so a book of several currencies is
     summed correctly. A PORTFOLIO_ROLLUP node converts the stream to its own
     programme's currency. A currency the rate table does not hold raises CurrencyError.
+
+    With `release_tables` the `yelt_by_sim_id` dict is emptied, and each loss table is let go
+    once its deal is in the snapshot. A book of many own-table deals then fits in memory.
     """
     from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programmes_batch_rust
     from app.services.currency import FX_PLAN_PROFILE_ID, REPORTING_CURRENCY
@@ -1013,6 +1018,8 @@ def compute_unl_portfolio_events(
         )
         for prog in ordered_deals
     ]
+    if release_tables and yelt_by_sim_id:
+        yelt_by_sim_id.clear()
     for job_idx, _ann_m, _rip_m, ev_map, _occ_m in evaluate_programmes_batch_rust(
         unl_jobs,
         need_events=False,
@@ -1038,6 +1045,9 @@ def compute_unl_portfolio_events(
             "uplift": prog.uplift_set.content_hash if view == ViewOfRisk.ADJUSTED else "UNADJ",
             "signed": prog.signed_line,
             "contractLines": [prog.contract_written_line, prog.contract_signed_line],
+            # The rest of what the share and the house view are read from.
+            "basis": [str(getattr(prog.status, "value", prog.status)), prog.estimated_signed_line, str(prog.active_model_view or "")],
+            "index": _ind.content_hash if _ind is not None else "",
             "sim": prog_yelt.content_hash,
             **(
                 {"fx": f"{prog.currency}->{REPORTING_CURRENCY}@{prog_rate:.9f}", "fx_profile": FX_PLAN_PROFILE_ID}
@@ -1045,6 +1055,9 @@ def compute_unl_portfolio_events(
                 else {}
             ),
         })
+        if release_tables:
+            unl_jobs[job_idx] = None
+            del prog_yelt
 
     snap_hash = canonical_hash({
         "as_of_date": as_of_date or "",
@@ -1056,6 +1069,7 @@ def compute_unl_portfolio_events(
     if not extra_values:
         return PortfolioSnapshot(total, snap_hash, yelt)
     added = np.concatenate(extra_values)
+    extra_values.clear()
     table = union.table(
         np.concatenate([yelt.losses, np.zeros(added.size)]),
         canonical_hash({"snapshot_rows": snap_hash}),

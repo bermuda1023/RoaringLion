@@ -5,7 +5,7 @@ import { businessPlanningApi } from '../api/businessPlanning';
 import { fetchJson } from '../api/client';
 import { fetchPreference, persistPreference } from '../api/preferences';
 import type { ViewOfRisk } from '../types/contracts';
-import { fmtMoneyM, fmtPct } from '../utils/format';
+import { fmtMoneyM, fmtPct, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { buildAppPath } from '../utils/urlRouting';
 import { chartTheme } from './chartTheme';
@@ -128,7 +128,8 @@ function bridgeTone(kind: 'premium' | 'loss' | 'profit', value: number): string 
 
 const PIPELINE_STEP_IDS = new Set(['PIPELINE_ASSUMED', 'PIPELINE_HEDGES']);
 
-function PlanEpDriftChart({ points }: { points: PlanEpDriftPoint[] }) {
+function PlanEpDriftChart({ points, currency }: { points: PlanEpDriftPoint[]; currency?: string }) {
+  const { mark, unitM } = moneyIn(currency);
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -164,9 +165,9 @@ function PlanEpDriftChart({ points }: { points: PlanEpDriftPoint[] }) {
       },
       yAxis: {
         type: 'value',
-        name: 'Portfolio AEP Loss ($M)',
+        name: `Portfolio AEP Loss (${unitM})`,
         nameTextStyle: { color: chartTheme.text, fontSize: 10 },
-        axisLabel: { color: chartTheme.text, fontSize: 10, formatter: (v: number) => `$${v}M` },
+        axisLabel: { color: chartTheme.text, fontSize: 10, formatter: (v: number) => `${mark}${v}M` },
         splitLine: { lineStyle: { color: chartTheme.grid } },
       },
       series: [
@@ -203,7 +204,7 @@ function PlanEpDriftChart({ points }: { points: PlanEpDriftPoint[] }) {
       window.removeEventListener('resize', onResize);
       chart?.dispose();
     };
-  }, [points]);
+  }, [points, mark, unitM]);
 
   return <div ref={ref} style={{ width: '100%', height: 245, marginBottom: 10 }} />;
 }
@@ -520,7 +521,7 @@ export function PlanVarianceTrackerCard({
             </div>
           )}
 
-          <PlanEpDriftChart points={v.epCurve} />
+          <PlanEpDriftChart points={v.epCurve} currency={v.currency} />
 
           {/* Deal-by-Deal Drift Table */}
           <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 6 }}>

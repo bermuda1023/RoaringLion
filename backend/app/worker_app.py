@@ -21,6 +21,7 @@ import asyncio
 import os
 import threading
 import time
+from collections.abc import Callable
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
@@ -34,6 +35,7 @@ from app.services.http_worker import (
     is_valid_nonce,
     max_compressed_wire_bytes,
     max_worker_clock_skew_s,
+    pack_user_error,
     pack_wire_body,
     resolve_worker_secret,
     unpack_wire_body,
@@ -140,16 +142,25 @@ def _worker_semaphore(concurrency: int) -> threading.BoundedSemaphore:
         return sem
 
 
-def _run_optimizer_bounded(payload: dict) -> bytes:
+def _run_bounded(execute: Callable[[dict], dict], payload: dict) -> tuple[int, bytes]:
+    """Run one job. An error the user can fix comes back as (422, its kind and message)."""
     sem = _worker_semaphore(get_runtime_profile().heavy_concurrency)
     with sem:
-        return pack_wire_body(execute_optimizer_payload(payload))
+        try:
+            return 200, pack_wire_body(execute(payload))
+        except ValueError as exc:
+            packed = pack_user_error(exc)
+            if packed is None:
+                raise
+            return 422, packed
 
 
-def _run_calc_bounded(payload: dict) -> bytes:
-    sem = _worker_semaphore(get_runtime_profile().heavy_concurrency)
-    with sem:
-        return pack_wire_body(execute_calc_payload(payload))
+def _run_optimizer_bounded(payload: dict) -> tuple[int, bytes]:
+    return _run_bounded(execute_optimizer_payload, payload)
+
+
+def _run_calc_bounded(payload: dict) -> tuple[int, bytes]:
+    return _run_bounded(execute_calc_payload, payload)
 
 
 @worker_app.get("/internal/v1/health")
@@ -171,7 +182,7 @@ def worker_health() -> dict:
     }
 
 
-def _signed_worker_response(packed: bytes, *, secret: str, req_nonce: str) -> Response:
+def _signed_worker_response(packed: bytes, *, secret: str, req_nonce: str, status_code: int = 200) -> Response:
     hdrs = {"Content-Encoding": "gzip"}
     if secret and req_nonce:
         resp_ts = str(int(time.time()))
@@ -179,18 +190,18 @@ def _signed_worker_response(packed: bytes, *, secret: str, req_nonce: str) -> Re
         hdrs["X-Kraken-Response-Signature"] = compute_hmac_signature(
             secret, packed, timestamp=resp_ts, nonce=req_nonce
         )
-    return Response(content=packed, media_type="application/json", headers=hdrs)
+    return Response(content=packed, status_code=status_code, media_type="application/json", headers=hdrs)
 
 
 @worker_app.post("/internal/v1/optimizer")
 async def run_optimizer(request: Request) -> Response:
     payload, secret, req_nonce = await _read_verified_payload(request)
-    packed = await asyncio.to_thread(_run_optimizer_bounded, payload)
-    return _signed_worker_response(packed, secret=secret, req_nonce=req_nonce)
+    status_code, packed = await asyncio.to_thread(_run_optimizer_bounded, payload)
+    return _signed_worker_response(packed, secret=secret, req_nonce=req_nonce, status_code=status_code)
 
 
 @worker_app.post("/internal/v1/calc")
 async def run_calc(request: Request) -> Response:
     payload, secret, req_nonce = await _read_verified_payload(request)
-    packed = await asyncio.to_thread(_run_calc_bounded, payload)
-    return _signed_worker_response(packed, secret=secret, req_nonce=req_nonce)
+    status_code, packed = await asyncio.to_thread(_run_calc_bounded, payload)
+    return _signed_worker_response(packed, secret=secret, req_nonce=req_nonce, status_code=status_code)

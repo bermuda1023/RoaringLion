@@ -120,6 +120,7 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
         branchId: branchId ?? null,
         startYear: 1990,
         endYear: 2025,
+        totalCapital,
         asIsTrended: true,
       });
     },
@@ -140,6 +141,7 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
 
   const alloc = allocFor === allocKey && !allocMut.isPending ? allocMut.data : null;
   const { fmtMoneyM, unitM } = moneyIn(alloc?.currency);
+  const diffMoney = moneyIn(diffMut.data?.currency).fmtMoneyM;
   const backtest = btFor === btKey && !btMut.isPending ? btMut.data : null;
   // The stress run states every amount in the book's currency and says which one.
   const stressCcy: string = reverseMut.data?.currency ?? 'USD';
@@ -405,8 +407,8 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
             <div style={{ padding: 8, background: 'var(--surface-sunken)', borderRadius: 6, marginBottom: 8, fontSize: 12 }}>
               <strong>Branch Diff ({diffMut.data.branchName}):</strong> Mean ROC {fmtPct(diffMut.data.baselineMeanRocPct, 2)} →{' '}
               {fmtPct(diffMut.data.branchMeanRocPct, 2)} ({fmtPct(diffMut.data.deltaMeanRocPct, 2, { signed: true })}) | TVaR 250{' '}
-              {fmtMoneyM(diffMut.data.baselineTvar250, 1)} → {fmtMoneyM(diffMut.data.branchTvar250, 1)} (
-              {fmtMoneyM(diffMut.data.deltaTvar250, 1, { signed: true })})
+              {diffMoney(diffMut.data.baselineTvar250, 1)} → {diffMoney(diffMut.data.branchTvar250, 1)} (
+              {diffMoney(diffMut.data.deltaTvar250, 1, { signed: true })})
             </div>
           )}
           {backtest && (

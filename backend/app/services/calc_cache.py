@@ -23,6 +23,7 @@ _MAX_ENTRIES = 4
 
 _reason: ContextVar[str | None] = ContextVar("calc_reason", default=None)
 _suppress: ContextVar[bool] = ContextVar("suppress_routine_records", default=False)
+_no_reuse: ContextVar[bool] = ContextVar("no_result_reuse", default=False)
 _lock = Lock()
 _items: OrderedDict[str, Any] = OrderedDict()
 _inflight: dict[str, Lock] = {}
@@ -55,6 +56,16 @@ def suppress_routine_records():
         yield
     finally:
         _suppress.reset(token)
+
+
+@contextmanager
+def no_result_reuse():
+    """Calculate from the inputs at hand: no stored result is read and none is stored."""
+    token = _no_reuse.set(True)
+    try:
+        yield
+    finally:
+        _no_reuse.reset(token)
 
 
 def revision() -> int:
@@ -141,6 +152,8 @@ def result_key(kind: str, parts: dict[str, Any]) -> str:
 
 
 def cached_result(key: str) -> Any | None:
+    if _no_reuse.get():
+        return None
     with _lock:
         hit = _items.get(key)
         if hit is not None:
@@ -149,6 +162,8 @@ def cached_result(key: str) -> Any | None:
 
 
 def remember_result(key: str, value: Any, *, built_revision: int | None = None) -> None:
+    if _no_reuse.get():
+        return
     with _lock:
         if built_revision is not None and built_revision != _revision:
             return

@@ -140,6 +140,19 @@ def _yelt_hash(tbl: Any) -> str:
     return str(getattr(tbl, "content_hash", "") or getattr(tbl, "sim_set_id", "") or "")
 
 
+def _plan_hashes(deals: list[ProgrammeDeal]) -> list[list[str]]:
+    from app.services.portfolio_snapshot import referenced_plan_ids
+
+    plan_ids = sorted(referenced_plan_ids(deals))
+    if not plan_ids:
+        return []
+    from app.services.business_planning import BusinessPlanStore
+
+    store = BusinessPlanStore()
+    plans = [(plan_id, store.get_plan(plan_id)) for plan_id in plan_ids]
+    return [[plan_id, plan.content_hash if plan else "missing"] for plan_id, plan in plans]
+
+
 def _structural_key(
     *,
     subject: ProgrammeDeal,
@@ -159,9 +172,16 @@ def _structural_key(
         "otherFits": {k: other_fits[k] for k in sorted(other_fits.keys())},
         "yelt": _yelt_hash(yelt),
         "indYelt": _yelt_hash(industry_yelt),
-        "yeltMap": [[k, _yelt_hash(v)] for k, v in sorted((yelt_by_sim_id or {}).items())],
+        # Only the subject is priced on its own table. The book is priced on `bookYeltMap`.
+        "yeltMap": [
+            [k, _yelt_hash(v)]
+            for k, v in sorted((yelt_by_sim_id or {}).items())
+            if book_yelt_by_sim_id is None or k == (subject.sim_set_id or "").strip()
+        ],
         "bookYeltMap": [[k, _yelt_hash(v)] for k, v in sorted((book_yelt_by_sim_id or {}).items())],
         "primaryVendor": primary_vendor,
+        # A hedge can be written on a saved plan. Editing the plan changes no deal of the book.
+        "plans": _plan_hashes([subject, *book]),
         "regionTaxonomy": region_taxonomy_signature(),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
