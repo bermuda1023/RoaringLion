@@ -922,11 +922,22 @@ def create_extended_router(
     # ── Phase 2b: Burn Cost & Live Claims ──
 
     @router.get("/api/burn-cost/region-perils")
-    def burn_region_perils() -> dict[str, Any]:
-        """Region and peril codes the structuring filter already accepts."""
-        regions = sorted({key.rsplit("-", 1)[0] for key in REGION_PERILS})
-        perils = sorted({key.rsplit("-", 1)[-1] for key in REGION_PERILS})
-        return {"regionPerils": list(REGION_PERILS), "regions": regions, "perils": perils}
+    def burn_region_perils(programme_id: str | None = Query(default=None, alias="programmeId")) -> dict[str, Any]:
+        """Region and peril codes an as-if event can use: the house list, and with a programme
+        also the keys of its own loss table."""
+        keys = list(REGION_PERILS)
+        if programme_id:
+            c = contract_store.get_contract(programme_id)
+            if not c:
+                raise HTTPException(status_code=404, detail="Programme not found")
+            from app.engine.slice_runner import programme_own_rp_keys
+
+            # As-if events need a region and a peril, so a key without both is not offered.
+            own = {k for k in programme_own_rp_keys(contract_to_programme_deal(c)) if "-" in k.strip("-")}
+            keys += sorted(own - set(keys))
+        regions = sorted({key.rsplit("-", 1)[0] for key in keys})
+        perils = sorted({key.rsplit("-", 1)[-1] for key in keys})
+        return {"regionPerils": keys, "regions": regions, "perils": perils}
 
     @router.get("/api/burn-cost/events", response_model=AsIfBurnEventsResponse)
     def get_burn_events(programme_id: str = Query(alias="programmeId")) -> AsIfBurnEventsResponse:
@@ -980,6 +991,13 @@ def create_extended_router(
                 resolved = resolve_as_if_events(req.events, prog)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if any(not h.currency and (h.source_ref or "").startswith("claim:") for h in req.custom_own_history or []):
+            # A row taken from the claims ledger is in that claim's currency, whatever the deal's is.
+            claim_ccy = {f"claim:{cl.claim_id}": cl.currency for cl in claims_svc.list_claims(programme_id=req.programme_id)}
+            req = req.model_copy(update={"custom_own_history": [
+                h if h.currency else h.model_copy(update={"currency": claim_ccy.get(h.source_ref or "")})
+                for h in req.custom_own_history or []
+            ]})
         prior = load_as_if_burn_events(c.prior_contract_id) if c.prior_contract_id else []
         from app.models.enums import is_outwards_hedge
 
@@ -1106,7 +1124,12 @@ def create_extended_router(
         c = contract_store.get_contract(programme_id)
         if not c:
             raise HTTPException(status_code=404, detail="Programme not found")
-        return claims_svc.evaluate_claims_for_programme(contract_to_programme_deal(c), lineage, hours_clause=hours_clause)
+        try:
+            return claims_svc.evaluate_claims_for_programme(
+                contract_to_programme_deal(c), lineage, hours_clause=hours_clause
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # ── Phase 3: Gross vs Net Retro Cost & Benefit Allocation + Waterfall ──
 
@@ -1255,12 +1278,15 @@ def create_extended_router(
     @router.post("/api/scenarios/reverse-stress", response_model=ReverseStressResponse)
     def run_reverse_stress(req: ReverseStressRequest) -> ReverseStressResponse:
         rates = rollup_rate_kwargs()
-        return forge_svc.reverse_stress(
-            req,
-            _bound_deals(),
-            lineage,
-            net_yield_pct=rates["collateral_yield_pct"] - rates["management_fee_pct"],
-        )
+        try:
+            return forge_svc.reverse_stress(
+                req,
+                _bound_deals(),
+                lineage,
+                net_yield_pct=rates["collateral_yield_pct"] - rates["management_fee_pct"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # ── Business Planning (Snapshot -> Pro-Forma Target Date Projection) ──
 

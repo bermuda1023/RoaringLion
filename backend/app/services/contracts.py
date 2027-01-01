@@ -93,7 +93,12 @@ from app.services.model_views import (
     sync_view_from_sim_set,
 )
 from app.services.node_labels import label_name, node_terms, relabel_graph, smart_label
-from app.services.loss_files import files_from_stored, programme_source_pairs, validate_filters_match_loss_files
+from app.services.loss_files import (
+    RegionFilterError,
+    files_from_stored,
+    programme_source_pairs,
+    validate_filters_match_loss_files,
+)
 from app.services.portfolio_snapshot import (
     included_deals_for_scope,
     is_ilw_programme,
@@ -3138,6 +3143,9 @@ class ContractStore:
                 allow_empty_layers=allow_empty_layers,
             )
             if normalized_payload.graph is not None:
+                # The same check a graph save runs: a filter that keeps nothing is refused here,
+                # before it can stop every book-level run.
+                validate_filters_match_loss_files(graph, _sim_loss_files(db), sim_set_id)
                 ensure_layer_codes(graph, strict=True)
                 validate_pricing_links_one_to_one(prog_id, graph, all_existing)
             validate_global_layer_ids_unique(prog_id, graph, existing_graph_rows=existing_rows)
@@ -3420,6 +3428,7 @@ class ContractStore:
             data.pop("expected_version", None)
             audit_name = str(data.pop("audit_name", "") or "").strip() or None
             previous_status = ProgrammeStatus(rec.status)
+            previous_sim_set_id = rec.sim_set_id
             if "programme_id" in patch.model_fields_set:
                 incoming_pid = (patch.programme_id or "").strip() if patch.programme_id is not None else ""
                 if incoming_pid != rec.programme_id:
@@ -3634,6 +3643,21 @@ class ContractStore:
                         "edges": [e.model_dump() for e in graph.edges],
                     })
                     rec.graph_json = graph.model_dump_json()
+
+            if "sim_set_id" in data and rec.sim_set_id != previous_sim_set_id:
+                # Another loss table can leave a filter with nothing to keep. Refuse the change
+                # instead of saving a deal that stops every book-level run.
+                # A filter that still keeps some of its picks prices, so that is allowed.
+                from app.engine.slice_runner import filters_keeping_nothing
+
+                dead = filters_keeping_nothing(
+                    GraphSpec(**json.loads(rec.graph_json)), rec.sim_set_id, _sim_loss_files(db)
+                )
+                if dead:
+                    raise RegionFilterError(
+                        f"The loss table of programme '{rec.programme_name}' ({rec.programme_id}) was not changed. "
+                        f"{' '.join(dead)} Set the filter to ALL first, then change the loss table."
+                    )
 
             if "status" in data and rec.status in _RETIRED_PROGRAMME_STATUSES:
                 now = datetime.now(timezone.utc)

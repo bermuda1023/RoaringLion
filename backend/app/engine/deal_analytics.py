@@ -44,6 +44,7 @@ from app.engine.sim_generator import YeltTable, rp_keys_for
 from app.engine.slice_runner import (
     _compute_portfolio_ep_splits,
     _resolve_prog_yelt,
+    book_filter_error,
     evaluate_programme_dag,
     evaluate_programmes_batch_rust,
 )
@@ -64,6 +65,7 @@ from app.models.deal_analytics import (
 from app.models.domain import EpDeltaPoint, PortfolioEpPoint, ProgrammeDeal
 from app.models.enums import NodeType, ViewOfRisk, is_hedge_direction
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.loss_files import RegionFilterError
 from app.services.portfolio_snapshot import (
     is_ilw_programme,
     is_unl_retro_hedge,
@@ -1989,17 +1991,21 @@ def tail_basis_view(
     for pid in touched:
         prog = clones[pid]
         prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
-        _, vecs = evaluate_programme_dag(
-            prog,
-            prog_yelt,
-            LineageRegistry(persist=False),
-            views=[view],
-            industry_yelt=industry_yelt,
-            portfolio_unl_resolver=portfolio_unl_resolver,
-            compute_metrics=False,
-            need_events=False,
-            need_rollup_events=True,
-        )
+        try:
+            _, vecs = evaluate_programme_dag(
+                prog,
+                prog_yelt,
+                LineageRegistry(persist=False),
+                views=[view],
+                industry_yelt=industry_yelt,
+                portfolio_unl_resolver=portfolio_unl_resolver,
+                compute_metrics=False,
+                need_events=False,
+                need_rollup_events=True,
+            )
+        except RegionFilterError as exc:
+            tables = ((p, _resolve_prog_yelt(p, yelt, yelt_by_sim_id, industry_yelt)) for p in touched_progs)
+            raise book_filter_error(tables, exc) from exc
         key = view.value
         entries = _rollup_for(
             prog,

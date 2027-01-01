@@ -41,12 +41,14 @@ from app.engine.pricing_link import PricingLink, extract_rollup_layers, link_cat
 from app.engine.pricing_periods_fx import compare_model_versions
 from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import (
+    book_filter_error,
     evaluate_portfolio_comparison,
     evaluate_portfolio_hedge_comparison,
     evaluate_portfolio_rollup,
     evaluate_programme_dag,
 )
 from app.models.deal_analytics import DealAnalyticsResponse, TailBasisView
+from app.services.loss_files import RegionFilterError
 from app.models.domain import (
     DagEvalResponse,
     PortfolioCompareResponse,
@@ -411,14 +413,17 @@ def bound_gross_loss_vector(
     ann_by_prog: dict[str, dict[str, np.ndarray]] = {}
     rip_by_prog: dict[str, dict[str, np.ndarray]] = {}
     for prog in bound:
-        _, vecs = evaluate_programme_dag(
-            prog,
-            yelt,
-            LineageRegistry(persist=False),
-            views=[view],
-            compute_metrics=False,
-            need_events=False,
-        )
+        try:
+            _, vecs = evaluate_programme_dag(
+                prog,
+                yelt,
+                LineageRegistry(persist=False),
+                views=[view],
+                compute_metrics=False,
+                need_events=False,
+            )
+        except RegionFilterError as exc:
+            raise book_filter_error(((p, yelt) for p in bound), exc) from exc
         ann_by_prog[prog.programme_id] = vecs["annual"][view.value]
         rip_by_prog[prog.programme_id] = vecs["rip"][view.value]
     total = np.zeros(yelt.num_trials, dtype=np.float64)

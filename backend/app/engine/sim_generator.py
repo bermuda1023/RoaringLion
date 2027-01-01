@@ -9,6 +9,7 @@ Generates:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -60,6 +61,8 @@ class YeltTable:
     group_losses: dict[str, np.ndarray] | None = field(default=None)
     # Optional per-peril vendor provenance (e.g. {'WS': 'RMS', 'CS': 'AIR'}) when missing perils are bridged.
     peril_vendor_map: dict[str, str] | None = field(default=None)
+    # Set only on the one-trial table of an as-if (deterministic) run: see `AsIfList` in slice_runner.
+    as_if: Any | None = field(default=None)
 
 
 def blank_yelt(*, num_trials: int, sim_set_id: str = "", currency: str = "USD") -> YeltTable:

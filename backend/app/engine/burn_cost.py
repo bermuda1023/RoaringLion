@@ -9,7 +9,7 @@ from typing import Any, Literal, Sequence
 from pydantic import Field, model_validator
 
 from app.engine.pricing_link import LAYER_NODE_TYPES, pricing_wired_layer_ids
-from app.engine.slice_runner import evaluate_deterministic_run, programme_own_rp_keys, region_peril_reaches_layer
+from app.engine.slice_runner import AsIfDeal, evaluate_deterministic_run, programme_own_rp_keys, region_peril_reaches_layer
 from app.services.loss_files import load_sim_loss_files
 from app.engine.sim_generator import RP_TO_ID
 from app.models.common import CamelModel
@@ -47,6 +47,28 @@ def _same_hours_occurrence(prev: DeterministicLossRow, row: DeterministicLossRow
     return bool(peril_prev) and peril_prev == peril_row
 
 
+def _amount_in(row: DeterministicLossRow, currency: str) -> float:
+    """A loss row's amount in another row's currency, at the plan rate. Money is never added one-for-one."""
+    from app.services.currency import fx_rate, normalise_currency
+
+    if normalise_currency(row.currency) == normalise_currency(currency):
+        return row.ground_up_loss
+    return row.ground_up_loss * fx_rate(row.currency, currency)
+
+
+def _to_programme_currency(currency: str | None, programme: ProgrammeDeal) -> float:
+    """Plan rate from a history row's currency into the programme's. Blank is the programme's own."""
+    from app.services.currency import CURRENCY_NOT_STATED, CurrencyError, fx_rate, normalise_currency
+
+    src = normalise_currency(currency)
+    if src in ("", CURRENCY_NOT_STATED, normalise_currency(programme.currency)):
+        return 1.0
+    try:
+        return fx_rate(src, programme.currency)
+    except ValueError as exc:
+        raise CurrencyError(f"Programme '{programme.programme_name}' ({programme.programme_id}): {exc}") from exc
+
+
 def group_by_hours_clause(losses: list[DeterministicLossRow], hours_clause: int) -> list[DeterministicLossRow]:
     """Group chronologically close losses of one catastrophe within `hours_clause`."""
     if hours_clause <= 0 or len(losses) <= 1:
@@ -68,7 +90,7 @@ def group_by_hours_clause(losses: list[DeterministicLossRow], hours_clause: int)
                 grouped[idx] = prev.model_copy(
                     update={
                         "event_name": f"{prev.event_name} + {row.event_name}",
-                        "ground_up_loss": round(prev.ground_up_loss + row.ground_up_loss, 4),
+                        "ground_up_loss": round(prev.ground_up_loss + _amount_in(row, prev.currency), 4),
                     }
                 )
                 merged = True
@@ -87,6 +109,8 @@ class HistoricalLossInput(CamelModel):
     override_loss: float | None = Field(default=None, ge=0, le=1_000_000, allow_inf_nan=False)
     ldf: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)  # Loss development factor (IBNR/development)
     source_ref: str | None = Field(default=None, max_length=120)
+    # Currency of the amounts on this row. Blank means the programme's currency.
+    currency: str | None = Field(default=None, max_length=8)
 
 
 PcsStatus = Literal["KNOWN", "ESTIMATED", "UNMAPPED"]
@@ -740,7 +764,8 @@ def evaluate_burning_cost(
                 "eventName": h.event_name,
                 "date": h.occurrence_datetime,
                 "regionPerilKey": h.region_peril_key,
-                "groundUpLoss": h.override_loss if h.override_loss is not None else h.ground_up_loss,
+                "groundUpLoss": (h.override_loss if h.override_loss is not None else h.ground_up_loss)
+                * _to_programme_currency(h.currency, programme),
                 "ldf": h.ldf,
                 "sourceRef": h.source_ref,
             }
@@ -768,6 +793,7 @@ def evaluate_burning_cost(
     ceded_list: list[float] = []
     sim_files = load_sim_loss_files()
 
+    deal_info = AsIfDeal(programme, sim_files)
     for yr in range(req.start_year, req.end_year + 1):
         evs = by_year[yr]
         exp_mult = exposure_multipliers.get(yr, 1.0)
@@ -817,6 +843,7 @@ def evaluate_burning_cost(
             programme,
             LineageRegistry(persist=False),
             sim_files,
+            deal_info=deal_info,
         )
         trended_gu = sum(r.ground_up_loss for r in grouped)
         priced = _priced_statements(programme, res.layer_statements)

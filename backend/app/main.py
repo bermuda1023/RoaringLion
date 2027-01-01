@@ -691,6 +691,19 @@ async def _currency_problem(request: Request, exc: CurrencyError) -> JSONRespons
     )
 
 
+from app.services.loss_files import RegionFilterError
+
+
+@app.exception_handler(RegionFilterError)
+async def _region_filter_problem(request: Request, exc: RegionFilterError) -> JSONResponse:
+    """A zone/peril filter that keeps nothing is the user's to fix: 422 naming every deal, never a 500."""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": str(exc)},
+        headers=_cors_headers_for_origin(request.headers.get("origin")),
+    )
+
+
 @app.exception_handler(FundAssumptionsReadError)
 async def _fund_assumptions_unread(_request: Request, exc: FundAssumptionsReadError) -> JSONResponse:
     return JSONResponse(status_code=503, content={"detail": str(exc)})

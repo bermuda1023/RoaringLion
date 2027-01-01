@@ -24,6 +24,15 @@ _sim_loss_files: ContextVar[dict[str, list[dict[str, Any]]] | None] = ContextVar
 )
 
 
+class RegionFilterError(ValueError):
+    """A zone/peril filter that keeps nothing of a deal's loss table.
+
+    It is a `ValueError`, so every existing `except ValueError` still catches it. The API
+    turns any that escapes into a 422 with the message (like `CurrencyError`), never a 500.
+    The message names every deal, layer and filter at fault, so they can be fixed in one go.
+    """
+
+
 def split_region_peril(key: str) -> tuple[str, str] | None:
     text = str(key or "").strip()
     if not text or text == "ALL" or "-" not in text:
@@ -32,6 +41,11 @@ def split_region_peril(key: str) -> tuple[str, str] | None:
     if not region or not peril:
         return None
     return region, peril
+
+
+def is_all_code(code: Any) -> bool:
+    """True for the code that means "every one", in any letter case."""
+    return str(code or "").strip().upper() == "ALL"
 
 
 def loss_file(
@@ -244,9 +258,9 @@ def validate_filters_match_loss_files(
                             pairs.add(resolved.mapped_region_peril)
         except Exception:
             pass
-        zones = [str(z) for z in (node.params.get("zones") or []) if z and z != "ALL"]
-        peril_sel = [str(p) for p in (node.params.get("perils") or []) if p and p != "ALL"]
-        explicit = [str(k) for k in (node.params.get("regionPerils") or []) if k and k != "ALL"]
+        zones = [str(z) for z in (node.params.get("zones") or []) if z and not is_all_code(z)]
+        peril_sel = [str(p) for p in (node.params.get("perils") or []) if p and not is_all_code(p)]
+        explicit = [str(k) for k in (node.params.get("regionPerils") or []) if k and not is_all_code(k)]
         # matchNone keeps no pairs. It is not an unfiltered filter and names no missing code.
         if node.params.get("matchNone") is True and not zones and not peril_sel and not explicit:
             continue
@@ -269,7 +283,7 @@ def validate_filters_match_loss_files(
         if not missing:
             continue
         available = ", ".join(sorted(pairs)) or "none"
-        raise ValueError(
+        raise RegionFilterError(
             f"Zone/peril filter '{node.label}' can only use regions and perils from the loss files "
             f"on the upstream loss source. Not in those files: {', '.join(missing)}. "
             f"Available: {available}."

@@ -1345,6 +1345,7 @@ def _build_vectors(
         need_events=False,
         need_rollup_events=False,
         need_occurrence=need_occ,
+        fault_scope=((job[0], job[1]) for job in opt_jobs),
     )
     batch_idx_set = set(batch_candidates_idx)
     for i, (p, prog_yelt, _v, _ind) in enumerate(opt_jobs):
