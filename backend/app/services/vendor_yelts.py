@@ -33,7 +33,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.db.database import get_session
 from app.db.models import CatModelRunRecord, LineageManifestRecord, SimSetRecord
 from app.engine.sim_generator import REGION_PERILS, YeltTable, rp_keys_for
-from app.engine.trial_map import BOOK_TRIALS
+from app.engine.trial_map import BOOK_CLOCK_CATALOG_ID
 from app.models.enums import ModelVendor, SimSetFormat
 from app.services.cat_model_connections import get_primary_rollup_vendor
 from app.services.lineage import canonical_hash
@@ -431,15 +431,17 @@ def ensure_merged_yelt_id(
     align_cross_vendor_to_book: bool = False,
     peril_vendor_map: dict[str, str] | None = None,
 ) -> str:
-    """Build or retrieve a peril-masked, additively merged YeltTable for `runs`."""
+    """Build or retrieve a peril-masked, additively merged YeltTable for `runs`.
+
+    With `align_cross_vendor_to_book` every part is first put on the book years, all in one
+    call so that they sit on one set of year maps. The merged trials are then book years, and
+    the table is marked so that it is not mapped a second time.
+    """
+    wanted = [r for r in runs if (r.sim_set_id or "").strip()]
     loaded: list[tuple[TickedRunSpec, YeltTable]] = []
-    for r in runs:
-        sid = (r.sim_set_id or "").strip()
-        if not sid:
-            continue
+    for r in wanted:
         try:
-            tbl = sim_store.get_book_yelt(sid) if align_cross_vendor_to_book else sim_store.get_yelt(sid)
-            loaded.append((r, tbl))
+            loaded.append((r, sim_store.get_yelt((r.sim_set_id or "").strip())))
         except KeyError:
             continue
 
@@ -455,25 +457,19 @@ def ensure_merged_yelt_id(
         if not _table_needs_peril_mask(only_tbl, only_run.perils):
             return only_tbl.sim_set_id
 
-    distinct_trials = {int(tbl.num_trials) for _, tbl in loaded}
-    if len(loaded) > 1 and len(distinct_trials) > 1:
-        # Promote mismatched trial-count runs (e.g. 10k + 50k or 10k + 100k) onto the shared 100k book clock
-        # so raw 1..10k trials are never concatenated with 1..50k trials and divided by 50k.
-        aligned_loaded: list[tuple[TickedRunSpec, YeltTable]] = []
-        for r, tbl in loaded:
-            if int(tbl.num_trials) != BOOK_TRIALS:
-                try:
-                    tbl = sim_store.get_book_yelt(r.sim_set_id)
-                except KeyError:
-                    pass
-            aligned_loaded.append((r, tbl))
-        loaded = aligned_loaded
+    # Runs of different trial counts (e.g. 10k + 50k or 10k + 100k) also go onto the 100k book clock,
+    # so raw 1..10k trials are never concatenated with 1..50k trials and divided by 50k.
+    on_book_clock = align_cross_vendor_to_book or len({int(tbl.num_trials) for _, tbl in loaded}) > 1
+    if on_book_clock:
+        views = sim_store.get_book_yelts([(r.sim_set_id or "").strip() for r, _ in loaded])
+        loaded = [(r, views.get((r.sim_set_id or "").strip(), tbl)) for r, tbl in loaded]
     target_trials = max(int(tbl.num_trials) for _, tbl in loaded)
 
     sig_payload = {
-        "op": "vendor_merge_v1",
+        "op": "vendor_merge_v2",
         "vendor": label_vendor.upper(),
         "trials": target_trials,
+        "book_clock": on_book_clock,
         "pvm": sorted((peril_vendor_map or {}).items()) if has_pvm else [],
         "parts": [
             {
@@ -583,7 +579,15 @@ def ensure_merged_yelt_id(
         )
     all_stated = all(is_stated_currency(t.currency) for _r, t in loaded)
     currency = stated_ccys[0] if (stated_ccys and all_stated) else CURRENCY_NOT_STATED
-    cat_id = f"{label_vendor.upper()}_COMPOSITE"
+    # Parts of one catalogue keep its id. The id is a label only: whether the merged table shares
+    # a year map with other deals is decided by the occurrences it shares with them.
+    part_catalogues = {str(tbl.event_catalog_id or "").strip() for _r, tbl in loaded}
+    if on_book_clock:
+        cat_id = BOOK_CLOCK_CATALOG_ID
+    elif len(part_catalogues) == 1 and "" not in part_catalogues:
+        cat_id = next(iter(part_catalogues))
+    else:
+        cat_id = f"{label_vendor.upper()}_COMPOSITE"
     name = f"{label_vendor.upper()} Selected Runs ({len(loaded)})"
 
     if not l_parts:
@@ -699,7 +703,49 @@ def ensure_merged_yelt_id(
     except Exception:
         pass
     sim_store.remember_yelt(merged)
+    if on_book_clock and hasattr(sim_store, "remember_book_parts"):
+        sim_store.remember_book_parts(
+            derived_id,
+            {
+                "label": label_vendor,
+                "peril_vendor_map": dict(peril_vendor_map or {}),
+                "parts": [
+                    {
+                        "sid": (r.sim_set_id or "").strip(),
+                        "view_hash": (tbl.content_hash or "")[:32],
+                        "vendor": r.vendor,
+                        "perils": sorted(r.perils) if r.perils else None,
+                        "groupings": list(r.groupings),
+                    }
+                    for r, tbl in loaded
+                ],
+            },
+        )
     return derived_id
+
+
+def rebuild_book_composite(sim_store: Any, recipe: dict[str, Any]) -> str:
+    """Merge the parts of a book-year table again, from the book views they have now.
+
+    Needed when a part's catalogue got a new year map after the table was merged.
+    """
+    runs = [
+        TickedRunSpec(
+            run_key=f"part-{i}",
+            vendor=str(part.get("vendor") or ""),
+            sim_set_id=str(part.get("sid") or ""),
+            perils=set(part["perils"]) if part.get("perils") else None,
+            groupings=list(part.get("groupings") or []),
+        )
+        for i, part in enumerate(recipe.get("parts") or [])
+    ]
+    return ensure_merged_yelt_id(
+        sim_store,
+        str(recipe.get("label") or ""),
+        runs,
+        align_cross_vendor_to_book=True,
+        peril_vendor_map=dict(recipe.get("peril_vendor_map") or {}) or None,
+    )
 
 
 def _present_perils_in_table(table: YeltTable) -> set[str]:
@@ -844,18 +890,11 @@ def resolve_contract_model_selection(
             continue
         missing_perils = sec_perils - covered_perils
         if missing_perils:
-            # Always align cross-vendor supplementary peril slices onto the 100k master clock (Iman-Conover)
-            # even when both native tables happen to have 10k trials.
-            aligned_sec_sid = sec_sid
-            try:
-                aligned_sec_sid = store.book_pointer(sec_sid) or sec_sid
-            except Exception:
-                aligned_sec_sid = sec_sid
             disjoint_specs.append(
                 TickedRunSpec(
                     run_key=f"disjoint-{sec_v}",
                     vendor=primary_v,
-                    sim_set_id=aligned_sec_sid,
+                    sim_set_id=sec_sid,
                     perils=missing_perils,
                 )
             )
@@ -866,14 +905,8 @@ def resolve_contract_model_selection(
     if not disjoint_specs:
         return (primary_sid, primary_v)
 
-    # Align primary_sid to the same 100k master clock before combining with bridged 100k perils,
-    # and stamp with the active master vendor so `book_pointer(composite_sid)` never runs Iman-Conover twice.
-    aligned_primary_sid = primary_sid
-    try:
-        aligned_primary_sid = store.book_pointer(primary_sid) or primary_sid
-    except Exception:
-        aligned_primary_sid = primary_sid
-
+    # Two vendors' years have nothing in common, also when both tables have 10k trials, so both
+    # parts are put on the 100k book years first (`align_cross_vendor_to_book` below).
     master_label = primary_v
     try:
         from app.services.master_catalog import get_master_catalog_settings
@@ -884,13 +917,14 @@ def resolve_contract_model_selection(
         master_label = primary_v
 
     composite_runs = [
-        TickedRunSpec(run_key=f"primary-{primary_v}", vendor=master_label, sim_set_id=aligned_primary_sid, perils=None),
+        TickedRunSpec(run_key=f"primary-{primary_v}", vendor=master_label, sim_set_id=primary_sid, perils=None),
         *disjoint_specs,
     ]
     composite_sid = ensure_merged_yelt_id(
         store,
         master_label,
         composite_runs,
+        align_cross_vendor_to_book=True,
         peril_vendor_map=p_vendor_map,
     )
     return (composite_sid, primary_v)

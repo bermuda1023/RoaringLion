@@ -749,28 +749,32 @@ def run_book_model_revaluation(
     target_vendor = req.vendor.upper()
     target_peril = req.target_peril.upper()
 
-    for c in scope_contracts:
-        deal = all_deals_map[c.programme_id]
-
-        sid = (deal.sim_set_id or "").strip()
-        source_sid = sid
+    def _source_sid(deal: Any) -> str:
         if not has_explicit_loss_source(getattr(deal, "graph", None)):
             for mv in getattr(deal, "model_views", None) or []:
                 if mv.vendor == master_settings.master_catalog_vendor and mv.native_sim_set_id:
-                    source_sid = mv.native_sim_set_id
-                    break
+                    return mv.native_sim_set_id
+        return (deal.sim_set_id or "").strip()
+
+    # All book views in one call: deals on one vendor catalogue must sit on the same year map.
+    source_sids = [_source_sid(all_deals_map[c.programme_id]) for c in scope_contracts]
+    book_views = sim_store.get_book_yelts([s for s in source_sids if s != base_sim_id], fallback_master_id=base_sim_id)
+
+    for c, source_sid in zip(scope_contracts, source_sids):
+        deal = all_deals_map[c.programme_id]
+
+        sid = (deal.sim_set_id or "").strip()
         if not source_sid:
             cur_deal_yelt = blank_yelt(num_trials=base_yelt.num_trials)
         elif source_sid == base_sim_id:
             cur_deal_yelt = base_yelt
+        elif source_sid in book_views:
+            cur_deal_yelt = book_views[source_sid]
         else:
             try:
-                cur_deal_yelt = sim_store.get_book_yelt(source_sid, fallback_master_id=base_sim_id)
+                cur_deal_yelt = sim_store.get_yelt(source_sid)
             except KeyError:
-                try:
-                    cur_deal_yelt = sim_store.get_yelt(source_sid)
-                except KeyError:
-                    cur_deal_yelt = blank_yelt(num_trials=base_yelt.num_trials, sim_set_id=source_sid)
+                cur_deal_yelt = blank_yelt(num_trials=base_yelt.num_trials, sim_set_id=source_sid)
         if sid and sid != base_sim_id:
             before_yelts[sid] = cur_deal_yelt
 

@@ -20,6 +20,9 @@ How a table gets onto the book years (`map_cross_vendor_to_master`):
   master match is tied to the master's annual loss by a Gaussian copula at one rho
   (the loss-weighted average of its keys' settings, default 0.70). Groups with no
   master match are not tied.
+- When the map has more than one tie to hold (several link groups, or several tables
+  that rank the years differently), all ties are drawn together (`_joint_year_match`).
+  What a table really got is measured afterwards (`achievedRho` in the report).
 
 `map_to_book_view` is the older single-table mapper. The product path only reaches
 it for tables that are already at book length, which it returns as they are.
@@ -29,8 +32,8 @@ from __future__ import annotations
 
 import hashlib
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import Sequence
+from dataclasses import dataclass, field
+from typing import Callable, Sequence
 
 import numpy as np
 import roaring_lion_engine as rle
@@ -46,6 +49,9 @@ DEFAULT_OVERLAP_RHO = 0.70
 REGION_SCALE_TOLERANCE = 0.02
 # Part of the signature of a stored book view: views made by another scaling rule are rebuilt.
 REGION_SCALE_RULE = f"factor-within-{REGION_SCALE_TOLERANCE:g}-else-keep-loss-sizes"
+# Catalogue id of a table merged from parts that were first put on the book years. Its trials are
+# book years already, so it must not be mapped again.
+BOOK_CLOCK_CATALOG_ID = "BOOK_YEARS_COMPOSITE"
 
 
 def book_sim_set_id(native_id: str) -> str:
@@ -497,13 +503,23 @@ def map_to_book_view(
 
 # Change this string whenever the mapping rule changes. It is part of the
 # book-view cache signature, so stored views from an older rule are rebuilt.
-BOOK_MAPPER_VERSION = "catalogue-year-map-v1"
+BOOK_MAPPER_VERSION = "catalogue-year-map-v2"
 
 # At most this many link groups get their own tie to the master. Smaller
 # groups beyond the limit are pooled into one.
 MAX_LINK_GROUPS = 5
+# At most this many ties are held by one map: link groups times reference tables. The smallest are pooled.
+MAX_TIES = 12
 # Share of ranks, at the top of each link group, that gets half of the rank bins in the year match.
 _TAIL_SHARE = 0.05
+# A table whose tie on a map is further than this from its setting is used to rank the years too.
+TIE_TOLERANCE = 0.05
+# Link groups below this share of a table's loss do not cause a map to be built again.
+_MINOR_GROUP_SHARE = 0.02
+# Below this the years of a key count as not tied to the master.
+_UNTIED_BELOW = 0.10
+# The report lists at most this many keys of a table (largest loss first) and says how many are hidden.
+REPORT_MAX_KEYS = 60
 
 MATCH_EXACT = "exact"
 MATCH_REGION_MAPPING = "region-mapping"
@@ -516,6 +532,35 @@ def normalise_rp_key(rp_key: str) -> str:
     """Upper-case a region-peril key and use '-' as the only separator (matching only)."""
     raw = (rp_key or "").strip().upper().replace("_", "-")
     return "-".join(p for p in raw.split("-") if p)
+
+
+# Bare two-letter areas. A table keyed "FL-WS", "TX-WS", "CA-EQ" uses US states; one keyed
+# "JP-EQ", "CA-EQ" uses countries. The second set holds the US state codes that are also the
+# ISO code of a country that catastrophe models cover (CA Canada or California, DE Germany or
+# Delaware). On their own they are read as the country, never as the state.
+_US_STATES = frozenset(
+    "AL AK AZ AR CA CO CT DE FL GA HI IA ID IL IN KS KY LA MA MD ME MI MN MO MS MT NC ND NE NH NJ NM "
+    "NV NY OH OK OR PA RI SC SD TN TX UT VA VT WA WI WV WY DC PR".split()
+)
+_STATE_OR_COUNTRY = frozenset("CA DE CO AR IL IN ID MA PA AL".split())
+# First key parts that name a group of countries, so sharing one does not mean sharing a country.
+_COUNTRY_GROUPS = frozenset("EU EUR EUROPE ASIA APAC LATAM CARIB MENA WORLD WW GLOBAL".split())
+
+
+def _bare_areas_are_states(norm_keys: list[str]) -> bool:
+    """True when a table's two-part keys can only be US states: one sure state and no country code."""
+    areas = [parts[0] for parts in (k.split("-") for k in norm_keys) if len(parts) == 2 and len(parts[0]) == 2]
+    sure_state = any(a in _US_STATES and a not in _STATE_OR_COUNTRY for a in areas)
+    return sure_state and all(a in _US_STATES for a in areas)
+
+
+def _same_country(toks: list[str], other: list[str]) -> bool:
+    """Same first key part. Inside a country group ("EU") the country itself must match when both name one."""
+    if toks[0] != other[0]:
+        return False
+    if toks[0] in _COUNTRY_GROUPS and len(toks) >= 3 and len(other) >= 3:
+        return toks[1] == other[1]
+    return True
 
 
 def _split_area_peril(norm_key: str) -> tuple[str, str]:
@@ -551,9 +596,14 @@ class _RegionIndex:
         }
         self.known = known
 
-    def footprint(self, area: str) -> set[str]:
-        """The area itself plus, when it is a client region, every area that region covers."""
+    def footprint(self, area: str, *, as_country: bool = False) -> set[str]:
+        """The area itself plus, when it is a client region, every area that region covers.
+
+        `as_country`: the area is a country code, so it is not completed to a US state ("CA" to "US-CA").
+        """
         code = area if area in self.known else self.alias.get(area, area)
+        if as_country and code != area and code.split("-")[0] not in _COUNTRY_GROUPS:
+            code = area
         out = {code}
         out.update(self.members.get(code, ()))
         return out
@@ -571,15 +621,19 @@ def resolve_master_links(
     2. region-mapping: same peril, and the two areas overlap under the client's region
        mapping (a client region covers its member areas; "GULF-WS" covering TX, AL, MS
        relates to master "US-TX-WS", and a state relates to the master region that holds it).
-    3. country-peril: same first key part and same peril (the long-standing proxy).
+    3. country-peril: same country and same peril (the long-standing proxy). "EU" is a group
+       of countries: EU-UK and EU-DE are two countries and are not tied; EU-WS covers both.
     4. suffix: the key has no country part and equals a master key once that key's
        country part is dropped ("TX-WS" and "US-TX-WS"), in one country only.
+    A bare code that is both a US state and a modelled country ("CA-EQ", "DE-WS") is read as
+    the country, unless the table's other bare codes are all US states ("FL-WS", "CA-EQ").
+    Rules 3 and 4 are guesses from the name; the report marks them.
     A key with no hit gets an empty list and 'none': it is not tied to the master.
     """
     m_norm = [normalise_rp_key(k) for k in master_keys]
     m_exact: dict[str, str] = {}
     m_parts: list[tuple[str, str, str]] = []  # (area, peril, original key)
-    by_country_peril: dict[tuple[str, str], list[str]] = {}
+    by_country_peril: dict[tuple[str, str], list[tuple[list[str], str]]] = {}
     by_suffix: dict[tuple[str, str], list[str]] = {}
     for orig, nk in zip(master_keys, m_norm):
         if not nk:
@@ -589,13 +643,14 @@ def resolve_master_links(
         m_parts.append((area, peril, orig))
         toks = nk.split("-")
         if len(toks) >= 2:
-            by_country_peril.setdefault((toks[0], toks[-1]), []).append(orig)
+            by_country_peril.setdefault((toks[0], toks[-1]), []).append((toks, orig))
         if len(toks) >= 3:
             by_suffix.setdefault(("-".join(toks[1:-1]), toks[-1]), []).append(orig)
 
     regions = _RegionIndex(region_members)
     master_foot = [(regions.footprint(area), peril, orig) for area, peril, orig in m_parts if area]
 
+    bare_are_states = _bare_areas_are_states([normalise_rp_key(k) for k in native_keys])
     out: dict[str, tuple[list[str], str]] = {}
     for key in native_keys:
         nk = normalise_rp_key(key)
@@ -608,19 +663,24 @@ def resolve_master_links(
             out[nk] = ([m_exact[nk]], MATCH_EXACT)
             continue
         area, peril = _split_area_peril(nk)
+        as_country = area in _STATE_OR_COUNTRY and not bare_are_states
         hits: list[str] = []
         if area and peril and regions.known:
-            foot = regions.footprint(area)
+            foot = regions.footprint(area, as_country=as_country)
             hits = [orig for m_foot, m_peril, orig in master_foot if m_peril == peril and not foot.isdisjoint(m_foot)]
         if hits:
             out[nk] = (sorted(set(hits)), MATCH_REGION_MAPPING)
             continue
         toks = nk.split("-")
-        if len(toks) >= 2 and (toks[0], toks[-1]) in by_country_peril:
-            out[nk] = (sorted(set(by_country_peril[(toks[0], toks[-1])])), MATCH_COUNTRY_PERIL)
-            continue
+        if len(toks) >= 2:
+            hits = [orig for m_toks, orig in by_country_peril.get((toks[0], toks[-1]), []) if _same_country(toks, m_toks)]
+            if hits:
+                out[nk] = (sorted(set(hits)), MATCH_COUNTRY_PERIL)
+                continue
         if area and peril:
             cand = by_suffix.get((area, peril), [])
+            if as_country:
+                cand = [c for c in cand if normalise_rp_key(c).split("-")[0] in _COUNTRY_GROUPS]
             countries = {normalise_rp_key(c).split("-")[0] for c in cand}
             if cand and len(countries) == 1:
                 out[nk] = (sorted(set(cand)), MATCH_SUFFIX)
@@ -640,23 +700,27 @@ class BookYearMap:
     source_year_for_dest: np.ndarray
     # Per region-peril key of the reference tables: the rho applied and how it was tied to the master.
     key_links: dict[str, dict]
-    # The link groups the map was built from (keys, rho applied, master keys).
+    # The ties the map was built to hold (table, keys, rho applied, master keys).
     link_groups: list[dict]
     reference_ids: list[str]
     master_id: str
     map_hash: str
+    # The rho settings the map was built with; the per-table report uses the same ones.
+    default_overlap_rho: float = DEFAULT_OVERLAP_RHO
+    peril_region_rho: dict[str, float] = field(default_factory=dict)
 
     def to_payload(self) -> dict:
+        """What is stored beside the year array. Per-key rows are left out: a table can hold thousands."""
         return {
             "mapper_version": BOOK_MAPPER_VERSION,
             "catalogue_key": self.catalogue_key,
             "num_native_trials": int(self.num_native_trials),
             "book_trials": int(self.book_trials),
-            "key_links": self.key_links,
-            "link_groups": self.link_groups,
             "reference_ids": list(self.reference_ids),
             "master_id": self.master_id,
             "map_hash": self.map_hash,
+            "default_overlap_rho": float(self.default_overlap_rho),
+            "peril_region_rho": dict(self.peril_region_rho),
         }
 
     @classmethod
@@ -666,11 +730,13 @@ class BookYearMap:
             num_native_trials=int(payload.get("num_native_trials") or 0),
             book_trials=int(payload.get("book_trials") or 0),
             source_year_for_dest=np.ascontiguousarray(source_year_for_dest, dtype=np.int32),
-            key_links=dict(payload.get("key_links") or {}),
-            link_groups=list(payload.get("link_groups") or []),
+            key_links={},
+            link_groups=[],
             reference_ids=[str(x) for x in (payload.get("reference_ids") or [])],
             master_id=str(payload.get("master_id") or ""),
             map_hash=str(payload.get("map_hash") or ""),
+            default_overlap_rho=float(payload.get("default_overlap_rho", DEFAULT_OVERLAP_RHO)),
+            peril_region_rho=dict(payload.get("peril_region_rho") or {}),
         )
 
 
@@ -682,7 +748,8 @@ def _rng_for(*parts: str) -> np.random.Generator:
 def _random_tie_ranks(values: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """Ranks 0..n-1 of `values`, equal values ordered at random (not by position)."""
     n = int(len(values))
-    order = np.lexsort((rng.random(n), values))
+    shuffled = rng.permutation(n)
+    order = shuffled[np.argsort(np.asarray(values)[shuffled], kind="stable")]
     ranks = np.empty(n, dtype=np.int64)
     ranks[order] = np.arange(n, dtype=np.int64)
     return ranks
@@ -783,8 +850,363 @@ def _rho_for_key(rho_map: dict[str, float], raw_key: str, default_rho: float) ->
     return float(np.clip(default_rho, 0.0, 1.0))
 
 
+# --- what one table asks of the master ------------------------------------------------------
+
+
+@dataclass
+class TableTie:
+    """One link group of a table: its keys, its annual loss, and the tie to the master it asks for."""
+
+    norm_keys: list[str]
+    raw_keys: list[str]
+    master_keys: list[str]  # the matched master keys; empty when the group has no master match
+    rho: float  # 0 when the group is not to be tied
+    annual: np.ndarray
+    loss_share: float
+    pooled: bool = False
+
+
+@dataclass
+class TableLinks:
+    """A table's region-peril keys, how each matches the master, and its link groups.
+
+    This is all the year map needs of a table, so the table itself can be let go.
+    """
+
+    sim_set_id: str
+    content_hash: str
+    num_trials: int
+    total_loss: float
+    rows: list[dict]  # one per key, in the table's key order
+    ties: list[TableTie]  # groups tied to the master, largest loss first
+    untied: list[TableTie]  # groups with no master match, or rho 0
+
+
+def table_links(
+    table: YeltTable,
+    master: YeltTable | None,
+    *,
+    book_trials: int = BOOK_TRIALS,
+    default_overlap_rho: float = DEFAULT_OVERLAP_RHO,
+    peril_region_rho: dict[str, float] | None = None,
+    region_members: dict[str, list[str]] | None = None,
+) -> TableLinks:
+    """Link groups of one table and the tie to the master each of them asks for."""
+    n = int(table.num_trials)
+    out = TableLinks(str(table.sim_set_id), str(table.content_hash or ""), n, 0.0, [], [], [])
+    if table.losses.size == 0:
+        return out
+    rho_map = {str(k).strip().upper(): float(v) for k, v in (peril_region_rho or {}).items()}
+    master_keys, _ = _master_key_view(master, book_trials)
+
+    keys = rp_keys_for(table)
+    present = np.flatnonzero(np.bincount(table.rp_ids.astype(np.int64), minlength=len(keys)) > 0)
+    lut = np.full(max(len(keys), int(present.max()) + 1), -1, dtype=np.int64)
+    key_ids: dict[str, int] = {}
+    raw_key_of: list[str] = []
+    for idx in present.tolist():
+        raw = keys[idx] if 0 <= idx < len(keys) else f"RP-{idx}"
+        nk = normalise_rp_key(raw)
+        if nk not in key_ids:
+            key_ids[nk] = len(raw_key_of)
+            raw_key_of.append(raw)
+        lut[idx] = key_ids[nk]
+    norm_keys = list(key_ids)
+    n_keys = len(norm_keys)
+    gids = lut[table.rp_ids]
+    key_loss = np.bincount(gids, weights=table.losses, minlength=n_keys)
+    total = float(table.losses.sum())
+    out.total_loss = total
+    links = resolve_master_links(norm_keys, master_keys, region_members) if master_keys else {}
+
+    groups = _event_connected_rp_groups(table.trial_ids, table.event_ids, gids, list(range(n_keys)), table.day_of_year)
+    rows: list[dict] = [{} for _ in range(n_keys)]
+    specs: list[dict] = []
+    for group in groups:
+        target_keys: set[str] = set()
+        num = den = 0.0
+        for gid in group:
+            hit_keys, kind = links.get(norm_keys[gid], ([], MATCH_NONE))
+            configured = _rho_for_key(rho_map, raw_key_of[gid], default_overlap_rho) if hit_keys else 0.0
+            rows[gid] = {
+                "key": raw_key_of[gid],
+                "configuredRho": round(configured, 4),
+                "appliedRho": 0.0,
+                "match": kind,
+                "masterKeys": list(hit_keys),
+                "linkGroup": -1,
+                "pooled": False,
+                "loss": float(key_loss[gid]),
+            }
+            if hit_keys:
+                target_keys.update(hit_keys)
+                w = max(float(key_loss[gid]), 1e-12)
+                num += w * configured
+                den += w
+        specs.append(
+            {
+                "gids": list(group),
+                "target_keys": sorted(target_keys),
+                "rho": float(num / den) if den > 0.0 else 0.0,
+                "weight": float(key_loss[group].sum()),
+            }
+        )
+
+    linked = [sp for sp in specs if sp["rho"] > 1e-12 and sp["target_keys"]]
+    linked_ids = {id(sp) for sp in linked}
+    free = [sp for sp in specs if id(sp) not in linked_ids]
+    linked.sort(key=lambda sp: (-sp["weight"], sp["gids"][0]))
+    if len(linked) > MAX_LINK_GROUPS:
+        keep, rest = linked[: MAX_LINK_GROUPS - 1], linked[MAX_LINK_GROUPS - 1 :]
+        weights = [max(sp["weight"], 1e-12) for sp in rest]
+        linked = keep + [
+            {
+                "gids": sorted(g for sp in rest for g in sp["gids"]),
+                "target_keys": sorted({k for sp in rest for k in sp["target_keys"]}),
+                "rho": sum(w * sp["rho"] for w, sp in zip(weights, rest)) / sum(weights),
+                "weight": float(sum(sp["weight"] for sp in rest)),
+                "pooled": True,
+            }
+        ]
+
+    # Annual loss per link group, one pass over the rows.
+    ordered = linked + free
+    col_of_gid = np.empty(n_keys, dtype=np.int64)
+    for col, sp in enumerate(ordered):
+        col_of_gid[sp["gids"]] = col
+    annual = np.bincount(
+        col_of_gid[gids] * n + (table.trial_ids.astype(np.int64) - 1),
+        weights=table.losses,
+        minlength=len(ordered) * n,
+    ).reshape(len(ordered), n)
+    for col, sp in enumerate(ordered):
+        tied = col < len(linked)
+        rho = round(float(np.clip(sp["rho"], 0.0, 1.0)), 4) if tied else 0.0
+        if tied:
+            for gid in sp["gids"]:
+                rows[gid].update(appliedRho=rho, linkGroup=col, pooled=bool(sp.get("pooled", False)))
+        (out.ties if tied else out.untied).append(
+            TableTie(
+                norm_keys=[norm_keys[g] for g in sp["gids"]],
+                raw_keys=[raw_key_of[g] for g in sp["gids"]],
+                master_keys=list(sp["target_keys"]),
+                rho=rho,
+                annual=annual[col].copy(),
+                loss_share=(sp["weight"] / total) if total > 0.0 else 0.0,
+                pooled=bool(sp.get("pooled", False)),
+            )
+        )
+    out.rows = rows
+    return out
+
+
+@dataclass
+class _MasterTarget:
+    annual: np.ndarray
+    score: np.ndarray
+    coefs: np.ndarray
+
+
+_MASTER_TARGET_CACHE: OrderedDict[tuple, _MasterTarget] = OrderedDict()
+
+
+def _master_target(master: YeltTable, book_trials: int, master_keys: Sequence[str]) -> _MasterTarget:
+    """The master's annual loss over some of its keys, with its normal scores. Cached per master content."""
+    cache_key = (str(master.sim_set_id), str(master.content_hash), int(master.losses.size), tuple(master_keys))
+    hit = _MASTER_TARGET_CACHE.get(cache_key)
+    if hit is not None:
+        return hit
+    _keys, index = _master_key_view(master, book_trials)
+    wanted = np.zeros(int(master.rp_ids.max()) + 1, dtype=bool)
+    wanted[[index[k] for k in master_keys if k in index]] = True
+    rows = wanted[master.rp_ids]
+    annual = np.bincount(
+        master.trial_ids[rows].astype(np.int64) - 1, weights=master.losses[rows], minlength=book_trials
+    )[:book_trials]
+    score, coefs = _tie_scores(annual)
+    hit = _MasterTarget(annual, score.astype(np.float32), coefs)
+    _MASTER_TARGET_CACHE[cache_key] = hit
+    while len(_MASTER_TARGET_CACHE) > 24:
+        _MASTER_TARGET_CACHE.popitem(last=False)
+    return hit
+
+
+# --- measuring the tie a table really has ---------------------------------------------------
+
+_HERMITE_TERMS = 24
+
+
+def _tie_scores(values: np.ndarray, uses: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Normal score of each value, and the Hermite coefficients of that scoring.
+
+    Equal values share one score: the mean of a standard normal over the range of ranks they
+    fill. `uses` says how often each value occurs (default once). Years without loss are one
+    big group of equal values, which is why a plain rank correlation reads lower than rho.
+    """
+    n = int(len(values))
+    w = np.ones(n) if uses is None else np.asarray(uses, dtype=np.float64)
+    order = np.argsort(values, kind="stable")
+    v = np.asarray(values)[order]
+    new_group = np.concatenate(([True], v[1:] != v[:-1]))
+    group = np.cumsum(new_group) - 1
+    width = np.bincount(group, weights=w[order])
+    cum = np.concatenate(([0.0], np.cumsum(width)))
+    cum /= cum[-1]
+    z = _norm_ppf(cum)
+    z[0], z[-1] = -np.inf, np.inf
+    pdf = np.exp(-0.5 * z * z) / np.sqrt(2.0 * np.pi)
+    share = np.diff(cum)
+    mean = np.where(share > 0.0, (pdf[:-1] - pdf[1:]) / np.where(share > 0.0, share, 1.0), 0.0)
+    score = np.empty(n)
+    score[order] = mean[group]
+
+    # Coefficients on a coarse cut of the same ranges (1,024 steps); the first one is exact.
+    step = np.floor(cum * 1024.0)
+    edge = np.concatenate(([True], step[2:] != step[1:-1], [True]))
+    ze, pe, ce = z[edge], pdf[edge], cum[edge]
+    de = np.diff(ce)
+    me = np.where(de > 0.0, (pe[:-1] - pe[1:]) / np.where(de > 0.0, de, 1.0), 0.0)
+    ze = np.where(np.isfinite(ze), ze, 0.0)  # the density is 0 there, so the value is not used
+    coefs = np.zeros(_HERMITE_TERMS + 1)
+    prev, cur = np.zeros_like(ze), np.ones_like(ze)  # the two Hermite polynomials below the current one
+    for k in range(1, _HERMITE_TERMS + 1):
+        term = cur * pe
+        coefs[k] = float(np.sum(me * (term[:-1] - term[1:]))) / np.sqrt(k)
+        prev, cur = cur, (ze * cur - np.sqrt(k - 1.0) * prev) / np.sqrt(k)
+    coefs[1] = float(np.sum(mean * mean * share))
+    return score, coefs
+
+
+_RHO_GRID = np.linspace(-1.0, 1.0, 801)
+_RHO_POWERS = _RHO_GRID[None, :] ** np.arange(_HERMITE_TERMS + 1)[:, None]
+
+
+class _RhoScale:
+    """Turns the mean product of two normal scores into the Gaussian-copula rho that gives it."""
+
+    def __init__(self, coefs_a: np.ndarray, coefs_b: np.ndarray) -> None:
+        self.curve = np.maximum.accumulate((coefs_a * coefs_b) @ _RHO_POWERS)
+
+    def rho(self, mean_product: float) -> float:
+        if self.curve[-1] - self.curve[0] <= 1e-12:
+            return 0.0
+        return float(np.interp(mean_product, self.curve, _RHO_GRID))
+
+
+def achieved_rho(annual: np.ndarray, source_year_for_dest: np.ndarray, target: _MasterTarget) -> float:
+    """The Gaussian-copula rho the placed years really have with the master target.
+
+    Read on the same scale as the setting: a table placed by a copula at rho 0.70 measures 0.70
+    (sampling error aside), however many years without loss either side has.
+    """
+    uses = np.bincount(source_year_for_dest, minlength=len(annual))
+    score, coefs = _tie_scores(annual, uses)
+    mean_product = float(np.mean(score[source_year_for_dest] * target.score))
+    return _RhoScale(coefs, target.coefs).rho(mean_product)
+
+
+def ties_fall_short(links: TableLinks, year_map: BookYearMap, master: YeltTable | None) -> bool:
+    """True when this map gives the table a tie to the master that is not the one it asks for.
+
+    Link groups with very little of the table's loss are not looked at here.
+    """
+    if master is None:
+        return False
+    for tie in links.ties:
+        if tie.loss_share < _MINOR_GROUP_SHARE:
+            continue
+        got = achieved_rho(tie.annual, year_map.source_year_for_dest, _master_target(master, year_map.book_trials, tie.master_keys))
+        if abs(got - tie.rho) > TIE_TOLERANCE:
+            return True
+    return False
+
+
+# --- building the map -----------------------------------------------------------------------
+
+
+def _joint_year_match(
+    x: list[np.ndarray],
+    t: list[np.ndarray],
+    rhos: Sequence[float],
+    measure: Callable[[int, np.ndarray], float],
+    start: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Place native years on book years so that every tie holds at once.
+
+    `x[j]` is the normal score of each slot (a native year) for tie j, `t[j]` the normal score
+    of each book year's master target, `start` a first placing (slot for each book year).
+    `measure(j, place)` is the rho tie j really has under a placing.
+
+    For one tie, a Gaussian copula at rho makes a placing more likely by exp(k * x * t) with
+    k = rho / (1 - rho^2). For several ties at once the factors multiply. Two book years swap
+    their slots when that makes the placing more likely, and otherwise with the probability
+    that keeps the draw fair (Metropolis rule). Whole years swap, so every slot stays used once.
+    `k` is tuned on the way by what each tie measures, because tables that share events pull on
+    each other's tie.
+    Extra swaps are tried in the top 1% of each target: those years make the tail of the book.
+    """
+    g, n = len(x), int(len(start))
+    place = start.astype(np.int64, copy=True)
+    want = np.minimum(np.asarray(rhos, dtype=np.float64), 0.999)
+
+    def strength(r: np.ndarray) -> np.ndarray:
+        return r / (1.0 - r * r)
+
+    k = strength(want)
+    limit = 2.0 * float(k.max())
+    y = [np.asarray(col, dtype=np.float32)[place] for col in x]
+    t = [np.asarray(col, dtype=np.float32) for col in t]
+    by_target = [np.argsort(col, kind="stable") for col in t]
+    top = max(2, n // 100)
+    stride = (n - top) // top
+
+    def swap(a: np.ndarray, b: np.ndarray) -> None:
+        gain = np.zeros(a.size, dtype=np.float32)
+        held = []
+        for j in range(g):
+            ya, yb = y[j].take(a), y[j].take(b)
+            held.append((ya, yb))
+            gain += np.float32(k[j]) * (ya - yb) * (t[j].take(b) - t[j].take(a))
+        yes = np.flatnonzero(rng.standard_exponential(a.size, dtype=np.float32) > -gain)
+        a, b = a[yes], b[yes]
+        pa = place.take(a)
+        place[a] = place.take(b)
+        place[b] = pa
+        for j, (ya, yb) in enumerate(held):
+            y[j][a] = yb.take(yes)
+            y[j][b] = ya.take(yes)
+
+    def pairs(order: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Pairs of book years a random distance apart in the ranking of one target."""
+        m = int(order.size)
+        gap = int(np.exp(rng.uniform(0.0, np.log(m // 2)))) if m >= 4 else 1
+        first = int(rng.integers(0, min(2 * gap, m - 2 * gap + 1)))
+        blocks = order[first : first + ((m - first) // (2 * gap)) * 2 * gap].reshape(-1, 2, gap)
+        return blocks[:, 0].ravel(), blocks[:, 1].ravel()
+
+    # About a second of work at most in the normal case. Hard cases (high rhos on many ties) get
+    # up to three times as much while a tie is still clearly short.
+    sweeps = max(60, min(60 * g, 1000 // g))
+    got = want
+    for sweep in range(3 * sweeps):
+        if sweep >= sweeps and float(np.max(want - got)) < 0.02:
+            break
+        swap(*pairs(by_target[int(rng.integers(g))]))
+        for _ in range(8):
+            swap(*pairs(by_target[int(rng.integers(g))][-top:]))
+            order = by_target[int(rng.integers(g))]
+            other = order[int(rng.integers(stride)) : n - top : stride][:top]
+            high = np.roll(order[n - top :], int(rng.integers(top)))[: other.size]
+            swap(high, other)
+        if sweep % 5 == 4:
+            got = np.array([measure(j, place) for j in range(g)])
+            k = np.clip(k + 0.5 * (strength(want) - strength(np.clip(got, -0.999, 0.9995))), -limit, limit)
+    return place
+
+
 def build_book_year_map(
-    references: Sequence[YeltTable],
+    references: Sequence[YeltTable | TableLinks],
     master: YeltTable | None,
     *,
     book_trials: int = BOOK_TRIALS,
@@ -795,221 +1217,154 @@ def build_book_year_map(
 ) -> BookYearMap:
     """Build the one native-year to book-year map for a vendor catalogue.
 
-    `references` are tables on the catalogue (same trial count). Their annual losses
-    rank the native years; nothing else of them is used. Rules:
+    `references` are tables on the catalogue (same trial count), or their `table_links`.
+    Their annual losses rank the native years; nothing else of them is used. Rules:
 
-    - Region-perils that ever share an occurrence form one link group.
+    - Region-perils of a table that ever share an occurrence form one link group.
     - A link group is tied to the master when any of its keys has a master match
       (`resolve_master_links`). Its target is the master's annual loss over the matched
       master keys. Its rho is ONE number: the loss-weighted average of the settings of
       its matched keys (a per-key setting where given, else the default). A group must
       have one rho because its years move as one block.
-    - At most `MAX_LINK_GROUPS` groups are tied separately (largest loss first); the
-      smaller ones are pooled into one group.
-    - Native years are matched to book years so that each link group's annual loss has
-      a Gaussian-copula rank tie of its rho to its master target, all with ONE whole-year
-      permutation. With one link group this is the classic exact rank match. With several,
-      the largest group is matched in fine rank bins and each further group inside the
-      bins of the ones before it, so the ties of the smaller groups are a little looser.
+    - At most `MAX_LINK_GROUPS` groups of a table are tied separately (largest loss first);
+      the smaller ones are pooled into one group.
+    - Every link group of every reference is one tie. All ties are held by ONE whole-year
+      permutation. With one tie this is the exact rank match. With several, a first placing
+      in nested rank bins is refined by `_joint_year_match`, which draws the ties together.
+      When the ties cannot all hold (several high rhos, few native years in the tail), the
+      map gets as close as it can and `achievedRho` in the report shows what was reached.
     - Groups with no master match, or rho 0, are not tied; their years ride along.
+    - The order the references are given in does not matter.
     """
-    refs = [r for r in references if r is not None]
+    refs = [
+        r
+        if isinstance(r, TableLinks)
+        else table_links(
+            r,
+            master,
+            book_trials=book_trials,
+            default_overlap_rho=default_overlap_rho,
+            peril_region_rho=peril_region_rho,
+            region_members=region_members,
+        )
+        for r in references
+        if r is not None
+    ]
     if not refs:
         raise ValueError("At least one reference table is needed to build a catalogue year map.")
+    refs.sort(key=lambda r: (r.sim_set_id, r.content_hash))
     n = int(refs[0].num_trials)
     book_trials = int(book_trials)
     if n <= 0 or book_trials <= 0:
         raise ValueError("Trial counts must be positive to map a YELT onto the master book.")
     if any(int(r.num_trials) != n for r in refs):
         raise ValueError("All reference tables of one catalogue must have the same trial count.")
-    rho_map = {str(k).strip().upper(): float(v) for k, v in (peril_region_rho or {}).items()}
     master_id = master.sim_set_id if master is not None else ""
-    master_keys, master_index = _master_key_view(master, book_trials)
-
-    # One global key list across the references; rows are stacked with each table
-    # weighted by 1 / its total loss so no single table sets the ranking by size alone.
-    key_ids: dict[str, int] = {}
-    raw_key_of: list[str] = []
-    t_parts: list[np.ndarray] = []
-    e_parts: list[np.ndarray] = []
-    d_parts: list[np.ndarray] = []
-    g_parts: list[np.ndarray] = []
-    w_parts: list[np.ndarray] = []
-    for ref in refs:
-        if ref.losses.size == 0:
-            continue
-        keys = rp_keys_for(ref)
-        present = np.flatnonzero(np.bincount(ref.rp_ids.astype(np.int64), minlength=len(keys)) > 0)
-        lut = np.full(max(len(keys), int(present.max()) + 1 if present.size else 0), -1, dtype=np.int64)
-        for idx in present.tolist():
-            raw = keys[idx] if 0 <= idx < len(keys) else f"RP-{idx}"
-            nk = normalise_rp_key(raw)
-            if nk not in key_ids:
-                key_ids[nk] = len(raw_key_of)
-                raw_key_of.append(raw)
-            lut[idx] = key_ids[nk]
-        total = float(ref.losses.sum())
-        weight = (1.0 / total) if (len(refs) > 1 and total > 0.0) else 1.0
-        t_parts.append(ref.trial_ids)
-        e_parts.append(ref.event_ids)
-        d_parts.append(ref.day_of_year)
-        g_parts.append(lut[ref.rp_ids])
-        w_parts.append(ref.losses * weight if weight != 1.0 else ref.losses)
-
-    norm_keys = list(key_ids.keys())
-    n_keys = len(norm_keys)
-    ref_ids = sorted(f"{r.sim_set_id}:{r.content_hash}" for r in refs)
+    ref_ids = [f"{r.sim_set_id}:{r.content_hash}" for r in refs]
     seed_parts = (BOOK_MAPPER_VERSION, catalogue_key, ",".join(ref_ids), master_id, str(n), str(book_trials))
 
-    if n_keys == 0:
-        slots = _expand_slots(np.zeros(n, dtype=np.float64), book_trials)
-        perm = _rng_for(*seed_parts, "free").permutation(book_trials)
-        source_year_for_dest = np.ascontiguousarray(slots[perm], dtype=np.int32)
-        return _finish_year_map(catalogue_key, n, book_trials, source_year_for_dest, {}, [], refs, master_id)
-
-    if len(t_parts) == 1:
-        trials, events, days, gids, weights = t_parts[0], e_parts[0], d_parts[0], g_parts[0], w_parts[0]
-    else:
-        trials = np.concatenate(t_parts)
-        events = np.concatenate(e_parts)
-        days = np.concatenate(d_parts)
-        gids = np.concatenate(g_parts)
-        weights = np.concatenate(w_parts)
-    trial_idx = trials.astype(np.int64) - 1
-
-    key_weight = np.bincount(gids, weights=weights, minlength=n_keys)
-    total_annual = np.bincount(trial_idx, weights=weights, minlength=n)[:n]
-    groups = _event_connected_rp_groups(trials, events, gids, list(range(n_keys)), days)
-
-    links = resolve_master_links(norm_keys, master_keys, region_members) if master_keys else {}
-
-    # Work out each group's master target keys and its one rho.
-    specs: list[dict] = []
+    # Each table counts the same, whatever its size: losses are divided by the table's total.
+    total_annual = np.zeros(n, dtype=np.float64)
+    ties: list[tuple[str, TableTie]] = []
     key_links: dict[str, dict] = {}
-    for group in groups:
-        target_keys: set[str] = set()
-        num = 0.0
-        den = 0.0
-        for gid in group:
-            nk = norm_keys[gid]
-            hit_keys, kind = links.get(nk, ([], MATCH_NONE))
-            configured = _rho_for_key(rho_map, raw_key_of[gid], default_overlap_rho) if hit_keys else 0.0
-            key_links[nk] = {
-                "key": raw_key_of[gid],
-                "configuredRho": round(configured, 4),
-                "appliedRho": 0.0,
-                "match": kind,
-                "masterKeys": list(hit_keys),
-                "linkGroup": -1,
-                "pooled": False,
-            }
-            if hit_keys:
-                target_keys.update(hit_keys)
-                w = max(float(key_weight[gid]), 1e-12)
-                num += w * configured
-                den += w
-        rho = (num / den) if den > 0.0 else 0.0
-        specs.append(
-            {
-                "gids": list(group),
-                "target_keys": sorted(target_keys),
-                "rho": float(rho),
-                "weight": float(key_weight[group].sum()),
-            }
-        )
-
-    linked = [sp for sp in specs if sp["target_keys"] and sp["rho"] > 1e-12]
-    linked.sort(key=lambda sp: (-sp["weight"], sp["gids"][0]))
-    if len(linked) > MAX_LINK_GROUPS:
-        keep, rest = linked[: MAX_LINK_GROUPS - 1], linked[MAX_LINK_GROUPS - 1 :]
-        pooled_weight = sum(max(sp["weight"], 1e-12) for sp in rest)
-        pooled = {
-            "gids": sorted(g for sp in rest for g in sp["gids"]),
-            "target_keys": sorted({k for sp in rest for k in sp["target_keys"]}),
-            "rho": sum(max(sp["weight"], 1e-12) * sp["rho"] for sp in rest) / pooled_weight,
-            "weight": float(sum(sp["weight"] for sp in rest)),
-            "pooled": True,
+    for ref in refs:
+        weight = 1.0 / ref.total_loss if (len(refs) > 1 and ref.total_loss > 0.0) else 1.0
+        for tie in [*ref.ties, *ref.untied]:
+            total_annual += tie.annual * weight
+        ties.extend((ref.sim_set_id, tie) for tie in ref.ties)
+        for row in ref.rows:
+            key_links.setdefault(normalise_rp_key(row["key"]), {k: v for k, v in row.items() if k != "loss"})
+    ties.sort(key=lambda item: (item[1].pooled, -item[1].loss_share))
+    if len(ties) > MAX_TIES:
+        rest = [tie for _sid, tie in ties[MAX_TIES - 1 :]]
+        weights = [max(tie.loss_share, 1e-12) for tie in rest]
+        ties = ties[: MAX_TIES - 1] + [
+            (
+                "",
+                TableTie(
+                    norm_keys=sorted({k for tie in rest for k in tie.norm_keys}),
+                    raw_keys=sorted({k for tie in rest for k in tie.raw_keys}),
+                    master_keys=sorted({k for tie in rest for k in tie.master_keys}),
+                    rho=round(sum(w * tie.rho for w, tie in zip(weights, rest)) / sum(weights), 4),
+                    annual=sum(tie.annual * (w / max(float(tie.annual.sum()), 1e-300)) for w, tie in zip(weights, rest)),
+                    loss_share=float(sum(weights)),
+                    pooled=True,
+                ),
+            )
+        ]
+    link_groups = [
+        {
+            "group": i,
+            "table": sid,
+            "keys": list(tie.raw_keys),
+            "appliedRho": tie.rho,
+            "masterKeys": list(tie.master_keys),
+            "pooled": tie.pooled,
         }
-        linked = keep + [pooled]
+        for i, (sid, tie) in enumerate(ties)
+    ]
 
-    # Master annual loss for every master key that is needed, in one pass over the master.
-    targets: list[np.ndarray] = []
-    if linked and master is not None:
-        needed = sorted({master_index[k] for sp in linked for k in sp["target_keys"]})
-        col_of = np.full(int(master.rp_ids.max()) + 1, -1, dtype=np.int64)
-        col_of[needed] = np.arange(len(needed), dtype=np.int64)
-        m_col = col_of[master.rp_ids]
-        keep_rows = m_col >= 0
-        flat = m_col[keep_rows] * book_trials + (master.trial_ids[keep_rows].astype(np.int64) - 1)
-        m_annual = np.bincount(flat, weights=master.losses[keep_rows], minlength=len(needed) * book_trials).reshape(
-            len(needed), book_trials
-        )
-        pos = {idx: j for j, idx in enumerate(needed)}
-        for sp in linked:
-            targets.append(m_annual[[pos[master_index[k]] for k in sp["target_keys"]]].sum(axis=0))
-        usable = [i for i, tgt in enumerate(targets) if bool(np.any(tgt > 0.0))]
-        linked = [linked[i] for i in usable]
-        targets = [targets[i] for i in usable]
-
-    link_groups: list[dict] = []
-    for gi, sp in enumerate(linked):
-        applied = round(float(np.clip(sp["rho"], 0.0, 1.0)), 4)
-        for gid in sp["gids"]:
-            entry = key_links[norm_keys[gid]]
-            entry["appliedRho"] = applied
-            entry["linkGroup"] = gi
-            entry["pooled"] = bool(sp.get("pooled", False))
-        link_groups.append(
-            {
-                "group": gi,
-                "keys": [raw_key_of[g] for g in sp["gids"]],
-                "appliedRho": applied,
-                "masterKeys": list(sp["target_keys"]),
-                "pooled": bool(sp.get("pooled", False)),
-            }
+    def _finish(source_year_for_dest: np.ndarray) -> BookYearMap:
+        years = np.ascontiguousarray(source_year_for_dest, dtype=np.int32)
+        return BookYearMap(
+            catalogue_key=catalogue_key,
+            num_native_trials=n,
+            book_trials=book_trials,
+            source_year_for_dest=years,
+            key_links=key_links,
+            link_groups=link_groups,
+            reference_ids=[r.sim_set_id for r in refs],
+            master_id=master_id,
+            map_hash=year_map_hash(catalogue_key, n, book_trials, years),
+            default_overlap_rho=float(default_overlap_rho),
+            peril_region_rho={str(k): float(v) for k, v in (peril_region_rho or {}).items()},
         )
 
     slots = _expand_slots(total_annual, book_trials)
-    if not linked:
-        perm = _rng_for(*seed_parts, "free").permutation(book_trials)
-        source_year_for_dest = np.ascontiguousarray(slots[perm], dtype=np.int32)
-        return _finish_year_map(catalogue_key, n, book_trials, source_year_for_dest, key_links, link_groups, refs, master_id)
+    if not ties or master is None:
+        return _finish(slots[_rng_for(*seed_parts, "free").permutation(book_trials)])
 
-    # Annual loss per link group over native years, one pass over the rows.
-    col_of_gid = np.full(n_keys, -1, dtype=np.int64)
-    for gi, sp in enumerate(linked):
-        col_of_gid[sp["gids"]] = gi
-    row_col = col_of_gid[gids]
-    in_link = row_col >= 0
-    group_annual = np.bincount(
-        row_col[in_link] * n + trial_idx[in_link], weights=weights[in_link], minlength=len(linked) * n
-    ).reshape(len(linked), n)
-
-    # Largest group first: the first column gets the finest rank bins over all years,
-    # each later column is matched inside the bins of the ones before it.
-    col_order = list(range(len(linked)))
+    # A first placing by the largest ties: the first column gets the finest rank bins over all
+    # years, each later one is matched inside the bins of the ones before it.
     native_cols: list[np.ndarray] = []
+    target_cols: list[np.ndarray] = []
     book_cols: list[np.ndarray] = []
-    for gi in col_order:
-        sp = linked[gi]
-        label = ",".join(norm_keys[g] for g in sp["gids"])
-        rng = _rng_for(*seed_parts, "link", label)
-        native_cols.append(_random_tie_ranks(group_annual[gi][slots], rng))
-        target_ranks = _random_tie_ranks(targets[gi], rng)
+    for sid, tie in ties:
+        rng = _rng_for(*seed_parts, "link", sid, ",".join(tie.norm_keys))
+        native_cols.append(_random_tie_ranks(tie.annual[slots], rng))
+        target_ranks = _random_tie_ranks(_master_target(master, book_trials, tie.master_keys).annual, rng)
+        target_cols.append(target_ranks)
         target_z = _norm_ppf((target_ranks.astype(np.float64) + 0.5) / book_trials)
-        rho = float(np.clip(sp["rho"], 0.0, 1.0))
-        if rho >= 1.0 - 1e-12:
+        if tie.rho >= 1.0 - 1e-12:
             score = target_z
         else:
-            score = rho * target_z + np.sqrt(max(0.0, 1.0 - rho * rho)) * rng.standard_normal(book_trials)
+            score = tie.rho * target_z + np.sqrt(max(0.0, 1.0 - tie.rho * tie.rho)) * rng.standard_normal(book_trials)
         book_cols.append(_random_tie_ranks(score, rng))
 
-    native_order = _nested_order(native_cols)
-    book_order = _nested_order(book_cols)
     dest_to_slot = np.empty(book_trials, dtype=np.int64)
-    dest_to_slot[book_order] = native_order
-    source_year_for_dest = np.ascontiguousarray(slots[dest_to_slot], dtype=np.int32)
-    return _finish_year_map(catalogue_key, n, book_trials, source_year_for_dest, key_links, link_groups, refs, master_id)
+    dest_to_slot[_nested_order(book_cols[:3])] = _nested_order(native_cols[:3])
+    if len(ties) > 1 and book_trials >= 200:
+        z_of_rank = _norm_ppf((np.arange(book_trials, dtype=np.float64) + 0.5) / book_trials)
+        uses = np.bincount(slots, minlength=n)
+        scales: list[tuple[np.ndarray, np.ndarray, _RhoScale]] = []
+        for _sid, tie in ties:
+            score, coefs = _tie_scores(tie.annual, uses)
+            target = _master_target(master, book_trials, tie.master_keys)
+            scales.append((score[slots].astype(np.float32), target.score, _RhoScale(coefs, target.coefs)))
+
+        def _measure(j: int, place: np.ndarray) -> float:
+            slot_score, target_score, scale = scales[j]
+            return scale.rho(float(np.dot(slot_score[place], target_score)) / book_trials)
+
+        dest_to_slot = _joint_year_match(
+            [z_of_rank[col] for col in native_cols],
+            [z_of_rank[col] for col in target_cols],
+            [tie.rho for _sid, tie in ties],
+            _measure,
+            dest_to_slot,
+            _rng_for(*seed_parts, "joint"),
+        )
+    return _finish(slots[dest_to_slot])
 
 
 def year_map_hash(catalogue_key: str, n: int, book_trials: int, source_year_for_dest: np.ndarray) -> str:
@@ -1025,129 +1380,105 @@ def year_map_hash(catalogue_key: str, n: int, book_trials: int, source_year_for_
     )
 
 
-def _finish_year_map(
-    catalogue_key: str,
-    n: int,
-    book_trials: int,
-    source_year_for_dest: np.ndarray,
-    key_links: dict[str, dict],
-    link_groups: list[dict],
-    refs: Sequence[YeltTable],
-    master_id: str,
-) -> BookYearMap:
-    map_hash = year_map_hash(catalogue_key, n, book_trials, source_year_for_dest)
-    return BookYearMap(
-        catalogue_key=catalogue_key,
-        num_native_trials=int(n),
-        book_trials=int(book_trials),
-        source_year_for_dest=source_year_for_dest,
-        key_links=key_links,
-        link_groups=link_groups,
-        reference_ids=[str(r.sim_set_id) for r in refs],
-        master_id=master_id,
-        map_hash=map_hash,
-    )
-
-
-def table_rp_keys_present(table: YeltTable) -> list[str]:
-    """Region-peril keys that have rows in the table, as written on the table."""
-    if table.losses.size == 0:
-        return []
-    keys = rp_keys_for(table)
-    present = np.flatnonzero(np.bincount(table.rp_ids.astype(np.int64), minlength=len(keys)) > 0)
-    return [keys[i] if 0 <= i < len(keys) else f"RP-{i}" for i in present.tolist()]
-
-
-def keys_missing_from_year_map(
-    year_map: BookYearMap,
-    table: YeltTable,
-    master: YeltTable | None,
-    *,
-    region_members: dict[str, list[str]] | None = None,
-) -> list[str]:
-    """Keys of `table` that have a master match but were not in the tables the map was built from.
-
-    Such keys are moved with the catalogue map (so events stay together) but were not used
-    to tie the map to the master. The store rebuilds the map with this table added.
-    """
-    master_keys, _ = _master_key_view(master, year_map.book_trials)
-    if not master_keys:
-        return []
-    present = table_rp_keys_present(table)
-    unknown = [k for k in present if normalise_rp_key(k) not in year_map.key_links]
-    if not unknown:
-        return []
-    links = resolve_master_links([normalise_rp_key(k) for k in unknown], master_keys, region_members)
-    return [k for k in unknown if links.get(normalise_rp_key(k), ([], MATCH_NONE))[0]]
+def _ride_target_keys(tie: TableTie, master_keys: list[str]) -> list[str]:
+    """Master keys to measure an unmatched group against: the same perils, else the whole master."""
+    perils = {_split_area_peril(k)[1] for k in tie.norm_keys}
+    same = [k for k in master_keys if _split_area_peril(normalise_rp_key(k))[1] in perils]
+    return same or list(master_keys)
 
 
 def book_view_report(
-    table: YeltTable,
+    table: YeltTable | TableLinks,
     year_map: BookYearMap,
     master: YeltTable | None = None,
     *,
     region_members: dict[str, list[str]] | None = None,
+    native: YeltTable | None = None,
 ) -> dict:
-    """What was applied to this table: per key the rho used, the master keys it is tied to, and how.
+    """What this table asked of the master and what it got, per region-peril key.
 
-    `appliedRho` is the one rho of the key's link group (0 when the key is not tied to the
-    master). `configuredRho` is the per-key setting or the default, shown so a difference is visible.
+    - `configuredRho`: the per-key setting, or the default.
+    - `appliedRho`: the one rho asked for the key's link group (0 when the key is not tied).
+    - `achievedRho`: the rho the placed years really have with the master, on the same scale,
+      measured for the whole link group. A group with no master match can still move with the
+      master, because its years are the catalogue's years; it is measured against the master's
+      keys of the same peril.
+    - `keysNotTiedToMaster`: keys whose years in fact do not move with the master.
+    Tables can hold thousands of keys. The rows with the most loss are listed and the rest counted.
 
     `lossScale` is what the key's losses are multiplied by in the book view and `aalDrift` is
     how far its book AAL is from its native AAL (0.1 = 10% higher), see `region_scaling`.
-    `keysWithAalDrift` lists the keys whose AAL is not kept.
+    `keysWithAalDrift` lists the keys whose AAL is not kept. Both need the losses: when `table`
+    is only its links, pass the table itself as `native`.
     """
+    links = (
+        table
+        if isinstance(table, TableLinks)
+        else table_links(
+            table,
+            master,
+            book_trials=year_map.book_trials,
+            default_overlap_rho=year_map.default_overlap_rho,
+            peril_region_rho=year_map.peril_region_rho,
+            region_members=region_members,
+        )
+    )
     master_keys, _ = _master_key_view(master, year_map.book_trials)
+    achieved: dict[str, float] = {}
+    by_luck: dict[str, float] = {}  # rho a group can show by luck alone; large when few years have a loss
+    if master is not None and master_keys:
+        for tie in [*links.ties, *links.untied]:
+            target = _master_target(master, year_map.book_trials, tie.master_keys or _ride_target_keys(tie, master_keys))
+            got = round(achieved_rho(tie.annual, year_map.source_year_for_dest, target), 4)
+            achieved.update(dict.fromkeys(tie.norm_keys, got))
+            loss_years = max(1, int(np.count_nonzero(tie.annual)))
+            by_luck.update(dict.fromkeys(tie.norm_keys, 3.0 / float(np.sqrt(loss_years))))
+
     rows: list[dict] = []
     untied: list[str] = []
     drifting: list[str] = []
-    n = int(table.num_trials)
+    losses_of = native if native is not None else (table if isinstance(table, YeltTable) else None)
+    n = int(links.num_trials)
     scaling: dict[str, tuple[float, float]] = {}
-    if table.losses.size and n != year_map.book_trials and year_map.book_trials % n != 0:
+    if losses_of is not None and losses_of.losses.size and n != year_map.book_trials and year_map.book_trials % n != 0:
         factor, drift = region_scaling(
-            table.rp_ids, table.losses, table.trial_ids, year_map.source_year_for_dest, n
+            losses_of.rp_ids, losses_of.losses, losses_of.trial_ids, year_map.source_year_for_dest, n
         )
-        keys = rp_keys_for(table)
+        keys = rp_keys_for(losses_of)
         scaling = {
             keys[i] if i < len(keys) else f"RP-{i}": (float(factor[i]), float(drift[i])) for i in range(factor.size)
         }
-    for raw in table_rp_keys_present(table):
-        nk = normalise_rp_key(raw)
-        entry = year_map.key_links.get(nk)
-        if entry is not None:
-            row = dict(entry)
-            row["key"] = raw
-            row["note"] = ""
-            if row["match"] == MATCH_NONE:
-                row["note"] = "No master region matches this key. It is not tied to the master book."
-            elif row["appliedRho"] <= 0.0:
-                row["note"] = "Matched, but the rho applied is 0. It is not tied to the master book."
-            elif abs(float(row["appliedRho"]) - float(row["configuredRho"])) > 5e-5:
-                row["note"] = (
-                    "This key shares events with other keys, so one loss-weighted rho is used for the whole group."
-                )
+    for entry in sorted(links.rows, key=lambda r: -r["loss"]):
+        row = {k: v for k, v in entry.items() if k != "loss"}
+        got = achieved.get(normalise_rp_key(row["key"]), 0.0)
+        applied = float(row["appliedRho"])
+        notes: list[str] = []
+        if applied > 0.0:
+            tied = got >= min(_UNTIED_BELOW, 0.5 * applied)
+            if abs(applied - float(row["configuredRho"])) > 5e-5:
+                notes.append("This key shares events with other keys, so one loss-weighted rho is used for the whole group.")
+            if abs(got - applied) > TIE_TOLERANCE:
+                notes.append("The ties asked of this catalogue cannot all hold at once; the achieved rho is what this key got.")
         else:
-            hit_keys, kind = ([], MATCH_NONE)
-            if master_keys:
-                hit_keys, kind = resolve_master_links([nk], master_keys, region_members).get(nk, ([], MATCH_NONE))
-            row = {
-                "key": raw,
-                "configuredRho": 0.0,
-                "appliedRho": 0.0,
-                "match": kind,
-                "masterKeys": list(hit_keys),
-                "linkGroup": -1,
-                "pooled": False,
-                "note": "This key was not in the tables the catalogue year map was built from. "
-                "It moves with the catalogue's years and has no tie of its own to the master.",
-            }
-        scale, aal_drift = scaling.get(raw, (1.0, 0.0))
+            tied = abs(got) >= max(_UNTIED_BELOW, by_luck.get(normalise_rp_key(row["key"]), 0.0))
+            if row["match"] == MATCH_NONE and tied:
+                notes.append("No master region matches this key by name. Its years follow its catalogue, which is tied to the master.")
+            elif row["match"] == MATCH_NONE:
+                notes.append("No master region matches this key. It is not tied to the master book.")
+            elif tied:
+                notes.append("The rho set is 0, but its years follow its catalogue, which is tied to the master.")
+            else:
+                notes.append("Matched, but the rho applied is 0. It is not tied to the master book.")
+        row["achievedRho"] = got
+        row["matchIsGuess"] = row["match"] in (MATCH_COUNTRY_PERIL, MATCH_SUFFIX)
+        row["note"] = " ".join(notes)
+        scale, aal_drift = scaling.get(row["key"], (1.0, 0.0))
         row["lossScale"] = round(scale, 8)
         row["aalDrift"] = round(aal_drift, 6)
         if abs(aal_drift) > 1e-9:
-            drifting.append(raw)
-        if row["appliedRho"] <= 0.0:
-            untied.append(raw)
+            drifting.append(row["key"])
+        if not tied:
+            untied.append(row["key"])
         rows.append(row)
     return {
         "catalogueKey": year_map.catalogue_key,
@@ -1155,9 +1486,13 @@ def book_view_report(
         "mapHash": year_map.map_hash,
         "referenceSimSetIds": list(year_map.reference_ids),
         "masterSimSetId": year_map.master_id,
-        "keys": rows,
-        "keysNotTiedToMaster": untied,
-        "keysWithAalDrift": drifting,
+        "keyCount": len(rows),
+        "keysHidden": max(0, len(rows) - REPORT_MAX_KEYS),
+        "keys": [{**row, "masterKeys": row["masterKeys"][:REPORT_MAX_KEYS]} for row in rows[:REPORT_MAX_KEYS]],
+        "keysNotTiedToMaster": untied[:REPORT_MAX_KEYS],
+        "keysNotTiedCount": len(untied),
+        "keysMatchedByGuess": [row["key"] for row in rows if row["matchIsGuess"]][:REPORT_MAX_KEYS],
+        "keysWithAalDrift": drifting[:REPORT_MAX_KEYS],
     }
 
 
@@ -1373,31 +1708,85 @@ def map_cross_vendor_to_master(
 # ---------------------------------------------------------------------------
 # Deciding whether two tables really sit on the same vendor catalogue
 #
-# Labels alone (vendor, catalogue id, trial count) are not enough: uploads get a
-# default catalogue id. Tables on one catalogue share occurrences: the same event
-# id in the same native trial. A small sample of each table's (trial, event)
-# pairs is kept so that this can be checked without loading the other tables.
+# Labels alone (vendor, catalogue id, trial count) are not proof: uploads get a default
+# catalogue id, and one vendor catalogue can arrive under several ids (one per peril, or a
+# merged table). Tables on one catalogue share occurrences: the same event id in the same
+# native trial on the same day. Each group of tables keeps a sample of its occurrences, so
+# this can be checked without loading the other tables.
 # ---------------------------------------------------------------------------
 
-OCCURRENCE_SKETCH_SIZE = 8192
+OCCURRENCE_SKETCH_SIZE = 65_536
 _U64_MAX = np.uint64(0xFFFFFFFFFFFFFFFF)
+# Trial shifts used to measure how many occurrences two unrelated tables would share by chance.
+_CHANCE_SHIFTS = (1, 7, 101, 1009)
+
+
+def _occurrence_hashes(table: YeltTable, *, trial_shift: int = 0, day_roll: int = 0) -> np.ndarray:
+    """One hash per row of its (trial, event, day).
+
+    `trial_shift` moves every trial on; `day_roll` gives each row the day of another row.
+    """
+    trials, days = table.trial_ids, table.day_of_year
+    if day_roll:
+        days = np.roll(days, day_roll)
+    if trial_shift:
+        n = int(table.num_trials)
+        trials = (trials.astype(np.int64) - 1 + trial_shift) % n + 1
+    with np.errstate(over="ignore"):
+        h = trials.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)
+        h ^= table.event_ids.astype(np.uint64) + np.uint64(0xD1B54A32D192ED03)
+        for mult in (0xBF58476D1CE4E5B9, 0x94D049BB133111EB):
+            h ^= h >> np.uint64(30)
+            h *= np.uint64(mult)
+            h ^= h >> np.uint64(27)
+            h += days.astype(np.uint64)
+        h *= np.uint64(0x9E3779B97F4A7C15)
+        h ^= h >> np.uint64(31)
+    return h
+
+
+def _event_ids_number_the_events(table: YeltTable) -> bool:
+    """True when event ids just count the events in trial order: 1, 2, 3, ...
+
+    A file whose ids are row numbers looks like that whatever catalogue it came from, so two
+    such files agree on (trial, event) for no reason. Only their days can then tell them apart.
+    """
+    t, e = table.trial_ids, table.event_ids.astype(np.int64)
+    if not _occurrence_sorted(t, e, None):
+        order = np.lexsort((e, t))
+        t, e = t[order], e[order]
+    if np.any(e[1:] < e[:-1]) or np.any((e[1:] == e[:-1]) & (t[1:] != t[:-1])):
+        return False  # some event id comes back in a later trial: a real event list
+    distinct = 1 + int(np.count_nonzero(e[1:] != e[:-1]))
+    return distinct >= 0.5 * (int(e[-1]) - int(e[0]) + 1)
+
+
+def _days_come_from_event_ids(table: YeltTable) -> bool:
+    """True when the loader filled the days in from the event ids, so that they add no evidence."""
+    from app.engine.elt_simulator import deterministic_non_seasonal_day
+
+    probe = np.linspace(0, table.losses.size - 1, num=min(16, table.losses.size)).astype(np.int64)
+    return all(
+        int(table.day_of_year[i]) == deterministic_non_seasonal_day(table.event_catalog_id, int(table.event_ids[i]))
+        for i in probe.tolist()
+    )
 
 
 def occurrence_sketch(table: YeltTable, size: int = OCCURRENCE_SKETCH_SIZE) -> tuple[np.ndarray, bool]:
-    """The `size` smallest hashes of the table's distinct (trial, event) pairs, sorted.
+    """The `size` smallest hashes of the table's distinct occurrences, sorted.
 
-    The flag is True when the sketch holds every pair of the table (fewer than `size`).
+    The flag is True when the sketch holds every occurrence of the table (fewer than `size`).
+    The sketch is empty when nothing in the table can prove which catalogue it came from: the
+    event ids are a plain count and the days were filled in from them.
     """
     if table.losses.size == 0:
         return np.zeros(0, dtype=np.uint64), True
-    with np.errstate(over="ignore"):
-        h = table.trial_ids.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)
-        h ^= table.event_ids.astype(np.uint64) + np.uint64(0xD1B54A32D192ED03)
-        h ^= h >> np.uint64(30)
-        h *= np.uint64(0xBF58476D1CE4E5B9)
-        h ^= h >> np.uint64(27)
-        h *= np.uint64(0x94D049BB133111EB)
-        h ^= h >> np.uint64(31)
+    if _event_ids_number_the_events(table) and _days_come_from_event_ids(table):
+        return np.zeros(0, dtype=np.uint64), False
+    return _smallest_hashes(_occurrence_hashes(table), size)
+
+
+def _smallest_hashes(h: np.ndarray, size: int) -> tuple[np.ndarray, bool]:
     if h.size <= size:
         distinct = np.unique(h)
         return distinct, bool(distinct.size < size)
@@ -1419,11 +1808,13 @@ def merge_sketches(
     b_complete: bool,
     size: int = OCCURRENCE_SKETCH_SIZE,
 ) -> tuple[np.ndarray, bool]:
-    """Sketch of the union of two sets, from their sketches."""
+    """Sketch of the union of two sets, from their sketches. An empty sketch adds nothing."""
+    if a.size == 0 or b.size == 0:
+        return (b, b_complete) if a.size == 0 else (a, a_complete)
     cut = _U64_MAX
-    if not a_complete and a.size:
+    if not a_complete:
         cut = min(cut, a[-1])
-    if not b_complete and b.size:
+    if not b_complete:
         cut = min(cut, b[-1])
     union = np.unique(np.concatenate((a[a <= cut], b[b <= cut])))
     complete = bool(a_complete and b_complete and union.size < size)
@@ -1431,7 +1822,7 @@ def merge_sketches(
 
 
 def sketch_overlap(a: np.ndarray, a_complete: bool, b: np.ndarray, b_complete: bool) -> float:
-    """Estimated share of the smaller set's (trial, event) pairs that are also in the other set."""
+    """Estimated share of the smaller set's occurrences that are also in the other set."""
     if a.size == 0 or b.size == 0:
         return 0.0
     cut = _U64_MAX
@@ -1445,3 +1836,48 @@ def sketch_overlap(a: np.ndarray, a_complete: bool, b: np.ndarray, b_complete: b
         return 0.0
     common = int(np.intersect1d(sa, sb, assume_unique=True).size)
     return max(common / sa.size, common / sb.size)
+
+
+class OccurrenceProbe:
+    """Tests one table against stored sketches: do they share more occurrences than chance gives?"""
+
+    def __init__(self, table: YeltTable) -> None:
+        self.sketch, self.complete = occurrence_sketch(table)
+        self._table = table
+        self._hashes: list[np.ndarray] | None = None
+
+    def _shared(self, hashes: np.ndarray, sketch: np.ndarray, complete: bool) -> int:
+        seen = hashes if complete else hashes[hashes <= sketch[-1]]
+        pos = np.minimum(np.searchsorted(sketch, seen), sketch.size - 1)
+        hit = np.zeros(sketch.size, dtype=bool)
+        hit[pos[sketch[pos] == seen]] = True
+        return int(np.count_nonzero(hit))
+
+    def same_catalogue(self, sketch: np.ndarray, complete: bool) -> bool:
+        """True on proof that the sketch's tables and this one sit on one catalogue.
+
+        The whole table is looked up in the sketch. The chance level is measured with the same
+        table moved on by a few trials, which breaks every real match and keeps everything else
+        (how often each event occurs, how ids and days are numbered inside a year). When the
+        event ids are a plain count, the trials and ids of two tables agree anyway, so the days
+        are swapped between rows instead. Proof is at least 20 shared occurrences above three
+        times the chance level. Very small tables pass with 4 when that is at least half of
+        their occurrences.
+        """
+        if self.sketch.size == 0 or sketch.size == 0:
+            return False
+        if self._hashes is None:
+            n, rows = int(self._table.num_trials), int(self._table.losses.size)
+            if _event_ids_number_the_events(self._table):
+                changes = [{"day_roll": k} for k in sorted({rows // 5, rows // 3, rows // 2} - {0})]
+            else:
+                changes = [{"trial_shift": k} for k in sorted({k % n for k in _CHANCE_SHIFTS} - {0})]
+            self._hashes = [_occurrence_hashes(self._table), *(_occurrence_hashes(self._table, **c) for c in changes)]
+        shared = self._shared(self._hashes[0], sketch, complete)
+        if shared < 4:
+            return False
+        by_chance = [self._shared(h, sketch, complete) for h in self._hashes[1:]]
+        chance = (sum(by_chance) / len(by_chance)) if by_chance else 0.0
+        if shared >= 20 + 3.0 * chance:
+            return True
+        return shared >= 4 + 3.0 * chance and sketch_overlap(self.sketch, self.complete, sketch, complete) >= 0.5

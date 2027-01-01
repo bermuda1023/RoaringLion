@@ -3265,7 +3265,6 @@ def create_extended_router(
     @router.post("/api/sim-sets/{sim_set_id}/aggregate-regions")
     def post_aggregate_sim_set_regions(sim_set_id: str, payload: dict | None = None) -> dict:
         from app.db.models import SimSetRecord
-        from app.engine.trial_map import BOOK_TRIALS
         from app.models.domain import BreadcrumbStep
         from app.services.lineage import canonical_hash
         from app.services.region_taxonomy import aggregate_yelt_by_taxonomy, load_region_taxonomy
@@ -3309,7 +3308,7 @@ def create_extended_router(
             parameters={"source_sim_set_id": sim_set_id, "region_taxonomy_version": tax.version},
             is_industry=is_industry,
         )
-        if not is_industry and int(detail.num_trials) != BOOK_TRIALS:
+        if not is_industry:
             sim_store.ensure_book_view(detail.sim_set_id)
         return detail.model_dump(by_alias=True)
 
