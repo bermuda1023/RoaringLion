@@ -22,10 +22,11 @@ describe('signed line, else estimated, else written', () => {
     }
   });
 
-  it('keeps a layer at 0% on a deal that is partly signed, unless the layer has its own estimate', () => {
+  it('uses the estimate for an unsigned layer of a partly signed deal, and 0% without one', () => {
     const deal = { status: 'QUOTED', signedLine: 0.25, estimatedSignedLine: 0.2, writtenLine: 0.5 };
     const layer = (params: object) => ({ nodeType: 'OCC_XL', params: { placedShare: 0, writtenLine: 0.5, ...params } });
-    expect(layerShare(deal, layer({}))).toMatchObject({ share: 0, basis: 'SIGNED' });
+    expect(layerShare(deal, layer({}))).toMatchObject({ share: 0.2, basis: 'ESTIMATED_SIGNED' });
+    expect(layerShare({ ...deal, estimatedSignedLine: null }, layer({}))).toMatchObject({ share: 0, basis: 'SIGNED' });
     expect(layerShare(deal, layer({ estimatedSignedLine: 0.15 }))).toMatchObject({ share: 0.15, basis: 'ESTIMATED_SIGNED' });
   });
 });

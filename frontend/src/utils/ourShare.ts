@@ -7,9 +7,9 @@
  * and expired deals use the signed line (a planned book's target is already on
  * the placed share). A stored zero stays zero. Other statuses use the signed
  * line when there is one, otherwise the estimated signed line, otherwise the
- * written line. A signed line of zero means "not signed yet" until the deal has
- * a signed line; from then on a layer at zero was signed at nothing, unless it
- * has an estimate of its own.
+ * written line. A signed line of zero means "not signed yet". One limit: once
+ * another layer of the deal is signed, a layer at zero with no estimate stays at
+ * zero.
  * A missing share is not replaced with 100%.
  */
 
@@ -300,16 +300,16 @@ export function layerShare(deal: ShareDeal, node: ShareNode | null = null): { sh
   const status = String(deal.status ?? '');
   const params = paramsOf(node);
   const placed = placedShare(node) ?? opt(deal.signedLine);
-  const layerEstimate = node ? opt(params.estimatedSignedLine) : null;
-  const signedAtNothing = placedShare(node) != null && (opt(deal.signedLine) ?? 0) > DUST && layerEstimate == null;
-  const estimated = layerEstimate ?? opt(deal.estimatedSignedLine);
+  const estimated = (node ? opt(params.estimatedSignedLine) : null) ?? opt(deal.estimatedSignedLine);
+  const othersSigned = placedShare(node) != null && (opt(deal.signedLine) ?? 0) > DUST;
   const written = writtenShare(node) ?? opt(deal.writtenLine);
 
   if (SIGNED_STATUSES.has(status)) {
     return { share: placed, basis: 'SIGNED', basisLabel: status === 'PLANNED' ? 'Planned line' : 'Signed line' };
   }
-  if (placed != null && (placed > DUST || signedAtNothing)) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
+  if (placed != null && placed > DUST) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
   if (estimated != null) return { share: estimated, basis: 'ESTIMATED_SIGNED', basisLabel: 'Estimated signed line' };
+  if (placed != null && othersSigned) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
   if (written != null) return { share: written, basis: 'WRITTEN', basisLabel: 'Written line' };
   if (placed != null) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
   return { share: null, basis: 'SIGNED', basisLabel: 'Signed line' };

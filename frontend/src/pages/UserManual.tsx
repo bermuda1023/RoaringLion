@@ -446,8 +446,8 @@ const MANUAL_SECTIONS: ManualSection[] = [
               <td><code>SUBMISSION</code>, <code>QUOTED</code>, <code>AUTHORIZED</code>, <code>FIRM_ORDER</code></td>
               <td>
                 1st: <strong>Signed Line</strong> (above <code>0%</code>) → 2nd: <strong>Estimated Signed Line</strong> (when
-                set, including <code>0%</code>) → 3rd: <strong>Written Line</strong>. On a deal that is partly signed, a layer
-                signed at <code>0%</code> stays at <code>0%</code> unless it has an estimate of its own.
+                set, including <code>0%</code>) → 3rd: <strong>Written Line</strong>. Once another
+                layer of the deal is signed, a layer at <code>0%</code> with no estimate stays at <code>0%</code>.
               </td>
             </tr>
           </tbody>

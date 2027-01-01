@@ -13,9 +13,9 @@ once per layer and used for both figures.
 * Any other status uses the signed line when there is one, otherwise the estimated
   signed line, otherwise the written line (layer ``writtenLine`` or
   ``authorizedLine``). For each of the three the layer's own value comes before
-  the programme's. A signed line of zero means "not signed yet" until the deal has a
-  signed line; from then on a layer at zero was signed at nothing, unless it has an
-  estimate of its own. An estimated line of zero is an estimate of zero.
+  the programme's. A signed line of zero means "not signed yet". One limit: once another
+  layer of the deal is signed, a layer at zero with no estimate stays at zero. Its
+  written line does not stand in. An estimated line of zero is an estimate of zero.
 
 A programme total is the sum of its layers. When the programme has no layer
 limit (or no layer premium), the programme 100% figure is scaled by the same
@@ -260,11 +260,11 @@ def layer_share(deal: Any, node: Any | None = None) -> tuple[float | None, str, 
         return placed, "SIGNED", label
     if placed is not None and placed > _DUST:
         return placed, "SIGNED", "Signed line"
-    own = _placed_share(node) if node is not None else None
-    if own is not None and layer_est is None and (_opt(getattr(deal, "signed_line", None)) or 0.0) > _DUST:
-        return own, "SIGNED", "Signed line"
     if estimated is not None:
         return estimated, "ESTIMATED_SIGNED", "Estimated signed line"
+    own = _placed_share(node) if node is not None else None
+    if own is not None and (_opt(getattr(deal, "signed_line", None)) or 0.0) > _DUST:
+        return own, "SIGNED", "Signed line"
     if written is not None:
         return written, "WRITTEN", "Written line"
     if placed is not None:

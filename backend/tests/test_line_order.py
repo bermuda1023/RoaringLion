@@ -49,12 +49,18 @@ def full_loss() -> float:
     return sum(r["expectedLoss"] for r in client.get(f"/api/contracts/{pid}/layers").json())
 
 
-def test_a_layer_at_zero_on_a_partly_signed_deal_stays_at_zero():
-    """Another layer is signed, so this zero is an answer, not a blank. Its own estimate still counts."""
-    deal = NS(status="QUOTED", signed_line=0.25, estimated_signed_line=0.2, written_line=0.5, graph=NS(nodes=[], edges=[]))
-    for own, want in (({}, (0.0, "SIGNED")), ({"estimatedSignedLine": 0.15}, (0.15, "ESTIMATED_SIGNED"))):
-        node = NS(node_id="L", node_type="OCC_XL", params={"placedShare": 0.0, "writtenLine": 0.5, **own})
-        assert layer_share(deal, node)[:2] == want
+@pytest.mark.parametrize(
+    "deal_estimate, own, want",
+    [
+        (0.2, {}, (0.2, "ESTIMATED_SIGNED")),
+        (0.2, {"estimatedSignedLine": 0.15}, (0.15, "ESTIMATED_SIGNED")),
+        (None, {}, (0.0, "SIGNED")),  # another layer is signed: the written line does not stand in
+    ],
+)
+def test_an_unsigned_layer_of_a_partly_signed_deal(deal_estimate, own, want):
+    deal = NS(status="QUOTED", signed_line=0.25, estimated_signed_line=deal_estimate, written_line=0.5, graph=NS(nodes=[], edges=[]))
+    node = NS(node_id="L", node_type="OCC_XL", params={"placedShare": 0.0, "writtenLine": 0.5, **own})
+    assert layer_share(deal, node)[:2] == want
 
 
 # signed, estimated, written -> the line in use on an open deal
