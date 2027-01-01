@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { SortableTh } from './SortableTh';
-import { fmtMoneyB, fmtMoneyM } from '../utils/format';
+import { moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   DEFAULT_SSHWS,
@@ -76,7 +76,8 @@ export interface PricedCounty extends ImpactCounty {
   loss: LossBand;
 }
 
-function money(m: number): string {
+function moneyText(m: number, currency: string | undefined): string {
+  const { fmtMoneyM, fmtMoneyB } = moneyIn(currency);
   return Math.abs(m) >= 1000 ? fmtMoneyB(m / 1000, 2) : fmtMoneyM(m, m >= 100 ? 0 : 1);
 }
 
@@ -147,6 +148,7 @@ export function HurricaneImpactPanel({
   onSelectCounty?: (county: PricedCounty | null) => void;
   onOpenProgramme?: (programmeId: string) => void;
 }) {
+  const money = (m: number) => moneyText(m, data?.currency);
   const [showAssumptions, setShowAssumptions] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [countySort, setCountySort] = useState<TableSort | null>(null);
@@ -356,6 +358,7 @@ export function HurricaneImpactPanel({
             const effDr = c.tivM > 0 ? c.loss.mean / c.tivM : 0;
             return (
               <CountyImpactRow
+                currency={data?.currency}
                 key={c.geoid}
                 c={c}
                 chipCat={chipCat}
@@ -390,6 +393,7 @@ export function HurricaneImpactPanel({
 
 function CountyImpactRow({
   c,
+  currency,
   chipCat,
   chipKt,
   damageModel,
@@ -401,6 +405,7 @@ function CountyImpactRow({
   onCountyExposure,
   onOpenProgramme,
 }: {
+  currency: string | undefined;
   c: PricedCounty;
   chipCat: number;
   chipKt: number;
@@ -413,6 +418,7 @@ function CountyImpactRow({
   onCountyExposure: (geoid: string, fraction: number | null) => void;
   onOpenProgramme?: (programmeId: string) => void;
 }) {
+  const money = (m: number) => moneyText(m, currency);
   return (
     <>
       <tr

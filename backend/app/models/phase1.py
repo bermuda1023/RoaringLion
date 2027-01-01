@@ -6,7 +6,7 @@ from datetime import date, datetime
 import re
 from typing import Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -111,6 +111,10 @@ class ProgrammeProfile(CamelModel):
     prior_year_premium_m: float | None = None
     prior_year_rol_pct: float | None = None
     prior_year_signed_line: float | None = None
+    # The contract lines as typed, kept apart from the limit-weighted averages a layer save writes
+    # to the contract's written and signed line. Set by the server; a profile edit cannot change them.
+    contract_written_line: float | None = None
+    contract_signed_line: float | None = None
 
 
 class ContractNoteCreate(CamelModel):
@@ -209,6 +213,8 @@ class ContractLayer(CamelModel):
 
 
 class ContractLayerUpdate(CamelModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     node_id: str
     layer_code: str | None = None
     label: str | None = None
@@ -329,6 +335,9 @@ class PricingBinding(CamelModel):
 
 
 class ContractCreate(CamelModel):
+    # NaN and numbers too large for a float are refused in every field, not only the ones with a range.
+    model_config = ConfigDict(allow_inf_nan=False)
+
     programme_id: str | None = None
     chain_id: str = ""
     prior_contract_id: str | None = None
@@ -363,7 +372,10 @@ class ContractCreate(CamelModel):
     deposit_premium: float = 4.0
     rol: float = 0.16
     # The contract rate: what the user typed for the deal. A layer with no rate of its own uses it.
+    # When it is not sent and layers carry rates, it is worked out once from those layers.
     brokerage_pct: float = Field(default=0.10, ge=0, le=MAX_BROKERAGE_PCT, allow_inf_nan=False)
+    # The same rate under its explicit name. It wins when both are sent.
+    contract_brokerage_pct: float | None = Field(default=None, ge=0, le=MAX_BROKERAGE_PCT, allow_inf_nan=False)
     fronting_fee_pct: float = 0.02
     collateral_required: float = 25.0
     currency: str = "USD"
@@ -406,6 +418,8 @@ class ContractCreate(CamelModel):
 
 
 class ContractUpdate(CamelModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     programme_id: str | None = None
     status: ProgrammeStatus | None = None
     direction: ContractDirection | None = None
@@ -423,14 +437,19 @@ class ContractUpdate(CamelModel):
     written_line: float | None = None
     signed_line: float | None = None
     estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
+    # The line typed for the contract: what a layer with no line of its own uses. `written_line`
+    # and `signed_line` show the average over the layers, so a value sent there is taken, left
+    # alone or refused by the same rule as `brokerage_pct`.
+    contract_written_line: float | None = Field(default=None, ge=0, le=1)
+    contract_signed_line: float | None = Field(default=None, ge=0, le=1)
     deposit_premium: float | None = None
     limit: float | None = None
     attachment: float | None = None
     rol: float | None = None
-    # Both names set the contract rate (the fallback for layers with no rate of their own).
-    # `contract_brokerage_pct` wins when both are sent. A `brokerage_pct` that only repeats the
-    # blended display figure this API returned is ignored, so reading a contract and saving it
-    # back can never replace the typed rate with a derived one.
+    # `contract_brokerage_pct` sets the contract rate (the fallback for layers with no rate of
+    # their own) and wins when both are sent. `brokerage_pct` is the blended figure on read. On
+    # update it is taken as the typed rate only when it cannot be confused with that blend, and
+    # is refused otherwise (see `_rate_from_legacy_field` in services/contracts.py).
     brokerage_pct: float | None = Field(default=None, ge=0, le=MAX_BROKERAGE_PCT, allow_inf_nan=False)
     contract_brokerage_pct: float | None = Field(default=None, ge=0, le=MAX_BROKERAGE_PCT, allow_inf_nan=False)
     fronting_fee_pct: float | None = None
@@ -506,6 +525,10 @@ class ContractFull(CamelModel):
     # The contract rate as typed. A layer with no rate of its own prices at this rate.
     # None only on objects built by hand without it; then `brokerage_pct` stands in.
     contract_brokerage_pct: float | None = None
+    # The contract lines as typed. A layer with no line of its own uses these. `written_line` and
+    # `signed_line` are the averages over the layers. None only on objects built by hand.
+    contract_written_line: float | None = None
+    contract_signed_line: float | None = None
     fronting_fee_pct: float = 0.02
     collateral_required: float = 0.0
     currency: str = "USD"

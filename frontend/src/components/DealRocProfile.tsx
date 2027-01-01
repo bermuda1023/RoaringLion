@@ -2,7 +2,7 @@ import * as echarts from 'echarts';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { EpDeltaPoint } from '../types/contracts';
 import type { PortfolioRoc, RocReading, RocSeries } from '../types/dealAnalytics';
-import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
+import { fmtNum, fmtPct, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { chartTheme } from './chartTheme';
 import { SortableTh } from './SortableTh';
@@ -99,6 +99,7 @@ function RocCurve({
   profile: PortfolioRoc;
   currency: string;
 }) {
+  const { fmtMoneyM } = moneyIn(currency);
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -215,6 +216,7 @@ export function DealRocProfile({
   epDeltas?: EpDeltaPoint[];
   charts?: ReactNode;
 }) {
+  const { fmtMoneyM } = moneyIn(currency);
   const [capitalBasis, setCapitalBasis] = useState<RocCapitalBasis>('TVAR');
   const [period, setPeriod] = useState(250);
   const [sort, setSort] = useState<TableSort | null>(null);

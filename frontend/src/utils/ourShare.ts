@@ -10,6 +10,8 @@
  * the written line. A missing share is not replaced with 100%.
  */
 
+import { currencyMark } from './format';
+
 export type ShareBasis = 'SIGNED' | 'ESTIMATED_SIGNED' | 'WRITTEN';
 
 export interface ShareAmount {
@@ -380,10 +382,10 @@ export function programmeOurAmount(deal: ShareDeal): ShareAmount {
   };
 }
 
-export function ourShareTitle(amount: ShareAmount, kind: 'limit' | 'premium'): string {
+export function ourShareTitle(amount: ShareAmount, kind: 'limit' | 'premium', currency?: string): string {
   const hundred = kind === 'limit' ? amount.limit100 : amount.premium100;
   const noun = kind === 'limit' ? '100% limit' : '100% premium';
-  const money = hundred == null ? 'not stored' : `$${hundred.toLocaleString('en-US', { maximumFractionDigits: 2 })}m`;
+  const money = hundred == null ? 'not stored' : `${currencyMark(currency)}${hundred.toLocaleString('en-US', { maximumFractionDigits: 2 })}m`;
   if (amount.share == null) return `${amount.basisLabel}. ${noun} ${money}.`;
   const pct = `${(amount.share * 100).toLocaleString('en-US', { maximumFractionDigits: 2 })}%`;
   return `${noun} ${money} × ${pct} ${amount.basisLabel}.`;

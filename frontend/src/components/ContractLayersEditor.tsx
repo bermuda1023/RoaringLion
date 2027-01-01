@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { apiUrl, fetchJson } from '../api/client';
 import { SortableTh } from './SortableTh';
-import { fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
+import { fmtNum, fmtPct, fmtRatioPct, moneyIn } from '../utils/format';
 import { layerStatusCountsInDealTotal } from '../utils/ourShare';
 import {
   LAYER_COLUMN_BY_ID,
@@ -172,7 +172,18 @@ const SHARE_STACK_HEADER = {
   numeric: false,
 };
 
-function ShareStack({ limit, gross, net }: { limit: number | null; gross: number | null; net: number | null }) {
+function ShareStack({
+  limit,
+  gross,
+  net,
+  currency,
+}: {
+  limit: number | null;
+  gross: number | null;
+  net: number | null;
+  currency: string;
+}) {
+  const { fmtMoneyM } = moneyIn(currency);
   const rows = [
     ['limit', 'Lim', 'Our limit', limit],
     ['gross', 'Gross', 'Our gross premium', gross],
@@ -228,6 +239,7 @@ export function ContractLayersEditor({
   onSaved: () => void;
   onOpenStudio?: () => void;
 }) {
+  const { fmtMoneyM, unitM, mark } = moneyIn(currency);
   const qc = useQueryClient();
   const [draft, setDraft] = useState<Draft>({});
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
@@ -711,7 +723,7 @@ export function ContractLayersEditor({
             Layer Terms &amp; Lines
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Limits, attachments and premiums are $M at 100%. Drag column headers to reorder or drag edges to resize. Our limit, gross and net = 100% × signed line ({currency}).
+            Limits, attachments and premiums are {unitM} at 100%. Drag column headers to reorder or drag edges to resize. Our limit, gross and net = 100% × signed line ({currency}).
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1021,7 +1033,7 @@ export function ContractLayersEditor({
                   if (col.kind === 'shareStack') {
                     return (
                       <td key="shareStack" className="share-cell">
-                        <ShareStack limit={l.ourLimit} gross={l.ourPremium} net={l.ourNet} />
+                        <ShareStack currency={currency} limit={l.ourLimit} gross={l.ourPremium} net={l.ourNet} />
                       </td>
                     );
                   }
@@ -1342,7 +1354,7 @@ export function ContractLayersEditor({
                   if (col.kind === 'shareStack') {
                     return (
                       <td key="shareStack" className="share-cell">
-                        <ShareStack limit={newOurLimit} gross={newOurGross} net={net} />
+                        <ShareStack currency={currency} limit={newOurLimit} gross={newOurGross} net={net} />
                       </td>
                     );
                   }
@@ -1466,7 +1478,7 @@ export function ContractLayersEditor({
                   if (col.kind === 'shareStack') {
                     return (
                       <td key="shareStack" className="share-cell">
-                        <ShareStack limit={totals.ourLimit} gross={totals.ourPremium} net={totals.ourNet} />
+                        <ShareStack currency={currency} limit={totals.ourLimit} gross={totals.ourPremium} net={totals.ourNet} />
                       </td>
                     );
                   }

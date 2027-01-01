@@ -789,6 +789,8 @@ export interface OptimizerBaselineResponse {
   expectedProfitM?: number;
   constraintEvaluations: ConstraintBaselineReadout[];
   computeMs: number;
+  /** Currency every amount is stated in. */
+  currency?: string;
 }
 
 export interface OptimizerStatusCount {

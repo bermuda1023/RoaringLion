@@ -12,7 +12,7 @@ import type {
   ViewOfRisk,
 } from '../types/contracts';
 import { SortableTh } from './SortableTh';
-import { fmtMoneyM, fmtPct, fmtPts } from '../utils/format';
+import { fmtPct, fmtPts, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { type CompareCurveMode, PortfolioCompareEpChart } from './PortfolioEpChart';
 
@@ -504,6 +504,7 @@ export function PortfolioTimelineCompareView({
     portfolioB: toApiSpec({ ...sliceB, totalCapital: defaultCapital }),
   });
   const result = !isPending && (ranKey === null || ranKey === currentKey) ? incoming : null;
+  const { fmtMoneyM } = moneyIn(result?.currency);
 
   const splitRows: EpSplitDeltaRow[] = useMemo(() => {
     if (!result) return [];

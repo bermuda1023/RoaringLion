@@ -1,11 +1,14 @@
+import { useContext } from 'react';
 import type { ConstraintBaselineReadout as Eval } from '../types/contracts';
 import {
   baselineHeadroomLabel,
   formatBaselineCurrent,
   formatBaselineTarget,
 } from '../utils/optimizerBaseline';
+import { BookCurrency } from '../utils/moneyContext';
 
 export function ConstraintBaselineChip({ ev, compact }: { ev: Eval | undefined; compact?: boolean }) {
+  const currency = useContext(BookCurrency);
   if (!ev) {
     return (
       <span className="baseline-chip pending" data-testid="baseline-chip-pending">
@@ -24,12 +27,12 @@ export function ConstraintBaselineChip({ ev, compact }: { ev: Eval | undefined; 
       <span className={`baseline-status ${pass ? 'pass' : 'breach'}`}>{pass ? 'Pass' : 'Breach'}</span>
       {!compact && (
         <span className="baseline-values">
-          Book {formatBaselineCurrent(ev)}
+          Book {formatBaselineCurrent(ev, currency)}
           {ev.comparator === '<=' ? ' ≤ ' : ' ≥ '}
-          {formatBaselineTarget(ev)}
+          {formatBaselineTarget(ev, currency)}
         </span>
       )}
-      <span className="baseline-delta">{baselineHeadroomLabel(ev)}</span>
+      <span className="baseline-delta">{baselineHeadroomLabel(ev, currency)}</span>
     </span>
   );
 }

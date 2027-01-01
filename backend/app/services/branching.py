@@ -89,6 +89,8 @@ def apply_branch_overrides(programmes: list[ProgrammeDeal], branch: BranchOut) -
         if p.programme_id in branch.signed_line_overrides:
             new_line = float(branch.signed_line_overrides[p.programme_id])
             p_copy.signed_line = new_line
+            # A layer with no line of its own takes the contract line, so the branch moves that too.
+            p_copy.contract_signed_line = new_line
             for node in p_copy.graph.nodes:
                 if "placedShare" in node.params:
                     node.params["placedShare"] = new_line

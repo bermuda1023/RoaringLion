@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import type { OptimizerCandidatesPage, OptimizerLayerCatalogItem } from '../types/contracts';
-import { fmtInt, fmtMoneyM, fmtRatioPct } from '../utils/format';
+import { fmtInt, fmtRatioPct, type MoneyFormat } from '../utils/format';
+import { useBookMoney } from '../utils/moneyContext';
 import { LABEL_SEP } from '../utils/nodeLabels';
 import {
   clampSharePct,
@@ -53,7 +54,7 @@ export function shortLayerLabel(layer: Pick<OptimizerLayerCatalogItem, 'layerNam
   return (layer.layerStructure && named[layer.layerStructure]) || 'Layer';
 }
 
-function glanceMoney(value: number | null | undefined, digits: number): string {
+function moneyText(value: number | null | undefined, digits: number, fmtMoneyM: MoneyFormat['fmtMoneyM']): string {
   if (value == null || !Number.isFinite(value)) return '—';
   return fmtMoneyM(value, digits);
 }
@@ -159,6 +160,8 @@ export function OptimizerCandidatesTable({
   rowConflicts = {},
   keepInForceHedges = true,
 }: OptimizerCandidatesTableProps) {
+  const { fmtMoneyM } = useBookMoney();
+  const glanceMoney = (value: number | null | undefined, digits: number) => moneyText(value, digits, fmtMoneyM);
   const [sort, setSort] = useState<TableSort | null>(null);
   const listed = listedLayers(page);
   const viewRows = useMemo<ListedRow[]>(() => {

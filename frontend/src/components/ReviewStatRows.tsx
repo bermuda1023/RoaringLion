@@ -1,6 +1,6 @@
 import { Fragment, useState } from 'react';
 import type { NodeViewMetrics, RegionPerilContribution } from '../types/contracts';
-import { fmtMoneyB, fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
+import { fmtPct, fmtRatioPct, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { SortableTh } from './SortableTh';
 
@@ -220,8 +220,9 @@ export function contributionLines(
   return lines.length < 2 ? [] : lines;
 }
 
-function lossFmt(nodeType: string) {
-  return nodeType === 'INDUSTRY_INDEX_SOURCE' ? fmtMoneyB : fmtMoneyM;
+function lossFmt(nodeType: string, currency: string | undefined) {
+  // An industry index stays in its own currency (US dollars), whatever the deal is in.
+  return nodeType === 'INDUSTRY_INDEX_SOURCE' ? moneyIn().fmtMoneyB : moneyIn(currency).fmtMoneyM;
 }
 
 export function ReviewStatRows({
@@ -255,7 +256,7 @@ export function ReviewStatRows({
   return (
     <>
       {rows.map(({ u, a, layerCode }) => {
-        const fmtLoss = lossFmt(u.nodeType);
+        const fmtLoss = lossFmt(u.nodeType, u.currency);
         const primaryLines = collectPrimaryLines(u.contributions, a.contributions);
         const unionKeys = new Set(primaryLines.map((l) => l.regionPeril));
         for (const mc of cols.slice(1)) {

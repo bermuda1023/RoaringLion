@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type ProgrammeProfile } from '../api/client';
 import { rememberedAuditName } from '../audit/rememberedName';
 import { escapeHtml } from '../utils/escapeHtml';
-import { fmtMoneyM, fmtPct } from '../utils/format';
+import { fmtPct, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { chartTheme } from './chartTheme';
 import { SortableTh } from './SortableTh';
@@ -238,6 +238,7 @@ function ViewCard({
   selected,
   onSelect,
   testId,
+  currency,
 }: {
   title: string;
   detail: string;
@@ -245,7 +246,9 @@ function ViewCard({
   selected: boolean;
   onSelect: () => void;
   testId: string;
+  currency?: string;
 }) {
+  const { fmtMoneyM } = moneyIn(currency);
   const rate = method?.programmeRateChangePct;
   return (
     <button
@@ -321,6 +324,7 @@ export function ProgrammeRateChange({
   expectedVersion?: number;
   onSaved?: (savedProfile?: ProgrammeProfile) => void;
 }) {
+  const { fmtMoneyM } = moneyIn(comparison?.currency);
   const [viewName, setViewName] = useState<'ADJUSTED' | 'UNADJUSTED'>('ADJUSTED');
   const [layerSort, setLayerSort] = useState<TableSort | null>(null);
   const savedBasis = comparison?.basis || PRIMARY_METHOD;
@@ -523,6 +527,7 @@ export function ProgrammeRateChange({
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
             <ViewCard
+              currency={comparison?.currency}
               testId="rate-change-adjusted"
               title="Adjusted"
               detail="After the house uplift"
@@ -531,6 +536,7 @@ export function ProgrammeRateChange({
               onSelect={() => setViewName('ADJUSTED')}
             />
             <ViewCard
+              currency={comparison?.currency}
               testId="rate-change-unadjusted"
               title="Unadjusted"
               detail="Before the house uplift"

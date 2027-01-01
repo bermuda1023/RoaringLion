@@ -4,11 +4,12 @@ import { api, apiUrl, fetchJson, postJson, type ContractFull, type ProgrammeProf
 import { CedentSuggestInput } from '../components/CedentSuggestInput';
 import { CreatableCombobox } from '../components/CreatableCombobox';
 import { CreditRatingSelect, StrictNameSelect } from '../components/StrictNameSelect';
+import { ContractBrokerageField } from '../components/ContractBrokerageField';
 import { ContractLayersEditor } from '../components/ContractLayersEditor';
 import { SortableTh } from '../components/SortableTh';
 import { ExposureMap, type ExposureMapPoint } from '../components/ExposureMap';
 import { ProgrammeRateChange, type RateChangeComparison } from '../components/ProgrammeRateChange';
-import { fmtInt, fmtMoneyB, fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
+import { fmtInt, fmtMoneyM, fmtNum, fmtPct, fmtPts, fmtRatioPct, moneyIn } from '../utils/format';
 import { displayedProgrammeRarc, NO_LOSS_FILE_NOTE } from '../utils/layerRollup';
 import '../styles/kraken-workflows.css';
 import { AuditTrail } from '../components/AuditTrail';
@@ -141,19 +142,19 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
     get: (c) => (c.estimatedSignedLine == null ? null : c.estimatedSignedLine * 100),
   },
   { key: 'signed', label: 'Signed', title: 'Signed line, percent', kind: 'num', get: (c) => c.signedLine * 100 },
-  { key: 'brokerage', label: 'Brokerage', title: 'Saved brokerage, percent', kind: 'num', get: (c) => c.brokeragePct * 100 },
+  { key: 'brokerage', label: 'Brokerage', title: 'Brokerage averaged over the layers, weighted by premium, percent', kind: 'num', get: (c) => c.brokeragePct * 100 },
   { key: 'layers', label: 'Lyr', title: 'Number of layers', kind: 'num', get: (c) => layerCount(c) },
   {
     key: 'limit',
     label: 'Our Limit',
-    title: 'Our limit, $M. Each layer’s 100% limit times our share (signed line when the deal is bound, planned, or closed; otherwise the estimated signed line, then a positive signed line, then the written line), summed.',
+    title: 'Our limit in millions, in the deal’s own currency. Each layer’s 100% limit times our share (signed line when the deal is bound, planned, or closed; otherwise the estimated signed line, then a positive signed line, then the written line), summed.',
     kind: 'num',
     get: (c) => programmeOurAmount(c).ourLimit,
   },
   {
     key: 'prem',
     label: 'Our Premium',
-    title: 'Our premium, $M. Each layer’s 100% deposit premium times the same share, summed.',
+    title: 'Our premium in millions, in the deal’s own currency. Each layer’s 100% deposit premium times the same share, summed.',
     kind: 'num',
     get: (c) => programmeOurAmount(c).ourPremium,
   },
@@ -344,6 +345,8 @@ export function ContractManager({
   const [newInceptionDate, setNewInceptionDate] = useState('');
   const [newExpiryDate, setNewExpiryDate] = useState('');
   const [newSnapshotDate, setNewSnapshotDate] = useState('');
+  /** Percent text. Blank means: use the average of the layer rates, which is shown beside it. */
+  const [newContractBrokerage, setNewContractBrokerage] = useState('');
   const [newLayers, setNewLayers] = useState<NewDealLayer[]>([emptyLayer()]);
   const [regionPeril, setRegionPeril] = useState('');
 
@@ -417,6 +420,7 @@ export function ContractManager({
     setNewInceptionDate('');
     setNewExpiryDate('');
     setNewSnapshotDate('');
+    setNewContractBrokerage('');
     setNewLayers([emptyLayer()]);
     setRegionPeril('');
   };
@@ -565,6 +569,15 @@ export function ContractManager({
       : null,
     attachment: layerAttachments.every((v) => v != null) ? Math.min(...layerAttachments.map((v) => v ?? 0)) : null,
   };
+  // The rate the server works out for the contract when none is typed: layer rates weighted by 100% premium.
+  const newLayerBrokerages = newLayers.map((l) => numOrNull(l.brokeragePct));
+  const newLayerBrokerageAverage = newLayerBrokerages.every((v) => v != null)
+    ? newDealTotals.premium
+      ? newLayerBrokerages.reduce<number>((sum, v, i) => sum + (v ?? 0) * (layerPremiums[i] ?? 0), 0) /
+        layerPremiums.reduce<number>((sum, v) => sum + (v ?? 0), 0)
+      : newLayerBrokerages.reduce<number>((sum, v) => sum + (v ?? 0), 0) / newLayerBrokerages.length
+    : null;
+  const newContractRatePct = newContractBrokerage.trim() === '' ? null : Number(newContractBrokerage);
   const pctOk = (v: number, max = 100) => Number.isFinite(v) && v >= 0 && v <= max;
   const rarcOk = (raw: string) => {
     if (raw.trim() === '') return true;
@@ -585,6 +598,7 @@ export function ContractManager({
     (!snapshotRequired || Boolean(newSnapshotDate)) &&
     regionPeril !== '' &&
     newLayerCodesUnique &&
+    (newContractRatePct == null || pctOk(newContractRatePct, 90)) &&
     newLayers.every((l) => {
       const limit = numOrNull(l.limit);
       const attachment = numOrNull(l.attachment);
@@ -653,6 +667,8 @@ export function ContractManager({
                 }, 0)
                 .toFixed(4),
             ),
+        // Sent only when typed. Otherwise the server takes the average of the layer rates, once.
+        ...(newContractRatePct == null ? {} : { contractBrokeragePct: newContractRatePct / 100 }),
         layers: newLayers.map((l) => {
           const limit = numOrNull(l.limit) ?? 0;
           const attachment = numOrNull(l.attachment) ?? 0;
@@ -723,6 +739,19 @@ export function ContractManager({
       });
       qc.invalidateQueries({ queryKey: ['contracts'] });
       qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['deal-analytics', vars.id] });
+      qc.invalidateQueries({ queryKey: ['contractDossier', vars.id] });
+    },
+  });
+
+  const saveContractRateMut = useMutation({
+    mutationFn: ({ id, rate, version }: { id: string; rate: number; version?: number }) =>
+      api.updateContract(id, { contractBrokeragePct: rate, expectedVersion: version }),
+    onSuccess: (_saved, vars) => {
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['programmes'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
+      qc.invalidateQueries({ queryKey: ['dagEval'] });
       qc.invalidateQueries({ queryKey: ['deal-analytics', vars.id] });
       qc.invalidateQueries({ queryKey: ['contractDossier', vars.id] });
     },
@@ -837,6 +866,8 @@ export function ContractManager({
   });
 
   const d = dossierQ.data;
+  const dealMoney = moneyIn(d?.contract.currency);
+  const exposureMoney = moneyIn(d?.exposureLink?.currency ?? d?.contract.currency);
   const dossierOurs = d?.contract ? programmeOurAmount(d.contract) : null;
   const dealStatusPreview = d?.contract ? previewDealStatusChange(d.contract, draftStatus) : null;
   const dossierLeftOut = d?.contract ? layersLeftOutOfDealTotal(d.contract) : [];
@@ -1205,6 +1236,27 @@ export function ContractManager({
                     : '—'}{' '}
                   ROL
                 </span>
+                {newDirection !== 'EXTERNAL_RETRO' && (
+                  <label
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--text-muted)' }}
+                    title="The contract's own rate. A layer added later with no rate of its own is priced at it. Left blank, it is the average of the layer rates above, weighted by premium."
+                  >
+                    Contract brokerage (%)
+                    <input
+                      type="number"
+                      step="0.5"
+                      min={0}
+                      max={90}
+                      value={newContractBrokerage}
+                      placeholder={newLayerBrokerageAverage == null ? '' : fmtNum(newLayerBrokerageAverage, 2)}
+                      onChange={(e) => setNewContractBrokerage(e.target.value)}
+                      style={{ width: 72 }}
+                    />
+                    {newContractBrokerage.trim() === '' && newLayerBrokerageAverage != null && (
+                      <span data-testid="new-deal-derived-brokerage">blank = {fmtNum(newLayerBrokerageAverage, 2)}% from the layers</span>
+                    )}
+                  </label>
+                )}
                 <button className="btn" style={{ marginLeft: 'auto' }} onClick={() => createMut.mutate()} disabled={!newDealValid || createMut.isPending}>
                   {createMut.isPending ? 'Saving…' : 'Save Contract'}
                 </button>
@@ -1519,7 +1571,7 @@ export function ContractManager({
                           return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{fmtRatioPct(c.signedLine, 1)}</td>;
                         case 'brokerage':
                           return (
-                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" data-testid={`brokerage-${c.programmeId}`} title="Saved brokerage">
+                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" data-testid={`brokerage-${c.programmeId}`} title="Brokerage averaged over the layers, weighted by premium">
                               {fmtRatioPct(c.brokeragePct, 1)}
                             </td>
                           );
@@ -1527,14 +1579,14 @@ export function ContractManager({
                           return <td key={col.key} data-col={col.key} data-label={col.label} className="num">{layerCount(c)}</td>;
                         case 'limit':
                           return (
-                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" title={ourShareTitle(ours, 'limit')}>
-                              {fmtMoneyM(ours.ourLimit, 1)}
+                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" title={ourShareTitle(ours, 'limit', c.currency)}>
+                              {fmtMoneyM(ours.ourLimit, 1, { currency: c.currency })}
                             </td>
                           );
                         case 'prem':
                           return (
-                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" title={ourShareTitle(ours, 'premium')}>
-                              {fmtMoneyM(ours.ourPremium, 2)}
+                            <td key={col.key} data-col={col.key} data-label={col.label} className="num" title={ourShareTitle(ours, 'premium', c.currency)}>
+                              {fmtMoneyM(ours.ourPremium, 2, { currency: c.currency })}
                             </td>
                           );
                         case 'rol':
@@ -1738,18 +1790,18 @@ export function ContractManager({
 
           {/* Executive Programme KPI Ribbon */}
           <div className="grid-kpi" data-testid="programme-summary-metrics">
-            <div className="kpi" title={dossierOurs ? ourShareTitle(dossierOurs, 'limit') : undefined}>
+            <div className="kpi" title={dossierOurs ? ourShareTitle(dossierOurs, 'limit', d.contract.currency) : undefined}>
               <div className="kpi-label">Our Limit</div>
-              <div className="kpi-val">{fmtMoneyM(dossierOurs?.ourLimit, 1)}</div>
+              <div className="kpi-val">{dealMoney.fmtMoneyM(dossierOurs?.ourLimit, 1)}</div>
               <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                100% limit: {fmtMoneyM(dossierOurs?.limit100, 2)}
+                100% limit: {dealMoney.fmtMoneyM(dossierOurs?.limit100, 2)}
               </div>
             </div>
-            <div className="kpi" title={dossierOurs ? ourShareTitle(dossierOurs, 'premium') : undefined}>
+            <div className="kpi" title={dossierOurs ? ourShareTitle(dossierOurs, 'premium', d.contract.currency) : undefined}>
               <div className="kpi-label">Our Premium</div>
-              <div className="kpi-val">{fmtMoneyM(dossierOurs?.ourPremium, 2)}</div>
+              <div className="kpi-val">{dealMoney.fmtMoneyM(dossierOurs?.ourPremium, 2)}</div>
               <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                100% deposit: {fmtMoneyM(dossierOurs?.premium100, 2)}
+                100% deposit: {dealMoney.fmtMoneyM(dossierOurs?.premium100, 2)}
               </div>
             </div>
             <div className="kpi" title="Rate on Line (Deposit Premium / Limit) alongside Adjusted Expected Loss Ratio (EL / Premium).">
@@ -1780,7 +1832,7 @@ export function ContractManager({
             >
               <div className="kpi-label">Modelled EL (Adj)</div>
               <div className="kpi-val" data-testid="programme-header-el" style={{ color: totalAdjEl == null ? 'var(--text-muted)' : 'var(--accent)' }}>
-                {totalAdjEl == null ? 'unknown' : fmtMoneyM(totalAdjEl, 2)}
+                {totalAdjEl == null ? 'unknown' : dealMoney.fmtMoneyM(totalAdjEl, 2)}
               </div>
               {(noLossData || lossDataIncomplete) && (
                 <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{NO_LOSS_FILE_NOTE}</div>
@@ -1792,6 +1844,19 @@ export function ContractManager({
                 {fmtRatioPct(d.contract.signedLine, 1)} / {fmtRatioPct(d.contract.writtenLine, 1)}
               </div>
             </div>
+            <ContractBrokerageField
+              key={`${d.contract.programmeId}:${d.contract.version}`}
+              contractRate={d.contract.contractBrokeragePct}
+              layerAverage={d.contract.brokeragePct}
+              isHedge={d.contract.isHedge}
+              saving={saveContractRateMut.isPending}
+              error={
+                saveContractRateMut.isError && saveContractRateMut.variables?.id === d.contract.programmeId
+                  ? (saveContractRateMut.error as Error).message
+                  : undefined
+              }
+              onSave={(rate) => saveContractRateMut.mutate({ id: d.contract.programmeId, rate, version: d.contract.version })}
+            />
           </div>
           {dossierLeftOut.length > 0 && (
             <p data-testid="layers-outside-deal-total" style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--text-muted)' }}>
@@ -1800,7 +1865,7 @@ export function ContractManager({
                 : 'Not in the deal total'}
               {': '}
               {dossierLeftOut
-                .map((row) => `${row.label} · ${row.statusLabel} · 100% ${fmtMoneyM(row.limit100, 2)} / ${fmtMoneyM(row.premium100, 2)}`)
+                .map((row) => `${row.label} · ${row.statusLabel} · 100% ${dealMoney.fmtMoneyM(row.limit100, 2)} / ${dealMoney.fmtMoneyM(row.premium100, 2)}`)
                 .join('; ')}
             </p>
           )}
@@ -2241,10 +2306,10 @@ export function ContractManager({
                     <thead>
                       <tr>
                         <SortableTh column="year" sort={uySort} onSort={onUySort}>Underwriting Year</SortableTh>
-                        <SortableTh column="limit" sort={uySort} onSort={onUySort} className="num" title="Our limit, $M. Prior year is the stored 100% limit times the stored signed line.">
+                        <SortableTh column="limit" sort={uySort} onSort={onUySort} className="num" title={`Our limit, ${dealMoney.unitM}. Prior year is the stored 100% limit times the stored signed line.`}>
                           Our Limit
                         </SortableTh>
-                        <SortableTh column="gwp" sort={uySort} onSort={onUySort} className="num" title="Our premium, $M, on the same share as Our Limit.">
+                        <SortableTh column="gwp" sort={uySort} onSort={onUySort} className="num" title={`Our premium, ${dealMoney.unitM}, on the same share as Our Limit.`}>
                           Our Premium
                         </SortableTh>
                         <SortableTh column="rol" sort={uySort} onSort={onUySort} className="num">ROL</SortableTh>
@@ -2298,16 +2363,16 @@ export function ContractManager({
                         row.current ? (
                           <tr key="current">
                             <td style={{ fontWeight: 600 }}>{row.label}</td>
-                            <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(row.limit, 1)}</td>
-                            <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(row.gwp, 2)}</td>
+                            <td className="num" style={{ fontWeight: 600 }}>{dealMoney.fmtMoneyM(row.limit, 1)}</td>
+                            <td className="num" style={{ fontWeight: 600 }}>{dealMoney.fmtMoneyM(row.gwp, 2)}</td>
                             <td className="num" style={{ fontWeight: 600 }}>{(d.contract.rol * 100).toFixed(2)}%</td>
                             <td className="num" style={{ fontWeight: 600 }}>{(d.contract.signedLine * 100).toFixed(0)}%</td>
                           </tr>
                         ) : (
                           <tr key="prior">
                             <td style={{ color: 'var(--text-muted)' }}>{row.label}</td>
-                            <td className="num">{fmtMoneyM(row.limit, 1)}</td>
-                            <td className="num">{fmtMoneyM(row.gwp, 2)}</td>
+                            <td className="num">{dealMoney.fmtMoneyM(row.limit, 1)}</td>
+                            <td className="num">{dealMoney.fmtMoneyM(row.gwp, 2)}</td>
                             <td className="num">
                               {draftProfile.priorYearRolPct != null ? `${draftProfile.priorYearRolPct.toFixed(2)}%` : '—'}
                             </td>
@@ -2400,9 +2465,9 @@ export function ContractManager({
                       <SortableTh column="code" sort={renewalSort} onSort={onRenewalSort} title="Unique code">Code</SortableTh>
                       <SortableTh column="programme" sort={renewalSort} onSort={onRenewalSort}>Programme</SortableTh>
                       <SortableTh column="status" sort={renewalSort} onSort={onRenewalSort}>Status</SortableTh>
-                      <SortableTh column="limit" sort={renewalSort} onSort={onRenewalSort} className="num" title="Our limit, $M">Our Limit</SortableTh>
-                      <SortableTh column="dlim" sort={renewalSort} onSort={onRenewalSort} className="num" title="Year on year change in our limit, $M">Δ Our Lim</SortableTh>
-                      <SortableTh column="gwp" sort={renewalSort} onSort={onRenewalSort} className="num" title="Our premium, $M, on the same share as Our Limit">Our Premium</SortableTh>
+                      <SortableTh column="limit" sort={renewalSort} onSort={onRenewalSort} className="num" title={`Our limit, ${dealMoney.unitM}`}>Our Limit</SortableTh>
+                      <SortableTh column="dlim" sort={renewalSort} onSort={onRenewalSort} className="num" title={`Year on year change in our limit, ${dealMoney.unitM}`}>Δ Our Lim</SortableTh>
+                      <SortableTh column="gwp" sort={renewalSort} onSort={onRenewalSort} className="num" title={`Our premium, ${dealMoney.unitM}, on the same share as Our Limit`}>Our Premium</SortableTh>
                       <SortableTh column="rol" sort={renewalSort} onSort={onRenewalSort} className="num" title="Rate on line">ROL</SortableTh>
                       <SortableTh column="drol" sort={renewalSort} onSort={onRenewalSort} className="num" title="Year on year ROL change, points">Δ ROL</SortableTh>
                       <SortableTh column="sign" sort={renewalSort} onSort={onRenewalSort} className="num" title="Signed line">Sign</SortableTh>
@@ -2453,11 +2518,11 @@ export function ContractManager({
                         <td style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--accent-soft)' }}>{row.uniqueCode}</td>
                         <td>{row.programmeName}</td>
                         <td><span className={`badge status-${String(row.status).toLowerCase()}`}>{row.status}</span></td>
-                        <td className="num">{fmtMoneyM(row.ourLimit, 1)}</td>
+                        <td className="num">{dealMoney.fmtMoneyM(row.ourLimit, 1)}</td>
                         <td className="num" style={{ color: row.yoyOurLimitDeltaM == null ? 'var(--text-faint)' : row.yoyOurLimitDeltaM >= 0 ? 'var(--positive)' : 'var(--negative)' }}>
-                          {fmtMoneyM(row.yoyOurLimitDeltaM, 1, { signed: true })}
+                          {dealMoney.fmtMoneyM(row.yoyOurLimitDeltaM, 1, { signed: true })}
                         </td>
-                        <td className="num">{fmtMoneyM(row.ourPremium, 2)}</td>
+                        <td className="num">{dealMoney.fmtMoneyM(row.ourPremium, 2)}</td>
                         <td className="num">{fmtPct(row.rolPct, 2)}</td>
                         <td className="num" style={{ color: row.yoyRolDeltaPts == null ? 'var(--text-faint)' : row.yoyRolDeltaPts >= 0 ? 'var(--positive)' : 'var(--negative)' }}>
                           {fmtPts(row.yoyRolDeltaPts, 2)}
@@ -2544,7 +2609,7 @@ export function ContractManager({
                   <>
                     <div style={{ fontSize: 12, marginBottom: 8 }}>
                       <strong>EDM:</strong> <code>{d.exposureLink.edmDatabaseName}</code> ·{' '}
-                      <strong>Total TIV:</strong> {fmtMoneyB(d.exposureLink.totalTivM / 1000, 2)} ·{' '}
+                      <strong>Total TIV:</strong> {exposureMoney.fmtMoneyB(d.exposureLink.totalTivM / 1000, 2)} ·{' '}
                       <span style={{ color: 'var(--text-muted)' }}>Server: {d.exposureLink.serverName}</span>
                       {d.exposureLink.linkedViaCatModelJob && (
                         <span style={{ color: 'var(--teal)', marginLeft: 8 }}>
@@ -2566,7 +2631,7 @@ export function ContractManager({
                       <thead>
                         <tr>
                           <SortableTh column="rp" sort={exposureSort} onSort={onExposureSort}>Region-Peril</SortableTh>
-                          <SortableTh column="tiv" sort={exposureSort} onSort={onExposureSort} className="num">Exposed TIV ($M)</SortableTh>
+                          <SortableTh column="tiv" sort={exposureSort} onSort={onExposureSort} className="num">Exposed TIV ({exposureMoney.unitM})</SortableTh>
                           <SortableTh column="share" sort={exposureSort} onSort={onExposureSort} className="num">Share of TIV</SortableTh>
                         </tr>
                       </thead>
@@ -2585,7 +2650,7 @@ export function ContractManager({
                         }).map(([rp, tiv]) => (
                           <tr key={rp}>
                             <td style={{ color: 'var(--accent-soft)', fontWeight: 600 }}>{rp}</td>
-                            <td className="num">{fmtMoneyM(Number(tiv), 0)}</td>
+                            <td className="num">{exposureMoney.fmtMoneyM(Number(tiv), 0)}</td>
                             <td className="num">
                               {fmtPct((Number(tiv) / Math.max(d.exposureLink!.totalTivM, 1)) * 100, 1)}
                             </td>

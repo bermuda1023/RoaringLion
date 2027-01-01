@@ -22,6 +22,7 @@ import roaring_lion_engine as rle
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import Field
 
+from app.engine.pricing_link import validate_layer_brokerage
 from app.engine.slice_runner import (
     DEFAULT_RETURN_PERIODS,
     evaluate_portfolio_rollup,
@@ -247,6 +248,10 @@ def create_public_api_router(
             uplift_set=uplift_set,
             graph=req.graph,
         )
+        try:
+            validate_layer_brokerage(req.graph)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         dedup_views = list(dict.fromkeys(req.views or [ViewOfRisk.UNADJUSTED, ViewOfRisk.ADJUSTED]))
         ephemeral_lineage = LineageRegistry(persist=False)
         try:

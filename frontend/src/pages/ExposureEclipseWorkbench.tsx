@@ -69,7 +69,7 @@ import {
 import '../styles/workbench-scope.css';
 import '../styles/exposure-eclipse.css';
 import type { ProgrammeDeal } from '../types/contracts';
-import { fmtMoneyB, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
+import { fmtNum, fmtPct, fmtRatioPct, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { csvTextCell } from '../utils/csvCell';
 
@@ -2353,10 +2353,17 @@ export function ExposureEclipseWorkbench({
     }
   };
 
+  // The currency of what is on the map and in the side panels now.
+  const shownCurrency = industryActive ? 'USD' : subView === 'portfolio' ? portfolioQ.data?.currency : detail?.currency;
+  const { fmtMoneyM, fmtMoneyB, unitM } = moneyIn(shownCurrency);
+  const pushMoney = moneyIn(pushRes?.currency ?? detail?.currency);
+  const stressMoney = moneyIn(stressResult?.currency);
+
   const handleExportImpactCsv = () => {
     if (!impactData) return;
+    const { unitM } = moneyIn(impactData.currency);
     const rows = [
-      ['GEOID', 'County', 'State', 'Peak Wind (kt)', 'TS %', 'Cat1 %', 'Cat2 %', 'Cat3 %', 'Cat4 %', 'Cat5 %', 'TIV ($M)', 'Exposed %', 'Loss Mean ($M)', 'Loss Low ($M)', 'Loss High ($M)'],
+      ['GEOID', 'County', 'State', 'Peak Wind (kt)', 'TS %', 'Cat1 %', 'Cat2 %', 'Cat3 %', 'Cat4 %', 'Cat5 %', `TIV (${unitM})`, 'Exposed %', `Loss Mean (${unitM})`, `Loss Low (${unitM})`, `Loss High (${unitM})`],
       ...pricedCounties.map((c) => {
         const pct = (cat: number) => String(Math.round((c.windBands.find((b) => b.category === cat)?.areaFraction ?? 0) * 1000) / 10);
         return [
@@ -2384,8 +2391,9 @@ export function ExposureEclipseWorkbench({
 
   const handleExportStressCsv = () => {
     if (!stressResult) return;
+    const { unitM } = moneyIn(stressResult.currency);
     const rows = [
-      ['Programme ID', 'Cedent', 'Programme', 'Office', 'Status', 'Direction', 'Structure', 'Demo data', 'Exposed TIV ($M)', 'Peak Wind (mph)', 'Ground-Up Loss ($M)', 'Ceded Loss ($M)', 'Impact Status', 'Top County'],
+      ['Programme ID', 'Cedent', 'Programme', 'Office', 'Status', 'Direction', 'Structure', 'Demo data', `Exposed TIV (${unitM})`, 'Peak Wind (mph)', `Ground-Up Loss (${unitM})`, `Ceded Loss (${unitM})`, 'Impact Status', 'Top County'],
       ...stressResult.programmes.map((p) => [
         csvTextCell(p.programmeId),
         csvTextCell(p.cedentName),
@@ -2420,9 +2428,9 @@ export function ExposureEclipseWorkbench({
             'Geography ID',
             'Name',
             'Region',
-            csvTextCell(`${activeMapDiff.baselineLabel} ($M)`),
-            csvTextCell(`${activeMapDiff.currentLabel} ($M)`),
-            'Delta TIV ($M)',
+            csvTextCell(`${activeMapDiff.baselineLabel} (${unitM})`),
+            csvTextCell(`${activeMapDiff.currentLabel} (${unitM})`),
+            `Delta TIV (${unitM})`,
             'Delta (%)',
             'Locations',
             'Perils',
@@ -2445,7 +2453,7 @@ export function ExposureEclipseWorkbench({
           }),
         ]
       : [
-          ['Geography ID', 'Name', 'Region', 'TIV ($M)', 'Locations', 'Perils'],
+          ['Geography ID', 'Name', 'Region', `TIV (${unitM})`, 'Locations', 'Perils'],
           ...mapPoints.map((p) => [
             csvTextCell(p.geographyId),
             csvTextCell(p.name),
@@ -3780,7 +3788,7 @@ export function ExposureEclipseWorkbench({
                         color: diffUnit === u ? '#fff' : 'var(--ee-ink-700)',
                       }}
                     >
-                      {u === 'PCT' ? 'Δ %' : 'Δ $M'}
+                      {u === 'PCT' ? 'Δ %' : `Δ ${unitM}`}
                     </button>
                   ))}
                 </div>
@@ -3937,7 +3945,7 @@ export function ExposureEclipseWorkbench({
                             color: diffUnit === u ? '#fff' : 'var(--ee-ink-700)',
                           }}
                         >
-                          {u === 'USD_M' ? 'Δ $M' : 'Δ %'}
+                          {u === 'USD_M' ? `Δ ${unitM}` : 'Δ %'}
                         </button>
                       ))}
                     </div>
@@ -3970,7 +3978,7 @@ export function ExposureEclipseWorkbench({
                   {stressResult && (
                     <>
                       {' '}· Net Book Loss:{' '}
-                      <strong style={{ color: '#5eead4' }}>{fmtMoneyM(stressResult.summary.netBookLossM, 1)}</strong> (
+                      <strong style={{ color: '#5eead4' }}>{stressMoney.fmtMoneyM(stressResult.summary.netBookLossM, 1)}</strong> (
                       {stressResult.summary.programmesImpacted} impacted)
                     </>
                   )}
@@ -4000,7 +4008,7 @@ export function ExposureEclipseWorkbench({
                   ) : (
                     <>
                       No geographic overlap with {detail?.cedentName} · Exposed TIV:{' '}
-                      <strong style={{ color: '#cbd5e1' }}>$0.0m</strong> (0%)
+                      <strong style={{ color: '#cbd5e1' }}>{fmtMoneyM(0, 1)}</strong> (0%)
                     </>
                   )}
                 </div>
@@ -4259,7 +4267,7 @@ export function ExposureEclipseWorkbench({
                         <div>
                           <div style={{ fontSize: 10, color: '#94a3b8' }}>In-Shape TIV</div>
                           <strong style={{ color: '#5eead4', fontSize: 14 }}>
-                            {fmtMoneyM(drawnShapeTivQ.data.totalTivM, 1)}
+                            {moneyIn(drawnShapeTivQ.data.currency).fmtMoneyM(drawnShapeTivQ.data.totalTivM, 1)}
                           </strong>
                         </div>
                         <div>
@@ -4827,8 +4835,8 @@ export function ExposureEclipseWorkbench({
                         <div className="ee-kpi-box-val">
                           {pushRes
                             ? pushRes.exposedTivM >= 1000
-                              ? fmtMoneyB(pushRes.exposedTivM / 1000, 2)
-                              : fmtMoneyM(pushRes.exposedTivM, 1)
+                              ? pushMoney.fmtMoneyB(pushRes.exposedTivM / 1000, 2)
+                              : pushMoney.fmtMoneyM(pushRes.exposedTivM, 1)
                             : detail.totalTivM >= 1000
                               ? fmtMoneyB(detail.totalTivM / 1000, 2)
                               : fmtMoneyM(detail.totalTivM, 1)}
@@ -4839,7 +4847,7 @@ export function ExposureEclipseWorkbench({
                       </div>
                       <div className="ee-kpi-box">
                         <div className="ee-kpi-box-label">Ground-Up Loss</div>
-                        <div className="ee-kpi-box-val">{pushRes ? fmtMoneyM(pushRes.groundUpLossM, 2) : '—'}</div>
+                        <div className="ee-kpi-box-val">{pushRes ? pushMoney.fmtMoneyM(pushRes.groundUpLossM, 2) : '—'}</div>
                         <div className="ee-kpi-box-sub">
                           {pushRes
                             ? `DR ${fmtPct(pushRes.effectiveDamageRatio * 100, 2)} · Tag ${eventRegion}-${eventPeril}`
@@ -4849,11 +4857,11 @@ export function ExposureEclipseWorkbench({
                       <div className="ee-kpi-box">
                         <div className="ee-kpi-box-label">Ceded Loss (Our Share)</div>
                         <div className="ee-kpi-box-val" style={{ color: 'var(--ee-brand-700)' }}>
-                          {primaryScenario ? fmtMoneyM(primaryScenario.totalCededM, 2) : '—'}
+                          {primaryScenario ? pushMoney.fmtMoneyM(primaryScenario.totalCededM, 2) : '—'}
                         </div>
                         <div className="ee-kpi-box-sub">
                           {primaryScenario
-                            ? `Net Retained ${fmtMoneyM(primaryScenario.cedentNetLossM, 1)}`
+                            ? `Net Retained ${pushMoney.fmtMoneyM(primaryScenario.cedentNetLossM, 1)}`
                             : `${detail.layers.length} layers`}
                         </div>
                       </div>
@@ -4924,21 +4932,21 @@ export function ExposureEclipseWorkbench({
                               {p.name}
                             </option>
                           ))}
-                          <option value="__direct__">Custom Direct Loss ($M)…</option>
+                          <option value="__direct__">Custom Direct Loss ({unitM})…</option>
                         </select>
                       </div>
 
                       {mode === 'DIRECT_LOSS' && (
                         <div>
                           <div style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ee-ink-600)', marginBottom: 2 }}>
-                            Ground-Up Loss ($M)
+                            Ground-Up Loss ({unitM})
                           </div>
                           <input
                             className="ee-input"
                             type="number"
                             min={0}
                             step={5}
-                            aria-label="Custom direct loss ($M)"
+                            aria-label={`Custom direct loss (${unitM})`}
                             value={directLossM}
                             onChange={(e) => setDirectLossM(Number(e.target.value) || 0)}
                             style={{ width: 92 }}
@@ -5038,7 +5046,7 @@ export function ExposureEclipseWorkbench({
                             Layer-by-Layer Impact — {primaryScenario.label} ({eventRegion}-{eventPeril})
                           </strong>
                           <span style={{ fontSize: 11, color: 'var(--ee-ink-500)' }}>
-                            PCS P10–P90: {fmtMoneyM(pushRes.lossBandM.p10, 1)}–{fmtMoneyM(pushRes.lossBandM.p90, 1)}
+                            PCS P10–P90: {pushMoney.fmtMoneyM(pushRes.lossBandM.p10, 1)}–{pushMoney.fmtMoneyM(pushRes.lossBandM.p90, 1)}
                             {pushRes.deterministicTrace && (
                               <> · Manifest <code>{pushRes.deterministicTrace.manifest.manifestId}</code></>
                             )}
@@ -5093,10 +5101,10 @@ export function ExposureEclipseWorkbench({
                                   )}
                                 </td>
                                 <td style={{ color: 'var(--ee-ink-500)', fontSize: 11 }}>{l.layerType}</td>
-                                <td className="num">{fmtMoneyM(l.deductibleM, 1)}</td>
-                                <td className="num">{fmtMoneyM(l.limitM, 1)}</td>
+                                <td className="num">{pushMoney.fmtMoneyM(l.deductibleM, 1)}</td>
+                                <td className="num">{pushMoney.fmtMoneyM(l.limitM, 1)}</td>
                                 <td className="num">{fmtRatioPct(l.share, 1)}</td>
-                                <td className="num">{fmtMoneyM(l.lossToLayerM, 2)}</td>
+                                <td className="num">{pushMoney.fmtMoneyM(l.lossToLayerM, 2)}</td>
                                 <td
                                   className="num"
                                   style={{
@@ -5104,7 +5112,7 @@ export function ExposureEclipseWorkbench({
                                     color: l.filteredOut ? 'var(--ee-ink-400)' : 'var(--ee-brand-700)',
                                   }}
                                 >
-                                  {fmtMoneyM(l.cededLossM, 2)}
+                                  {pushMoney.fmtMoneyM(l.cededLossM, 2)}
                                 </td>
                                 <td className="num">
                                   {l.filteredOut ? (
@@ -5267,13 +5275,13 @@ export function ExposureEclipseWorkbench({
                             <div className="ee-kpi-box-label">Exposed Book TIV</div>
                             <div className="ee-kpi-box-val">
                               {stressResult.summary.exposedTivM >= 1000
-                                ? fmtMoneyB(stressResult.summary.exposedTivM / 1000, 2)
-                                : fmtMoneyM(stressResult.summary.exposedTivM, 1)}
+                                ? stressMoney.fmtMoneyB(stressResult.summary.exposedTivM / 1000, 2)
+                                : stressMoney.fmtMoneyM(stressResult.summary.exposedTivM, 1)}
                             </div>
                             <div className="ee-kpi-box-sub">
                               {stressResult.summary.programmesEvaluated} programmes · {stressResult.summary.programmesImpacted} impacted
                               {(stressResult.summary.demoTivM ?? 0) > 0 && (stressResult.summary.realTivM ?? 0) > 0
-                                ? ` · Demo data ${fmtMoneyM(stressResult.summary.demoTivM ?? 0, 1)}`
+                                ? ` · Demo data ${stressMoney.fmtMoneyM(stressResult.summary.demoTivM ?? 0, 1)}`
                                 : (stressResult.summary.demoTivM ?? 0) > 0
                                   ? ' · Demo data'
                                   : ''}
@@ -5282,24 +5290,24 @@ export function ExposureEclipseWorkbench({
                           </div>
                           <div className="ee-kpi-box">
                             <div className="ee-kpi-box-label">Total Ground-Up Loss</div>
-                            <div className="ee-kpi-box-val">{fmtMoneyM(stressResult.summary.totalGroundUpLossM, 1)}</div>
+                            <div className="ee-kpi-box-val">{stressMoney.fmtMoneyM(stressResult.summary.totalGroundUpLossM, 1)}</div>
                             <div className="ee-kpi-box-sub">
-                              P10–P90: {fmtMoneyM(stressResult.summary.lossBandM.p10, 0)}–{fmtMoneyM(stressResult.summary.lossBandM.p90, 0)}
+                              P10–P90: {stressMoney.fmtMoneyM(stressResult.summary.lossBandM.p10, 0)}–{stressMoney.fmtMoneyM(stressResult.summary.lossBandM.p90, 0)}
                             </div>
                           </div>
                           <div className="ee-kpi-box">
                             <div className="ee-kpi-box-label">Gross Assumed / Retro</div>
                             <div className="ee-kpi-box-val" style={{ color: 'var(--ee-brand-700)' }}>
-                              {fmtMoneyM(stressResult.summary.grossCededLossM, 2)}
+                              {stressMoney.fmtMoneyM(stressResult.summary.grossCededLossM, 2)}
                             </div>
                             <div className="ee-kpi-box-sub">
-                              Retro Recovery: {fmtMoneyM(stressResult.summary.retroRecoveryM, 2)}
+                              Retro Recovery: {stressMoney.fmtMoneyM(stressResult.summary.retroRecoveryM, 2)}
                             </div>
                           </div>
                           <div className="ee-kpi-box">
                             <div className="ee-kpi-box-label">Net Book Loss</div>
                             <div className="ee-kpi-box-val" style={{ color: stressResult.summary.netBookLossM > 0 ? '#991b1b' : 'var(--ee-ok-700)' }}>
-                              {fmtMoneyM(stressResult.summary.netBookLossM, 2)}
+                              {stressMoney.fmtMoneyM(stressResult.summary.netBookLossM, 2)}
                             </div>
                             <div className="ee-kpi-box-sub">
                               {stressResult.summary.layersAttached} att · {stressResult.summary.layersExhausted} exh · {stressResult.summary.layersFilteredOut} filtered
@@ -5410,10 +5418,10 @@ export function ExposureEclipseWorkbench({
                                     <td><span className={statusBadgeClass(p.status)}>{p.status}</span></td>
                                     <td style={{ fontSize: 11 }}>{p.topCounty ?? '—'}</td>
                                     <td className="num">{p.peakWindMph > 0 ? `${p.peakWindMph.toFixed(0)} mph` : '—'}</td>
-                                    <td className="num">{fmtMoneyM(p.exposedTivM, 0)}</td>
-                                    <td className="num">{fmtMoneyM(p.groundUpLossM, 2)}</td>
+                                    <td className="num">{stressMoney.fmtMoneyM(p.exposedTivM, 0)}</td>
+                                    <td className="num">{stressMoney.fmtMoneyM(p.groundUpLossM, 2)}</td>
                                     <td className="num" style={{ fontWeight: 700, color: p.cededLossM > 0 ? 'var(--ee-brand-700)' : 'var(--ee-ink-400)' }}>
-                                      {fmtMoneyM(p.cededLossM, 2)}
+                                      {stressMoney.fmtMoneyM(p.cededLossM, 2)}
                                     </td>
                                     <td className="num">
                                       <span
@@ -5503,9 +5511,9 @@ export function ExposureEclipseWorkbench({
                                   <td style={{ fontWeight: 600 }}>{c.name}</td>
                                   <td>{c.state}</td>
                                   <td className="num">{c.peakWindMph > 0 ? `${c.peakWindMph.toFixed(1)} mph` : '—'}</td>
-                                  <td className="num">{fmtMoneyM(c.exposedTivM, 0)}</td>
-                                  <td className="num" style={{ fontWeight: 700 }}>{fmtMoneyM(c.groundUpLossM, 2)}</td>
-                                  <td className="num" style={{ fontWeight: 700, color: 'var(--ee-brand-700)' }}>{fmtMoneyM(c.attributedCededLossM, 2)}</td>
+                                  <td className="num">{stressMoney.fmtMoneyM(c.exposedTivM, 0)}</td>
+                                  <td className="num" style={{ fontWeight: 700 }}>{stressMoney.fmtMoneyM(c.groundUpLossM, 2)}</td>
+                                  <td className="num" style={{ fontWeight: 700, color: 'var(--ee-brand-700)' }}>{stressMoney.fmtMoneyM(c.attributedCededLossM, 2)}</td>
                                   <td className="num">{c.shareOfLossPct.toFixed(1)}%</td>
                                   <td className="num">{c.programmeCount}</td>
                                 </tr>
@@ -5557,9 +5565,9 @@ export function ExposureEclipseWorkbench({
                                   <td className="num">{s.peakWindMph > 0 ? `${s.peakWindMph.toFixed(1)} mph` : '—'}</td>
                                   <td className="num">{s.countyCount}</td>
                                   <td className="num">{s.programmeCount}</td>
-                                  <td className="num">{fmtMoneyM(s.exposedTivM, 0)}</td>
-                                  <td className="num" style={{ fontWeight: 700 }}>{fmtMoneyM(s.groundUpLossM, 2)}</td>
-                                  <td className="num" style={{ fontWeight: 700, color: 'var(--ee-brand-700)' }}>{fmtMoneyM(s.attributedCededLossM, 2)}</td>
+                                  <td className="num">{stressMoney.fmtMoneyM(s.exposedTivM, 0)}</td>
+                                  <td className="num" style={{ fontWeight: 700 }}>{stressMoney.fmtMoneyM(s.groundUpLossM, 2)}</td>
+                                  <td className="num" style={{ fontWeight: 700, color: 'var(--ee-brand-700)' }}>{stressMoney.fmtMoneyM(s.attributedCededLossM, 2)}</td>
                                   <td className="num">{s.shareOfLossPct.toFixed(1)}%</td>
                                 </tr>
                               ))}
@@ -5621,11 +5629,11 @@ export function ExposureEclipseWorkbench({
                                   <td style={{ fontWeight: 600 }}>{row.key}</td>
                                   <td className="num">{row.programmeCount}</td>
                                   <td className="num">{row.impactedCount}</td>
-                                  <td className="num">{fmtMoneyM(row.exposedTivM, 0)}</td>
-                                  <td className="num">{fmtMoneyM(row.groundUpLossM, 2)}</td>
-                                  <td className="num" style={{ fontWeight: 700, color: 'var(--ee-brand-700)' }}>{fmtMoneyM(row.grossCededLossM, 2)}</td>
-                                  <td className="num" style={{ color: 'var(--ee-ok-700)' }}>{fmtMoneyM(row.retroRecoveryM, 2)}</td>
-                                  <td className="num" style={{ fontWeight: 700 }}>{fmtMoneyM(row.netBookLossM, 2)}</td>
+                                  <td className="num">{stressMoney.fmtMoneyM(row.exposedTivM, 0)}</td>
+                                  <td className="num">{stressMoney.fmtMoneyM(row.groundUpLossM, 2)}</td>
+                                  <td className="num" style={{ fontWeight: 700, color: 'var(--ee-brand-700)' }}>{stressMoney.fmtMoneyM(row.grossCededLossM, 2)}</td>
+                                  <td className="num" style={{ color: 'var(--ee-ok-700)' }}>{stressMoney.fmtMoneyM(row.retroRecoveryM, 2)}</td>
+                                  <td className="num" style={{ fontWeight: 700 }}>{stressMoney.fmtMoneyM(row.netBookLossM, 2)}</td>
                                 </tr>
                               ))}
                             </tbody>
@@ -5675,7 +5683,7 @@ export function ExposureEclipseWorkbench({
                             <SortableTh column="geo" sort={pivotGeoSort} onSort={onPivotGeoSort}>Geography</SortableTh>
                             <SortableTh column="region" sort={pivotGeoSort} onSort={onPivotGeoSort}>Region</SortableTh>
                             <SortableTh column="perils" sort={pivotGeoSort} onSort={onPivotGeoSort}>Perils</SortableTh>
-                            <SortableTh column="tiv" sort={pivotGeoSort} onSort={onPivotGeoSort} className="num">TIV ($M)</SortableTh>
+                            <SortableTh column="tiv" sort={pivotGeoSort} onSort={onPivotGeoSort} className="num">TIV ({unitM})</SortableTh>
                             <SortableTh column="locations" sort={pivotGeoSort} onSort={onPivotGeoSort} className="num">Locations</SortableTh>
                             <SortableTh column="share" sort={pivotGeoSort} onSort={onPivotGeoSort} className="num">Client Mkt Share</SortableTh>
                           </tr>
@@ -5725,7 +5733,7 @@ export function ExposureEclipseWorkbench({
                           <tr>
                             <SortableTh column="bucket" sort={pivotBucketSort} onSort={onPivotBucketSort}>Bucket</SortableTh>
                             <SortableTh column="visual" sort={pivotBucketSort} onSort={onPivotBucketSort}>Visual Share</SortableTh>
-                            <SortableTh column="tiv" sort={pivotBucketSort} onSort={onPivotBucketSort} className="num">TIV ($M)</SortableTh>
+                            <SortableTh column="tiv" sort={pivotBucketSort} onSort={onPivotBucketSort} className="num">TIV ({unitM})</SortableTh>
                             <SortableTh column="pct" sort={pivotBucketSort} onSort={onPivotBucketSort} className="num">%</SortableTh>
                           </tr>
                         </thead>
@@ -5806,7 +5814,7 @@ export function ExposureEclipseWorkbench({
                         <SortableTh column="status" sort={ledgerSort} onSort={onLedgerSort}>Status</SortableTh>
                         <SortableTh column="office" sort={ledgerSort} onSort={onLedgerSort}>Office</SortableTh>
                         <SortableTh column="edm" sort={ledgerSort} onSort={onLedgerSort}>EDM Database</SortableTh>
-                        <SortableTh column="tiv" sort={ledgerSort} onSort={onLedgerSort} className="num">Total TIV ($M)</SortableTh>
+                        <SortableTh column="tiv" sort={ledgerSort} onSort={onLedgerSort} className="num">Total TIV ({unitM})</SortableTh>
                         <SortableTh column="limit" sort={ledgerSort} onSort={onLedgerSort} className="num">Limit</SortableTh>
                         <SortableTh column="signed" sort={ledgerSort} onSort={onLedgerSort} className="num">Signed</SortableTh>
                         <SortableTh column="action" sort={ledgerSort} onSort={onLedgerSort}>{''}</SortableTh>
@@ -6114,7 +6122,7 @@ export function ExposureEclipseWorkbench({
                     {displayIndustryTivM != null && (
                       <>
                         <span style={{ color: 'var(--ee-ink-500)' }}>Industry TIV (US-WS)</span>
-                        <strong>{fmtMoneyB(displayIndustryTivM / 1000, 2)}</strong>
+                        <strong>{moneyIn('USD').fmtMoneyB(displayIndustryTivM / 1000, 2)}</strong>
                       </>
                     )}
                     {displayMarketSharePct != null && (

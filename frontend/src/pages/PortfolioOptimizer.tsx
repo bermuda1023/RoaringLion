@@ -26,7 +26,8 @@ import {
   type ProgrammeStatus,
   type RocMetricType,
 } from '../types/contracts';
-import { fmtInt, fmtMoneyM, fmtNum, fmtPct, fmtRatioPct } from '../utils/format';
+import { fmtInt, fmtNum, fmtPct, fmtRatioPct, moneyIn } from '../utils/format';
+import { BookCurrency } from '../utils/moneyContext';
 import '../styles/kraken-workflows.css';
 import { formatReinstatements, industryTriggerBnFromLabel, structureFromLabel, structureNameFromLabel } from '../utils/nodeLabels';
 import {
@@ -76,6 +77,7 @@ import {
   FRONTIER_PRESETS,
   X_AXIS_OPTIONS,
   Y_AXIS_OPTIONS,
+  axisLabelIn,
   axesForObjective,
   canShowTangent,
   clampFrontierIndex,
@@ -129,6 +131,8 @@ interface FrontierExplorerResponse {
   peakReturnToStdDevIndex?: number;
   frontier: FrontierExplorerPoint[];
   inForceHedges?: RetroInForceHedge[];
+  /** Currency every amount is stated in. */
+  currency?: string;
   dealStability?: DealStabilitySummary | null;
   conflicts?: ConstraintConflict[];
   /** Axis the solver actually stepped. Older responses omit it and the chart keeps the 1-in-250 caption. */
@@ -183,7 +187,12 @@ function wireObjective(kind: WorkbenchObjective, period: TailReturnPeriod): Opti
   return 'MAX_RETURN_ON_TVAR_250';
 }
 
-function objectivePeakDetail(objective: OptimizerObjective, metrics: PortfolioMetricsSnapshot): string {
+function objectivePeakDetail(
+  objective: OptimizerObjective,
+  metrics: PortfolioMetricsSnapshot,
+  currency: string | undefined,
+): string {
+  const { fmtMoneyM } = moneyIn(currency);
   if (objective === 'MAX_RETURN_ON_STD_DEV') return formatRatioHeadline(getRatioValue(metrics, 'returnToStdDev'), true);
   if (objective === 'MAX_RETURN_ON_COLLATERAL') return fmtPct(collateralReturnPct(metrics), 2);
   if (objective === 'MAX_RETURN_ON_TVAR_100') return formatRatioHeadline(getRatioValue(metrics, 'returnToTvar100'));
@@ -346,7 +355,8 @@ function PortfolioStatusSummary({ layers, stale }: { layers: OptimizedLayerRow[]
   );
 }
 
-function structureMoney(value: number | null): string {
+function structureMoney(value: number | null, currency: string | undefined): string {
+  const { fmtMoneyM } = moneyIn(currency);
   if (value == null || !Number.isFinite(value)) return '—';
   return fmtMoneyM(value, Math.abs(value) >= 10 ? 0 : 1);
 }
@@ -1054,6 +1064,9 @@ export function PortfolioOptimizer({
   });
 
   const data = exploreMut.data?.res;
+  // Every amount on this page is in the book currency the solver used.
+  const currency = data?.currency ?? baselineQ.data?.currency;
+  const { fmtMoneyM, unitM, mark } = moneyIn(currency);
   const navPoints = useMemo(() => (data ? navigableFrontier(data.frontier) : []), [data]);
   const pointCount = navPoints.length;
   const safeIdx = clampFrontierIndex(selectedIdx, pointCount);
@@ -1148,7 +1161,7 @@ export function PortfolioOptimizer({
         overrides[pid] = Math.min(1.0, Math.max(0.0, Number(avg.toFixed(4))));
       }
       return postJson<{ branchId: string; name: string }>('/api/branches', {
-        name: `Frontier #${activePoint.pointIndex + 1} (TVaR $${activePoint.metrics.tvar250M.toFixed(0)}m / ROC ${activePoint.metrics.meanRocPct}%)`,
+        name: `Frontier #${activePoint.pointIndex + 1} (TVaR ${mark}${activePoint.metrics.tvar250M.toFixed(0)}m / ROC ${activePoint.metrics.meanRocPct}%)`,
         description: `Auto-forked from HiGHS Frontier Explorer (${activePoint.solver})`,
         signedLineOverrides: overrides,
       });
@@ -1392,6 +1405,7 @@ export function PortfolioOptimizer({
   const conflictAnalysis = useMemo(
     () =>
       detectOptimizerConflicts({
+        currency,
         layers: conflictUniverseLayers,
         bounds: boundsForConflicts,
         maxSingleCedentLimitM: activeSingleCedentCapM,
@@ -1407,6 +1421,7 @@ export function PortfolioOptimizer({
         ),
       }),
     [
+      currency,
       conflictUniverseLayers,
       boundsForConflicts,
       activeSingleCedentCapM,
@@ -1508,6 +1523,7 @@ export function PortfolioOptimizer({
   });
 
   return (
+    <BookCurrency.Provider value={currency}>
     <>
       <div className="card kraken-optimizer">
         <div className="card-title optimizer-titlebar">
@@ -1703,7 +1719,7 @@ export function PortfolioOptimizer({
                     </select>
                   </label>
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    Fund Capital ($M)
+                    Fund Capital ({unitM})
                     <input
                       type="number"
                       min={1}
@@ -2054,7 +2070,7 @@ export function PortfolioOptimizer({
                         </>
                       )}
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Min spend $M
+                        Min spend {unitM}
                         <input
                           type="number"
                           min={0}
@@ -2065,7 +2081,7 @@ export function PortfolioOptimizer({
                         />
                       </label>
                       <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        Max spend $M
+                        Max spend {unitM}
                         <input
                           type="number"
                           min={0}
@@ -2185,7 +2201,7 @@ export function PortfolioOptimizer({
                     [
                       {
                         key: 'maxSingleLayerLimitM' as const,
-                        label: 'Max single layer limit ($M)',
+                        label: `Max single layer limit (${unitM})`,
                         evalKey: 'single_layer_limit',
                         step: 1,
                       },
@@ -2227,13 +2243,13 @@ export function PortfolioOptimizer({
                       },
                       {
                         key: 'minAttachmentM' as const,
-                        label: 'Min attachment ($M)',
+                        label: `Min attachment (${unitM})`,
                         evalKey: 'min_attachment',
                         step: 1,
                       },
                       {
                         key: 'maxAttachmentM' as const,
-                        label: 'Max attachment ($M)',
+                        label: `Max attachment (${unitM})`,
                         evalKey: 'max_attachment',
                         step: 1,
                       },
@@ -2398,10 +2414,10 @@ export function PortfolioOptimizer({
                               }
                             />
                             <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                              Max $M
+                              Max {unitM}
                               <input
                                 type="number"
-                                aria-label={`Max 1-in-${c.returnPeriod} TVaR $M`}
+                                aria-label={`Max 1-in-${c.returnPeriod} TVaR ${unitM}`}
                                 value={c.maxTvarM}
                                 onChange={(e) =>
                                   setConstraints((cs) =>
@@ -2442,7 +2458,7 @@ export function PortfolioOptimizer({
                               }
                             />
                             <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                              Max Limit $M
+                              Max Limit {unitM}
                               <input
                                 type="number"
                                 value={c.maxLimitM}
@@ -2476,7 +2492,7 @@ export function PortfolioOptimizer({
 
                         {c.kind === 'CEDENT_CAP' && (
                           <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                            Max Limit $M
+                            Max Limit {unitM}
                             <input
                               type="number"
                               value={c.maxLimitM}
@@ -2726,13 +2742,13 @@ export function PortfolioOptimizer({
                     {peakPoint && (
                       <p className="decision-result" data-testid="recommended-result">
                         <span className="decision-result-kicker">Recommended</span>
-                        <span className="decision-result-value">{objectivePeakDetail(objective, peakPoint.metrics)}</span>
+                        <span className="decision-result-value">{objectivePeakDetail(objective, peakPoint.metrics, currency)}</span>
                       </p>
                     )}
                   </div>
                   <p className="decision-rec">
                     {peakPoint && peakDisplay > 0
-                      ? `Recommendation is point ${peakDisplay} of ${pointCount}, ${objectivePeakDetail(objective, peakPoint.metrics)}.`
+                      ? `Recommendation is point ${peakDisplay} of ${pointCount}, ${objectivePeakDetail(objective, peakPoint.metrics, currency)}.`
                       : 'Run the frontier to see a recommendation.'}
                   </p>
                 </div>
@@ -2811,7 +2827,7 @@ export function PortfolioOptimizer({
                       >
                         {`${isAtPeak ? '★ At Peak' : '★ Jump to Peak'} ${objectivePeakLabel(objective)} (#${
                           peakDisplay
-                        } · ${objectivePeakDetail(objective, peakPoint.metrics)})`}
+                        } · ${objectivePeakDetail(objective, peakPoint.metrics, currency)})`}
                       </button>
                     )}
                     <button
@@ -2866,8 +2882,8 @@ export function PortfolioOptimizer({
                   >
                     <div className="kpi-label-row">
                       <span className="kpi-label">
-                        <span>Expected return ($M)</span>
-                        <span className="kpi-denom">underwriting profit, $M</span>
+                        <span>Expected return ({unitM})</span>
+                        <span className="kpi-denom">underwriting profit, {unitM}</span>
                       </span>
                       {(highlight === 'profit' || highlight === 'collateral') && isAtPeak && (
                         <span className="kpi-peak-tag">Peak</span>
@@ -2890,8 +2906,8 @@ export function PortfolioOptimizer({
                   <div className={`kpi${highlight === 'tvar' ? ' kpi-highlight kpi-lead' : ''}`} data-testid="tail-tvar-kpi">
                     <div className="kpi-label-row">
                       <span className="kpi-label">
-                        <span>{oepReadout ? '1-in-250 OEP TVaR ($M)' : '1-in-250 AEP TVaR ($M)'}</span>
-                        <span className="kpi-denom">{oepReadout ? 'occurrence tail loss, $M' : 'aggregate tail loss, $M'}</span>
+                        <span>{oepReadout ? `1-in-250 OEP TVaR (${unitM})` : `1-in-250 AEP TVaR (${unitM})`}</span>
+                        <span className="kpi-denom">{oepReadout ? `occurrence tail loss, ${unitM}` : `aggregate tail loss, ${unitM}`}</span>
                       </span>
                       {highlight === 'tvar' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
@@ -2913,14 +2929,14 @@ export function PortfolioOptimizer({
                     <div className="kpi-label-row">
                       <span className="kpi-label">
                         <span>{oepReadout ? 'Ret / OEP TVaR 100' : 'Ret / TVaR 100'}</span>
-                        <span className="kpi-denom">{oepReadout ? 'per $ of 1-in-100 OEP TVaR' : 'per $ of 1-in-100 TVaR'}</span>
+                        <span className="kpi-denom">{oepReadout ? `per ${mark.trim()} of 1-in-100 OEP TVaR` : `per ${mark.trim()} of 1-in-100 TVaR`}</span>
                       </span>
                       {highlight === 'returnToTvar100' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val">
                       {formatRatioHeadline(oepReadout ? (oepReadout.r100 ?? Number.NaN) : getRatioValue(activePoint.metrics, 'returnToTvar100'))}
                     </div>
-                    <div className="kpi-sub">{fmtNum(oepReadout ? oepReadout.r100 : getRatioValue(activePoint.metrics, 'returnToTvar100'), 3)}× per $ of 1-in-100 {oepReadout ? 'OEP ' : ''}TVaR</div>
+                    <div className="kpi-sub">{fmtNum(oepReadout ? oepReadout.r100 : getRatioValue(activePoint.metrics, 'returnToTvar100'), 3)}× per {mark.trim()} of 1-in-100 {oepReadout ? 'OEP ' : ''}TVaR</div>
                   </div>
                   <div
                     className={`kpi ${highlight === 'returnToTvar250' ? 'kpi-highlight kpi-lead' : ''}`}
@@ -2929,14 +2945,14 @@ export function PortfolioOptimizer({
                     <div className="kpi-label-row">
                       <span className="kpi-label">
                         <span>{oepReadout ? 'Ret / OEP TVaR 250' : 'Ret / TVaR 250'}</span>
-                        <span className="kpi-denom">{oepReadout ? 'per $ of 1-in-250 OEP TVaR' : 'per $ of 1-in-250 TVaR'}</span>
+                        <span className="kpi-denom">{oepReadout ? `per ${mark.trim()} of 1-in-250 OEP TVaR` : `per ${mark.trim()} of 1-in-250 TVaR`}</span>
                       </span>
                       {highlight === 'returnToTvar250' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val" style={collateralObjective ? undefined : { color: 'var(--positive)' }}>
                       {formatRatioHeadline(oepReadout ? (oepReadout.r250 ?? Number.NaN) : getRatioValue(activePoint.metrics, 'returnToTvar250'))}
                     </div>
-                    <div className="kpi-sub">{fmtNum(oepReadout ? oepReadout.r250 : getRatioValue(activePoint.metrics, 'returnToTvar250'), 3)}× per $ of 1-in-250 {oepReadout ? 'OEP ' : ''}TVaR</div>
+                    <div className="kpi-sub">{fmtNum(oepReadout ? oepReadout.r250 : getRatioValue(activePoint.metrics, 'returnToTvar250'), 3)}× per {mark.trim()} of 1-in-250 {oepReadout ? 'OEP ' : ''}TVaR</div>
                   </div>
                   <div
                     className={`kpi ${highlight === 'returnToTvar1000' ? 'kpi-highlight kpi-lead' : ''}`}
@@ -2945,14 +2961,14 @@ export function PortfolioOptimizer({
                     <div className="kpi-label-row">
                       <span className="kpi-label">
                         <span>{oepReadout ? 'Ret / OEP TVaR 1000' : 'Ret / TVaR 1000'}</span>
-                        <span className="kpi-denom">{oepReadout ? 'per $ of 1-in-1000 OEP TVaR' : 'per $ of 1-in-1000 TVaR'}</span>
+                        <span className="kpi-denom">{oepReadout ? `per ${mark.trim()} of 1-in-1000 OEP TVaR` : `per ${mark.trim()} of 1-in-1000 TVaR`}</span>
                       </span>
                       {highlight === 'returnToTvar1000' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
                     <div className="kpi-val">
                       {formatRatioHeadline(oepReadout ? (oepReadout.r1000 ?? Number.NaN) : getRatioValue(activePoint.metrics, 'returnToTvar1000'))}
                     </div>
-                    <div className="kpi-sub">{fmtNum(oepReadout ? oepReadout.r1000 : getRatioValue(activePoint.metrics, 'returnToTvar1000'), 3)}× per $ of 1-in-1000 {oepReadout ? 'OEP ' : ''}TVaR</div>
+                    <div className="kpi-sub">{fmtNum(oepReadout ? oepReadout.r1000 : getRatioValue(activePoint.metrics, 'returnToTvar1000'), 3)}× per {mark.trim()} of 1-in-1000 {oepReadout ? 'OEP ' : ''}TVaR</div>
                   </div>
                   <div
                     className={`kpi ${highlight === 'returnToStdDev' ? 'kpi-highlight kpi-lead' : ''}`}
@@ -2961,7 +2977,7 @@ export function PortfolioOptimizer({
                     <div className="kpi-label-row">
                       <span className="kpi-label">
                         <span>Ret / Std Dev</span>
-                        <span className="kpi-denom">per $ of profit std dev</span>
+                        <span className="kpi-denom">per {mark.trim()} of profit std dev</span>
                       </span>
                       {highlight === 'returnToStdDev' && isAtPeak && <span className="kpi-peak-tag">Peak</span>}
                     </div>
@@ -2979,17 +2995,17 @@ export function PortfolioOptimizer({
                   <div className="hurdle-strip" data-testid="shadow-hurdle-strip">
                     <strong>Marginal Hurdle Rates (LP Duals)</strong>
                     {activePoint.tail250ShadowPricePct != null && (
-                      <span title="Marginal expected profit per $1 of 1-in-250 TVaR. Any new deal must earn above this hurdle (or retro must cost less than this) to improve the frontier.">
+                      <span title={`Marginal expected profit per ${mark}1 of 1-in-250 TVaR. Any new deal must earn above this hurdle (or retro must cost less than this) to improve the frontier.`}>
                         1-in-250 TVaR Hurdle: <b>{fmtPct(activePoint.tail250ShadowPricePct, 2)}</b>
                       </span>
                     )}
                     {activePoint.tail100ShadowPricePct != null && (
-                      <span title="Marginal expected profit per $1 of 1-in-100 TVaR at the binding cap.">
+                      <span title={`Marginal expected profit per ${mark}1 of 1-in-100 TVaR at the binding cap.`}>
                         1-in-100 TVaR Hurdle: <b>{fmtPct(activePoint.tail100ShadowPricePct, 2)}</b>
                       </span>
                     )}
                     {activePoint.capitalShadowPricePct != null && (
-                      <span title="Marginal expected profit per $1 of deployed fund collateral at the binding Fund Capital cap.">
+                      <span title={`Marginal expected profit per ${mark}1 of deployed fund collateral at the binding Fund Capital cap.`}>
                         Capital Hurdle: <b>{fmtPct(activePoint.capitalShadowPricePct, 2)}</b>
                       </span>
                     )}
@@ -3051,7 +3067,7 @@ export function PortfolioOptimizer({
                         >
                           {Y_AXIS_OPTIONS.map((opt) => (
                             <option key={opt.key} value={opt.key}>
-                              Y: {opt.shortLabel}
+                              Y: {axisLabelIn(opt.shortLabel, currency)}
                             </option>
                           ))}
                         </select>
@@ -3063,7 +3079,7 @@ export function PortfolioOptimizer({
                         >
                           {X_AXIS_OPTIONS.map((opt) => (
                             <option key={opt.key} value={opt.key}>
-                              X: {opt.shortLabel}
+                              X: {axisLabelIn(opt.shortLabel, currency)}
                             </option>
                           ))}
                         </select>
@@ -3183,9 +3199,9 @@ export function PortfolioOptimizer({
                               <td style={{ whiteSpace: 'nowrap' }}>
                                 <DeltaBar deltaShare={r.deltaShare} maxAbsDelta={maxAbsDelta} />
                               </td>
-                              <td className="num">{structureMoney(structureLimitM(r))}</td>
+                              <td className="num">{structureMoney(structureLimitM(r), currency)}</td>
                               <td className="num" title={triggerBn != null ? 'Industry trigger' : undefined}>
-                                {triggerBn != null ? formatIndustryTriggerBn(triggerBn) : structureMoney(attachmentM)}
+                                {triggerBn != null ? formatIndustryTriggerBn(triggerBn) : structureMoney(attachmentM, currency)}
                               </td>
                               <td className="num" style={{ whiteSpace: 'nowrap' }}>{reinst ?? '—'}</td>
                               <td className="num" style={{ whiteSpace: 'nowrap' }}>
@@ -3229,7 +3245,7 @@ export function PortfolioOptimizer({
                       </thead>
                       <tbody>
                         {sortBy([
-                          { label: 'Expected Return ($M)', a: data.initialPortfolio.expectedProfitM, b: activePoint.metrics.expectedProfitM, goodUp: true, fmt: 'money' as const },
+                          { label: `Expected Return (${unitM})`, a: data.initialPortfolio.expectedProfitM, b: activePoint.metrics.expectedProfitM, goodUp: true, fmt: 'money' as const },
                           { label: 'Return on fund capital (%)', a: data.initialPortfolio.meanRocPct, b: activePoint.metrics.meanRocPct, goodUp: true, fmt: 'pct' as const },
                           {
                             label: 'Return on trust collateral (%)',
@@ -3266,23 +3282,23 @@ export function PortfolioOptimizer({
                             goodUp: true,
                             fmt: 'mult' as const,
                           },
-                          { label: 'TVaR 1-in-100 ($M)', a: data.initialPortfolio.tvar100M, b: activePoint.metrics.tvar100M, goodUp: false, fmt: 'money' as const },
-                          { label: 'TVaR 1-in-250 ($M)', a: data.initialPortfolio.tvar250M, b: activePoint.metrics.tvar250M, goodUp: false, fmt: 'money' as const },
-                          { label: 'TVaR 1-in-500 ($M)', a: data.initialPortfolio.tvar500M, b: activePoint.metrics.tvar500M, goodUp: false, fmt: 'money' as const },
-                          { label: 'TVaR 1-in-1000 ($M)', a: data.initialPortfolio.tvar1000M, b: activePoint.metrics.tvar1000M, goodUp: false, fmt: 'money' as const },
-                          { label: 'Loss Std Dev ($M)', a: data.initialPortfolio.stdDevM ?? 0, b: activePoint.metrics.stdDevM ?? 0, goodUp: false, fmt: 'money' as const },
-                          { label: 'Deployed Capital ($M)', a: data.initialPortfolio.deployedCollateralM, b: activePoint.metrics.deployedCollateralM, goodUp: false, fmt: 'money' as const },
+                          { label: `TVaR 1-in-100 (${unitM})`, a: data.initialPortfolio.tvar100M, b: activePoint.metrics.tvar100M, goodUp: false, fmt: 'money' as const },
+                          { label: `TVaR 1-in-250 (${unitM})`, a: data.initialPortfolio.tvar250M, b: activePoint.metrics.tvar250M, goodUp: false, fmt: 'money' as const },
+                          { label: `TVaR 1-in-500 (${unitM})`, a: data.initialPortfolio.tvar500M, b: activePoint.metrics.tvar500M, goodUp: false, fmt: 'money' as const },
+                          { label: `TVaR 1-in-1000 (${unitM})`, a: data.initialPortfolio.tvar1000M, b: activePoint.metrics.tvar1000M, goodUp: false, fmt: 'money' as const },
+                          { label: `Loss Std Dev (${unitM})`, a: data.initialPortfolio.stdDevM ?? 0, b: activePoint.metrics.stdDevM ?? 0, goodUp: false, fmt: 'money' as const },
+                          { label: `Deployed Capital (${unitM})`, a: data.initialPortfolio.deployedCollateralM, b: activePoint.metrics.deployedCollateralM, goodUp: false, fmt: 'money' as const },
                           ...((data.initialPortfolio.retroPremiumM ?? 0) > 0 || (activePoint.metrics.retroPremiumM ?? 0) > 0
                             ? [
                                 {
-                                  label: 'Retro / Hedge Premium ($M)',
+                                  label: `Retro / Hedge Premium (${unitM})`,
                                   a: data.initialPortfolio.retroPremiumM ?? 0,
                                   b: activePoint.metrics.retroPremiumM ?? 0,
                                   goodUp: false,
                                   fmt: 'money' as const,
                                 },
                                 {
-                                  label: 'Retro Expected Recovery ($M)',
+                                  label: `Retro Expected Recovery (${unitM})`,
                                   a: data.initialPortfolio.retroExpectedRecoveryM ?? 0,
                                   b: activePoint.metrics.retroExpectedRecoveryM ?? 0,
                                   goodUp: true,
@@ -3403,7 +3419,7 @@ export function PortfolioOptimizer({
                           <td className="num">{c.actualValue.toFixed(2)}</td>
                           <td className="num">{c.slack.toFixed(2)}</td>
                           <td className="num" style={{ color: 'var(--warning)', fontWeight: 600 }}>
-                            {c.shadowPrice != null ? `$${c.shadowPrice.toFixed(4)}m` : '—'}
+                            {c.shadowPrice != null ? `${mark}${c.shadowPrice.toFixed(4)}m` : '—'}
                           </td>
                           <td className={`num ${c.binding ? 'fail' : 'pass'}`}>{c.binding ? 'BINDING' : 'SLACK'}</td>
                         </tr>
@@ -3501,8 +3517,8 @@ export function PortfolioOptimizer({
             <PortfolioStatusSummary layers={portfolioPoint.layers} stale={selectedStoredId ? false : resultIsStale} />
             <div className="panel" style={{ marginBottom: 14 }}>
               <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 8 }}>
-                Layer Summary — Frontier Point #{portfolioPointNumber} (TVaR 250: $
-                {portfolioPoint.metrics.tvar250M.toFixed(1)}m · Exp Return: ${portfolioPoint.metrics.expectedProfitM.toFixed(2)}m · Ret/TVaR 250:{' '}
+                Layer Summary — Frontier Point #{portfolioPointNumber} (TVaR 250: {mark}
+                {portfolioPoint.metrics.tvar250M.toFixed(1)}m · Exp Return: {mark}{portfolioPoint.metrics.expectedProfitM.toFixed(2)}m · Ret/TVaR 250:{' '}
                 {formatRatioDual(getRatioValue(portfolioPoint.metrics, 'returnToTvar250'))})
               </div>
               <div className="table-wrap"><table className="dense-table">
@@ -3520,13 +3536,13 @@ export function PortfolioOptimizer({
                     <SortableTh column="delta" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} title="Share change versus the initial portfolio">
                       Δ
                     </SortableTh>
-                    <SortableTh column="limit" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Limit, $M">
+                    <SortableTh column="limit" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title={`Limit, ${unitM}`}>
                       Lim
                     </SortableTh>
-                    <SortableTh column="prem" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Premium, $M">
+                    <SortableTh column="prem" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title={`Premium, ${unitM}`}>
                       Prem
                     </SortableTh>
-                    <SortableTh column="el" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Expected loss, $M">
+                    <SortableTh column="el" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title={`Expected loss, ${unitM}`}>
                       EL
                     </SortableTh>
                     <SortableTh column="cotvar" sort={layerSort} onSort={(column) => setLayerSort((current) => toggleSort(current, column))} className="num" title="Co-TVaR at 1-in-250">
@@ -3583,7 +3599,7 @@ export function PortfolioOptimizer({
 
               <div className="panel">
                 <div style={{ fontWeight: 600, fontSize: 12, color: 'var(--accent-soft)', marginBottom: 6 }}>
-                  Top Layers by Expected Loss ($M)
+                  Top Layers by Expected Loss ({unitM})
                 </div>
                 <LayerContributionBarChart
                   labels={[...portfolioLayers]
@@ -3639,5 +3655,6 @@ export function PortfolioOptimizer({
         {subTab === 'method' && <OptimizerMethodology />}
       </div>
     </>
+    </BookCurrency.Provider>
   );
 }

@@ -433,6 +433,7 @@ def bound_gross_loss_vector(
         ann_by_prog,
         rip_by_prog,
         all_programmes=link_catalog_for_programmes(bound, all_deals),
+        kernel_maps=True,
     )
     ccy_by_pid = {pid: p.currency for pid, p in (all_deals or {}).items()}
     ccy_by_pid.update({p.programme_id: p.currency for p in bound})

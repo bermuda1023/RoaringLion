@@ -1,7 +1,14 @@
 import type { ProfitBuildUp as ProfitBuildUpModel } from '../types/contracts';
-import { fmtMoneyM, fmtPct } from '../utils/format';
+import { fmtPct, moneyIn } from '../utils/format';
 
-export function ProfitBuildUp({ build }: { build: ProfitBuildUpModel | null | undefined }) {
+export function ProfitBuildUp({
+  build,
+  currency,
+}: {
+  build: ProfitBuildUpModel | null | undefined;
+  currency?: string;
+}) {
+  const { fmtMoneyM } = moneyIn(currency);
   if (!build) return null;
   return (
     <div className="panel" data-testid="profit-build-up" style={{ marginTop: 8 }}>

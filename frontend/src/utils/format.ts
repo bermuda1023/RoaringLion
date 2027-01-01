@@ -32,10 +32,21 @@ export function fmtOptimizerCompute(
   return `${fmtInt(cores)} ${coreWord} · ${fmtInt(memory)} GB`;
 }
 
+/**
+ * What stands before an amount. US dollars, or no currency given, keep the dollar sign. Any other
+ * currency shows its code, because a bare symbol (kr, $, ¥) can belong to several currencies.
+ * XXX is the label of a loss file that did not state its currency: the number stands alone.
+ */
+export function currencyMark(currency?: string | null): string {
+  const code = (currency ?? '').trim().toUpperCase();
+  if (code === 'XXX') return '';
+  return code === '' || code === 'USD' ? '$' : `${code} `;
+}
+
 export function fmtMoneyM(
   value: number | null | undefined,
   decimals = 2,
-  opts?: { signed?: boolean },
+  opts?: { signed?: boolean; currency?: string | null },
 ): string {
   if (value == null || !Number.isFinite(value)) return '—';
   const neg = value < 0;
@@ -44,17 +55,60 @@ export function fmtMoneyM(
     maximumFractionDigits: decimals,
   });
   const sign = neg ? '-' : opts?.signed && value > 0 ? '+' : '';
-  return `${sign}$${abs}m`;
+  return `${sign}${currencyMark(opts?.currency)}${abs}m`;
 }
 
-export function fmtMoneyB(value: number | null | undefined, decimals = 2): string {
+export function fmtMoneyB(
+  value: number | null | undefined,
+  decimals = 2,
+  opts?: { currency?: string | null },
+): string {
   if (value == null || !Number.isFinite(value)) return '—';
   const neg = value < 0;
   const abs = Math.abs(value).toLocaleString('en-US', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   });
-  return `${neg ? '-' : ''}$${abs}B`;
+  return `${neg ? '-' : ''}${currencyMark(opts?.currency)}${abs}B`;
+}
+
+export interface MoneyFormat {
+  /** What stands before the number: "$", or the code and a space, e.g. "EUR ". */
+  mark: string;
+  /** Column and field units: "$M" and "$B", or "EUR M" and "EUR B". */
+  unitM: string;
+  unitB: string;
+  fmtMoneyM: (value: number | null | undefined, decimals?: number, opts?: { signed?: boolean }) => string;
+  fmtMoneyB: (value: number | null | undefined, decimals?: number) => string;
+}
+
+const MONEY_FORMATS = new Map<string, MoneyFormat>();
+
+/**
+ * The money formatters for one deal or book. A screen takes them once from the currency the API
+ * gave it, so no figure on it can fall back to dollars. The same code always gives the same object.
+ */
+export function moneyIn(currency?: string | null): MoneyFormat {
+  const mark = currencyMark(currency);
+  let format = MONEY_FORMATS.get(mark);
+  if (!format) {
+    format = {
+      mark,
+      unitM: `${mark}M`,
+      unitB: `${mark}B`,
+      fmtMoneyM: (value, decimals = 2, opts) => fmtMoneyM(value, decimals, { ...opts, currency }),
+      fmtMoneyB: (value, decimals = 2) => fmtMoneyB(value, decimals, { currency }),
+    };
+    MONEY_FORMATS.set(mark, format);
+  }
+  return format;
+}
+
+/** A field unit from `NODE_PARAM_META`, in the deal's currency. Units that are not money stay as they are. */
+export function unitIn(unit: string | undefined, currency?: string | null): string | undefined {
+  if (unit === '$M') return moneyIn(currency).unitM;
+  if (unit === '$B') return moneyIn(currency).unitB;
+  return unit;
 }
 
 /** Format a value that is already in percentage points (e.g. 20.9 -> "20.90%"). */
@@ -92,8 +146,10 @@ export function fmtPts(value: number | null | undefined, decimals = 2): string {
 }
 
 /** Format ratio as cents per dollar (e.g. 0.367 -> "36.7¢"). */
-export function fmtCents(ratio: number | null | undefined, decimals = 1): string {
+export function fmtCents(ratio: number | null | undefined, decimals = 1, currency?: string | null): string {
   if (ratio == null || !Number.isFinite(ratio)) return '—';
+  // The cent sign belongs to dollars. Elsewhere the ratio is shown per one unit of the currency.
+  if (currencyMark(currency) !== '$') return fmtNum(ratio, decimals + 2);
   return `${(ratio * 100).toLocaleString('en-US', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,

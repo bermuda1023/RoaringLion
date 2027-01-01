@@ -4,7 +4,7 @@ import { api, fetchJson, postJson } from '../api/client';
 import { ProfitBuildUp } from '../components/ProfitBuildUp';
 import { RetroMarketCurveChart } from '../components/RetroMarketCurveChart';
 import { SortableTh } from '../components/SortableTh';
-import { fmtMoneyM, fmtPct } from '../utils/format';
+import { fmtPct, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   RETRO_BOOK_ID,
@@ -139,6 +139,7 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
   });
 
   const alloc = allocFor === allocKey && !allocMut.isPending ? allocMut.data : null;
+  const { fmtMoneyM, unitM } = moneyIn(alloc?.currency);
   const backtest = btFor === btKey && !btMut.isPending ? btMut.data : null;
 
   return (
@@ -221,8 +222,8 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
               Trigger ($B)
               <input type="number" value={retroTriggerBn} onChange={(e) => setRetroTriggerBn(Number(e.target.value))} style={{ width: 58, marginLeft: 4 }} />
             </label>
-            <label style={{ fontSize: 11, color: 'var(--text-muted)' }} title="Retro ILW limit in $M.">
-              Limit ($M)
+            <label style={{ fontSize: 11, color: 'var(--text-muted)' }} title={`Retro ILW limit in ${unitM}.`}>
+              Limit ({unitM})
               <input type="number" value={retroLimit} onChange={(e) => setRetroLimit(Number(e.target.value))} style={{ width: 60, marginLeft: 4 }} />
             </label>
             <button className="btn" onClick={() => allocMut.mutate()}>
@@ -276,7 +277,7 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
                 <div className="kpi-val">{alloc.retroCostConservationError.toExponential(1)}</div>
               </div>
             </div>
-            <ProfitBuildUp build={alloc.waterfall.profitBuildUp} />
+            <ProfitBuildUp build={alloc.waterfall.profitBuildUp} currency={alloc.currency} />
             <div className="table-wrap"><table className="dense-table">
               <thead>
                 <tr>

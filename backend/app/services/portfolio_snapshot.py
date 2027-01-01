@@ -18,6 +18,7 @@ from app.engine.pricing_link import (
     LAYER_NODE_TYPES,
     ROLLUP_TERM_TYPES,
     _layer_share_and_premium,
+    book_participation,
     graph_uses_explicit_pricing_links,
 )
 from app.engine.sim_generator import REGION_PERILS, YeltTable
@@ -33,7 +34,7 @@ from app.models.enums import (
 from app.services.layer_bind import layer_counts_in_bound_totals
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.loss_files import files_from_keys
-from app.services.our_share import layer_our_amount, programme_our_amount
+from app.services.our_share import contract_signed_line, layer_our_amount, programme_our_amount
 
 
 def is_ilw_programme(structure: StructureType | str, instrument: InstrumentType | str) -> bool:
@@ -475,7 +476,7 @@ def layer_snapshot_row(deal: Any, node: Any) -> dict[str, Any]:
     params = node.params or {}
     share = _opt_num(params.get("placedShare"))
     if share is None:
-        share = _opt_num(getattr(deal, "signed_line", None))
+        share = contract_signed_line(deal)
     node_type = node.node_type.value if isinstance(node.node_type, NodeType) else str(node.node_type)
     trigger = _opt_num(params.get("trigger")) if node_type == NodeType.ILW_OPTION.value else None
     ours = layer_our_amount(deal, node)
@@ -852,7 +853,7 @@ def _rolled_up_programme_events(
             if key in claimed:
                 continue
             claimed.add(key)
-            target_signed, _ = _layer_share_and_premium(target_layer, target_prog.signed_line)
+            target_signed = book_participation(target_layer, target_prog)[0]
             in_edges = [e for e in prog.graph.edges if e.target == px.node_id and e.source in nodes_by_id]
             if not in_edges:
                 continue
@@ -861,7 +862,7 @@ def _rolled_up_programme_events(
             layer_inputs = [e for e in in_edges if nodes_by_id[e.source].node_type in LAYER_NODE_TYPES]
             if len(in_edges) == 1 and layer_inputs:
                 e = layer_inputs[0]
-                share, _ = _layer_share_and_premium(nodes_by_id[e.source])
+                share, _ = _layer_share_and_premium(nodes_by_id[e.source], programme=prog)
                 upstream_share = share * e.sign * e.weight
             scale = (target_signed / upstream_share) if upstream_share > 1e-12 else 0.0
             contrib = raw_ev * scale
@@ -1003,6 +1004,7 @@ def compute_unl_portfolio_events(
             "layers": layer_ids,
             "uplift": prog.uplift_set.content_hash if view == ViewOfRisk.ADJUSTED else "UNADJ",
             "signed": prog.signed_line,
+            "contractLines": [prog.contract_written_line, prog.contract_signed_line],
             "sim": prog_yelt.content_hash,
             **(
                 {"fx": f"{prog.currency}->{REPORTING_CURRENCY}@{prog_rate:.9f}", "fx_profile": FX_PLAN_PROFILE_ID}

@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
 import { SortableTh } from './SortableTh';
-import { fmtMoneyM, fmtPct } from '../utils/format';
+import { fmtPct, moneyIn } from '../utils/format';
+import { BookCurrency, useBookMoney } from '../utils/moneyContext';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export interface RetroAppliedContract {
@@ -117,6 +118,7 @@ const RISK_ROWS: { key: keyof RetroRiskSummary; label: string }[] = [
 ];
 
 function InForceHedgeTable({ hedges, style }: { hedges: RetroInForceHedge[]; style?: React.CSSProperties }) {
+  const { fmtMoneyM } = useBookMoney();
   const [sort, setSort] = useState<TableSort | null>(null);
   const onSort = (column: string) => setSort((current) => toggleSort(current, column));
   const rows = sortBy(hedges, sort, (h, column) => {
@@ -164,6 +166,7 @@ function InForceHedgeTable({ hedges, style }: { hedges: RetroInForceHedge[]; sty
 }
 
 function ImpactTable({ pkg, hasInForce }: { pkg: RetroHedgePackage; hasInForce: boolean }) {
+  const { fmtMoneyM } = useBookMoney();
   const [sort, setSort] = useState<TableSort | null>(null);
   const onSort = (column: string) => setSort((current) => toggleSort(current, column));
   const rows = sortBy(RISK_ROWS, sort, ({ key, label }, column) => {
@@ -210,7 +213,8 @@ function ImpactTable({ pkg, hasInForce }: { pkg: RetroHedgePackage; hasInForce: 
   );
 }
 
-export function layerPlacement(layers: RetroPackageLayer[], index: number): string {
+export function layerPlacement(layers: RetroPackageLayer[], index: number, currency?: string): string {
+  const { fmtMoneyM } = moneyIn(currency);
   const layer = layers[index];
   // The stack sits above the cover that reaches furthest, not the first one this attachment enters.
   const overlapped = layers.slice(0, index).reduce<RetroPackageLayer | null>((highest, prev) => {
@@ -229,6 +233,8 @@ export function layerPlacement(layers: RetroPackageLayer[], index: number): stri
 }
 
 function LayerStack({ layers }: { layers: RetroPackageLayer[] }) {
+  const currency = useContext(BookCurrency);
+  const { fmtMoneyM } = useBookMoney();
   const [sort, setSort] = useState<TableSort | null>(null);
   const onSort = (column: string) => setSort((current) => toggleSort(current, column));
   const rows = sortBy(
@@ -280,7 +286,7 @@ function LayerStack({ layers }: { layers: RetroPackageLayer[] }) {
             <tr key={`${l.structure}-${l.attachmentM}-${l.limitM}`}>
               <td>
                 {retroKind(l.structure)} {fmtMoneyM(l.limitM, 0)} xs {fmtMoneyM(l.attachmentM, 1)}
-                <div className="deal-sub">{layerPlacement(layers, index)}</div>
+                <div className="deal-sub">{layerPlacement(layers, index, currency)}</div>
                 {l.structure === 'OCCURRENCE' && l.reinstatements != null && (
                   <div className="deal-sub">{catReinstatementLabel(l.reinstatements, l.reinstatementPct ?? 100)}</div>
                 )}
@@ -307,6 +313,7 @@ function LayerStack({ layers }: { layers: RetroPackageLayer[] }) {
 }
 
 export function RetroPackageSummary({ data }: { data: RetroHedgeIdeasResponse }) {
+  const { fmtMoneyM } = useBookMoney();
   const pkg = data.package ?? null;
   const inForce = data.inForceHedges ?? [];
   const hasInForce = inForce.length > 0;
@@ -467,6 +474,7 @@ export function FrontierRetroStackPanel({
   onConfirmApply: (layers: RetroPackageLayer[], status: 'QUOTED' | 'BOUND') => Promise<void> | void;
   onResimulate: () => void;
 }) {
+  const { fmtMoneyM } = useBookMoney();
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [targetStatus, setTargetStatus] = useState<'QUOTED' | 'BOUND'>('QUOTED');
   const [confirmSort, setConfirmSort] = useState<TableSort | null>(null);

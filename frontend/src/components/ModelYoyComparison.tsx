@@ -8,7 +8,7 @@ import {
   type ModelYoyNodeOption,
   type ModelYoyVendorComparison,
 } from '../types/modelYoyEp';
-import { fmtMoneyM, fmtPct } from '../utils/format';
+import { fmtMoneyM, fmtPct, moneyIn } from '../utils/format';
 
 type ViewMode = 'UNADJUSTED' | 'ADJUSTED';
 type RiskMetric = 'VAR' | 'TVAR';
@@ -28,11 +28,11 @@ function cleanPerilName(code: string, rawLabel?: string): string {
   return stripped && stripped.toUpperCase() !== code.toUpperCase() ? stripped : '';
 }
 
-function formatLoss(val: number | null | undefined): string {
+function formatLoss(val: number | null | undefined, currency: string): string {
   if (val == null || !Number.isFinite(val)) return '—';
   const abs = Math.abs(val);
   const decimals = abs >= 1000 ? 0 : abs >= 100 ? 1 : 2;
-  return fmtMoneyM(val, decimals);
+  return fmtMoneyM(val, decimals, { currency });
 }
 
 function pointValue(pt: ModelYoyEpPoint | undefined, basis: CurveBasis, metric: RiskMetric): number | null {
@@ -54,18 +54,23 @@ function sliceFor(
   return list.find((s) => s.key === key) ?? null;
 }
 
-function yoyDeltaCell(cur: number | null, prior: number | null): { text: string; title: string; cls: string } {
+function yoyDeltaCell(
+  cur: number | null,
+  prior: number | null,
+  currency: string,
+): { text: string; title: string; cls: string } {
+  const { fmtMoneyM } = moneyIn(currency);
   if (cur == null || prior == null) {
     return { text: '—', title: 'Missing prior or current model output', cls: 'yoy-ep-delta is-muted' };
   }
   const diff = cur - prior;
   if (Math.abs(prior) <= 1e-6) {
     if (Math.abs(cur) <= 1e-6) {
-      return { text: '0.0%', title: '$0.00m change', cls: 'yoy-ep-delta is-flat' };
+      return { text: '0.0%', title: `${fmtMoneyM(0, 2)} change`, cls: 'yoy-ep-delta is-flat' };
     }
     return {
       text: fmtMoneyM(diff, 2, { signed: true }),
-      title: `Prior was $0.00m (${fmtMoneyM(diff, 4, { signed: true })})`,
+      title: `Prior was ${fmtMoneyM(0, 2)} (${fmtMoneyM(diff, 4, { signed: true })})`,
       cls: diff > 0 ? 'yoy-ep-delta is-up' : 'yoy-ep-delta is-down',
     };
   }
@@ -109,6 +114,7 @@ function isDefaultRps(rps: number[]): boolean {
 }
 
 interface RpTableProps {
+  currency: string;
   title?: string;
   subtitle?: string;
   vendors: ModelYoyVendorComparison[];
@@ -128,6 +134,7 @@ interface RpTableProps {
 }
 
 function ModelYoyEpTable({
+  currency,
   title,
   subtitle,
   vendors,
@@ -145,6 +152,7 @@ function ModelYoyEpTable({
   onReplaceRp,
   onRemoveRp,
 }: RpTableProps) {
+  const { fmtMoneyM } = moneyIn(currency);
   const [editingRp, setEditingRp] = useState<number | null>(null);
   const [draftRpText, setDraftRpText] = useState('');
 
@@ -269,24 +277,24 @@ function ModelYoyEpTable({
                       className="num mono"
                       title={curVal != null ? `${fmtMoneyM(curVal, 4)} AAL` : undefined}
                     >
-                      {formatLoss(curVal)}
+                      {formatLoss(curVal, currency)}
                     </td>
                   );
                 }
-                const delta = yoyDeltaCell(curVal, priVal);
+                const delta = yoyDeltaCell(curVal, priVal, currency);
                 return (
                   <Fragment key={vc.vendor}>
                     <td
                       className="num mono"
                       title={curVal != null ? `${fmtMoneyM(curVal, 4)} AAL` : undefined}
                     >
-                      {formatLoss(curVal)}
+                      {formatLoss(curVal, currency)}
                     </td>
                     <td
                       className="num mono yoy-ep-prior-val"
                       title={priVal != null ? `${fmtMoneyM(priVal, 4)} AAL` : undefined}
                     >
-                      {formatLoss(priVal)}
+                      {formatLoss(priVal, currency)}
                     </td>
                     <td className={`num mono ${delta.cls}`} title={delta.title}>
                       {delta.text}
@@ -297,7 +305,7 @@ function ModelYoyEpTable({
               {showCrossVendorDiff && (() => {
                 const a0 = sliceFor(v0, 'current', breakdown, sliceKey)?.aal ?? null;
                 const a1 = sliceFor(v1, 'current', breakdown, sliceKey)?.aal ?? null;
-                const diff = yoyDeltaCell(a1, a0);
+                const diff = yoyDeltaCell(a1, a0, currency);
                 return (
                   <td className={`num mono ${diff.cls}`} title={diff.title}>
                     {diff.text}
@@ -372,24 +380,24 @@ function ModelYoyEpTable({
                           className="num mono"
                           title={curVal != null ? `${fmtMoneyM(curVal, 4)} (${basis} ${metric})` : undefined}
                         >
-                          {formatLoss(curVal)}
+                          {formatLoss(curVal, currency)}
                         </td>
                       );
                     }
-                    const delta = yoyDeltaCell(curVal, priVal);
+                    const delta = yoyDeltaCell(curVal, priVal, currency);
                     return (
                       <Fragment key={vc.vendor}>
                         <td
                           className="num mono"
                           title={curVal != null ? `${fmtMoneyM(curVal, 4)} (${basis} ${metric})` : undefined}
                         >
-                          {formatLoss(curVal)}
+                          {formatLoss(curVal, currency)}
                         </td>
                         <td
                           className="num mono yoy-ep-prior-val"
                           title={priVal != null ? `${fmtMoneyM(priVal, 4)} (${basis} ${metric})` : undefined}
                         >
-                          {formatLoss(priVal)}
+                          {formatLoss(priVal, currency)}
                         </td>
                         <td className={`num mono ${delta.cls}`} title={delta.title}>
                           {delta.text}
@@ -410,7 +418,7 @@ function ModelYoyEpTable({
                       basis,
                       metric,
                     );
-                    const diff = yoyDeltaCell(val1, val0);
+                    const diff = yoyDeltaCell(val1, val0, currency);
                     return (
                       <td className={`num mono ${diff.cls}`} title={diff.title}>
                         {diff.text}
@@ -428,6 +436,7 @@ function ModelYoyEpTable({
 }
 
 interface MultiSliceMatrixProps {
+  currency: string;
   vendors: ModelYoyVendorComparison[];
   hasPrior: boolean;
   treatyYear: number;
@@ -449,6 +458,7 @@ interface MultiSliceMatrixProps {
  * arranged horizontally as tight columns right beside Return Period.
  */
 function ModelYoyMultiSliceMatrix({
+  currency,
   vendors,
   hasPrior,
   treatyYear,
@@ -464,6 +474,7 @@ function ModelYoyMultiSliceMatrix({
   onReplaceRp,
   onRemoveRp,
 }: MultiSliceMatrixProps) {
+  const { fmtMoneyM } = moneyIn(currency);
   const [editingRp, setEditingRp] = useState<number | null>(null);
   const [draftRpText, setDraftRpText] = useState('');
 
@@ -543,11 +554,11 @@ function ModelYoyMultiSliceMatrix({
                     {slices.map((s) => {
                       const curVal = sliceFor(vc, 'current', breakdown, s)?.aal ?? null;
                       const priVal = sliceFor(vc, 'prior', breakdown, s)?.aal ?? null;
-                      const d = yoyDeltaCell(curVal, priVal);
+                      const d = yoyDeltaCell(curVal, priVal, currency);
                       return (
                         <Fragment key={s}>
-                          <td className="num mono yoy-ep-group-start">{formatLoss(curVal)}</td>
-                          <td className="num mono yoy-ep-prior-val">{formatLoss(priVal)}</td>
+                          <td className="num mono yoy-ep-group-start">{formatLoss(curVal, currency)}</td>
+                          <td className="num mono yoy-ep-prior-val">{formatLoss(priVal, currency)}</td>
                           <td className={`num mono ${d.cls}`} title={d.title}>
                             {d.text}
                           </td>
@@ -619,11 +630,11 @@ function ModelYoyMultiSliceMatrix({
                             basis,
                             metric,
                           );
-                          const d = yoyDeltaCell(curVal, priVal);
+                          const d = yoyDeltaCell(curVal, priVal, currency);
                           return (
                             <Fragment key={s}>
-                              <td className="num mono yoy-ep-group-start">{formatLoss(curVal)}</td>
-                              <td className="num mono yoy-ep-prior-val">{formatLoss(priVal)}</td>
+                              <td className="num mono yoy-ep-group-start">{formatLoss(curVal, currency)}</td>
+                              <td className="num mono yoy-ep-prior-val">{formatLoss(priVal, currency)}</td>
                               <td className={`num mono ${d.cls}`} title={d.title}>
                                 {d.text}
                               </td>
@@ -706,7 +717,7 @@ function ModelYoyMultiSliceMatrix({
                       className={`num mono${sIdx === 0 ? ' yoy-ep-group-start' : ''}`}
                       title={val != null ? `${fmtMoneyM(val, 4)} AAL` : undefined}
                     >
-                      {formatLoss(val)}
+                      {formatLoss(val, currency)}
                     </td>
                   );
                 }),
@@ -773,7 +784,7 @@ function ModelYoyMultiSliceMatrix({
                           className={`num mono${sIdx === 0 ? ' yoy-ep-group-start' : ''}`}
                           title={val != null ? `${fmtMoneyM(val, 4)} (${basis} ${metric})` : undefined}
                         >
-                          {formatLoss(val)}
+                          {formatLoss(val, currency)}
                         </td>
                       );
                     }),
@@ -789,6 +800,7 @@ function ModelYoyMultiSliceMatrix({
 }
 
 interface HorizontalTableProps {
+  currency: string;
   vendors: ModelYoyVendorComparison[];
   hasPrior: boolean;
   treatyYear: number;
@@ -810,6 +822,7 @@ interface HorizontalTableProps {
  * and each Peril / Vendor / Year (2027, 2026, YoY Δ) lines up vertically underneath.
  */
 function ModelYoyHorizontalTable({
+  currency,
   vendors,
   hasPrior,
   treatyYear,
@@ -951,7 +964,7 @@ function ModelYoyHorizontalTable({
 
                     const curAal = curS?.aal ?? null;
                     const priAal = priS?.aal ?? null;
-                    const aalDelta = yoyDeltaCell(curAal, priAal);
+                    const aalDelta = yoyDeltaCell(curAal, priAal, currency);
 
                     return (
                       <Fragment key={`${sliceKey}-${vc.vendor}`}>
@@ -963,7 +976,7 @@ function ModelYoyHorizontalTable({
                             <strong>{rowLabelPrefix}</strong>
                             <span className="yoy-ep-row-yr">{treatyYear}</span>
                           </td>
-                          <td className="num mono yoy-ep-wide-aal-cell">{formatLoss(curAal)}</td>
+                          <td className="num mono yoy-ep-wide-aal-cell">{formatLoss(curAal, currency)}</td>
                           {orderedRps.map((rp) => {
                             const val = pointValue(
                               curS?.epPoints.find((p) => Math.abs(p.returnPeriod - rp) < 1e-4),
@@ -972,7 +985,7 @@ function ModelYoyHorizontalTable({
                             );
                             return (
                               <td key={rp} className="num mono">
-                                {formatLoss(val)}
+                                {formatLoss(val, currency)}
                               </td>
                             );
                           })}
@@ -988,7 +1001,7 @@ function ModelYoyHorizontalTable({
                                 <span className="yoy-ep-row-yr">{priorTreatyYear ?? 'Prior'}</span>
                               </td>
                               <td className="num mono yoy-ep-wide-aal-cell yoy-ep-prior-val">
-                                {formatLoss(priAal)}
+                                {formatLoss(priAal, currency)}
                               </td>
                               {orderedRps.map((rp) => {
                                 const val = pointValue(
@@ -998,7 +1011,7 @@ function ModelYoyHorizontalTable({
                                 );
                                 return (
                                   <td key={rp} className="num mono yoy-ep-prior-val">
-                                    {formatLoss(val)}
+                                    {formatLoss(val, currency)}
                                   </td>
                                 );
                               })}
@@ -1027,7 +1040,7 @@ function ModelYoyHorizontalTable({
                                   basis,
                                   metric,
                                 );
-                                const d = yoyDeltaCell(curVal, priVal);
+                                const d = yoyDeltaCell(curVal, priVal, currency);
                                 return (
                                   <td key={rp} className={`num mono ${d.cls}`} title={d.title}>
                                     {d.text}
@@ -1043,7 +1056,7 @@ function ModelYoyHorizontalTable({
                   {showCrossVendorDiff && (() => {
                     const s0 = sliceFor(vendors[0], 'current', breakdown, sliceKey);
                     const s1 = sliceFor(vendors[1], 'current', breakdown, sliceKey);
-                    const aalDiff = yoyDeltaCell(s1?.aal ?? null, s0?.aal ?? null);
+                    const aalDiff = yoyDeltaCell(s1?.aal ?? null, s0?.aal ?? null, currency);
                     return (
                       <tr className="yoy-ep-wide-delta-row">
                         <td className="yoy-ep-wide-label-cell yoy-ep-sticky-col">
@@ -1068,7 +1081,7 @@ function ModelYoyHorizontalTable({
                             basis,
                             metric,
                           );
-                          const d = yoyDeltaCell(v1, v0);
+                          const d = yoyDeltaCell(v1, v0, currency);
                           return (
                             <td key={rp} className={`num mono ${d.cls}`} title={d.title}>
                               {d.text}
@@ -1133,6 +1146,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
   });
 
   const data = yoyQ.data;
+  const currency = data?.currency ?? '';
   const hasPrior = Boolean(data?.priorProgrammeId);
   const vendors = data?.vendors ?? [];
   const allPerils = data?.allPerils ?? [];
@@ -1418,7 +1432,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                     {allPerils.map((p) => {
                       const curAal = primaryVendor ? sliceFor(primaryVendor, 'current', 'PERIL', p)?.aal ?? null : null;
                       const priAal = primaryVendor ? sliceFor(primaryVendor, 'prior', 'PERIL', p)?.aal ?? null : null;
-                      const d = hasPrior ? yoyDeltaCell(curAal, priAal) : null;
+                      const d = hasPrior ? yoyDeltaCell(curAal, priAal, currency) : null;
                       const active = selectedPeril === p;
                       const cleanName = cleanPerilName(p, perilLabels[p]);
                       return (
@@ -1430,7 +1444,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                         >
                           <span className="yoy-ep-pill-code">{p}</span>
                           {cleanName && <span className="yoy-ep-pill-name">{cleanName}</span>}
-                          {curAal != null && <span className="mono">{formatLoss(curAal)}</span>}
+                          {curAal != null && <span className="mono">{formatLoss(curAal, currency)}</span>}
                           {d && d.text !== '—' && <span className={`mono ${d.cls}`}>{d.text}</span>}
                         </button>
                       );
@@ -1479,7 +1493,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                       const priAal = primaryVendor
                         ? sliceFor(primaryVendor, 'prior', 'REGION_PERIL', rp)?.aal ?? null
                         : null;
-                      const d = hasPrior ? yoyDeltaCell(curAal, priAal) : null;
+                      const d = hasPrior ? yoyDeltaCell(curAal, priAal, currency) : null;
                       const active = selectedRegionPeril === rp;
                       return (
                         <button
@@ -1493,7 +1507,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                           }
                         >
                           <span className="yoy-ep-pill-code">{rp}</span>
-                          {curAal != null && <span className="mono">{formatLoss(curAal)}</span>}
+                          {curAal != null && <span className="mono">{formatLoss(curAal, currency)}</span>}
                           {d && d.text !== '—' && <span className={`mono ${d.cls}`}>{d.text}</span>}
                         </button>
                       );
@@ -1510,6 +1524,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                   <p className="deal-note">No region-peril event losses on this node.</p>
                 ) : (
                   <ModelYoyHorizontalTable
+                    currency={currency}
                     vendors={vendors}
                     hasPrior={hasPrior}
                     treatyYear={data.treatyYear}
@@ -1530,6 +1545,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                 <>
                   {breakdown === 'TOTAL' && (
                     <ModelYoyEpTable
+                      currency={currency}
                       vendors={vendors}
                       hasPrior={hasPrior}
                       treatyYear={data.treatyYear}
@@ -1556,6 +1572,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
                     const cleanName = cleanPerilName(p, perilLabels[p]);
                     return (
                       <ModelYoyEpTable
+                        currency={currency}
                         title={cleanName ? `${p} — ${cleanName}` : p}
                         vendors={vendors}
                         hasPrior={hasPrior}
@@ -1577,6 +1594,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
 
                   {breakdown === 'PERIL' && visiblePerils.length > 1 && (
                     <ModelYoyMultiSliceMatrix
+                      currency={currency}
                       vendors={vendors}
                       hasPrior={hasPrior}
                       treatyYear={data.treatyYear}
@@ -1600,6 +1618,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
 
                   {breakdown === 'REGION_PERIL' && visibleRegionPerils.length === 1 && (
                     <ModelYoyEpTable
+                      currency={currency}
                       title={visibleRegionPerils[0]}
                       vendors={vendors}
                       hasPrior={hasPrior}
@@ -1620,6 +1639,7 @@ export function ModelYoyComparison({ programmeId }: { programmeId: string }) {
 
                   {breakdown === 'REGION_PERIL' && visibleRegionPerils.length > 1 && (
                     <ModelYoyMultiSliceMatrix
+                      currency={currency}
                       vendors={vendors}
                       hasPrior={hasPrior}
                       treatyYear={data.treatyYear}

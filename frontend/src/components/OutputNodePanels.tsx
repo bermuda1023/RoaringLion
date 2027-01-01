@@ -4,7 +4,7 @@ import { apiUrl, fetchJson, postJson } from '../api/client';
 import { SortableTh } from './SortableTh';
 import type { SimSetDetail } from '../api/client';
 import type { GraphNodeSpec, GraphSpec, NodeViewMetrics, NodeYeltSummary, ProgrammeDeal, ViewOfRisk } from '../types/contracts';
-import { fmtInt, fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
+import { fmtInt, fmtPct, fmtRatioPct, moneyIn } from '../utils/format';
 import { canvasLossIsUnknown } from '../utils/layerRollup';
 import { mixSaveInvalidationKeys, percentsFromFractions } from '../utils/experienceBlend';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -38,13 +38,16 @@ export function YeltOutputPanel({
   saved,
   versionKey,
   onParams,
+  currency,
 }: {
   node: GraphNodeSpec;
   programmeId: string;
   saved: boolean;
   versionKey: string;
   onParams: (params: Params) => void;
+  currency?: string;
 }) {
+  const { fmtMoneyM } = moneyIn(currency);
   const qc = useQueryClient();
   const view: ViewOfRisk = node.params.view === 'UNADJUSTED' ? 'UNADJUSTED' : 'ADJUSTED';
   const [name, setName] = useState('');
@@ -164,6 +167,7 @@ function PricingOutputLinkSelectors({
   onParams,
   modeledEl,
   premium100,
+  currency,
 }: {
   node: GraphNodeSpec;
   contractId: string;
@@ -172,7 +176,9 @@ function PricingOutputLinkSelectors({
   onParams: (params: Params) => void;
   modeledEl?: number;
   premium100?: number;
+  currency?: string;
 }) {
+  const { fmtMoneyM } = moneyIn(currency);
   const qc = useQueryClient();
   const targetLayersQ = useQuery({
     queryKey: ['contractLayers', contractId],
@@ -498,6 +504,7 @@ export function PricingOutputPanel({
   allProgrammes?: readonly ProgrammeDeal[];
   onParams?: (params: Params) => void;
 }) {
+  const { fmtMoneyM } = moneyIn(adjusted?.currency ?? unadjusted?.currency);
   const contractId = typeof node.params.contractId === 'string' ? node.params.contractId : '';
   const layerNodeId = typeof node.params.layerNodeId === 'string' ? node.params.layerNodeId : '';
   const feeder = graph.edges
@@ -547,6 +554,7 @@ export function PricingOutputPanel({
           onParams={onParams}
           modeledEl={adjusted?.el ?? unadjusted?.el}
           premium100={pricing?.premium}
+          currency={adjusted?.currency ?? unadjusted?.currency}
         />
       ) : (
         <>

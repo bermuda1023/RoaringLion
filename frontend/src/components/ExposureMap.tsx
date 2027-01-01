@@ -2430,8 +2430,8 @@ export function ExposureMap({
                   <span>
                     {metric === 'TIV' && !activeDiff
                       ? s.value >= 1000
-                        ? fmtMoneyB(s.value / 1000, 1)
-                        : fmtMoneyM(s.value, 0)
+                        ? fmtMoneyB(s.value / 1000, 1, { currency })
+                        : fmtMoneyM(s.value, 0, { currency })
                       : formatMetricVal(s.value, metric, currency, activeDiff)}
                   </span>
                 </span>

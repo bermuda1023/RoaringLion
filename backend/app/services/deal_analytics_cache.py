@@ -25,12 +25,8 @@ from typing import Any
 
 from app.engine.deal_analytics import (
     _accretive,
-    _layer_line_share,
-    _placed_share,
-    _premium_1x,
     _status,
     build_portfolio_roc,
-    participation_basis,
 )
 from app.engine.experience_blend import (
     _experience_delta,
@@ -40,14 +36,15 @@ from app.engine.experience_blend import (
 )
 from app.engine.pricing_link import (
     _layer_limit_1x,
+    _layer_share_and_premium,
     _node_brokerage_pct,
-    cascade_participation,
+    book_participation,
     is_hedge_direction,
     node_rip_cap_terms,
 )
 from app.models.deal_analytics import DealAnalyticsResponse, EpPack, HorizonMarginal, MarginalCase
 from app.models.domain import ProgrammeDeal
-from app.models.enums import NodeType, ViewOfRisk
+from app.models.enums import ViewOfRisk
 from app.services.cat_model_connections import get_primary_rollup_vendor
 
 MAX_ENTRIES = 64
@@ -116,6 +113,8 @@ def _programme_sig(p: ProgrammeDeal) -> dict[str, Any]:
         "sl": float(p.signed_line or 0.0),
         "wl": float(p.written_line or 0.0),
         "esl": p.estimated_signed_line,
+        "csl": p.contract_signed_line,
+        "cwl": p.contract_written_line,
         "lim": float(getattr(p, "limit", 0.0) or 0.0),
         "prem": float(getattr(p, "deposit_premium", 0.0) or 0.0),
         "brok": float(getattr(p, "brokerage_pct", 0.0) or 0.0),
@@ -182,7 +181,6 @@ def _extract_layer_baselines(
         return (), False
 
     subject_hedge = is_hedge_direction(subject.direction)
-    basis, _ = participation_basis(_status(subject), subject.estimated_signed_line)
     node_by_id = {n.node_id: n for n in subject.graph.nodes}
     rollup_layer_ids = {row.layer_id for row in adj.current.layers}
     # If any rollup layer belongs to a linked foreign contract (not in subject.graph.nodes),
@@ -197,12 +195,8 @@ def _extract_layer_baselines(
         node = node_by_id.get(n_ep.node_id)
         if node is None:
             return (), False
-        placed = _placed_share(node, subject.signed_line, programme=subject)
-        line_share = _layer_line_share(node, subject)
-        prem_100 = _premium_1x(node)
-        line_prem = prem_100 * line_share
-        if node.node_type == NodeType.CASCADING_TOWER and basis == "SIGNED":
-            _, prem_100, line_prem, _, _ = cascade_participation(node, subject.signed_line)
+        placed, _ = _layer_share_and_premium(node, programme=subject)
+        line_share, prem_100, line_prem, _, _ = book_participation(node, subject)
         brok_pct = _node_brokerage_pct(
             node,
             is_hedge=subject_hedge,

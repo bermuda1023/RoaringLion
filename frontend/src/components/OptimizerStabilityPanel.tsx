@@ -8,7 +8,8 @@ import type {
   StabilityBucketThemes,
   StabilityThemeItem,
 } from '../types/contracts';
-import { fmtMoneyM, fmtPct, fmtRatioPct } from '../utils/format';
+import { fmtPct, fmtRatioPct } from '../utils/format';
+import { useBookMoney } from '../utils/moneyContext';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { isOffRiskStatus } from '../utils/optimizerStatuses';
 
@@ -42,6 +43,7 @@ const BUCKET_META: Record<
 };
 
 function ThemeDimensionRow({ label, items }: { label: string; items: StabilityThemeItem[] }) {
+  const { fmtMoneyM } = useBookMoney();
   if (items.length === 0) return null;
   return (
     <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap', fontSize: 11 }}>
@@ -82,6 +84,7 @@ function ThemeCard({
   themes: StabilityBucketThemes;
   testId: string;
 }) {
+  const { fmtMoneyM } = useBookMoney();
   return (
     <div
       data-testid={testId}

@@ -1,9 +1,10 @@
 import * as echarts from 'echarts';
 import { chartSeries, chartTheme } from './chartTheme';
-import { useEffect, useRef } from 'react';
+import { useContext, useEffect, useRef } from 'react';
 import type { RetroHedgePackage } from './RetroPackageSummary';
 import {
   AXIS_LABELS,
+  axisLabelIn,
   activeRiskHorizon,
   canShowTangent,
   computeTangentRay,
@@ -17,7 +18,8 @@ import {
   type YAxisKey,
 } from '../utils/frontierMetrics';
 import { escapeHtml } from '../utils/escapeHtml';
-import { fmtMoneyM, fmtPct } from '../utils/format';
+import { fmtPct, moneyIn } from '../utils/format';
+import { BookCurrency, useBookMoney } from '../utils/moneyContext';
 
 export type { XAxisKey, YAxisKey };
 
@@ -128,7 +130,9 @@ function buildPointTooltip(
   yKey: YAxisKey,
   isPeak: boolean,
   horizonShortLabel: string,
+  currency: string | undefined,
 ): string {
+  const { fmtMoneyM } = moneyIn(currency);
   const xVal = getAxisPlotValue(metrics, xKey);
   const yVal = getAxisPlotValue(metrics, yKey);
   const r100 = getRatioValue(metrics, 'returnToTvar100');
@@ -140,8 +144,8 @@ function buildPointTooltip(
     : '';
   return [
     `<b>${escapeHtml(title)}</b>${peakTag}`,
-    `${AXIS_LABELS[xKey]}: <b>${formatAxisValue(xKey, xVal)}</b>`,
-    `${AXIS_LABELS[yKey]}: <b>${formatAxisValue(yKey, yVal)}</b>`,
+    `${axisLabelIn(AXIS_LABELS[xKey], currency)}: <b>${formatAxisValue(xKey, xVal, currency)}</b>`,
+    `${axisLabelIn(AXIS_LABELS[yKey], currency)}: <b>${formatAxisValue(yKey, yVal, currency)}</b>`,
     `<span style="color:${chartTheme.text}">Exp Return:</span> <b>${fmtMoneyM(metrics.expectedProfitM, 2)}</b> · <span style="color:${chartTheme.text}">ROC:</span> <b>${fmtPct(metrics.meanRocPct, 2)}</b>`,
     `<span style="color:${chartTheme.text}">Ret/TVaR 100 / 250 / 1000:</span> <b>${formatRatioDual(r100)}</b> · <b>${formatRatioDual(r250)}</b> · <b>${formatRatioDual(r1000)}</b>`,
     ...((metrics.stdDevM ?? 0) > 1e-6
@@ -175,6 +179,7 @@ export function ParetoFrontierChart({
   /** Risk metric the solver stepped. Drawn above the plot. */
   sweepLabel?: string | null;
 }) {
+  const currency = useContext(BookCurrency);
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -216,7 +221,7 @@ export function ParetoFrontierChart({
           const d = params?.data;
           if (!d || d.kind === 'tangent') return '';
           if (d.kind === 'initial') {
-            return buildPointTooltip('Initial Portfolio', initial, xKey, yKey, false, peakLabel);
+            return buildPointTooltip('Initial Portfolio', initial, xKey, yKey, false, peakLabel, currency);
           }
           const pt =
             typeof d.frontierIndex === 'number' && frontier[d.frontierIndex]
@@ -230,6 +235,7 @@ export function ParetoFrontierChart({
             yKey,
             peak?.pointIndex === pt.pointIndex,
             peakLabel,
+            currency,
           );
         },
       },
@@ -247,14 +253,14 @@ export function ParetoFrontierChart({
       grid: { left: isNarrow ? 54 : 68, right: 24, top: sweepLabel ? 36 : 24, bottom: 70 },
       xAxis: {
         type: 'value',
-        name: AXIS_LABELS[xKey],
+        name: axisLabelIn(AXIS_LABELS[xKey], currency),
         nameLocation: 'middle',
         nameGap: 24,
         nameTextStyle: { color: chartTheme.text, fontSize: 11 },
         axisLabel: {
           color: chartTheme.text,
           fontSize: 10,
-          formatter: (val: number) => formatAxisTick(xKey, val),
+          formatter: (val: number) => formatAxisTick(xKey, val, currency),
         },
         splitLine: { lineStyle: { color: chartTheme.grid } },
         min: tangent ? minPlotX : undefined,
@@ -262,12 +268,12 @@ export function ParetoFrontierChart({
       },
       yAxis: {
         type: 'value',
-        name: isNarrow ? '' : AXIS_LABELS[yKey],
+        name: isNarrow ? '' : axisLabelIn(AXIS_LABELS[yKey], currency),
         nameTextStyle: { color: chartTheme.text, fontSize: 11 },
         axisLabel: {
           color: chartTheme.text,
           fontSize: 10,
-          formatter: (val: number) => formatAxisTick(yKey, val),
+          formatter: (val: number) => formatAxisTick(yKey, val, currency),
         },
         splitLine: { lineStyle: { color: chartTheme.grid } },
         min: tangent ? minPlotY : undefined,
@@ -392,7 +398,7 @@ export function ParetoFrontierChart({
       window.removeEventListener('resize', onResize);
       chart.dispose();
     };
-  }, [initial, frontier, selectedIndex, xKey, yKey, showTangent, onSelectPoint, markedPeak, markedPeakLabel, sweepLabel]);
+  }, [initial, frontier, selectedIndex, xKey, yKey, showTangent, onSelectPoint, markedPeak, markedPeakLabel, sweepLabel, currency]);
 
   return (
     <div
@@ -500,6 +506,7 @@ export function PortfolioRadarChart({
 }
 
 export function ReturnPeriodStackChart({ rows }: { rows: ReturnPeriodStackRow[] }) {
+  const { unitM } = useBookMoney();
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -530,7 +537,7 @@ export function ReturnPeriodStackChart({ rows }: { rows: ReturnPeriodStackRow[] 
       },
       yAxis: {
         type: 'value',
-        name: '$M',
+        name: unitM,
         nameTextStyle: { color: chartTheme.text, fontSize: 10 },
         axisLabel: { color: chartTheme.text, fontSize: 10 },
         splitLine: { lineStyle: { color: chartTheme.grid } },
@@ -569,7 +576,7 @@ export function ReturnPeriodStackChart({ rows }: { rows: ReturnPeriodStackRow[] 
       window.removeEventListener('resize', onResize);
       chart.dispose();
     };
-  }, [rows]);
+  }, [rows, unitM]);
 
   return <div ref={ref} style={{ width: '100%', height: 270 }} />;
 }
@@ -585,6 +592,7 @@ export function LayerContributionBarChart({
   unit: '$M' | '%';
   color: string;
 }) {
+  const { mark } = useBookMoney();
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -602,7 +610,7 @@ export function LayerContributionBarChart({
         formatter: (params: any) => {
           const p = params?.[0];
           if (!p) return '';
-          return `<b>${escapeHtml(p.name)}</b><br/>${unit === '$' + 'M' ? `$${Number(p.value).toFixed(2)}m` : `${Number(p.value).toFixed(1)}%`}`;
+          return `<b>${escapeHtml(p.name)}</b><br/>${unit === '$' + 'M' ? `${mark}${Number(p.value).toFixed(2)}m` : `${Number(p.value).toFixed(1)}%`}`;
         },
       },
       grid: { left: 48, right: 14, top: 16, bottom: 56 },
@@ -648,7 +656,7 @@ export function LayerContributionBarChart({
       window.removeEventListener('resize', onResize);
       chart.dispose();
     };
-  }, [labels, values, unit, color]);
+  }, [labels, values, unit, color, mark]);
 
   return <div ref={ref} style={{ width: '100%', height: 245 }} />;
 }
