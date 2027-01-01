@@ -17,6 +17,8 @@ from app.services.preferences import read_governed_preference, write_governed_pr
 
 MASTER_CATALOG_PREF_KEY = "cat-master-catalog"
 DEFAULT_OVERLAP_RHO = 0.70
+# The settings answer lists at most this many book views, newest first. `bookViewCount` gives them all.
+MAX_BOOK_VIEW_REPORTS = 200
 
 
 class MasterCatalogSettings(CamelModel):
@@ -62,8 +64,10 @@ class MasterCatalogResponse(MasterCatalogSettings):
     resolved_master_sim_set_id: str
     resolved_master_catalog_id: str
     available_masters: list[MasterCatalogCandidate] = []
-    # What the book mapper applied to each stored book view: rho per key and keys not tied to the master.
+    # What each stored book view asked of the master and got: rho per key and keys not tied to it.
+    # Each row holds at most `trial_map.REPORT_MAX_KEYS` keys (`keyCount` and `keysHidden` say what is left out).
     book_views: list[dict[str, Any]] = []
+    book_view_count: int = 0
 
 
 def get_master_catalog_settings() -> MasterCatalogSettings:
@@ -215,25 +219,30 @@ def master_config_signature(
     )
 
 
-def list_book_view_reports() -> list[dict[str, Any]]:
-    """For every stored book view: the rho applied per region-peril key and the keys not tied to the master."""
+def list_book_view_reports() -> tuple[list[dict[str, Any]], int]:
+    """Reports of the newest stored book views, and how many book views there are.
+
+    The answer has a fixed upper size however many tables and region keys have been uploaded.
+    """
     import json
 
     from app.db.database import get_data_dir
 
-    out: list[dict[str, Any]] = []
     with get_session() as db:
-        ids = [str(r[0]) for r in db.query(SimSetRecord.sim_set_id).all()]
-    for book_id in sorted(i for i in ids if is_book_sim_set_id(i)):
+        rows = db.query(SimSetRecord.sim_set_id).order_by(SimSetRecord.created_at.desc()).all()
+    ids = [str(row[0]) for row in rows if is_book_sim_set_id(str(row[0]))]
+    out: list[dict[str, Any]] = []
+    for book_id in ids[:MAX_BOOK_VIEW_REPORTS]:
         meta_path = get_data_dir() / "sim_sets" / f"{book_id}.meta.json"
         try:
             payload = json.loads(meta_path.read_text(encoding="utf-8"))
         except Exception:
             continue
         info = payload.get("book_view") if isinstance(payload, dict) else None
-        if isinstance(info, dict):
+        # A view stored by an older version is rebuilt on next use; its report no longer says what will be used.
+        if isinstance(info, dict) and info.get("mapperVersion") == BOOK_MAPPER_VERSION:
             out.append({"simSetId": book_id[: -len("-b100k")], "bookSimSetId": book_id, **info})
-    return out
+    return out, len(ids)
 
 
 def describe_master_catalog(fallback_sim_id: str) -> MasterCatalogResponse:
@@ -244,6 +253,7 @@ def describe_master_catalog(fallback_sim_id: str) -> MasterCatalogResponse:
         rec = db.get(SimSetRecord, resolved_id)
         if rec is not None:
             resolved_catalog = rec.event_catalog_id
+    book_views, book_view_count = list_book_view_reports()
     return MasterCatalogResponse(
         master_catalog_vendor=cfg.master_catalog_vendor,
         master_catalog_id=cfg.master_catalog_id,
@@ -252,5 +262,6 @@ def describe_master_catalog(fallback_sim_id: str) -> MasterCatalogResponse:
         resolved_master_sim_set_id=resolved_id,
         resolved_master_catalog_id=resolved_catalog,
         available_masters=list_master_candidates(),
-        book_views=list_book_view_reports(),
+        book_views=book_views,
+        book_view_count=book_view_count,
     )

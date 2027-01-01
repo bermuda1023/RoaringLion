@@ -496,14 +496,8 @@ def create_public_api_router(
         if get_book_yelts is not None:
             yelt_by_sim_id = get_book_yelts(list(all_deals.values()), yelt.sim_set_id)
         else:
-            yelt_by_sim_id = {}
-            for deal in all_deals.values():
-                sid = (deal.sim_set_id or "").strip()
-                if sid and sid != yelt.sim_set_id and sid != ind_sim_id and sid not in yelt_by_sim_id:
-                    try:
-                        yelt_by_sim_id[sid] = sim_store.get_book_yelt(sid)
-                    except KeyError:
-                        pass
+            sids = {(deal.sim_set_id or "").strip() for deal in all_deals.values()}
+            yelt_by_sim_id = sim_store.get_book_yelts(sorted(sids - {"", yelt.sim_set_id, ind_sim_id}))
 
         run_lineage = lineage if req.persist_manifest else LineageRegistry(persist=False)
         unl_resolver = make_unl_resolver() if make_unl_resolver is not None else None

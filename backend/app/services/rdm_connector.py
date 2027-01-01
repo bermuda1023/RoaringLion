@@ -42,7 +42,6 @@ from app.engine.elt_simulator import (
     simulate_elt_arrays_to_yelt,
 )
 from app.engine.sim_generator import YeltTable
-from app.engine.trial_map import BOOK_TRIALS
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep
 from app.models.enums import SimSetFormat
@@ -555,8 +554,7 @@ def ingest_rdm_elt_table(
             breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=table.content_hash)],
         )
         db.commit()
-    if int(rec.num_trials) != BOOK_TRIALS:
-        sim_store.ensure_book_view(sim_id)
+    sim_store.ensure_book_view(sim_id)
 
     from app.services.sim_sets import _loss_file_models
 
@@ -707,8 +705,7 @@ def ingest_rdm_plt_table(
             breadcrumb=[BreadcrumbStep(entity_type="SIM_SET", entity_id=sim_id, label=name, content_hash=chash)],
         )
         db.commit()
-    if int(rec.num_trials) != BOOK_TRIALS:
-        sim_store.ensure_book_view(sim_id)
+    sim_store.ensure_book_view(sim_id)
 
     from app.services.sim_sets import _loss_file_models
 

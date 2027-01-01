@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextvars
 import ctypes
 import gc
+import hashlib
 import io
 import json
+import logging
 import os
 import re
 import threading
 import uuid
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -31,18 +35,21 @@ from app.engine.elt_simulator import (
 )
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, generate_synthetic_sim_set, rp_keys_for
 from app.engine.trial_map import (
+    BOOK_CLOCK_CATALOG_ID,
+    BOOK_MAPPER_VERSION,
     BOOK_TRIALS,
     BookYearMap,
+    OccurrenceProbe,
+    TableLinks,
     book_sim_set_id,
     book_view_report,
     build_book_year_map,
     is_book_sim_set_id,
-    keys_missing_from_year_map,
     map_cross_vendor_to_master,
     map_to_book_view,
     merge_sketches,
-    occurrence_sketch,
-    sketch_overlap,
+    table_links,
+    ties_fall_short,
     year_map_hash,
 )
 from app.services.event_rates import apply_event_rates, join_event_rates_arrays
@@ -78,6 +85,8 @@ from app.services.runtime_profile import get_runtime_profile
 from app.services.safe_ids import assert_inside_root, safe_file_id
 
 
+_LOG = logging.getLogger(__name__)
+
 # Base, industry, and a few programme or reshaped tables on 2 GB starter_cloud;
 # scales to 512+ on onprem / enterprise_cloud via get_runtime_profile().
 _YELT_CACHE_MAX = 6
@@ -92,15 +101,35 @@ def _effective_yelt_cache_max() -> int:
 
 # One book view is built at a time, so two tables on one catalogue cannot write its year map at once.
 _BOOK_VIEW_LOCK = threading.RLock()
-# A table joins a catalogue's shared year map when at least this share of its (trial, event)
-# pairs (or of the map's) is found in the other. Unrelated tables that only share a label score near 0.
-_SAME_CATALOGUE_MIN_OVERLAP = 0.25
+# Link profiles of tables (annual losses per link group) kept in memory, at most this many bytes.
+_LINKS_MEMO_BYTES = 32 * 1024 * 1024
 
 
 def _catalogue_key(vendor: Any, event_catalog_id: str, num_trials: int) -> str:
-    """Label part of the 'same vendor catalogue' test: vendor, catalogue id and native trial count."""
-    vendor_txt = str(getattr(vendor, "value", vendor) or "NONE").upper()
-    return f"{vendor_txt}|{(event_catalog_id or '').strip()}|{int(num_trials)}"
+    """Catalogue label of a table: vendor, catalogue id and native trial count. A name, not proof."""
+    return f"{_vendor_text(vendor) or 'NONE'}|{(event_catalog_id or '').strip()}|{int(num_trials)}"
+
+
+def _vendor_text(vendor: Any) -> str:
+    return str(getattr(vendor, "value", vendor) or "").strip().upper()
+
+
+@dataclass
+class _BookContext:
+    """The settings every book view of one request is checked against."""
+
+    settings: Any
+    master_sim_id: str
+    master_hash: str
+    master_sig: str
+    region_members: dict[str, list[str]]
+
+    @property
+    def master_key(self) -> str:
+        return f"{self.master_sim_id}|{self.master_hash[:32]}"
+
+    def vendor_fits_master(self, vendor: Any) -> bool:
+        return vendor is None or vendor == self.settings.master_catalog_vendor
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -143,11 +172,12 @@ def _vmeta_path(parquet_path: Path) -> Path:
     return parquet_path.with_suffix(".vmeta.json")
 
 
-def write_yelt_parquet(table: YeltTable, path: Path) -> None:
+def write_yelt_parquet(table: YeltTable, path: Path, *, trim: bool = True) -> None:
     """Write a YELT Parquet file atomically via a temporary sibling file + `os.replace`.
 
     Guarantees read-only shared-storage compute workers (`/data:ro`) never observe a
-    partially written Parquet file or incomplete footer.
+    partially written Parquet file or incomplete footer. `trim=False` leaves handing memory
+    back to the system to a caller that writes many tables in a row; it costs more than the write.
     """
     n = int(len(table.losses))
     chunk = 250_000
@@ -203,7 +233,8 @@ def write_yelt_parquet(table: YeltTable, path: Path) -> None:
             vm_path.unlink(missing_ok=True)
     except Exception:
         pass
-    _trim_memory()
+    if trim:
+        _trim_memory()
 
 
 def _stored_rp_keys(rec: SimSetRecord) -> list[str] | None:
@@ -356,6 +387,11 @@ class SimSetStore:
         self._year_map_memo: OrderedDict[tuple[str, str], BookYearMap] = OrderedDict()
         # Counts year-map builds, so a caller loading several book views can tell that one changed under it.
         self._year_map_builds = 0
+        self._links_memo: OrderedDict[tuple[str, str, str], TableLinks] = OrderedDict()
+        # Tables whose book view is waiting to be brought onto a changed map in the background.
+        self._refresh_queue: OrderedDict[tuple[str, str], contextvars.Context] = OrderedDict()
+        self._refresh_lock = threading.Lock()
+        self._refresh_thread: threading.Thread | None = None
 
     def _remember_aal(self, sim_set_id: str, content_hash: str, aal: float) -> None:
         key = (sim_set_id, content_hash or "")
@@ -415,9 +451,10 @@ class SimSetStore:
         loss_files: list[dict] | None = None,
         vendor: str | None = None,
         book_sim_set_id: str | None = None,
+        trim: bool = True,
     ) -> SimSetRecord:
         p = _sim_parquet_path(table.sim_set_id)
-        write_yelt_parquet(table, p)
+        write_yelt_parquet(table, p, trim=trim)
         keys = rp_keys_for(table)
         unique_rps = sorted({keys[int(i)] for i in np.unique(table.rp_ids) if 0 <= int(i) < len(keys)})
         files = loss_files if loss_files is not None else files_from_keys(
@@ -481,7 +518,10 @@ class SimSetStore:
     def get_yelt(self, sim_set_id: str) -> YeltTable:
         cached = self._cache.get(sim_set_id)
         if cached is not None:
-            self._cache.move_to_end(sim_set_id)
+            try:
+                self._cache.move_to_end(sim_set_id)
+            except KeyError:  # another thread dropped it just now; the copy in hand is still good
+                pass
             return cached
         with get_session() as db:
             rec = db.get(SimSetRecord, sim_set_id)
@@ -538,37 +578,59 @@ class SimSetStore:
         return info if isinstance(info, dict) else None
 
     # --- catalogue year maps -------------------------------------------------
-    # Tables on one vendor catalogue share ONE native-year to book-year map. The maps
-    # of a catalogue label are kept in one index file; each entry ("family") is a set
-    # of tables that really share occurrences, with the map they all use.
+    # Tables on one vendor catalogue share ONE native-year to book-year map. All groups of
+    # tables with the same native trial count are kept in one index file. Each entry ("family")
+    # is a set of tables that really share occurrences, with the map they all use. A 100k family
+    # can sit on the master's own clock: its tables share occurrences with the master and need no map.
 
-    def _year_map_index_path(self, catalogue_key: str) -> Path:
-        return _sim_dir() / f"bookmaps-{canonical_hash({'catalogue': catalogue_key})}.json"
+    def _year_map_index_path(self, num_trials: int) -> Path:
+        return _sim_dir() / f"bookmaps-{int(num_trials)}.json"
 
-    def _read_year_map_index(self, catalogue_key: str) -> dict:
-        path = self._year_map_index_path(catalogue_key)
+    def _read_families(self, num_trials: int) -> list[dict]:
+        path = self._year_map_index_path(num_trials)
         try:
             st = path.stat()
         except OSError:
-            return {"catalogue_key": catalogue_key, "families": []}
+            return []
         stamp = (int(st.st_mtime_ns), int(st.st_size))
         memo = self._year_map_index_memo.get(str(path))
         if memo is not None and memo[0] == stamp:
-            return memo[1]
+            return memo[1]["families"]
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             payload = None
-        if not isinstance(payload, dict) or not isinstance(payload.get("families"), list):
-            payload = {"catalogue_key": catalogue_key, "families": []}
+        # Families found by an older rule are not trusted: their tables are tested again on next use.
+        if (
+            not isinstance(payload, dict)
+            or payload.get("mapper_version") != BOOK_MAPPER_VERSION
+            or not isinstance(payload.get("families"), list)
+        ):
+            payload = {"families": []}
         self._year_map_index_memo[str(path)] = (stamp, payload)
-        return payload
+        return payload["families"]
 
-    def _write_year_map_index(self, catalogue_key: str, families: list[dict]) -> None:
-        path = self._year_map_index_path(catalogue_key)
-        payload = {"catalogue_key": catalogue_key, "families": families}
+    def _write_families(self, num_trials: int, families: list[dict]) -> None:
+        path = self._year_map_index_path(num_trials)
+        payload = {"mapper_version": BOOK_MAPPER_VERSION, "num_native_trials": int(num_trials), "families": families}
         _write_atomic(path, json.dumps(payload).encode("utf-8"))
         self._year_map_index_memo.pop(str(path), None)
+
+    def _read_year_map_index(self, catalogue_key: str) -> dict:
+        """The families that hold a table with this catalogue label."""
+        families = self._read_families(int(catalogue_key.rsplit("|", 1)[-1]))
+        return {"catalogue_key": catalogue_key, "families": [f for f in families if catalogue_key in (f.get("labels") or [])]}
+
+    def _year_map_stamp(self) -> tuple:
+        """Changes whenever any process changes a family or a map."""
+        stamps = []
+        for path in sorted(_sim_dir().glob("bookmaps-*.json")):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            stamps.append((path.name, int(st.st_mtime_ns), int(st.st_size)))
+        return (self._year_map_builds, *stamps)
 
     def _family_file(self, family_id: str, kind: str) -> Path:
         return _sim_dir() / f"bookmap-{safe_file_id(family_id, 'year map')}.{kind}.npy"
@@ -639,154 +701,292 @@ class SimSetStore:
     def _book_view_sig(master_sig: str, map_hash: str, native_hash: str) -> str:
         return canonical_hash({"master_sig": master_sig, "year_map": map_hash, "native": (native_hash or "")[:32]})
 
-    def _current_book_sig(self, settings: Any, master_sim_id: str, master_hash: str, rec: SimSetRecord, vendor: Any) -> str:
-        """Signature a stored book view of `rec` must carry to be served. Empty when it has to be rebuilt."""
-        master_sig, _members = self._book_master_sig(settings, master_sim_id, master_hash)
+    def _book_context(self, fallback_master_id: str) -> _BookContext:
+        from app.services.master_catalog import get_master_catalog_settings, resolve_master_sim_set_id
+
+        settings = get_master_catalog_settings()
+        master_sim_id = resolve_master_sim_set_id(fallback_master_id, settings)
+        with get_session() as db:
+            master_hash = self._master_content_hash(db, master_sim_id)
+        master_sig, region_members = self._book_master_sig(settings, master_sim_id, master_hash)
+        return _BookContext(settings, master_sim_id, master_hash, master_sig, region_members)
+
+    def _master_table(self, ctx: _BookContext) -> YeltTable | None:
+        try:
+            return self.get_yelt(ctx.master_sim_id)
+        except KeyError:
+            return None
+
+    @staticmethod
+    def _find_family(families: list[dict], sid: str, native_hash: str) -> dict | None:
+        """The family that holds this table with this content."""
+        for family in families:
+            if (family.get("members") or {}).get(sid) == native_hash:
+                return family
+        return None
+
+    def _drop_outdated_copy(self, rec: SimSetRecord) -> None:
+        """Forget the copy in memory when the stored table is another one (written by another process)."""
+        cached = self._cache.get(rec.sim_set_id)
+        if cached is not None and (cached.content_hash or "")[:32] != (rec.content_hash or "")[:32]:
+            self._cache.pop(rec.sim_set_id, None)
+
+    def _fresh_pointer(self, db: Any, rec: SimSetRecord, vendor: Any, ctx: _BookContext) -> str:
+        """Id of the table to add to the book when it can be served as stored, else ''."""
+        sid = rec.sim_set_id
+        native_hash = (rec.content_hash or "")[:32]
         if int(rec.total_events or 0) == 0:
-            return self._book_view_sig(master_sig, "empty", rec.content_hash)
-        index = self._read_year_map_index(_catalogue_key(vendor, rec.event_catalog_id, rec.num_trials))
-        for family in index.get("families", []):
-            if rec.sim_set_id in (family.get("member_ids") or []):
-                if family.get("master_sig") != master_sig or not family.get("map_hash"):
-                    return ""
-                return self._book_view_sig(master_sig, str(family["map_hash"]), rec.content_hash)
-        return ""
+            if int(rec.num_trials) == BOOK_TRIALS and ctx.vendor_fits_master(vendor):
+                return sid
+            expected_sig = self._book_view_sig(ctx.master_sig, "empty", native_hash)
+        else:
+            family = self._find_family(self._read_families(int(rec.num_trials)), sid, native_hash)
+            if family is None:
+                return ""
+            if family.get("on_master_clock"):
+                return sid if family.get("master_key") == ctx.master_key else ""
+            if family.get("master_sig") != ctx.master_sig or not family.get("map_hash"):
+                return ""
+            expected_sig = self._book_view_sig(ctx.master_sig, str(family["map_hash"]), native_hash)
+        book_id = book_sim_set_id(sid)
+        existing = db.get(SimSetRecord, book_id)
+        if existing is None or not Path(existing.parquet_path).exists() or self._read_book_sig(book_id) != expected_sig:
+            return ""
+        self._drop_outdated_copy(existing)
+        return book_id
+
+    def _links_of(self, table: YeltTable, target: YeltTable | None, ctx: _BookContext) -> TableLinks:
+        key = (str(table.sim_set_id), str(table.content_hash or "")[:32], ctx.master_sig)
+        hit = self._links_memo.pop(key, None)
+        if hit is None:
+            hit = table_links(
+                table,
+                target,
+                book_trials=BOOK_TRIALS,
+                default_overlap_rho=ctx.settings.default_overlap_rho,
+                peril_region_rho=ctx.settings.peril_region_rho,
+                region_members=ctx.region_members,
+            )
+        self._links_memo[key] = hit
+        size = sum(tie.annual.nbytes for links in self._links_memo.values() for tie in [*links.ties, *links.untied])
+        while size > _LINKS_MEMO_BYTES and len(self._links_memo) > 1:
+            _old, links = self._links_memo.popitem(last=False)
+            size -= sum(tie.annual.nbytes for tie in [*links.ties, *links.untied])
+        return hit
+
+    def _join_family(
+        self,
+        native: YeltTable,
+        native_hash: str,
+        vendor: Any,
+        target: YeltTable | None,
+        ctx: _BookContext,
+    ) -> dict:
+        """Put a table in the family it shares occurrences with (or a new one) and store that.
+
+        The same vendor (or no vendor stated) and the same native trial count are needed; the
+        proof is the shared occurrences. Catalogue ids are not used: a merged table, or a file
+        per peril, can carry another id than its catalogue. A table that shares occurrences
+        with several families joins them into one.
+        """
+        sid = native.sim_set_id
+        n = int(native.num_trials)
+        label = _catalogue_key(vendor, native.event_catalog_id, n)
+        families = [{**f, "members": dict(f.get("members") or {})} for f in self._read_families(n)]
+        # A new master, or new content in it, ends the old master-clock family.
+        for family in [f for f in families if f.get("on_master_clock") and f.get("master_key") != ctx.master_key]:
+            families.remove(family)
+            self._drop_family_files(str(family.get("family_id") or ""))
+        family = self._find_family(families, sid, native_hash)
+        if family is not None:
+            return family
+
+        if (
+            n == BOOK_TRIALS
+            and target is not None
+            and int(target.num_trials) == n
+            and ctx.vendor_fits_master(vendor)
+            and not any(f.get("on_master_clock") for f in families)
+        ):
+            probe = OccurrenceProbe(target)
+            family = {
+                "family_id": canonical_hash({"master_clock": ctx.master_key}),
+                "on_master_clock": True,
+                "master_key": ctx.master_key,
+                "vendors": [_vendor_text(ctx.settings.master_catalog_vendor)],
+                "labels": [],
+                "members": {},
+                "reference_ids": [],
+                "sketch_complete": probe.complete,
+            }
+            self._save_family_array(family["family_id"], "sketch", probe.sketch)
+            families.insert(0, family)
+
+        probe = OccurrenceProbe(native)
+        vendors = {_vendor_text(vendor)} - {""}
+        joined: dict | None = None
+        sketch, complete = probe.sketch, probe.complete
+        for family in list(families):
+            family["members"].pop(sid, None)  # an older content of this table
+            stated = set(family.get("vendors") or [])
+            if vendors and stated and vendors != stated:
+                continue
+            stored = self._load_family_array(str(family.get("family_id") or ""), "sketch", np.uint64)
+            if stored is None or not probe.same_catalogue(stored, bool(family.get("sketch_complete"))):
+                continue
+            vendors |= stated
+            sketch, complete = merge_sketches(stored, bool(family.get("sketch_complete")), sketch, complete)
+            if joined is None:
+                joined = family
+                continue
+            # This table ties two families together: one map for both, so the year map is built again.
+            for name in ("labels", "reference_ids"):
+                joined[name] = list(dict.fromkeys([*(joined.get(name) or []), *(family.get(name) or [])]))
+            joined["members"].update(family["members"])
+            joined["map_hash"] = ""
+            families.remove(family)
+            self._drop_family_files(str(family.get("family_id") or ""))
+        if joined is None:
+            joined = {
+                "family_id": canonical_hash({"trials": n, "first": sid, "content": native_hash}),
+                "on_master_clock": False,
+                "labels": [],
+                "members": {},
+                "reference_ids": [],
+                "map_hash": "",
+            }
+            families.append(joined)
+        joined["vendors"] = sorted(vendors)
+        joined["labels"] = list(dict.fromkeys([*(joined.get("labels") or []), label]))
+        joined["members"][sid] = native_hash
+        joined["sketch_complete"] = bool(complete)
+        self._save_family_array(str(joined["family_id"]), "sketch", sketch)
+        self._write_families(n, families)
+        return joined
 
     def _year_map_for(
         self,
+        family: dict,
         native: YeltTable,
-        vendor: Any,
         target: YeltTable | None,
-        settings: Any,
-        master_sig: str,
-        region_members: dict[str, list[str]],
-    ) -> BookYearMap:
-        """The shared year map of the catalogue `native` sits on, built or extended when needed."""
-        cat_key = _catalogue_key(vendor, native.event_catalog_id, native.num_trials)
-        families = [dict(f) for f in self._read_year_map_index(cat_key).get("families", [])]
-        sketch, complete = occurrence_sketch(native)
+        ctx: _BookContext,
+    ) -> tuple[BookYearMap, bool]:
+        """The family's year map, and whether it was built now.
 
-        # Families this table belongs to: already a member, or it shares occurrences with them.
-        hits: list[int] = []
-        fam_sketch: dict[int, tuple[np.ndarray, bool]] = {}
-        for i, family in enumerate(families):
-            stored = self._load_family_array(str(family.get("family_id") or ""), "sketch", np.uint64)
-            fam_sketch[i] = (stored if stored is not None else np.zeros(0, dtype=np.uint64), bool(family.get("sketch_complete", False)))
-            if native.sim_set_id in (family.get("member_ids") or []):
-                hits.append(i)
-            elif sketch_overlap(sketch, complete, *fam_sketch[i]) >= _SAME_CATALOGUE_MIN_OVERLAP:
-                hits.append(i)
-
+        The stored map is kept while it gives this table the tie to the master it asks for.
+        When it does not, the map is built again with this table ranking the years too. Every
+        other table of the family is then checked against the new map in the same go, so that
+        one change of the map settles all of them.
+        """
+        sid = native.sim_set_id
+        refs = list(family.get("reference_ids") or [])
         year_map: BookYearMap | None = None
-        changed = True
-        if not hits:
-            family = {
-                "family_id": canonical_hash({"catalogue": cat_key, "first": native.sim_set_id}),
-                "reference_ids": [],
-                "member_ids": [],
-            }
-            families.append(family)
-            merged_sketch, merged_complete = sketch, complete
-        else:
-            family = families[hits[0]]
-            merged_sketch, merged_complete = merge_sketches(*fam_sketch[hits[0]], sketch, complete)
-            if len(hits) == 1 and family.get("master_sig") == master_sig:
-                year_map = self._load_family_map(family)
-                # Nothing to store when the table is already a member and the map stands.
-                changed = native.sim_set_id not in (family.get("member_ids") or [])
-            # The table ties several families together: they become one family with one map.
-            for j in hits[1:]:
-                other = families[j]
-                family["reference_ids"] = list(dict.fromkeys(list(family.get("reference_ids") or []) + list(other.get("reference_ids") or [])))
-                family["member_ids"] = list(dict.fromkeys(list(family.get("member_ids") or []) + list(other.get("member_ids") or [])))
-                merged_sketch, merged_complete = merge_sketches(merged_sketch, merged_complete, *fam_sketch[j])
-                self._drop_family_files(str(other.get("family_id") or ""))
-            families = [f for i, f in enumerate(families) if i not in hits[1:]]
+        if family.get("map_hash") and family.get("master_sig") == ctx.master_sig:
+            year_map = self._load_family_map(family)
+        links = self._links_of(native, target, ctx)
+        if year_map is not None and (sid in refs or not ties_fall_short(links, year_map, target)):
+            return year_map, False
 
-        if year_map is not None and keys_missing_from_year_map(year_map, native, target, region_members=region_members):
-            year_map = None
-        if year_map is None:
-            changed = True
-            ref_tables: list[YeltTable] = []
-            for rid in family.get("reference_ids") or []:
-                if rid == native.sim_set_id:
-                    continue
-                try:
-                    ref = self.get_yelt(rid)
-                except KeyError:
-                    continue
-                if int(ref.num_trials) == int(native.num_trials):
-                    ref_tables.append(ref)
+        n = int(native.num_trials)
 
-            def _build(tables: list[YeltTable]) -> BookYearMap:
-                return build_book_year_map(
-                    tables,
-                    target,
-                    book_trials=BOOK_TRIALS,
-                    catalogue_key=cat_key,
-                    default_overlap_rho=settings.default_overlap_rho,
-                    peril_region_rho=settings.peril_region_rho,
-                    region_members=region_members,
-                )
+        def _member_links(member: str) -> TableLinks | None:
+            if member == sid:
+                return links
+            try:
+                table = self.get_yelt(member)
+            except KeyError:
+                return None
+            return self._links_of(table, target, ctx) if int(table.num_trials) == n else None
 
-            was_reference = native.sim_set_id in (family.get("reference_ids") or [])
-            if ref_tables and not was_reference:
-                year_map = _build(ref_tables)
-                if keys_missing_from_year_map(year_map, native, target, region_members=region_members):
-                    ref_tables.append(native)
-                    year_map = _build(ref_tables)
-            else:
-                ref_tables.append(native)
-                year_map = _build(ref_tables)
-            self._year_map_builds += 1
-            family.update(year_map.to_payload())
-            family["master_sig"] = master_sig
-            self._save_family_array(str(family["family_id"]), "years", year_map.source_year_for_dest)
-            self._year_map_memo.pop((str(family["family_id"]), year_map.map_hash), None)
+        ref_links = {rid: found for rid in refs if (found := _member_links(rid)) is not None}
+        if not ref_links or year_map is not None:
+            ref_links[sid] = links
+        others = [m for m in (family.get("members") or {}) if m not in ref_links]
+        while True:
+            year_map = build_book_year_map(
+                list(ref_links.values()),
+                target,
+                book_trials=BOOK_TRIALS,
+                catalogue_key=str((family.get("labels") or [""])[0]),
+                default_overlap_rho=ctx.settings.default_overlap_rho,
+                peril_region_rho=ctx.settings.peril_region_rho,
+                region_members=ctx.region_members,
+            )
+            short: dict[str, TableLinks] = {}
+            for member in others:
+                found = _member_links(member)
+                if found is not None and ties_fall_short(found, year_map, target):
+                    short[member] = found
+            if not short:
+                break
+            ref_links.update(short)
+            others = [m for m in others if m not in short]
 
-        if changed:
-            members = list(family.get("member_ids") or [])
-            if native.sim_set_id not in members:
-                members.append(native.sim_set_id)
-            family["member_ids"] = members
-            family["sketch_complete"] = bool(merged_complete)
-            self._save_family_array(str(family["family_id"]), "sketch", merged_sketch)
-            self._write_year_map_index(cat_key, families)
-        return year_map
+        self._year_map_builds += 1
+        family.update(year_map.to_payload())
+        family["master_sig"] = ctx.master_sig
+        self._save_family_array(str(family["family_id"]), "years", year_map.source_year_for_dest)
+        self._year_map_memo.pop((str(family["family_id"]), year_map.map_hash), None)
+        families = [family if f.get("family_id") == family["family_id"] else f for f in self._read_families(n)]
+        self._write_families(n, families)
+        return year_map, True
 
     def book_pointer(self, sim_set_id: str, *, fallback_master_id: str = "sim-synth-cat-v1-100k") -> str:
         sid = (sim_set_id or "").strip()
         if not sid:
             return ""
-        from app.services.master_catalog import (
-            get_master_catalog_settings,
-            resolve_master_sim_set_id,
-        )
+        pointer = self._stored_pointer(sid, self._book_context(fallback_master_id))
+        return pointer or self.ensure_book_view(sid, fallback_master_id=fallback_master_id)
+
+    def _stored_pointer(self, sid: str, ctx: _BookContext) -> str:
+        """Table to add to the book for `sid` without building anything, or '' when work is needed."""
         from app.services.model_views import vendor_from_sim
 
-        settings = get_master_catalog_settings()
-        master_sim_id = resolve_master_sim_set_id(fallback_master_id, settings)
-        if sid == master_sim_id:
+        if sid == ctx.master_sim_id:
             return sid
         with get_session() as db:
             rec = db.get(SimSetRecord, sid)
             if rec is None:
                 return sid
-            vendor = vendor_from_sim(rec)
-            same_vendor = vendor is None or vendor == settings.master_catalog_vendor
-            if same_vendor and int(rec.num_trials) == BOOK_TRIALS:
-                return sid
-            book_id = book_sim_set_id(sid)
-            existing = db.get(SimSetRecord, book_id)
-            if existing is not None and Path(existing.parquet_path).exists():
-                master_hash = self._master_content_hash(db, master_sim_id)
-                expected_sig = self._current_book_sig(settings, master_sim_id, master_hash, rec, vendor)
-                if expected_sig and self._read_book_sig(book_id) == expected_sig:
-                    return book_id
-        return self.ensure_book_view(sid, fallback_master_id=fallback_master_id)
+            if not self._is_book_composite(rec):
+                return self._fresh_pointer(db, rec, vendor_from_sim(rec), ctx)
+        for part in (self._read_book_parts(sid) or {}).get("parts") or []:
+            pointer = self._stored_pointer(str(part.get("sid") or ""), ctx)
+            with get_session() as db:
+                view = db.get(SimSetRecord, pointer) if pointer else None
+                if view is None or (view.content_hash or "")[:32] != part.get("view_hash"):
+                    return ""
+        return sid
+
+    @staticmethod
+    def _is_book_composite(table: Any) -> bool:
+        """True for a table merged from parts that were on the book years already (a record or a table)."""
+        return (
+            str(table.sim_set_id).startswith("sim-vmerge-")
+            and table.event_catalog_id == BOOK_CLOCK_CATALOG_ID
+            and int(table.num_trials) == BOOK_TRIALS
+        )
+
+    def _book_parts_path(self, sid: str) -> Path:
+        return _sim_dir() / f"{safe_file_id(sid, 'sim set id')}.parts.json"
+
+    def remember_book_parts(self, sid: str, recipe: dict[str, Any]) -> None:
+        """Keep what a book-year table was merged from, so that it follows when a part's year map changes."""
+        _write_atomic(self._book_parts_path(sid), json.dumps(recipe).encode("utf-8"))
+
+    def _read_book_parts(self, sid: str) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(self._book_parts_path(sid).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return payload if isinstance(payload, dict) else None
 
     def get_book_yelt(self, sim_set_id: str, *, fallback_master_id: str = "sim-synth-cat-v1-100k") -> YeltTable:
-        """100k book view aligned to the active master catalogue for portfolio UNL."""
+        """100k book view aligned to the active master catalogue for portfolio UNL.
+
+        For one table. Several tables that are going to be added together must be loaded
+        with `get_book_yelts`, so that none of them sits on a year map that has since changed.
+        """
         return self.get_yelt(self.book_pointer(sim_set_id, fallback_master_id=fallback_master_id))
 
     def get_book_yelts(
@@ -797,71 +997,123 @@ class SimSetStore:
     ) -> dict[str, YeltTable]:
         """Book views for several tables that are going to be added together.
 
-        A catalogue year map can be rebuilt while the views are resolved (a table brings
-        regions the map did not know). Views resolved before that would sit on the old map,
-        so when any map was built during the first pass every view is resolved again.
+        New tables are first all put in their catalogue's family, so that a year map is built
+        at most once for all of them. A map can still change while the views are loaded (a
+        table that was here before brings nothing new, but another request may). Views loaded
+        before that would sit on the old map, so everything is then resolved again.
         Unknown ids are left out.
         """
         ids = list(dict.fromkeys((s or "").strip() for s in sim_set_ids if (s or "").strip()))
-        builds_before = self._year_map_builds
-        pointers: dict[str, str] = {}
-        for sid in ids:
-            try:
-                pointers[sid] = self.book_pointer(sid, fallback_master_id=fallback_master_id)
-            except KeyError:
-                continue
-        if self._year_map_builds != builds_before:
-            for sid in list(pointers):
+        out: dict[str, YeltTable] = {}
+        rebuilt: set[tuple[int, str]] = set()
+        built_any = False
+        ctx = self._book_context(fallback_master_id)
+        for attempt in range(5):
+            before = self._year_map_stamp()
+            pointers = {sid: self._stored_pointer(sid, ctx) for sid in ids}
+            waiting = [sid for sid, pointer in pointers.items() if not pointer]
+            built_any = built_any or bool(waiting)
+            if len(waiting) > 1:
+                self._join_all(waiting, ctx)
+            for sid in waiting:
                 try:
-                    pointers[sid] = self.book_pointer(sid, fallback_master_id=fallback_master_id)
+                    pointers[sid], family = self._build_book_view(sid, ctx)
                 except KeyError:
                     pointers.pop(sid, None)
-        out: dict[str, YeltTable] = {}
-        for sid, pointer in pointers.items():
-            try:
-                out[sid] = self.get_yelt(pointer)
-            except KeyError:
+                    continue
+                if family is not None:
+                    rebuilt.add(family)
+            if self._year_map_stamp() != before and attempt < 4:
                 continue
+            out = {}
+            for sid, pointer in pointers.items():
+                try:
+                    out[sid] = self.get_yelt(pointer)
+                except KeyError:
+                    continue
+            if self._year_map_stamp() == before:
+                break
+        if built_any:
+            _trim_memory()
+        for num_trials, family_id in rebuilt:
+            self._refresh_family_later(num_trials, family_id, fallback_master_id, skip=set(ids))
         return out
 
-    def ensure_book_view(self, sim_set_id: str, *, fallback_master_id: str = "sim-synth-cat-v1-100k") -> str:
-        """Persist a 100k master-aligned book view for short or cross-vendor tables."""
-        from app.services.master_catalog import (
-            get_master_catalog_settings,
-            resolve_master_sim_set_id,
-        )
+    def _join_all(self, sids: list[str], ctx: _BookContext) -> None:
         from app.services.model_views import vendor_from_sim
 
+        target = self._master_table(ctx)
+        for sid in sids:
+            with get_session() as db:
+                rec = db.get(SimSetRecord, sid)
+                if rec is None or int(rec.total_events or 0) == 0 or self._is_book_composite(rec):
+                    continue
+                vendor, native_hash = vendor_from_sim(rec), (rec.content_hash or "")[:32]
+            try:
+                native = self.get_yelt(sid)
+            except KeyError:
+                continue
+            with _BOOK_VIEW_LOCK:
+                self._join_family(native, native_hash, vendor, target, ctx)
+
+    def ensure_book_view(self, sim_set_id: str, *, fallback_master_id: str = "sim-synth-cat-v1-100k") -> str:
+        """Persist a 100k master-aligned book view for short or cross-vendor tables.
+
+        When this changes the year map of the catalogue, the book views of the other tables on
+        it are brought onto the new map in the background, so that the next rollup finds them ready.
+        """
         sid = (sim_set_id or "").strip()
-        settings = get_master_catalog_settings()
-        master_sim_id = resolve_master_sim_set_id(fallback_master_id, settings)
+        ctx = self._book_context(fallback_master_id)
+        pointer, family = self._build_book_view(sid, ctx)
+        _trim_memory()
+        if family is not None:
+            self._refresh_family_later(*family, fallback_master_id, skip={sid})
+        return pointer
+
+    def _build_book_view(self, sid: str, ctx: _BookContext) -> tuple[str, tuple[int, str] | None]:
+        """Id of the table to add to the book, and the family (trials, id) whose map was rebuilt for it."""
+        from app.services.model_views import vendor_from_sim
+
         native = self.get_yelt(sid)
+        if self._is_book_composite(native):
+            from app.services.vendor_yelts import rebuild_book_composite
+
+            recipe = self._read_book_parts(sid)
+            return (rebuild_book_composite(self, recipe) if recipe else sid), None
         with get_session() as db:
             native_rec = db.get(SimSetRecord, sid)
             vendor = vendor_from_sim(native_rec)
-            same_vendor = vendor is None or vendor == settings.master_catalog_vendor
-            native_hash = native_rec.content_hash if native_rec is not None else (native.content_hash or "")
-            if sid == master_sim_id or (same_vendor and int(native.num_trials) == BOOK_TRIALS):
-                if native_rec is not None and (native_rec.book_sim_set_id or "").strip() != sid:
-                    native_rec.book_sim_set_id = sid
+            native_hash = ((native_rec.content_hash if native_rec is not None else native.content_hash) or "")[:32]
+
+        def _stay_native() -> tuple[str, None]:
+            with get_session() as db:
+                rec = db.get(SimSetRecord, sid)
+                if rec is not None and (rec.book_sim_set_id or "").strip() != sid:
+                    rec.book_sim_set_id = sid
                     db.commit()
-                return sid
+            return sid, None
+
+        on_book_clock = int(native.num_trials) == BOOK_TRIALS and ctx.vendor_fits_master(vendor)
+        if sid == ctx.master_sim_id:
+            return _stay_native()
+        target = self._master_table(ctx)
+        if on_book_clock and (native.losses.size == 0 or target is None):
+            return _stay_native()
+
         book_id = book_sim_set_id(sid)
-        target = None
-        try:
-            target = self.get_yelt(master_sim_id)
-        except KeyError:
-            target = None
-        with get_session() as db:
-            master_hash = self._master_content_hash(db, master_sim_id)
-        master_sig, region_members = self._book_master_sig(settings, master_sim_id, master_hash)
+        family_ref: tuple[int, str] | None = None
         with _BOOK_VIEW_LOCK:
             year_map: BookYearMap | None = None
             if native.losses.size == 0:
-                expected_sig = self._book_view_sig(master_sig, "empty", native_hash)
+                expected_sig = self._book_view_sig(ctx.master_sig, "empty", native_hash)
             else:
-                year_map = self._year_map_for(native, vendor, target, settings, master_sig, region_members)
-                expected_sig = self._book_view_sig(master_sig, year_map.map_hash, native_hash)
+                family = self._join_family(native, native_hash, vendor, target, ctx)
+                if family.get("on_master_clock"):
+                    return _stay_native()
+                year_map, built = self._year_map_for(family, native, target, ctx)
+                if built and len(family.get("members") or {}) > 1:
+                    family_ref = (int(native.num_trials), str(family["family_id"]))
+                expected_sig = self._book_view_sig(ctx.master_sig, year_map.map_hash, native_hash)
             with get_session() as db:
                 existing = db.get(SimSetRecord, book_id)
                 native_rec = db.get(SimSetRecord, sid)
@@ -870,28 +1122,24 @@ class SimSetStore:
                     and Path(existing.parquet_path).exists()
                     and self._read_book_sig(book_id) == expected_sig
                 ):
+                    self._drop_outdated_copy(existing)
                     if native_rec is not None and native_rec.book_sim_set_id != book_id:
                         native_rec.book_sim_set_id = book_id
                         db.commit()
-                    return book_id
+                    return book_id, family_ref
             book = map_cross_vendor_to_master(
                 native,
                 target,
                 book_trials=BOOK_TRIALS,
                 sim_set_id=book_id,
-                default_overlap_rho=settings.default_overlap_rho,
-                peril_region_rho=settings.peril_region_rho,
-                same_vendor=same_vendor,
+                default_overlap_rho=ctx.settings.default_overlap_rho,
+                peril_region_rho=ctx.settings.peril_region_rho,
                 year_map=year_map,
-                region_members=region_members,
+                region_members=ctx.region_members,
             )
             if getattr(native, "peril_vendor_map", None):
                 book.peril_vendor_map = dict(native.peril_vendor_map)
-            info = (
-                book_view_report(native, year_map, target, region_members=region_members)
-                if year_map is not None
-                else None
-            )
+            info = book_view_report(self._links_of(native, target, ctx), year_map, target) if year_map is not None else None
             with get_session() as db:
                 native_rec = db.get(SimSetRecord, sid)
                 files = json.loads(native_rec.loss_files_json) if native_rec and native_rec.loss_files_json else None
@@ -902,6 +1150,7 @@ class SimSetStore:
                     is_industry=bool(native_rec.is_industry_catalog) if native_rec else False,
                     loss_files=files,
                     book_sim_set_id=book_id,
+                    trim=False,
                 )
                 if native_rec is not None:
                     native_rec.book_sim_set_id = book_id
@@ -910,8 +1159,57 @@ class SimSetStore:
         if get_runtime_profile().trim_memory_after_eval:
             self._cache.pop(native.sim_set_id, None)
             self._cache.pop(book_id, None)
-            _trim_memory()
-        return book_id
+        return book_id, family_ref
+
+    # --- bringing sibling views onto a changed map, outside the request ---------
+
+    def _refresh_family_later(self, num_trials: int, family_id: str, fallback_master_id: str, *, skip: set[str]) -> None:
+        """Queue the other tables of a family whose stored book view sits on an older map.
+
+        Only a saving of time: a view that is asked for before its turn is built by that request.
+        """
+        members: list[str] = []
+        for family in self._read_families(num_trials):
+            if family.get("family_id") == family_id:
+                members = [m for m in (family.get("members") or {}) if m not in skip]
+        members = [m for m in members if self._book_meta_path(book_sim_set_id(m)).exists()]
+        if not members:
+            return
+        with self._refresh_lock:
+            for member in members:
+                self._refresh_queue[(member, fallback_master_id)] = contextvars.copy_context()
+            if self._refresh_thread is None:
+                self._refresh_thread = threading.Thread(target=self._run_refresh_queue, name="book-view-refresh", daemon=True)
+                self._refresh_thread.start()
+
+    def _run_refresh_queue(self) -> None:
+        from app.services.heavy_eval import heavy_eval
+
+        while True:
+            with self._refresh_lock:
+                if not self._refresh_queue:
+                    self._refresh_thread = None
+                    break
+                (sid, fallback_master_id), context = self._refresh_queue.popitem(last=False)
+
+            def _one() -> None:
+                ctx = self._book_context(fallback_master_id)
+                if not self._stored_pointer(sid, ctx):
+                    with heavy_eval():
+                        self._build_book_view(sid, ctx)
+
+            try:
+                context.run(_one)
+            except Exception:
+                _LOG.warning("Background book view refresh failed for %s", sid, exc_info=True)
+        _trim_memory()
+
+    def wait_for_book_view_refresh(self, timeout: float = 30.0) -> bool:
+        """Wait until the background refresh has nothing left to do. True when it finished in time."""
+        thread = self._refresh_thread
+        if thread is not None:
+            thread.join(timeout)
+        return self._refresh_thread is None
 
     def count_visible_sim_sets(self) -> tuple[int, int]:
         """Lightweight `(non_industry_count, industry_count)` for `/api/health` without JSON parsing."""
@@ -1053,7 +1351,11 @@ class SimSetStore:
             )
         if event_col not in df.columns:
             # AIR YLT without EventID: one synthetic event id per row, stable in file order.
-            df = df.with_columns(pl.arange(1, df.height + 1).alias("_synth_event_id"))
+            # The numbering starts at a place set by the file's content. Two files that both
+            # counted 1, 2, 3, ... would look as if they shared events. Ids stay below 2^53.
+            file_block = int.from_bytes(hashlib.sha256(raw_bytes).digest()[:8], "big") % (1 << 27) + 1
+            first_id = (file_block << 25) + 1
+            df = df.with_columns(pl.arange(first_id, first_id + df.height, dtype=pl.Int64).alias("_synth_event_id"))
             event_col = "_synth_event_id"
         header_unit = unit_from_header(loss_col)
         # Currency: typed on the upload, else read from the file, else recorded as not stated.
@@ -1245,7 +1547,7 @@ class SimSetStore:
         except Exception:
             self.discard_sim_set(sim_id)
             raise
-        if int(rec.num_trials) != BOOK_TRIALS:
+        if int(rec.num_trials) != BOOK_TRIALS or not rec.is_industry_catalog:
             self.ensure_book_view(sim_id)
         return SimSetDetail(
             sim_set_id=rec.sim_set_id,
@@ -1643,7 +1945,7 @@ class SimSetStore:
         except Exception:
             self.discard_sim_set(sim_id)
             raise
-        if int(rec.num_trials) != BOOK_TRIALS:
+        if int(rec.num_trials) != BOOK_TRIALS or not rec.is_industry_catalog:
             self.ensure_book_view(sim_id)
         return SimSetDetail(
             sim_set_id=rec.sim_set_id,
@@ -1767,7 +2069,7 @@ class SimSetStore:
         except Exception:
             self.discard_sim_set(sim_id)
             raise
-        if int(rec.num_trials) != BOOK_TRIALS:
+        if int(rec.num_trials) != BOOK_TRIALS or not rec.is_industry_catalog:
             self.ensure_book_view(sim_id)
         return SimSetDetail(
             sim_set_id=rec.sim_set_id,
