@@ -31,3 +31,8 @@ Harness installed in observe mode. Features start failing until verify.py proves
 - Did: closed the confirmed gaps in layer terms, calibration, region filters, currency, brokerage and cached results; fixed a start-up step that locked its own SQLite file; corrected 20 existing tests with the owner's OK; wrote `docs/KNOWN_ISSUES.md`.
 - Broke: nothing found. Full backend run 2,171 passed, 3 failed: one test asks about "last year" and fails from 2027, two fail only after certain other tests leave deals behind (same on the earlier main).
 - Next: the book-view repair (tails for deals with small side regions, catalogues with the year in the event id, slow uploads of regional deals) is on a side branch; then F-001.
+
+## 2027-01-01 - F-026: fixes from the final reviews
+- Did: the book-view repair; a new contract line now reaches its layers, their names and the money; every page follows a saved deal, blend or plan; a saved blend follows new layer terms; a save the book could not read back is refused.
+- Broke: nothing. Full runs: 2,262 backend and 613 frontend tests passed. The reviewer confirmed the maths but has not passed step 3: a quoted deal with both a signed and an estimated line still shows two losses, which waits for the owner.
+- Next: the owner's answer on that line, then changing a deal to or from ILW (`docs/KNOWN_ISSUES.md`), then F-001.
