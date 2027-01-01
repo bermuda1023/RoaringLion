@@ -1336,6 +1336,12 @@ def create_contract(payload: ContractCreate) -> ContractFull:
     return full
 
 
+# A save of one of these can change the losses a deal reads.
+_LOSS_SOURCE_FIELDS = {
+    "sim_set_id", "model_views", "active_model_view", "direction", "is_hedge", "structure", "instrument", "portfolio_snapshot_date",
+}
+
+
 @app.put("/api/contracts/{programme_id}", response_model=ContractFull)
 def update_contract(programme_id: str, patch: ContractUpdate) -> ContractFull:
     if patch.sim_set_id is not None:
@@ -1353,6 +1359,8 @@ def update_contract(programme_id: str, patch: ContractUpdate) -> ContractFull:
         raise HTTPException(status_code=404, detail="Contract not found")
     # A bind freezes the model recipe inside its own transaction. Saving a bound
     # deal, including a save that repeats status BOUND, must not lock it again.
+    if patch.model_fields_set & _LOSS_SOURCE_FIELDS:
+        _refresh_saved_mix(full)
     _sync_memory_aliases()
     return full
 
@@ -1422,14 +1430,7 @@ def update_contract_layers(programme_id: str, payload: ContractLayersUpdateReque
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Contract not found")
-    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
-
-    refresh_saved_peril_el_snapshots(
-        c,
-        SIM_STORE,
-        base_sim_id=_base_yelt.sim_set_id,
-        ind_sim_id=_ind_yelt.sim_set_id,
-    )
+    _refresh_saved_mix(c)
     _sync_memory_aliases()
     return _layers_with_loss_ratio(c)
 
@@ -1453,14 +1454,7 @@ def add_contract_layer(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Contract not found")
-    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
-
-    refresh_saved_peril_el_snapshots(
-        c,
-        SIM_STORE,
-        base_sim_id=_base_yelt.sim_set_id,
-        ind_sim_id=_ind_yelt.sim_set_id,
-    )
+    _refresh_saved_mix(c)
     _sync_memory_aliases()
     return _layers_with_loss_ratio(c)
 
@@ -1486,14 +1480,7 @@ def remove_contract_layer(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Contract not found")
-    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
-
-    refresh_saved_peril_el_snapshots(
-        c,
-        SIM_STORE,
-        base_sim_id=_base_yelt.sim_set_id,
-        ind_sim_id=_ind_yelt.sim_set_id,
-    )
+    _refresh_saved_mix(c)
     _sync_memory_aliases()
     return _layers_with_loss_ratio(c)
 
@@ -1530,14 +1517,7 @@ def update_programme_uplifts(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Programme not found")
-    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
-
-    refresh_saved_peril_el_snapshots(
-        c,
-        SIM_STORE,
-        base_sim_id=_base_yelt.sim_set_id,
-        ind_sim_id=_ind_yelt.sim_set_id,
-    )
+    _refresh_saved_mix(c)
     _sync_memory_aliases()
     return contract_to_programme_deal(c)
 
@@ -1681,6 +1661,19 @@ def post_optimizer_tail_view(req: TailViewRequest) -> TailBasisView:
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _refresh_saved_mix(c: ContractFull) -> None:
+    """Keep the model losses held in a saved experience mix in step with the deal as it is now."""
+    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
+
+    refresh_saved_peril_el_snapshots(
+        c,
+        SIM_STORE,
+        base_sim_id=_base_yelt.sim_set_id,
+        ind_sim_id=_ind_yelt.sim_set_id,
+        portfolio_unl_resolver=_make_portfolio_unl_resolver(exclude_programme_id=c.programme_id),
+    )
 
 
 def _make_portfolio_unl_resolver(*, exclude_programme_id: str | None = None):
@@ -1950,14 +1943,7 @@ def update_programme_graph(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Programme not found")
-    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
-
-    refresh_saved_peril_el_snapshots(
-        c,
-        SIM_STORE,
-        base_sim_id=_base_yelt.sim_set_id,
-        ind_sim_id=_ind_yelt.sim_set_id,
-    )
+    _refresh_saved_mix(c)
     _sync_memory_aliases()
     return contract_to_programme_deal(c)
 

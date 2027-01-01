@@ -4182,6 +4182,8 @@ class ContractStore:
             from app.services.audit_trail import note_uplifts
 
             note_uplifts(db, programme_id, before_rules, [rule.model_dump() for rule in rules])
+            db.flush()
+            _assert_reads_back(rec)
             db.commit()
             db.refresh(rec)
             return _record_to_full(rec)
@@ -4334,6 +4336,8 @@ class ContractStore:
             from app.services.audit_trail import note_layers
 
             note_layers(db, programme_id, before_graph, graph)
+            db.flush()
+            _assert_reads_back(rec)
             db.commit()
             db.refresh(rec)
             return _record_to_full(rec)
@@ -4433,6 +4437,8 @@ class ContractStore:
 
             note_graph(db, programme_id, old_graph, graph)
             note_layers(db, programme_id, old_graph, graph)
+            db.flush()
+            _assert_reads_back(rec)
             db.commit()
             db.refresh(rec)
             return _record_to_full(rec)
@@ -5058,6 +5064,9 @@ class ContractStore:
                 version=1,
                 content_hash=canonical_hash({"id": new_id, "prior": src.programme_id, "year": next_year}),
             )
+            renewed_layers = _active_rollup_layers(rec, src_graph, check_loss_data=False)
+            if renewed_layers:
+                rec.collateral_required = _layers_collateral(rec, renewed_layers)
             db.add(rec)
             from app.services.audit_trail import note_renewal
 
@@ -5073,6 +5082,8 @@ class ContractStore:
                 allow_existing_owner=False,
             )
             try:
+                db.flush()
+                _assert_reads_back(rec)
                 db.commit()
             except IntegrityError as exc:
                 db.rollback()

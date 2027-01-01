@@ -1,4 +1,9 @@
-import { QueryClient, type InvalidateOptions, type InvalidateQueryFilters } from '@tanstack/react-query';
+import {
+  QueryClient,
+  type InvalidateOptions,
+  type InvalidateQueryFilters,
+  type QueryClientConfig,
+} from '@tanstack/react-query';
 
 /**
  * Results that are worked out from the saved contracts. A page keeps them for minutes, some for as
@@ -42,6 +47,18 @@ const THE_BOOK_CHANGED = ['contracts', 'portfolio'];
  */
 export class BookQueryClient extends QueryClient {
   private marking = false;
+  /** Queries whose fetch began in this turn of the event loop, so after the save. */
+  private readonly justAsked = new Set<string>();
+
+  constructor(config?: QueryClientConfig) {
+    super(config);
+    this.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'fetch') return;
+      const { queryHash } = event.query;
+      this.justAsked.add(queryHash);
+      setTimeout(() => this.justAsked.delete(queryHash), 0);
+    });
+  }
 
   override invalidateQueries<TTaggedQueryKey extends readonly unknown[] = readonly unknown[]>(
     filters?: InvalidateQueryFilters<TTaggedQueryKey>,
@@ -53,16 +70,27 @@ export class BookQueryClient extends QueryClient {
       this.marking = true;
       queueMicrotask(() => {
         this.marking = false;
-        // An answer asked for before the save, for a page no longer on screen, must not arrive
-        // after it and count as fresh.
-        const mark = async (result: string, refetchType?: 'none') => {
-          await super.cancelQueries({ queryKey: [result], type: 'inactive' });
-          await super.invalidateQueries({ queryKey: [result], refetchType }, { cancelRefetch: false });
-        };
-        for (const result of RESULTS_OF_THE_BOOK) void mark(result);
-        for (const result of FETCHED_WHEN_OPENED) void mark(result, 'none');
+        this.askAgain('contracts');
+        for (const result of RESULTS_OF_THE_BOOK) this.mark(result);
+        for (const result of FETCHED_WHEN_OPENED) this.mark(result, 'none');
       });
     }
     return done;
+  }
+
+  private mark(result: string, refetchType?: 'none'): void {
+    this.askAgain(result);
+    void super
+      .cancelQueries({ queryKey: [result], type: 'inactive' })
+      .then(() => super.invalidateQueries({ queryKey: [result], refetchType }, { cancelRefetch: false }));
+  }
+
+  /** An answer asked for before the save must not arrive after it and count as fresh: drop it and ask again. */
+  private askAgain(result: string): void {
+    for (const query of this.getQueryCache().findAll({ queryKey: [result], type: 'active', fetchStatus: 'fetching' })) {
+      if (this.justAsked.has(query.queryHash)) continue;
+      void query.cancel({ silent: true });
+      void super.invalidateQueries({ queryKey: query.queryKey, exact: true });
+    }
   }
 }
