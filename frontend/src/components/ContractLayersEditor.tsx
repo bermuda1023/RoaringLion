@@ -1099,7 +1099,8 @@ export function ContractLayersEditor({
               {sortedLiveLayers.map(({ layer, live: l }) => {
                 const open = Boolean(openRows[layer.nodeId]);
                 const nameText = text(layer, 'label');
-                const fullLabel = l.terms ? composeLabel(nameText, l.terms) : nameText;
+                const unsigned = l.signed == null && !usesSignedLineOnly(dealStatus) ? ' · not signed' : '';
+                const fullLabel = (l.terms ? composeLabel(nameText, l.terms) : nameText) + unsigned;
                 const termsLine = distinctTermsLine(nameText, l.terms);
                 const linkTitle = layer.linkedPricingLabel
                   ? layer.linkedFeederLabel

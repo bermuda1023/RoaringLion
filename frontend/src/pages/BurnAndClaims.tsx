@@ -1,3 +1,4 @@
+import type { DeterministicRunResponse } from '../types/contracts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson, putJson } from '../api/client';
@@ -1021,7 +1022,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   });
 
   const evalClaimsMut = useMutation({
-    mutationFn: () => postJson<any>(`/api/claims/evaluate/${encodeURIComponent(programme.programmeId)}`),
+    mutationFn: () => postJson<DeterministicRunResponse>(`/api/claims/evaluate/${encodeURIComponent(programme.programmeId)}`),
   });
 
   const editorActiveRef = useRef(false);
@@ -3991,8 +3992,20 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         </div>
         {evalClaimsMut.data && (
           <div style={{ marginTop: 10, color: 'var(--teal)', fontSize: 12 }}>
-            Live Claims Evaluated: Ground-Up {fmtMoneyM(evalClaimsMut.data.totalGroundUp, 2)} → Ceded Recovery{' '}
-            {fmtMoneyM(evalClaimsMut.data.totalCeded, 2)} · RIP Due {fmtMoneyM(evalClaimsMut.data.totalRipDue, 2)}
+            Live Claims Evaluated: Ground-Up {fmtMoneyM(evalClaimsMut.data.totalGroundUp, 2)} →{' '}
+            {evalClaimsMut.data.layersInTotal === 0 && evalClaimsMut.data.layerStatements.length > 0 ? (
+              <>
+                No layer linked to pricing, so there is no programme total. By layer:{' '}
+                {evalClaimsMut.data.layerStatements
+                  .map((s) => `${s.layerName} ${fmtMoneyM(s.totalCededLoss, 2)}`)
+                  .join('; ')}
+              </>
+            ) : (
+              <>
+                Ceded Recovery {fmtMoneyM(evalClaimsMut.data.totalCeded, 2)} · RIP Due{' '}
+                {fmtMoneyM(evalClaimsMut.data.totalRipDue, 2)}
+              </>
+            )}
           </div>
         )}
       </div>

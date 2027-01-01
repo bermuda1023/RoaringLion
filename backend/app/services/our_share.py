@@ -26,6 +26,7 @@ rule. Nothing is invented when both the layer and the programme lack the figure.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
@@ -158,21 +159,36 @@ def _written_share(node: Any) -> float | None:
     return written
 
 
+def signed_line_unset(deal: Any) -> bool:
+    """True when the contract is marked "not signed yet". The mark stands on the deal, on its
+    profile, or in the stored profile text of a database row."""
+    if getattr(deal, "contract_signed_line_set", None) is False:
+        return True
+    if getattr(getattr(deal, "profile", None), "contract_signed_line_set", None) is False:
+        return True
+    raw = getattr(deal, "profile_json", None)
+    if not isinstance(raw, str) or "igned" not in raw:
+        return False
+    try:
+        stored = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(stored, dict):
+        return False
+    return stored.get("contract_signed_line_set", stored.get("contractSignedLineSet")) is False
+
+
 def contract_signed_line(deal: Any) -> float | None:
     """The signed line typed for the contract: what a layer with no line of its own uses.
 
     ``deal.signed_line`` is the limit-weighted average of the layers, so it is only used
     for an object that does not carry the typed line. When ``contract_signed_line_set`` is
     explicitly False, the contract has no signed line yet (TBD -> None)."""
-    if getattr(deal, "contract_signed_line_set", None) is False:
+    if signed_line_unset(deal):
         return None
     typed = _opt(getattr(deal, "contract_signed_line", None))
     if typed is not None:
         return typed
-    # Distinguish explicit None on contract_signed_line when profile explicitly marks unset
-    prof = getattr(deal, "profile", None)
-    if prof is not None and getattr(prof, "contract_signed_line_set", None) is False:
-        return None
     return _opt(getattr(deal, "signed_line", None))
 
 
@@ -316,10 +332,7 @@ def layer_share(deal: Any, node: Any | None = None) -> tuple[float | None, str, 
     elif node is not None:
         placed = _unlined_layer_share(deal)
     else:
-        if getattr(deal, "contract_signed_line_set", None) is False or (
-            getattr(deal, "profile", None) is not None
-            and getattr(getattr(deal, "profile", None), "contract_signed_line_set", None) is False
-        ):
+        if signed_line_unset(deal):
             placed = None
         else:
             placed = _opt(getattr(deal, "signed_line", None))

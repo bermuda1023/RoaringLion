@@ -28,6 +28,7 @@ from app.services.our_share import (
     layer_share,
     programme_our_amount,
     signed_line_only,
+    signed_line_unset,
     tower_amounts,
 )
 from app.models.domain import (
@@ -1302,7 +1303,7 @@ def compute_weighted_rarc(layers: list[ContractLayer]) -> float | None:
     if not with_rarc:
         return None
     for weight_fn in (
-        lambda l: (l.limit or 0.0) * l.signed_line,
+        lambda l: (l.limit or 0.0) * (l.signed_line or 0.0),
         lambda l: (l.limit or 0.0) * l.written_line,
         lambda l: (l.limit or 0.0),
     ):
@@ -1533,15 +1534,27 @@ def graph_layers(
             sub_signed = _opt_float(subs[0].get("placedShare")) if subs else None
             signed: float | None = eff_default_signed if sub_signed is None else sub_signed
             if not signed_line_only(deal_view):
-                # Pass `programme=deal_view` so mixed-tranche tower share matches `our_share` (`C-04.3`).
-                signed = cascade_participation(node, eff_default_signed or 0.0, programme=deal_view)[0]
+                # What is signed so far, by limit: a tranche not signed yet adds nothing. Our share
+                # of the tower, with estimates and written lines, is `our_share`.
+                # A tranche whose line was cleared is not signed; one that never had the key follows the contract.
+                lines = [
+                    _opt_float(l.get("placedShare")) if "placedShare" in l else eff_default_signed for l in subs
+                ]
+                filled = [{**l, "placedShare": line or 0.0} for l, line in zip(subs, lines)]
+                signed = (
+                    cascade_participation(SimpleNamespace(params={"layers": filled}), 0.0)[0]
+                    if any(line is not None for line in lines)
+                    else None
+                )
             editable = [f for f in editable if f != "depositPremium"]
         else:
             limit = _opt_float(p.get(limit_key)) if limit_key else None
             attachment = _opt_float(p.get(attach_key)) if attach_key else None
             premium = _opt_float(p.get("depositPremium")) or 0.0
             signed_val = _opt_float(p.get("placedShare"))
-            signed = eff_default_signed if signed_val is None else signed_val
+            # A line cleared on an open layer is "not signed", also where the contract has one (as `layer_share`).
+            cleared = "placedShare" in p and not signed_line_only(deal_view, node)
+            signed = eff_default_signed if signed_val is None and not cleared else signed_val
             if limit_key:
                 editable += ["limit", "rol"]
             if attach_key:
@@ -1565,6 +1578,10 @@ def graph_layers(
         if node.node_type != NodeType.CASCADING_TOWER and hundred_premium is not None:
             premium = hundred_premium
         amount = layer_our_amount(deal_view, node)
+        label = node.label
+        # Not on a typed label: the editor shows that one as text to edit, and would save this with it.
+        if signed is None and p.get("autoLabel") is not False and not signed_line_only(deal_view, node):
+            label = f"{label} · not signed"
         rol = premium / limit if limit else None
         fallback_s = signed or 0.0
         our_premium = amount.our_premium if amount.our_premium is not None else premium * fallback_s
@@ -1576,7 +1593,7 @@ def graph_layers(
                 layer_id=node.node_id,
                 programme_id=programme_id or "",
                 layer_code=assigned_codes[node.node_id],
-                label=node.label,
+                label=label,
                 node_type=node.node_type.value,
                 limit=limit,
                 attachment=attachment,
@@ -2164,28 +2181,49 @@ def _assert_reads_back(rec: ContractRecord) -> None:
         raise ValueError("Not saved: a value in this deal cannot be stored as text or a number.") from exc
 
 
-def _deal_collateral(deal: Any) -> float:
-    """Our share of the contract's own limit less premium, on the line in use. A hedge posts none."""
+def _deal_collateral(deal: Any, line: float | None = None) -> float:
+    """Our share of the contract's own limit less premium, on `line`, else on the line in use. A hedge
+    posts none."""
     if is_hedge_direction(deal.direction):
         return 0.0
-    share = layer_share(deal)[0] or 0.0
+    share = (layer_share(deal)[0] or 0.0) if line is None else line
     return round(deployed_capital_m(deal.limit * share, deal.deposit_premium * share, is_hedge=False), 6)
 
 
-def _layers_collateral(rec: ContractRecord, layers: list[ContractLayer], graph: GraphSpec) -> float:
-    """Our share of limit less premium, layer by layer, on the line in use. A hedge posts none."""
-    if is_hedge_direction(rec.direction):
-        return 0.0
+def _record_line_view(rec: ContractRecord, graph: GraphSpec) -> SimpleNamespace:
+    """The lines of a stored deal, as `layer_share` reads them."""
     written, signed = contract_lines(rec)
-    deal = SimpleNamespace(
+    return SimpleNamespace(
         status=rec.status,
         signed_line=rec.signed_line,
         estimated_signed_line=rec.estimated_signed_line,
         written_line=rec.written_line,
         contract_signed_line=signed,
         contract_written_line=written,
+        contract_signed_line_set=False if signed_line_unset(rec) else None,
         graph=graph,
     )
+
+
+def _layers_line_in_use(rec: ContractRecord, graph: GraphSpec) -> float | None:
+    """The line of an open deal: the lines in use on the layers that count, weighted by limit.
+    None for a bound or closed deal, and when no layer has a limit."""
+    deal = _record_line_view(rec, graph)
+    if signed_line_only(deal):
+        return None
+    nodes = {n.node_id: n for n in graph.nodes}
+    sized = [l for l in _active_rollup_layers(rec, graph, check_loss_data=False) if (l.limit or 0.0) > 0]
+    total = sum(l.limit for l in sized)
+    if not total:
+        return None
+    return sum(l.limit * (layer_share(deal, nodes[l.node_id])[0] or 0.0) for l in sized) / total
+
+
+def _layers_collateral(rec: ContractRecord, layers: list[ContractLayer], graph: GraphSpec) -> float:
+    """Our share of limit less premium, layer by layer, on the line in use. A hedge posts none."""
+    if is_hedge_direction(rec.direction):
+        return 0.0
+    deal = _record_line_view(rec, graph)
     nodes = {n.node_id: n for n in graph.nodes}
     total = 0.0
     for l in layers:
@@ -4063,7 +4101,8 @@ class ContractStore:
                 any(k in data for k in ("direction", "limit", "deposit_premium", "signed_line"))
                 and "collateral_required" not in data
             ):
-                rec.collateral_required = _deal_collateral(rec)
+                graph = _graph_from_stored_json(rec.graph_json, rec.programme_id, rec.programme_name)
+                rec.collateral_required = _deal_collateral(rec, _layers_line_in_use(rec, graph))
 
             graph_changed = False
             if rewire_needed:
@@ -5192,7 +5231,9 @@ class ContractStore:
                 version=1,
                 content_hash=canonical_hash({"id": new_id, "prior": src.programme_id, "year": next_year}),
             )
-            rec.collateral_required = _deal_collateral(rec)
+            rec.collateral_required = _deal_collateral(
+                rec, _layers_line_in_use(rec, src_graph) if req.signed_line is None else None
+            )
             # New terms asked for on the renewal are on the contract only, so its own figures count then.
             new_terms = (req.limit, req.attachment, req.rol, req.signed_line)
             renewed_layers = [] if any(v is not None for v in new_terms) else _active_rollup_layers(rec, src_graph, check_loss_data=False)
@@ -5317,6 +5358,7 @@ class ContractStore:
                         estimated_signed_line=getattr(r, "estimated_signed_line", None),
                         contract_written_line=contract_lines(r)[0],
                         contract_signed_line=contract_lines(r)[1],
+                        contract_signed_line_set=False if signed_line_unset(r) else None,
                         written_line=r.written_line,
                         limit=r.limit,
                         deposit_premium=r.deposit_premium,

@@ -165,6 +165,18 @@ def has_signed_line(node) -> bool:
     return all(float(line.get("placedShare") or 0.0) > 1e-9 for line in lines)
 
 
+def _unsigned_as_zero(node):
+    def stated(line: dict) -> dict:
+        return {**line, "placedShare": 0.0} if line.get("placedShare") in (None, "") else line
+
+    params = dict(node.params)
+    if node.node_type != NodeType.CASCADING_TOWER:
+        params = stated(params)
+    elif isinstance(params.get("layers"), list):
+        params["layers"] = [stated(t) if isinstance(t, dict) else t for t in params["layers"]]
+    return node.model_copy(update={"params": params})
+
+
 def bind_block_reason(
     programme_id: str,
     graph: GraphSpec,
@@ -183,7 +195,8 @@ def bind_block_reason(
     from app.services.layer_terms import MissingLayerTerm, require_priced_terms
 
     try:
-        require_priced_terms(node)
+        # A line not signed yet is checked below, with a message that says what to enter.
+        require_priced_terms(_unsigned_as_zero(node))
     except MissingLayerTerm as exc:
         return str(exc)
     px = own_deal_pricing_output(programme_id, graph, node.node_id)
@@ -199,7 +212,9 @@ def bind_block_reason(
             "on this same deal."
         )
     if not has_signed_line(node):
-        what = "a step of the tower has no signed line" if node.node_type == NodeType.CASCADING_TOWER else "its signed line is 0%"
+        what = "a step of the tower has no signed line" if node.node_type == NodeType.CASCADING_TOWER else (
+            "its signed line is 0%" if node.params.get("placedShare") not in (None, "") else "it is not signed yet, so its signed line is 0%"
+        )
         return f"{name} cannot be bound: {what}. Enter the signed line first."
     return None
 

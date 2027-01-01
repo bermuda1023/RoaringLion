@@ -27,9 +27,9 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | A layer changed on a deal whose saved mix uses a Pareto or burn loss | Layers & Lines | The model part of the mix is updated at once. The Pareto and burn parts are for the old terms until the mix panel in the Studio is opened, because only the screen works them out |
 | A model view sent with a loss table that does not exist | Direct API call only | It is accepted |
 | A frontier point can buy more retro layers than the cap | The server is very busy. Seen once in a test run with the cap at 2 and 3 layers bought; the same test passed on a quieter machine | The solve probably ran out of its time limit and kept an answer worked out without the cap. Count the layers, or run it again |
-| A layer sent with no line, next to a signed one, is filed as signed at its written line | Direct API call that creates a deal; the new-deal form always sends the lines | An estimate typed on that layer later does not count until its signed line is set to 0 |
 | An unsigned deal set to Planned, Declined, NTU or Expired shows our share as 0 | The deal never had a signed line | Those statuses use the signed line only. Enter the signed line first |
-| Deals and waiting submissions saved before this update with no line stated still say "signed 100%" | Always | An estimate typed on them does not count. Set the signed line to 0 |
+| Deals and waiting submissions saved before the estimated line counted, with no line stated, still say "signed 100%" | Always | An estimate typed on them does not count. Clear the signed line of each layer; 0 would mean signed at 0% |
+| Open deals saved with a signed line of 0 before 0% and "not signed" were kept apart now count as signed at 0% | A deal that was waiting for its signed line then | Our share shows 0. Clear the signed line |
 | A rate, attachment or limit change in the business plan does not reach the steps of a tower | Always. Read from the code | The plan row shows the new premium, and the loss is for the old terms |
 | The average rate change of an open deal leaves out estimated lines | A deal with no signed line and an estimate | It weighs the layers by written line |
 | Optimizer run by deal instead of by layer, bound deal with one layer signed at 0% | Direct API call only; the screen runs by layer. Read from the code | Our premium too low for the loss |
@@ -37,8 +37,9 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | A slip with no line stated, added to a bound deal, is filed as signed 100% | The layer can then be bound without a warning | Enter the signed line before binding |
 | A slip that says "signed 20%" or "written 40%" without the word line or share, or "signed line (est.) 20%", is filed at written 100% | Text slips. A bare "signed 100%" can mean the whole placement, so it is not read as our line | Type the line on the review card |
 | A slip row that names another share before ours, such as "loss share 50% line 10%", is filed at the first one | Text slips | Correct the line on the review card |
-| A sheet that states signed 0% and written 0% is filed at written 100% | Always | Correct the written line on the review card |
 | Optimizer run by deal, open surplus deal with two layers that state no limit | Direct API call only; the screen runs by layer | The deal's limit is counted once per layer, 160 where 80 is right |
+| Reverse stress and backtest count no premium | The premium is typed on the contract and every layer has a premium of 0 | The storm needed comes out too small. Type the premium on the layers |
+| Collateral moves slightly when a contract limit or premium is sent again unchanged | Direct API call on an open deal whose layers have different lines and different premium rates | It is then worked out on the deal's average line, 11.0 where the layers give 10.8 in one example. The next layer change puts it right |
 
 ## 2. Can block a page
 

@@ -445,9 +445,10 @@ const MANUAL_SECTIONS: ManualSection[] = [
               <td><strong>Open Pipeline Statuses</strong></td>
               <td><code>SUBMISSION</code>, <code>QUOTED</code>, <code>AUTHORIZED</code>, <code>FIRM_ORDER</code></td>
               <td>
-                1st: <strong>Signed Line</strong> (above <code>0%</code>) → 2nd: <strong>Estimated Signed Line</strong> (when
-                set, including <code>0%</code>) → 3rd: <strong>Written Line</strong>. A layer at a
-                signed <code>0%</code> cannot be bound: enter the signed line first.
+                1st: <strong>Signed Line</strong> (when set, including <code>0%</code>) → 2nd:{' '}
+                <strong>Estimated Signed Line</strong> (when set, including <code>0%</code>) → 3rd:{' '}
+                <strong>Written Line</strong>. Leave the signed line empty while a layer is not signed. A layer that is
+                not signed, or signed at <code>0%</code>, cannot be bound: enter the signed line first.
               </td>
             </tr>
           </tbody>

@@ -675,6 +675,8 @@ export interface DeterministicRunResponse {
   totalCeded: number;
   totalRipDue: number;
   totalNetRetained: number;
+  /** Layers counted in the totals. 0 with statements present: no layer is linked to pricing. */
+  layersInTotal?: number | null;
   layerStatements: DeterministicLayerStatement[];
   manifest: RunManifest;
 }

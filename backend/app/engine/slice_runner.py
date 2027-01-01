@@ -4903,6 +4903,7 @@ def evaluate_deterministic_run(
     key_index = {key: idx for idx, key in enumerate(table_keys)}
 
     layer_statements: list[DeterministicLayerStatement] = []
+    layers_in_total = 0
     total_ceded_all = 0.0
     total_rip_all = 0.0
     table_ccy = deal_ccy
@@ -5141,6 +5142,7 @@ def evaluate_deterministic_run(
                 not has_explicit_links or node.node_id in priced_layer_ids
             )
             if counts_in_total:
+                layers_in_total += 1
                 total_ceded_all += layer_ceded
                 total_rip_all += layer_rip
             layer_statements.append(
@@ -5198,6 +5200,7 @@ def evaluate_deterministic_run(
         total_ceded=round(total_ceded_all, 4),
         total_rip_due=round(total_rip_all, 4),
         total_net_retained=round(total_gu - total_ceded_all, 4),
+        layers_in_total=layers_in_total if n else None,
         layer_statements=layer_statements,
         manifest=manifest,
     )

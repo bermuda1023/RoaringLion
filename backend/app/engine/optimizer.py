@@ -1014,13 +1014,23 @@ def _restate_placed_book(
 
 
 def _deal_line_in_use(entries: list[Any]) -> float:
-    """The line of an open deal: the lines in use on its layers, weighted by limit. A layer with no
-    line is left out, as it is from the deal's loss and premium. 0 when no layer has a line."""
-    held = [e for e in entries if e.signed_line > _UNPLACED_SHARE]
-    limit_100 = sum(float(e.limit_1x) for e in held)
+    """The line of an open deal: the lines in use on all its layers, weighted by limit. A layer at 0%
+    counts with its limit. 0 when no layer has a line."""
+    limit_100 = sum(float(e.limit_1x) for e in entries)
     if limit_100 > 1e-9:
-        return sum(float(e.limit_1x) * float(e.signed_line) for e in held) / limit_100
-    return sum(float(e.signed_line) for e in held) / len(held) if held else 0.0
+        return sum(float(e.limit_1x) * float(e.signed_line) for e in entries) / limit_100
+    return sum(float(e.signed_line) for e in entries) / len(entries) if entries else 0.0
+
+
+def _highest_line(entry: Any, programme: Any, node: Any) -> float:
+    """The highest line in use on a layer: on a tower, that of its highest tranche."""
+    line = float(entry.signed_line)
+    if programme is None or node is None or node.node_type != NodeType.CASCADING_TOWER:
+        return line
+    from app.services.our_share import tranche_node
+
+    subs = [t for t in (node.params.get("layers") or []) if isinstance(t, dict)]
+    return max([line, *(float(layer_share(programme, tranche_node(node, t))[0] or 0.0) for t in subs)])
 
 
 def _is_unplaced(node: GraphNodeSpec, programme_signed_line: float, programme: Any = None) -> bool:
@@ -1497,16 +1507,9 @@ def _build_vectors(
                     entry.prem_1x = entry.premium / entry.signed_line
                 t_prog = programmes_by_id.get(entry.programme_id)
                 t_node = nodes_by_prog.get(entry.programme_id, {}).get(entry.layer_id)
-                if t_prog is not None and t_node is not None and t_node.node_type == NodeType.CASCADING_TOWER:
-                    from app.services.our_share import tranche_node
-
-                    tranche_shares = [
-                        float(layer_share(t_prog, tranche_node(t_node, tr))[0] or 0.0)
-                        for tr in (t_node.params.get("layers") or [])
-                        if isinstance(tr, dict)
-                    ]
-                    if len(tranche_shares) > 1 and max(tranche_shares) > float(entry.signed_line) + 1e-9:
-                        max_valid_share = min(1.0, float(entry.signed_line) / max(tranche_shares))
+                top = _highest_line(entry, t_prog, t_node)
+                if top > float(entry.signed_line) + 1e-9:
+                    max_valid_share = min(1.0, float(entry.signed_line) / top)
             entry_prog = programmes_by_id.get(getattr(entry, "source_programme_id", "") or "") or programmes_by_id.get(entry.programme_id)
             el_1x = _adjusted_mean_el(
                 entry,
@@ -1598,6 +1601,8 @@ def _build_vectors(
             # has only its signed line.
             open_deal = not signed_line_only(p)
             deal_line = _deal_line_in_use(p_entries) if open_deal else p.signed_line
+            deal_nodes = nodes_by_prog.get(p.programme_id, {})
+            top_line = max((_highest_line(e, p, deal_nodes.get(e.layer_id)) for e in p_entries), default=0.0)
             no_line_held = deal_line <= _UNPLACED_SHARE or all(
                 entry.signed_line <= _UNPLACED_SHARE for entry in p_entries
             )
@@ -1715,6 +1720,12 @@ def _build_vectors(
                 "direction": p_dir,
                 "status": p.status.value,
                 "current_share": 0.0 if no_line_held else deal_line,
+                # Layers on different lines move together, so the highest one reaches 100% first.
+                **(
+                    {"max_valid_share": min(1.0, deal_line / top_line)}
+                    if open_deal and not no_line_held and top_line > deal_line + 1e-9
+                    else {}
+                ),
                 "limit_1x": eff_lim_1x,
                 "contract_limit_1x": contract_lim,
                 "prem_1x": prem_1x,

@@ -777,5 +777,7 @@ class DeterministicRunResponse(CamelModel):
     total_ceded: float
     total_rip_due: float
     total_net_retained: float
+    # Layers counted in the totals. 0 with statements present: no layer is linked to pricing.
+    layers_in_total: int | None = None
     layer_statements: list[DeterministicLayerStatement]
     manifest: RunManifest
