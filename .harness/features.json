@@ -318,5 +318,18 @@
     ],
     "verify": "cd frontend && npm test -- src/components/PasswordGate.test.tsx",
     "passes": true
+  },
+  {
+    "id": "F-026",
+    "category": "modelling",
+    "description": "The six math audit fixes hold on every route: per-event terms, event-set spread, book view, region keys, currency and brokerage",
+    "steps": [
+      "price a deal on a state-level loss table and see layer losses that match a plain reference in any currency",
+      "change a contract's line and see loss, premium and profit move together on every page",
+      "see the same expected loss for one deal on the pricing page, rollup, optimizer, deal analytics and tear sheet",
+      "read docs/KNOWN_ISSUES.md for what is still open"
+    ],
+    "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_math_audit_six_fixes.py tests/test_math_round2_*.py tests/test_math_round3_*.py tests/test_startup_write_lock.py",
+    "passes": false
   }
 ]
