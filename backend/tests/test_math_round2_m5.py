@@ -753,6 +753,28 @@ def test_optimizer_list_shows_one_money_whatever_is_on_the_page():
         assert item.el_1x_m == pytest.approx(el_away, rel=1e-4, abs=2e-4)
 
 
+def test_optimizer_capital_of_a_mixed_book_is_converted_and_summed():
+    """One sterling deal used to turn the whole book's capital and limits into zero."""
+    url = "/api/optimizer/candidates?view=UNADJUSTED&includedStatuses=BOUND&limit=1&search=no-such-deal"
+    before = _ok(client.get(url))
+    pid = _create("mixed-gbp", "sim-synth-cat-v1-100k", line=OWN_LINE, currency="GBP")
+    try:
+        after = _ok(client.get(url))
+    finally:
+        _drop(pid)
+    assert before["currency"] == after["currency"] == "USD"
+    assert before["universeDeployedCapitalM"] > 100.0
+    added = (OWN["limit"] - OWN["premium"]) * OWN_LINE * USD_PER["GBP"]
+    assert after["universeDeployedCapitalM"] - before["universeDeployedCapitalM"] == pytest.approx(added, abs=0.02)
+    assert after["universeMaxLayerLimit1xM"] == before["universeMaxLayerLimit1xM"] > 0.0
+
+
+def test_ilw_price_route_answers_422_for_an_index_with_another_number_of_years():
+    sim = _upload("short index", [(1, 1, 100, "US-FL-WS", 50.0)], 20)
+    answer = client.post("/api/ilw/price", json={"industrySimSetId": sim, "regionPerils": ["US-FL-WS"]})
+    assert answer.status_code == 422 and "number of years" in answer.text
+
+
 def test_largest_storm_basis_and_allocation_are_in_the_book_currency():
     """The optimizer's occurrence vectors and the gross/net allocation, on a mixed book."""
     from app.engine.allocation import RetroAllocationRequest, compute_gross_net_retro_allocation
