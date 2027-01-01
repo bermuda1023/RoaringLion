@@ -14,49 +14,109 @@ from app.models.domain import BreadcrumbStep
 from app.models.enums import ContractDirection, IlwTriggerType
 from app.models.phase1 import IlwPriceRequest, IlwPriceResponse
 from app.services.lineage import LineageRegistry, canonical_hash
-from app.services.region_taxonomy import build_area_lookup, load_region_taxonomy
+from app.services.region_taxonomy import RegionDefinition, build_area_lookup, load_region_taxonomy
 
 
 class UnknownRegionPerilError(ValueError):
     """The request names a region-peril the industry table does not have."""
 
 
-def _us_wind_ids(key_to_id: dict[str, int]) -> list[int]:
-    """Ids of the US wind keys of a table. A wind key whose country is not known is an error."""
+_US_ALL = "US-ALL-"
+_US_NAMES = frozenset({"US", "USA", "U.S.", "U.S.A.", "U S", "U S A", "UNITED STATES", "UNITED STATES OF AMERICA"})
+# The states, and the two short region names the house list uses (SE, MW; NE is also Nebraska).
+_US_AREAS = frozenset(
+    "AL AK AZ AR CA CO CT DC DE FL GA HI IA ID IL IN KS KY LA MA MD ME MI MN MO MS MT NC ND NE NH NJ NM NV NY "
+    "OH OK OR PA RI SC SD TN TX UT VA VT WA WI WV WY SE MW".split()
+)
+# Codes of other countries (ISO 3166), plus EU and UK as loss files write them. Left out, so that
+# they are asked about: US islands with a code of their own (PR, VI, GU, AS, MP, UM), and NA and GL,
+# which loss files use for North America and for the whole world.
+_OTHER_COUNTRIES = frozenset(
+    "AD AE AF AG AI AL AM AO AQ AR AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ "
+    "CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET EU FI FJ FK "
+    "FM FO FR GA GB GD GE GF GG GH GI GM GN GP GQ GR GS GT GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS "
+    "IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML "
+    "MM MN MO MQ MR MS MT MU MV MW MX MY MZ NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PS "
+    "PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ "
+    "TK TL TM TN TO TR TT TV TW TZ UA UG UK UY UZ VA VC VE VG VN VU WF WS YE YT ZA ZM ZW".split()
+)
+
+
+def _area_in_us(area: str) -> bool | None:
+    """Whether an area code is in the US, read from the code alone. None when the code cannot say.
+
+    `US-TX` is in the US. With a hyphen the first part is the country, so `CA-BC` is Canada, and
+    `TX-NORTH` is Texas because no country is called TX. A bare state code is the state, except
+    when it is also a country code (`LA` is Louisiana and Laos): then the code alone cannot say.
+    """
+    head, _, rest = area.partition("-")
+    if head in ("US", "USA"):
+        return True
+    if head in _OTHER_COUNTRIES:
+        return None if head in _US_AREAS and not rest else False
+    return True if head in _US_AREAS else None
+
+
+def _region_in_us(region: RegionDefinition) -> bool | None:
+    """Whether a region of the region map is in the US. None when the map does not settle it.
+
+    The stated country decides. A member area that names another country in its own code
+    contradicts it. The country is typed by hand: text that is no country code settles nothing.
+    With no country stated, every member area has to agree.
+    """
+    areas = [str(a).strip().upper() for a in region.areas if str(a).strip()]
+    country = region.country.strip().upper().replace("-", " ")
+    if country:
+        stated = True if country in _US_NAMES else False if len(country) <= 3 else None
+        found = ({stated} | {_area_in_us(a) for a in areas if "-" in a}) - {None}
+    else:
+        found = {_area_in_us(a) for a in areas}
+    return found.pop() if len(found) == 1 else None
+
+
+def us_all_keys(keys: list[str], code: str) -> list[str]:
+    """The keys of a table that `US-ALL-<peril>` stands for, spelled as the table spells them.
+
+    It means every US state or region key of that peril, whether the region map lists it or not,
+    written `US-TX-WS` or `TX-WS`. A key of that peril that may be in the US but cannot be placed
+    is an error that names it. It is never left out without saying so.
+    """
+    wanted_peril = code.strip().upper()[len(_US_ALL):]
+    areas: dict[str, str] = {}
+    for key in keys:
+        area, _, peril = str(key).strip().upper().rpartition("-")
+        if area and peril == wanted_peril:
+            areas[str(key)] = area
     taxonomy = load_region_taxonomy()
     exact, _labels = build_area_lookup(taxonomy.regions)
     regions = {r.region_code.strip().upper(): r for r in taxonomy.regions}
-    ids: list[int] = []
-    unclear: list[str] = []
-    for key, idx in key_to_id.items():
-        area, _, peril = key.rpartition("-")
-        if peril != "WS":
-            continue
-        if area == "US" or area.startswith("US-"):
-            ids.append(idx)
-            continue
-        hit = exact.get(area)
-        region = regions.get(hit[0]) if hit is not None else None
-        if region is not None:
-            in_us = {str(a).strip().upper().startswith("US-") for a in region.areas if str(a).strip()}
-            country = region.country.strip().upper()
-            if country:
-                in_us.add(country in ("US", "USA"))
-            if in_us == {True}:
-                ids.append(idx)
-                continue
-            if in_us == {False}:
-                continue
-        elif len(area.split("-", 1)[0]) == 2:
-            # JP-KANTO, EU-DE, CA-BC: the key itself starts with another country's code.
-            continue
-        unclear.append(key)
+    placed: dict[str, bool | None] = {}
+    for key, area in areas.items():
+        region = regions.get(exact[area][0]) if area in exact else None
+        in_us = True if area.split("-", 1)[0] in ("US", "USA") else _region_in_us(region) if region else None
+        if in_us is None and not (region and region.country.strip()):
+            in_us = _area_in_us(area)
+        placed[key] = in_us
+    # LA, AL, MS, CA ... are states and countries. When the table also has a bare code that can
+    # only be a state (TX) and none that can only be a country (FR), its bare codes are states.
+    bare = {_area_in_us(area) for area in areas.values() if len(area) == 2 and area != "US"}
+    if True in bare and False not in bare:
+        for key, area in areas.items():
+            if placed[key] is None and area in _US_AREAS:
+                placed[key] = True
+    unclear = sorted(key for key, in_us in placed.items() if in_us is None)
     if unclear:
         raise UnknownRegionPerilError(
-            f"US-ALL-WS cannot tell whether {', '.join(sorted(unclear)[:8])} is US wind. "
+            f"{code.strip().upper()} cannot tell whether {', '.join(unclear[:8])} is in the US. "
             "Name the region-perils you want, or give the region's country in the region map."
         )
-    return ids
+    found = [key for key, in_us in placed.items() if in_us]
+    if not found:
+        raise UnknownRegionPerilError(
+            f"{code.strip().upper()} matches no key on this industry table. "
+            f"The table has: {', '.join(sorted(str(k).strip().upper() for k in keys)[:12])}."
+        )
+    return found
 
 
 def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tuple[np.ndarray, float, float]:
@@ -70,21 +130,14 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
     if not allowed or any(str(k).strip().upper() == "ALL" for k in allowed):
         mask = np.ones(len(ind_yelt.losses), dtype=bool)
     else:
-        # US-ALL-WS means every US wind key this table has, read from the table's own
-        # key list (US-FL-WS, US-TX-WS, ... on the house table; state keys on a state
-        # table; client region keys such as GULF-WS when the region map says the region is
-        # in the US). Any other code in the same selection stays.
+        # US-ALL-WS means every US wind key this table has, and US-ALL-EQ every US earthquake key.
+        # Any other code in the same selection stays.
         wanted = {str(k).strip().upper() for k in allowed if str(k).strip()}
         allowed_ids: set[int] = set()
-        if "US-ALL-WS" in wanted:
-            wanted.discard("US-ALL-WS")
-            us_wind = _us_wind_ids(key_to_id)
-            if not us_wind:
-                raise UnknownRegionPerilError(
-                    "US-ALL-WS matches no key on this industry table. "
-                    f"The table has: {', '.join(sorted(key_to_id)[:12])}."
-                )
-            allowed_ids.update(us_wind)
+        for code in sorted(k for k in wanted if k.startswith(_US_ALL)):
+            wanted.discard(code)
+            us_keys = set(us_all_keys(list(yelt_keys), code))
+            allowed_ids.update(idx for idx, k in enumerate(yelt_keys) if str(k) in us_keys)
         # A firm-region pair (GULF-WS) also means every state key the active region map puts
         # in that region, the same as in a region-peril filter.
         from app.engine.slice_runner import _explicit_filter_keys

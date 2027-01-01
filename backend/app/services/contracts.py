@@ -93,6 +93,7 @@ from app.services.layer_loss_data import (
     layer_no_loss_data,
     no_loss_data_note,
 )
+from app.services.currency import CurrencyError
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.model_views import (
     apply_active_view,
@@ -104,6 +105,7 @@ from app.services.node_labels import label_name, node_terms, relabel_graph, smar
 from app.services.loss_files import (
     RegionFilterError,
     files_from_stored,
+    is_all_code,
     programme_source_pairs,
     validate_filters_match_loss_files,
 )
@@ -122,6 +124,7 @@ from app.services.seed_book import build_synthetic_book_records
 from app.services.seed_data import _build_eurowind_programme, _build_farmers_programme, _build_pacific_eq_programme
 
 DEFAULT_INDUSTRY_SIM_SET_ID = "ind-synth-cat-v1-100k"
+HOUSE_SIM_SET_ID = "sim-synth-cat-v1-100k"
 _LEGACY_CORE_SEED_IDS = frozenset({
     "prog-farmers-us-27",
     "prog-farmers-us-26",
@@ -523,9 +526,13 @@ def _contract_layer_specs(c: ContractCreate, *, allow_empty: bool = False) -> li
         ilw_spec = c.ilw_spec or {}
         raw_trig_type = ilw_spec.get("trigger_type") or ilw_spec.get("triggerType")
         try:
-            trig_type = IlwTriggerType(str(raw_trig_type)) if raw_trig_type else IlwTriggerType.BINARY
-        except ValueError:
-            trig_type = IlwTriggerType.BINARY
+            trig_type = IlwTriggerType(raw_trig_type) if raw_trig_type else IlwTriggerType.BINARY
+        except ValueError as exc:
+            # Another type pays on other years, so it is never swapped for BINARY.
+            raise ValueError(
+                f"Unknown ILW trigger type '{str(raw_trig_type)[:40]}'. "
+                f"Use one of: {', '.join(t.value for t in IlwTriggerType)}."
+            ) from exc
         exh = ilw_spec.get("exhaustion_bn") or ilw_spec.get("exhaustionBn")
         return [
             ContractLayerSpec(
@@ -563,6 +570,16 @@ def _sim_loss_files(db) -> dict[str, list]:
             name=rec.name,
         )
     return out
+
+
+def _fx_faults(db, graph: GraphSpec, *, programme_id: str, name: str, currency: str, sim_set_id: str) -> list[str]:
+    """What a run would say of this deal's FX nodes. The same check as at run time."""
+    from app.engine.slice_runner import fx_node_faults
+
+    sim = db.get(SimSetRecord, sim_set_id) if sim_set_id else None
+    deal = SimpleNamespace(programme_id=programme_id, programme_name=name, currency=currency, graph=graph)
+    # A deal with no loss table runs on an empty one, in USD.
+    return fx_node_faults(deal, SimpleNamespace(currency=sim.currency if sim is not None else "USD"))
 
 
 def _loss_files_for_sim(sim_set_id: str) -> list:
@@ -3287,10 +3304,36 @@ class ContractStore:
                 all_contracts=all_existing,
                 allow_empty_layers=allow_empty_layers,
             )
+            sim_files = _sim_loss_files(db)
+            if normalized_payload.graph is None and sim_set_id == HOUSE_SIM_SET_ID:
+                from app.engine.slice_runner import filters_keeping_nothing
+
+                # The house catalogue is a stand-in, not the cedent's own table. When it holds none
+                # of the deal's regions there is no loss data for the deal: it is saved with no loss
+                # table, so every screen says the expected loss is unknown, and the book still runs.
+                if any(n.node_type == NodeType.LOSS_SOURCE for n in graph.nodes) and filters_keeping_nothing(
+                    graph, sim_set_id, sim_files
+                ):
+                    sim_set_id = ""
+                    normalized_payload = normalized_payload.model_copy(update={"sim_set_id": ""})
+                    graph = _default_graph_for_contract(
+                        normalized_payload, prog_id, all_contracts=all_existing, allow_empty_layers=allow_empty_layers
+                    )
+            # The same checks a graph save runs, for a deal made from a graph and from the form: a
+            # filter that keeps nothing and an FX node that cannot convert are refused here, before
+            # they can stop every book-level run.
+            validate_filters_match_loss_files(graph, sim_files, sim_set_id)
+            fx_faults = _fx_faults(
+                db,
+                graph,
+                programme_id=prog_id,
+                name=normalized_payload.programme_name,
+                currency=normalized_payload.currency,
+                sim_set_id=sim_set_id,
+            )
+            if fx_faults:
+                raise CurrencyError(" ".join(fx_faults))
             if normalized_payload.graph is not None:
-                # The same check a graph save runs: a filter that keeps nothing is refused here,
-                # before it can stop every book-level run.
-                validate_filters_match_loss_files(graph, _sim_loss_files(db), sim_set_id)
                 ensure_layer_codes(graph, strict=True)
                 validate_pricing_links_one_to_one(prog_id, graph, all_existing)
                 validate_layer_brokerage(graph)
@@ -3591,7 +3634,7 @@ class ContractStore:
             data.pop("expected_version", None)
             audit_name = str(data.pop("audit_name", "") or "").strip() or None
             previous_status = ProgrammeStatus(rec.status)
-            previous_sim_set_id = rec.sim_set_id
+            previous_sim_set_id, previous_graph_json = rec.sim_set_id, rec.graph_json
             if "programme_id" in patch.model_fields_set:
                 incoming_pid = (patch.programme_id or "").strip() if patch.programme_id is not None else ""
                 if incoming_pid != rec.programme_id:
@@ -3791,6 +3834,7 @@ class ContractStore:
                     )
                 )
 
+            graph_changed = False
             if rewire_needed:
                 all_contracts = [_record_to_full(r) for r in db.query(ContractRecord).all()]
                 graph = GraphSpec(**json.loads(rec.graph_json))
@@ -3842,20 +3886,37 @@ class ContractStore:
                     })
                     rec.graph_json = graph.model_dump_json()
 
-            if "sim_set_id" in data and rec.sim_set_id != previous_sim_set_id:
-                # Another loss table can leave a filter with nothing to keep. Refuse the change
-                # instead of saving a deal that stops every book-level run.
-                # A filter that still keeps some of its picks prices, so that is allowed.
+            if graph_changed or rec.sim_set_id != previous_sim_set_id:
+                # Another loss table, or another loss source after a change of direction, structure
+                # or snapshot date, can leave a filter with nothing to keep or an FX node with the
+                # wrong currency. Refuse the change instead of saving a deal that stops every
+                # book-level run. A filter that still keeps some of its picks prices, so that is allowed.
                 from app.engine.slice_runner import filters_keeping_nothing
 
-                dead = filters_keeping_nothing(
-                    GraphSpec(**json.loads(rec.graph_json)), rec.sim_set_id, _sim_loss_files(db)
-                )
+                def faults(graph_json: str, sim_id: str) -> tuple[list[str], list[str]]:
+                    graph = GraphSpec(**json.loads(graph_json))
+                    return filters_keeping_nothing(graph, sim_id, _sim_loss_files(db)), _fx_faults(
+                        db,
+                        graph,
+                        programme_id=rec.programme_id,
+                        name=rec.programme_name,
+                        currency=rec.currency,
+                        sim_set_id=sim_id,
+                    )
+
+                dead, bad_fx = faults(rec.graph_json, rec.sim_set_id)
+                if (dead or bad_fx) and rec.sim_set_id == previous_sim_set_id:
+                    # The deal already had this fault: an edit that does not add it is not blocked.
+                    was_dead, was_bad_fx = faults(previous_graph_json, previous_sim_set_id)
+                    dead, bad_fx = ([] if was_dead else dead), ([] if was_bad_fx else bad_fx)
+                what = "loss table" if rec.sim_set_id != previous_sim_set_id else "loss source"
+                kept = f"The {what} of programme '{rec.programme_name}' ({rec.programme_id}) was not changed. "
                 if dead:
                     raise RegionFilterError(
-                        f"The loss table of programme '{rec.programme_name}' ({rec.programme_id}) was not changed. "
-                        f"{' '.join(dead)} Set the filter to ALL first, then change the loss table."
+                        f"{kept}{' '.join(dead)} Set the filter to ALL first, then change the {what}."
                     )
+                if bad_fx:
+                    raise CurrencyError(f"{kept}{' '.join(bad_fx)}")
 
             if "status" in data and rec.status in _RETIRED_PROGRAMME_STATUSES:
                 now = datetime.now(timezone.utc)
@@ -4243,6 +4304,16 @@ class ContractStore:
             validate_global_layer_ids_unique(programme_id, graph, all_contracts)
             validate_pricing_output_single_connection(graph)
             validate_filters_match_loss_files(graph, _sim_loss_files(db), rec.sim_set_id)
+            fx_faults = _fx_faults(
+                db,
+                graph,
+                programme_id=programme_id,
+                name=rec.programme_name,
+                currency=rec.currency,
+                sim_set_id=rec.sim_set_id,
+            )
+            if fx_faults:
+                raise CurrencyError(" ".join(fx_faults))
             validate_pricing_links_one_to_one(programme_id, graph, all_contracts)
             relabel_graph(graph)
             graph.version = old_graph.version + 1
@@ -4472,6 +4543,26 @@ class ContractStore:
         return full, manifest.manifest_id
 
     def promote_ilw(self, req: IlwPriceRequest, lineage: LineageRegistry) -> ContractFull:
+        from app.engine.ilw import us_all_keys
+
+        if req.industry_sim_set_id != DEFAULT_INDUSTRY_SIM_SET_ID:
+            # Every ILW in the book is triggered on the one house industry table, so a deal quoted
+            # on another table would be booked at another value, or stop the book on a region that
+            # the house table does not have.
+            raise ValueError(
+                f"This ILW was priced on the industry table '{req.industry_sim_set_id[:80]}'. The book runs its ILWs "
+                f"on '{DEFAULT_INDUSTRY_SIM_SET_ID}', so it would not pay what was quoted. "
+                "Price the ILW on that table to promote it."
+            )
+        # The deal keeps the keys a shortcut stands for, so the book reads the same rows as the
+        # quote. ALL beside other codes is every row, also as in the quote.
+        region_perils = ["ALL"] if any(is_all_code(code) for code in req.region_perils) else []
+        if not region_perils:
+            files = _loss_files_for_sim(req.industry_sim_set_id)
+            table_keys = [str(f.get("regionPeril") or f"{f.get('region')}-{f.get('peril')}") for f in files]
+            for code in req.region_perils:
+                found = us_all_keys(table_keys, code) if code.strip().upper().startswith("US-ALL-") else [code]
+                region_perils += [key for key in found if key not in region_perils]
         payload = ContractCreate(
             cedent_name="ILW Market Counterparty",
             programme_name=req.name,
@@ -4503,10 +4594,10 @@ class ContractStore:
             ),
             currency=req.currency,
             sim_set_id=req.industry_sim_set_id,
-            region_perils=req.region_perils,
-            perils=[PerilCode.WS if "WS" in rp else PerilCode.EQ for rp in req.region_perils[:1]],
+            region_perils=region_perils,
+            perils=[PerilCode.WS if "WS" in rp else PerilCode.EQ for rp in region_perils[:1]],
             custom_tags=["ILW", req.trigger_type.value],
-            ilw_spec=req.model_dump(),
+            ilw_spec=req.model_dump(mode="json"),
         )
         return self.create_contract(payload, lineage)
 

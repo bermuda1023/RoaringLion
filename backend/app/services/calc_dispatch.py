@@ -49,6 +49,7 @@ from app.engine.slice_runner import (
     evaluate_programme_dag,
 )
 from app.models.deal_analytics import DealAnalyticsResponse, TailBasisView
+from app.services.currency import CurrencyError
 from app.services.loss_files import RegionFilterError
 from app.models.domain import (
     DagEvalResponse,
@@ -60,6 +61,8 @@ from app.models.domain import (
 )
 from app.models.enums import NodeType, ViewOfRisk
 from app.services.fund_assumptions import rollup_rate_kwargs
+from app.services.calc_cache import no_result_reuse
+from app.services.http_worker import WorkerPayloadError
 from app.services.lineage import LineageRegistry
 from app.engine.experience_blend import (
     bind_experience_fits,
@@ -464,7 +467,7 @@ def bound_gross_loss_vector(
                 compute_metrics=False,
                 need_events=False,
             )
-        except RegionFilterError as exc:
+        except (RegionFilterError, CurrencyError) as exc:
             raise book_filter_error(
                 ((p, _resolve_prog_yelt(p, yelt, yelt_by_sim_id, industry_yelt)) for p in bound), exc
             ) from exc
@@ -501,7 +504,10 @@ def execute_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
     raw_tax = payload.get("region_taxonomy")
     tax_token = bind_region_taxonomy(raw_tax) if isinstance(raw_tax, dict) else None
     try:
-        return _run_calc_payload(payload)
+        # A save clears the result cache of the API process only. Here a stored result could
+        # have been built with another region map, loss-file list or fit than this job carries.
+        with no_result_reuse():
+            return _run_calc_payload(payload)
     finally:
         if tax_token is not None:
             reset_region_taxonomy_binding(tax_token)
@@ -734,7 +740,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
         )
         return {"operation": operation, "result": _encode_array(total), "manifests": []}
 
-    raise ValueError(f"Unknown calc operation: {operation!r}")
+    raise WorkerPayloadError(f"Unknown calc operation: {operation!r}")
 
 
 def dispatch_programme_dag(

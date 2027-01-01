@@ -539,6 +539,14 @@ def _walk_fx_streams(
                     f"FX node '{name(nid)}' is fed by streams that were converted at different rates. "
                     "Give each stream its own FX node."
                 )
+            if {"LOSS", "SNAPSHOT"} <= kinds and table_ccy != snapshot_ccy:
+                # The rate already applied is 1 for both here, so it does not show the difference.
+                raise CurrencyError(
+                    f"FX node '{name(nid)}' is fed by streams in different currencies: our book is in "
+                    f"{snapshot_ccy} and the loss table "
+                    f"{'does not state its currency' if table_ccy == CURRENCY_NOT_STATED else f'is in {table_ccy}'}. "
+                    "Give each stream its own FX node."
+                )
             plan: dict[str, Any] = {"wired": True, "multiplier": 1.0}
             node_rate = 1.0
             if resolve_rates:
@@ -602,6 +610,18 @@ def _fx_node_plans(programme: ProgrammeDeal, yelt: YeltTable) -> dict[str, dict[
     except ValueError as exc:
         # Name the programme, so a book-level run says which deal holds the bad FX node.
         raise CurrencyError(f"{_deal_name(programme)}: {exc}") from exc
+
+
+def fx_node_faults(programme: Any, yelt: Any) -> list[str]:
+    """What the run would say of this programme's FX nodes, without running it. Empty when they are fine.
+
+    Reads the programme's id, name, currency and graph, and the table's currency, nothing else.
+    """
+    try:
+        _fx_node_plans(programme, yelt)
+    except ValueError as exc:
+        return [str(exc)]
+    return []
 
 
 def _deal_name(programme: Any) -> str:
@@ -1086,11 +1106,13 @@ def _filter_ids_or_every_fault(
 
 
 def book_filter_error(
-    deals: Iterable[tuple[ProgrammeDeal, YeltTable]], exc: RegionFilterError
-) -> RegionFilterError:
-    """One error that names every deal and layer of a book-level run whose filter keeps nothing.
+    deals: Iterable[tuple[ProgrammeDeal, YeltTable]], exc: RegionFilterError | CurrencyError
+) -> RegionFilterError | CurrencyError:
+    """One error that names every deal and layer of a book-level run with a fault the user must fix.
 
-    Called only after `exc` stopped the run, so a healthy book pays nothing for it.
+    The faults are a filter that keeps nothing and an FX node that cannot convert. The error is
+    of the same kind as `exc`. Called only after `exc` stopped the run, so a healthy book pays
+    nothing for it.
     """
     seen: set[str] = set()
     faults: list[str] = []
@@ -1099,10 +1121,11 @@ def book_filter_error(
             continue
         seen.add(programme.programme_id)
         faults.extend(_filter_faults(programme, yelt))
+        faults.extend(fx_node_faults(programme, yelt))
     first = str(exc)
-    if not any(fault in first for fault in faults):
+    if not any(fault in first or first in fault for fault in faults):
         faults.insert(0, first)
-    return RegionFilterError(" ".join(faults))
+    return type(exc)(" ".join(faults))
 
 
 def region_peril_reaches_layer(
@@ -1720,7 +1743,7 @@ def evaluate_programmes_batch_rust(
 ]:
     """Stream DAG evaluations of a book (see `_evaluate_programmes_batch`).
 
-    When one deal's region filter keeps nothing, the error names every deal and layer at fault
+    When one deal's region filter keeps nothing, or its FX node cannot convert, the error names every deal and layer at fault
     in the whole book, not only the first. `fault_scope` widens that list to deals the caller
     prices outside this batch.
     """
@@ -1732,7 +1755,7 @@ def evaluate_programmes_batch_rust(
             need_occurrence=need_occurrence,
             portfolio_unl_resolver=portfolio_unl_resolver,
         )
-    except RegionFilterError as exc:
+    except (RegionFilterError, CurrencyError) as exc:
         scope = fault_scope if fault_scope is not None else ((job[0], job[1]) for job in jobs)
         raise book_filter_error(scope, exc) from exc
 
@@ -3400,7 +3423,7 @@ def evaluate_portfolio_rollup(
                 need_events=False,
                 need_rollup_events=True,
             )
-        except RegionFilterError as exc:
+        except (RegionFilterError, CurrencyError) as exc:
             raise book_filter_error(book_tables, exc) from exc
         hedge_events = vecs["events"][view.value]
         if event_table(hedge_events, prog_yelt) is not prog_yelt:

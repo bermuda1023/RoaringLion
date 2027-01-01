@@ -2022,7 +2022,10 @@ def price_ilw(req: IlwPriceRequest) -> IlwPriceResponse:
 
 @app.post("/api/ilw/promote", response_model=ContractFull)
 def promote_ilw_to_cms(req: IlwPriceRequest) -> ContractFull:
-    full = CONTRACT_STORE.promote_ilw(req, LINEAGE)
+    try:
+        full = CONTRACT_STORE.promote_ilw(req, LINEAGE)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     _sync_memory_aliases()
     return full
 

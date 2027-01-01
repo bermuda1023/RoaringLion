@@ -77,6 +77,50 @@ class PayloadTooLargeError(ValueError):
     """Raised when a compressed or decompressed worker envelope exceeds configured safety caps."""
 
 
+class WorkerPayloadError(ValueError):
+    """The worker could not read the job it was sent. A server fault, not something a user can fix."""
+
+
+def _user_error_classes() -> dict[str, type[ValueError]]:
+    """The only errors that cross the wire, by the fixed name each one has there.
+
+    They are the errors the API turns into HTTP 422. The name is looked up here; nothing the
+    other side sends is imported or unpickled.
+    """
+    from app.engine.ilw import UnknownRegionPerilError
+    from app.services.currency import CurrencyError
+    from app.services.layer_terms import MissingLayerTerm
+    from app.services.loss_files import RegionFilterError
+
+    return {
+        "RegionFilterError": RegionFilterError,
+        "CurrencyError": CurrencyError,
+        "UnknownRegionPerilError": UnknownRegionPerilError,
+        "MissingLayerTerm": MissingLayerTerm,
+        "ValueError": ValueError,
+    }
+
+
+def pack_user_error(exc: ValueError) -> bytes | None:
+    """The body of a worker's HTTP 422, or None when `exc` is not one of the listed classes.
+
+    A subclass that is not listed (a broken file, a job that does not validate) is a fault of
+    the server and stays a 500.
+    """
+    kind = next((name for name, cls in _user_error_classes().items() if type(exc) is cls), None)
+    return None if kind is None else pack_wire_body({"user_error": {"kind": kind, "message": str(exc)}})
+
+
+def _raise_user_error(body: dict[str, Any]) -> None:
+    """Raise the error a worker reported, in its own class. Does nothing for any other body."""
+    raw = body.get("user_error")
+    if not isinstance(raw, dict) or not isinstance(raw.get("message"), str):
+        return
+    cls = _user_error_classes().get(str(raw.get("kind")))
+    if cls is not None:
+        raise cls(raw["message"])
+
+
 class NonceReplayGuard:
     """Thread-safe bounded TTL cache rejecting replayed request nonces inside the skew window."""
 
@@ -397,7 +441,7 @@ def invoke_http_worker(
                         )
                     raw_chunks.append(piece)
                 resp_bytes = b"".join(raw_chunks)
-                if status_code < 400 and secret:
+                if (status_code < 400 or status_code == 422) and secret:
                     if not resp_sig or not resp_ts or not verify_hmac_signature(
                         secret,
                         resp_bytes,
@@ -407,6 +451,12 @@ def invoke_http_worker(
                     ):
                         raise RuntimeError("Kraken compute worker response failed HMAC authenticity check.")
 
+    if status_code == 422:
+        try:
+            body = unpack_wire_body(resp_bytes, max_compressed_bytes=comp_cap, max_decompressed_bytes=decomp_cap)
+        except ValueError:
+            body = {}
+        _raise_user_error(body)
     if status_code >= 400:
         raise RuntimeError(f"Kraken compute worker returned HTTP {status_code}")
 

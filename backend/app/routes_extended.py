@@ -618,8 +618,9 @@ def create_extended_router(
                 yelt_by_sim_id=_yelts_for([*deals, *lookup.values()]) or None,
                 target_currency=currency,
             )
-        except ValueError:
-            return []
+        except ValueError as exc:
+            # A deal the user has to fix. An empty list here would show a book with no hedges.
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return [
             layer
             for layer in layers
@@ -680,8 +681,9 @@ def create_extended_router(
                 yelt_by_sim_id=_yelts_for([*deals, *lookup.values()]) or None,
                 target_currency=currency,
             )
-        except ValueError:
-            return []
+        except ValueError as exc:
+            # A deal the user has to fix. An empty list here would show a book with no hedges.
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         held = (ProgrammeStatus.BOUND.value, ProgrammeStatus.BOUND_FOR_OPS.value)
         return [
             layer
