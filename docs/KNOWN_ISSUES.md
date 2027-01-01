@@ -38,11 +38,10 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | A region filter that matches no loss stops the book run | The region map or a loss table changed after the filter was saved | The message names the deals. This is on purpose: the other choice is a silent zero |
 | Comparing deals in different currencies is refused | Slice and compare screens | None yet |
 
-## 3. Speed, memory and database
+## 3. Speed and memory
 
 - Uploading many deals on one event catalogue: about 0.6 seconds each when the deals cover the same regions. When every deal brings new regions, an upload that changes the shared year order takes about 3.5 to 5.5 seconds; others take about 0.3 seconds.
 - After the last upload, the shared year order can settle for up to about 10 seconds. Until then all deals use the older order together.
-- The automatic checks on GitHub run on SQLite. The job that runs them on Postgres is skipped, so these changes have not been tried there.
 - Saving a layer on a deal with a saved mix takes about 0.2 to 0.3 seconds longer, because the mix is worked out again.
 - After this update every stored book view is built again once, on first use.
 - Portfolio pages on a book of 30 deals, each with its own loss table, peak at about 1.8 GB. Deal analytics peaks at about 2.4 GB, which is above the 2 GB of the default server.
