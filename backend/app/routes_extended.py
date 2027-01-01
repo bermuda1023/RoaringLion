@@ -52,12 +52,15 @@ from app.engine.pareto_burn import (
 from app.engine.yelt_reshaper import (
     CalibrateUpliftRequest,
     CalibrateUpliftResponse,
+    OepTargetPoint,
     ProgrammeYeltReshapeRequest,
+    ReshapeScopeError,
     YeltReshapeRequest,
     YeltReshapeResponse,
     calibrate_uplift_curve,
     reshape_yelt_curve,
     resolve_calibration_keys,
+    table_to_deal_rate,
     uplift_rules_for_calibration,
 )
 from app.services.heavy_eval import single_flight
@@ -2781,7 +2784,10 @@ def create_extended_router(
         if sim_detail is None:
             raise HTTPException(status_code=404, detail=f"Simulation Set {req.sim_set_id} not found")
         yelt = sim_store.get_yelt(req.sim_set_id)
-        new_table, resp = reshape_yelt_curve(yelt, req, is_industry=bool(sim_detail.is_industry_catalog))
+        try:
+            new_table, resp = reshape_yelt_curve(yelt, req, is_industry=bool(sim_detail.is_industry_catalog))
+        except ReshapeScopeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if req.save_as_name and req.save_as_name.strip():
             saved = sim_store.register_derived(
                 new_table,
@@ -2831,6 +2837,21 @@ def create_extended_router(
                 note="No in-scope region-perils for this peril on the structure.",
             )
         yelt = sim_store.programme_yelt(prog.sim_set_id, num_trials=sim_store.get_yelt(base_sim_id).num_trials)
+        from app.engine.slice_runner import _deal_currency, _resolve_eval_vendor, _table_currency, _table_currency_stated
+
+        # The vendor the new rules are saved for, and the vendor the deal is priced under.
+        eff_cal_v = (req.model_vendor or "").strip().upper() or None
+        priced_v = eff_cal_v if eff_cal_v and eff_cal_v != "ALL" else _resolve_eval_vendor(prog, yelt)
+        if eff_cal_v is None:
+            scope_set = set(scope)
+            if any(
+                r.region_peril_key in scope_set and (r.model_vendor or "").strip().upper() == priced_v
+                for r in c.uplift_set.rules
+            ):
+                # A rule saved for this vendor would hide a shared one, so the new rule is saved for it too.
+                eff_cal_v = priced_v
+        deal_ccy = _deal_currency(prog, yelt)
+        table_ccy = _table_currency(yelt) if _table_currency_stated(yelt) else deal_ccy
         fit = calibrate_uplift_curve(
             yelt,
             req.peril,
@@ -2841,21 +2862,16 @@ def create_extended_router(
             region_peril_keys=scope,
             calibration_mode=req.calibration_mode,
             layers=req.layers,
-            annual_frequency_lambda=req.annual_frequency_lambda,
+            # Only a Pareto rule stores a frequency factor, so only a Pareto fit may use one.
+            annual_frequency_lambda=req.annual_frequency_lambda if req.calibration_source == "PARETO" else None,
             threshold_m=req.threshold_m,
+            model_vendor=priced_v,
+            rule_vendor=eff_cal_v,
+            # Targets and layer terms are in the deal's currency; the rule is in the table's.
+            fx_rate=table_to_deal_rate(prog, yelt),
         )
         applied = False
         if req.apply_to_uplift_set:
-            eff_cal_v = (req.model_vendor or "").strip().upper() or None
-            if eff_cal_v is None:
-                raw_av = getattr(prog, "active_model_view", None)
-                act_v = (raw_av.value if hasattr(raw_av, "value") else str(raw_av or "")).strip().upper() or None
-                scope_set = set(scope)
-                if act_v and any(
-                    r.region_peril_key in scope_set and (r.model_vendor or "").strip().upper() == act_v
-                    for r in c.uplift_set.rules
-                ):
-                    eff_cal_v = act_v
             new_rules = uplift_rules_for_calibration(
                 list(c.uplift_set.rules),
                 scope,
@@ -2896,6 +2912,19 @@ def create_extended_router(
             note = "Layer expected loss matched on the platform for " + ", ".join(scope) + "."
         else:
             note = "OEP severity curve scoped to " + ", ".join(scope) + "."
+        missed = [
+            row
+            for row in fit.layer_preview
+            if abs(row.proposed_el - row.target_el) > max(0.02 * row.target_el, 1e-6)
+        ]
+        if missed:
+            note = note.replace("Layer expected loss matched on the platform", "Layer expected loss fitted", 1)
+            note += " Target not met within 2% for " + "; ".join(
+                f"{row.limit:g} xs {row.attachment:g} (target {row.target_el:.4g}, fitted {row.proposed_el:.4g})"
+                for row in missed
+            ) + ". An uplift curve can only multiply a loss by 0.2 to 5."
+        if table_ccy != deal_ccy:
+            note += f" Curve thresholds are in {table_ccy}, the loss table's currency. Other amounts are in {deal_ccy}."
         return CalibrateUpliftResponse(
             programme_id=programme_id,
             peril=req.peril.upper(),
@@ -2910,6 +2939,9 @@ def create_extended_router(
             note=note,
             frequency_factor=fit.frequency_factor,
             calibration_mode=fit.calibration_mode,
+            layer_preview=fit.layer_preview,
+            currency=deal_ccy,
+            curve_currency=table_ccy,
         )
 
     @router.post("/api/programmes/{programme_id}/reshape-yelt", response_model=YeltReshapeResponse)
@@ -2934,6 +2966,12 @@ def create_extended_router(
             if req.apply_to_programme
             else None
         )
+        # The targets are in the deal's currency and the table is reshaped in its own.
+        fx = table_to_deal_rate(prog, yelt)
+
+        def _in_table_currency(points: list[OepTargetPoint]) -> list[OepTargetPoint]:
+            return [p.model_copy(update={"target_loss": p.target_loss / fx}) for p in points]
+
         full_req = YeltReshapeRequest(
             sim_set_id=src_sim_id,
             region_peril_key=rp_key,
@@ -2941,16 +2979,27 @@ def create_extended_router(
             frequency_factor=req.frequency_factor,
             frequency_mode=req.frequency_mode,
             clustering_dispersion=req.clustering_dispersion,
-            oep_targets=req.oep_targets,
-            aep_targets=req.aep_targets,
+            oep_targets=_in_table_currency(req.oep_targets),
+            aep_targets=_in_table_currency(req.aep_targets),
             seed=req.seed,
             save_as_name=save_label,
         )
-        new_table, resp = reshape_yelt_curve(
-            yelt,
-            full_req,
-            is_industry=bool(sim_detail.is_industry_catalog) if sim_detail else False,
-        )
+        try:
+            new_table, resp = reshape_yelt_curve(
+                yelt,
+                full_req,
+                is_industry=bool(sim_detail.is_industry_catalog) if sim_detail else False,
+            )
+        except ReshapeScopeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if abs(fx - 1.0) > 1e-12:
+            resp.before_aal = round(resp.before_aal * fx, 4)
+            resp.after_aal = round(resp.after_aal * fx, 4)
+            for row in resp.curve:
+                row.before_oep, row.after_oep = round(row.before_oep * fx, 3), round(row.after_oep * fx, 3)
+                row.before_aep, row.after_aep = round(row.before_aep * fx, 3), round(row.after_aep * fx, 3)
+            resp.unit_label = f"{prog.currency} M"
+            resp.notes.append(f"Losses above are in {prog.currency}. Targets named in these notes are in {yelt.currency}.")
         if req.apply_to_programme:
             saved = sim_store.register_derived(
                 new_table,
