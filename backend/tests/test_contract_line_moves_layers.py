@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.models.phase1 import ContractUpdate
 
 client = TestClient(app)
 MADE: list[str] = []
@@ -126,3 +127,33 @@ def test_every_tranche_of_a_tower_that_holds_the_contract_line_follows():
     graph = GraphSpec(graph_id="g", name="g", nodes=[tower], edges=[])
     assert _move_layers_with_contract_line(graph, "signed_line", 0.2, 0.4) == (True, True)
     assert [t.get("placedShare") for t in graph.nodes[0].params["layers"]] == [0.4, 0.35, None]
+
+
+def test_the_share_printed_in_the_layer_name_follows():
+    pid = _deal(_layer("A", 60.0, 40.0, 12.0), _layer("B", 100.0, 100.0, 9.0, signedLine=0.35))
+
+    def names() -> list[str]:
+        listed = {row["layerCode"]: row["nodeId"] for row in client.get(f"/api/contracts/{pid}/layers").json()}
+        nodes = {n["nodeId"]: n["label"] for n in _get(pid)["graph"]["nodes"]}
+        return [nodes[listed["A"]], nodes[listed["B"]]]
+
+    a, b = names()
+    assert "20% share" in a and "35% share" in b
+    assert _put(pid, signedLine=0.4).status_code == 200
+    assert names() == [a.replace("20% share", "40% share"), b]
+
+
+_CAN_BE_NULL = sorted(
+    (field.alias or name) for name, field in ContractUpdate.model_fields.items() if name not in ("expected_version", "programme_id")
+)
+
+
+@pytest.mark.parametrize("field", _CAN_BE_NULL)
+def test_null_never_breaks_a_save_or_moves_the_money(field):
+    pid = _deal(_layer("A", 60.0, 40.0, 12.0))
+    before = _get(pid)
+    res = _put(pid, **{field: None})
+    assert res.status_code == 200, res.text
+    after = _get(pid)
+    for key in ("signedLine", "writtenLine", "limit", "attachment", "depositPremium", "rol", "brokeragePct", "collateralRequired", "status"):
+        assert after[key] == before[key], key

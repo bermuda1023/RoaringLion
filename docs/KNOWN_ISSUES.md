@@ -18,6 +18,8 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Aggregate layers in the layer-loss calibration | Always | The fit does not reach its target. The note on screen says so |
 | Reverse stress and backtest | The book holds outwards covers | Cover amounts are added with the same sign as inwards business |
 | Cascading tower whose tranches have different own lines | A quoted deal that also has an estimated line | The layer row's loss uses the first tranche's line. Found by reading the code, not tested |
+| `limit`, `attachment`, `depositPremium` or `rol` changed on the contract | Only a direct API call to `PUT /api/contracts/{id}`; no screen sends them | The contract shows the new terms and the layers keep the old ones, so loss and premium do not move. Change the terms on the layers |
+| A layer's own line is lost when the contract line passes through it | Direct API call only: a layer typed at 35%, the contract set to 35% and then to 20% | The layer ends at 20%. A layer at the contract's line follows it, and the platform cannot tell a typed 35% from an inherited one. Set the layer's line again |
 
 ## 2. Can block a page
 

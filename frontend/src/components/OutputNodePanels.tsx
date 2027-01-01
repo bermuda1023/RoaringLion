@@ -266,6 +266,9 @@ function PricingOutputLinkSelectors({
       for (const queryKey of mixSaveInvalidationKeys(contractId, 'weights')) {
         qc.invalidateQueries({ queryKey: [...queryKey] });
       }
+      // The blend moves the layer's expected loss, so every page of the book is out of date.
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
       setBlendMsg('Per-peril 100%-basis EL blends saved.');
     },
   });

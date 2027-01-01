@@ -192,6 +192,8 @@ export function BusinessPlanning({
       qc.invalidateQueries({ queryKey: ['businessPlans'] });
       qc.invalidateQueries({ queryKey: ['businessPlan', saved.planId] });
       qc.invalidateQueries({ queryKey: ['portfolioCompareOptions'] });
+      // A hedge can be priced on a planned book.
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
       evalMut.mutate(saved.spec);
     },
   });
@@ -205,6 +207,7 @@ export function BusinessPlanning({
       }
       setStatusMsg('Deleted saved Business Plan.');
       qc.invalidateQueries({ queryKey: ['businessPlans'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
       qc.invalidateQueries({ queryKey: ['portfolioCompareOptions'] });
     },
   });

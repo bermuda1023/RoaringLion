@@ -2110,6 +2110,8 @@ def _move_layers_with_contract_line(graph: GraphSpec, name: str, old: float, new
             node.params = {**node.params, "layers": [moved(t) for t in tranches]}
         else:
             node.params = moved(node.params)
+        # The automatic layer name prints our share.
+        node.label = smart_label(node.node_type, node.params, node.label)
     return changed, follows
 
 
@@ -3682,6 +3684,12 @@ class ContractStore:
             data = patch.model_dump(exclude_unset=True)
             data.pop("expected_version", None)
             audit_name = str(data.pop("audit_name", "") or "").strip() or None
+            # Null in a field every deal must have means the same as leaving it out.
+            columns = ContractRecord.__table__.columns
+            for key in [k for k, v in data.items() if v is None and k != "programme_id"]:
+                column = columns.get(key, columns.get(f"{key}_json"))
+                if column is not None and not column.nullable:
+                    data.pop(key)
             previous_status = ProgrammeStatus(rec.status)
             previous_sim_set_id, previous_graph_json = rec.sim_set_id, rec.graph_json
             if "programme_id" in patch.model_fields_set:
