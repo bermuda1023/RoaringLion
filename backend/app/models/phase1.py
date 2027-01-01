@@ -436,10 +436,11 @@ class ContractUpdate(CamelModel):
     sim_set_id: str | None = None
     model_views: list[ModelView] | None = None
     active_model_view: ModelVendor | None = None
-    written_line: float | None = None
-    signed_line: float | None = None
+    written_line: float | None = Field(default=None, ge=0, le=1)
+    signed_line: float | None = Field(default=None, ge=0, le=1)
     estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
-    # The line typed for the contract: what a layer with no line of its own uses. `written_line`
+    # The line typed for the contract: what a layer with no line of its own uses, and what the
+    # layers that still hold it follow. `written_line`
     # and `signed_line` show the average over the layers, so a value sent there is taken, left
     # alone or refused by the same rule as `brokerage_pct`.
     contract_written_line: float | None = Field(default=None, ge=0, le=1)

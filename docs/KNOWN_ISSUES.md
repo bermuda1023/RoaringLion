@@ -48,9 +48,5 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 ## 5. Waiting for a decision
 
 - **Fund capital.** The optimizer and the gross-to-net card read it in the book's currency. Every other page reads it in dollars. The optimizer page says so.
-- **A quoted layer with both a signed and an estimated line.** The signed line is used on the pricing page and the estimated line elsewhere. A test holds this in place.
+- **A quoted layer with both a signed and an estimated line.** The signed line is used on the pricing page and the canvas, and the estimated line everywhere else, so one quoted deal shows two expected losses. This is not rare: every layer made on the new deal form stores a signed line, so it happens as soon as an estimated line is typed on the contract list. A test holds it in place.
 - **Screens that still print `$` for any currency:** the gross-to-net card, revaluation, saved optimizer runs and optimizer conflicts.
-
-## 6. Tests
-
-- `test_kraken_ask.py::test_free_question_without_provider_uses_stored_line_and_contribution` asks about "last year", so it fails from 1 January 2027. The code it checks has not changed.

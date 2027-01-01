@@ -2080,6 +2080,52 @@ def _store_contract_lines(rec: ContractRecord, written: float, signed: float) ->
     rec.profile_json = prof.model_dump_json()
 
 
+_LINE_PARAMS = {"written_line": "writtenLine", "signed_line": "placedShare"}
+
+
+def _move_layers_with_contract_line(graph: GraphSpec, name: str, old: float, new: float) -> tuple[bool, bool]:
+    """Give the contract's new line to the layers that hold its old one.
+
+    Creating a deal writes the contract line into each layer that was sent without a line, so a
+    layer that still holds that figure follows the contract. A layer with another line was set on
+    its own and stays. Returns (a layer was changed, a layer takes its line from the contract)."""
+    key = _LINE_PARAMS[name]
+    changed = follows = False
+
+    def moved(holder: dict[str, Any]) -> dict[str, Any]:
+        nonlocal changed, follows
+        own = _opt_float(holder.get(key))
+        if own is None:
+            follows = True
+        elif _same_figure(own, old):
+            changed = follows = True
+            return {**holder, key: new}
+        return holder
+
+    for node in graph.nodes:
+        if node.node_type not in _LAYER_TYPES:
+            continue
+        tranches = node.params.get("layers") if node.node_type == NodeType.CASCADING_TOWER else None
+        if name == "signed_line" and tranches:
+            node.params = {**node.params, "layers": [moved(t) for t in tranches]}
+        else:
+            node.params = moved(node.params)
+    return changed, follows
+
+
+def _layers_collateral(rec: ContractRecord, layers: list[ContractLayer]) -> float:
+    """Our share of limit less premium, layer by layer. A hedge posts none."""
+    if is_hedge_direction(rec.direction):
+        return 0.0
+    return round(
+        sum(
+            deployed_capital_m((l.limit or 0.0) * l.signed_line, l.deposit_premium * l.signed_line, is_hedge=False)
+            for l in layers
+        ),
+        6,
+    )
+
+
 # Last blended rate per programme, with everything it was worked out from. Reading the book
 # lists every contract many times a second; an unchanged contract reuses its figure.
 _BLEND_MEMO: dict[str, tuple[tuple[Any, ...], float]] = {}
@@ -2204,21 +2250,7 @@ def _roll_up_layers(rec: ContractRecord, graph: GraphSpec, *, clear_rarc_if_empt
     attachments = [l.attachment for l in layers if l.attachment is not None]
     if attachments:
         rec.attachment = min(attachments)
-    rec.collateral_required = (
-        0.0
-        if is_hedge_direction(rec.direction)
-        else round(
-            sum(
-                deployed_capital_m(
-                    (l.limit or 0.0) * l.signed_line,
-                    l.deposit_premium * l.signed_line,
-                    is_hedge=False,
-                )
-                for l in layers
-            ),
-            6,
-        )
-    )
+    rec.collateral_required = _layers_collateral(rec, layers)
     _sync_profile_rarc_from_layers(rec, layers, clear_if_empty=clear_rarc_if_empty)
 
 
@@ -3697,6 +3729,10 @@ class ContractStore:
             # Contract lines, the same way: the line fields show averages over the layers.
             lines = dict(zip(("written_line", "signed_line"), contract_lines(rec)))
             typed_sent: list[str] = []
+            line_graph = _graph_from_stored_json(rec.graph_json, rec.programme_id, rec.programme_name)
+            graph_before_lines = line_graph.model_copy(deep=True)
+            has_layers = any(n.node_type in _LAYER_TYPES for n in line_graph.nodes)
+            lines_moved = False
             for name, typed in tuple(lines.items()):
                 explicit = data.pop(f"contract_{name}", None)
                 if explicit is not None:
@@ -3707,6 +3743,27 @@ class ContractStore:
                         data[name], typed=typed, shown=getattr(rec, name), **_LINE_FIELDS[name]
                     )
                     lines[name] = typed if new is None else new
+                    if has_layers:
+                        typed_sent.append(name)
+                if _same_figure(lines[name], typed):
+                    continue
+                changed, follows = _move_layers_with_contract_line(line_graph, name, typed, lines[name])
+                lines_moved = lines_moved or changed
+                if explicit is None and has_layers and not follows:
+                    raise ValueError(
+                        f"{_LINE_FIELDS[name]['field']} was not changed: every layer of this deal has a line of its own. "
+                        "Change the line on the layers."
+                    )
+            if lines_moved:
+                line_graph.version += 1
+                line_graph.content_hash = canonical_hash({
+                    "nodes": [n.model_dump() for n in line_graph.nodes],
+                    "edges": [e.model_dump() for e in line_graph.edges],
+                })
+                rec.graph_json = line_graph.model_dump_json()
+                from app.services.audit_trail import note_layers
+
+                note_layers(db, programme_id, graph_before_lines, line_graph)
             _store_contract_lines(rec, lines["written_line"], lines["signed_line"])
             if typed_sent:
                 # The shown averages move with the contract line when a layer uses it.
@@ -3834,7 +3891,15 @@ class ContractStore:
                 if not rec.portfolio_snapshot_date:
                     rec.portfolio_snapshot_date = rec.inception_date or f"{rec.treaty_year}-01-01"
 
-            if (
+            if lines_moved and "collateral_required" not in data:
+                # Layers can now be at different lines: their own figures, not the contract's average.
+                rec.collateral_required = _layers_collateral(
+                    rec,
+                    _active_rollup_layers(
+                        rec, _graph_from_stored_json(rec.graph_json, rec.programme_id, rec.programme_name), check_loss_data=False
+                    ),
+                )
+            elif (
                 any(k in data for k in ("direction", "limit", "deposit_premium", "signed_line"))
                 and "collateral_required" not in data
             ):

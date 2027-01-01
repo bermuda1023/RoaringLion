@@ -1,13 +1,14 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider } from '@tanstack/react-query';
 import React, { useEffect, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { PasswordGate } from './components/PasswordGate';
 import { MarketingHome } from './marketing/MarketingHome';
 import { isMarketingLocation } from './marketing/location';
+import { BookQueryClient } from './utils/bookQueryClient';
 import './index.css';
 
-const queryClient = new QueryClient({
+const queryClient = new BookQueryClient({
   defaultOptions: {
     queries: {
       // Mutations explicitly invalidate affected query keys; never re-run heavy
