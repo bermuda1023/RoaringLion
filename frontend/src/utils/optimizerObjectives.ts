@@ -20,7 +20,7 @@ export const OPTIMIZER_OBJECTIVES: OptimizerObjectiveOption[] = [
     value: 'MAX_EXPECTED_PROFIT',
     label: 'Maximize expected underwriting profit',
     definition:
-      'Largest expected underwriting profit (premium + reinstatement − expected loss), in $M. This does not divide by the trust collateral that profit uses.',
+      'Largest expected underwriting profit (premium + reinstatement − expected loss), in the book’s currency. This does not divide by the trust collateral that profit uses.',
   },
   {
     value: 'MAX_RETURN_ON_STD_DEV',
@@ -56,13 +56,13 @@ export const OPTIMIZER_OBJECTIVES: OptimizerObjectiveOption[] = [
     value: 'MAX_RISK_ADJUSTED_RETURN',
     label: 'Maximize profit − λ × 1-in-250 TVaR',
     definition:
-      'Expected underwriting profit minus λ times the 1-in-250 TVaR, both in $M. λ is the risk penalty below. This is not a percentage return.',
+      'Expected underwriting profit minus λ times the 1-in-250 TVaR, both in the book’s currency. λ is the risk penalty below. This is not a percentage return.',
   },
   {
     value: 'MIN_TVAR_250',
     label: 'Minimize 1-in-250 TVaR',
     definition:
-      'Smallest 1-in-250 tail loss, in $M. Profit is not the objective; the other constraints still apply.',
+      'Smallest 1-in-250 tail loss, in the book’s currency. Profit is not the objective; the other constraints still apply.',
   },
 ];
 

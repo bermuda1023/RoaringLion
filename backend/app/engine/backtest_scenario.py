@@ -17,7 +17,7 @@ from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, DeterministicLossRow, DeterministicRunRequest, ProgrammeDeal, RunManifest
 from app.models.enums import LossSourceType, ViewOfRisk
 from app.services.branching import BranchOut, apply_branch_overrides
-from app.services.currency import book_currency, book_fx_manifest_entries, book_fx_rates
+from app.services.currency import book_currency, book_fx_manifest_entries, book_fx_rates, capital_in_currency
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.loss_files import RegionFilterError
 
@@ -103,7 +103,7 @@ class BacktestMatrixResponse(CamelModel):
     worst_year_baseline: int
     worst_year_roc_pct: float
     years: list[BacktestYearCell]
-    # Every amount above, and the capital the returns are measured on, is in this currency.
+    # Every amount above is in this currency. `totalCapital` on the request is in the reporting currency.
     currency: str = "USD"
     manifest: RunManifest
 
@@ -123,7 +123,9 @@ def run_all_direction_backtest(
     branch_book = _BookAsIf(branch_progs, currency) if branch_progs is not None else None
     gross_prem_base = base_book.premium()
     gross_prem_br = branch_book.premium() if branch_book is not None else 0.0
-    yield_m = req.total_capital * float(net_yield_pct)
+    # Fund capital is typed in the reporting currency. Returns are measured in the book's.
+    capital = capital_in_currency(req.total_capital, currency)
+    yield_m = capital * float(net_yield_pct)
 
     # A year with no stored programme claims stays empty. Industry PCS names are a
     # matching catalogue, not this book's loss history.
@@ -147,13 +149,13 @@ def run_all_direction_backtest(
         ]
 
         base_loss = base_book.ceded(det_rows) if det_rows else 0.0
-        base_roc = ((gross_prem_base + yield_m - base_loss) / req.total_capital) * 100.0
+        base_roc = ((gross_prem_base + yield_m - base_loss) / capital) * 100.0
 
         br_loss = None
         br_roc = None
         if branch_book is not None:
             br_loss = branch_book.ceded(det_rows) if det_rows else 0.0
-            br_roc = ((gross_prem_br + yield_m - br_loss) / req.total_capital) * 100.0
+            br_roc = ((gross_prem_br + yield_m - br_loss) / capital) * 100.0
 
         cells.append(
             BacktestYearCell(
@@ -232,7 +234,8 @@ class ReverseStressResponse(CamelModel):
     resulting_portfolio_loss_m: float
     resulting_roc_pct: float
     breached_target: bool
-    # Every amount above, the capital and the base ground-up loss are in this currency.
+    # Every amount above and the base ground-up loss are in this currency. `totalCapital` on the
+    # request is in the reporting currency.
     currency: str = "USD"
     manifest: RunManifest
 
@@ -290,7 +293,9 @@ class ScenarioForgeService:
         currency = book_currency(p.currency for p in programmes)
         book = _BookAsIf(programmes, currency)
         gross_prem = book.premium()
-        yield_m = req.total_capital * float(net_yield_pct)
+        # Fund capital is typed in the reporting currency. Returns are measured in the book's.
+        capital = capital_in_currency(req.total_capital, currency)
+        yield_m = capital * float(net_yield_pct)
 
         def eval_mult(mult: float) -> tuple[float, float]:
             row = DeterministicLossRow(
@@ -303,7 +308,7 @@ class ScenarioForgeService:
                 source_type=LossSourceType.SCENARIO_INVENTED,
             )
             loss = book.ceded([row])
-            roc = ((gross_prem + yield_m - loss) / req.total_capital) * 100.0
+            roc = ((gross_prem + yield_m - loss) / capital) * 100.0
             return loss, roc
 
         lo, hi = 0.1, 6.0

@@ -577,6 +577,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 portfolio_unl_resolver=_resolver_from_payload(payload, yelt),
                 include_hedges=bool(payload.get("include_hedges", True)),
                 yelt_by_sim_id=yelt_by_sim_id,
+                target_currency=payload.get("target_currency"),
                 collateral_yield_pct=float(payload.get("collateral_yield_pct", 0.0) or 0.0),
                 management_fee_pct=float(payload.get("management_fee_pct", 0.0) or 0.0),
                 performance_fee_pct=float(payload.get("performance_fee_pct", 0.0) or 0.0),
@@ -841,6 +842,7 @@ def dispatch_portfolio_rollup(
     management_fee_pct: float | None = None,
     performance_fee_pct: float | None = None,
     performance_hurdle_pct: float | None = None,
+    target_currency: str | None = None,
 ) -> PortfolioRollupResponse:
     rates = _page_fund_rates(collateral_yield_pct, management_fee_pct, performance_fee_pct, performance_hurdle_pct)
 
@@ -858,6 +860,7 @@ def dispatch_portfolio_rollup(
             portfolio_unl_resolver=portfolio_unl_resolver,
             include_hedges=include_hedges,
             yelt_by_sim_id=yelt_by_sim_id,
+            target_currency=target_currency,
             **rates,
         )
 
@@ -874,6 +877,7 @@ def dispatch_portfolio_rollup(
             "all_programmes": _dump_deal_map(all_programmes),
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             "include_hedges": include_hedges,
+            "target_currency": target_currency,
             **rates,
             **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, programmes, portfolio_unl_resolver),
         }

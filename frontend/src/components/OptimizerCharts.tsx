@@ -630,7 +630,7 @@ export function LayerContributionBarChart({
         axisLabel: {
           color: chartTheme.text,
           fontSize: 10,
-          formatter: unit === '%'? '{value}%' : '${value}m',
+          formatter: unit === '%' ? '{value}%' : `${mark}{value}m`,
         },
         splitLine: { lineStyle: { color: chartTheme.grid } },
       },

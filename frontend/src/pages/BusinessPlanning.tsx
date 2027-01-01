@@ -337,6 +337,8 @@ export function BusinessPlanning({
   const evalData: BusinessPlanEvaluateResponse | undefined = evalMut.data;
   const comp = evalData?.comparison;
   const { fmtMoneyM, unitM } = moneyIn(comp?.currency);
+  // Plan capital is typed in dollars, whatever currency the book is in.
+  const capitalUnit = moneyIn('USD').unitM;
   const proforma = comp?.portfolioA;
   const baseline = comp?.portfolioB;
   const delta = comp?.delta;
@@ -607,11 +609,11 @@ export function BusinessPlanning({
             </select>
           </label>
           <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Snapshot Capital ({unitM})
+            Snapshot Capital ({capitalUnit})
             <input
               type="number"
               min={1}
-              aria-label={`Snapshot Capital (${unitM})`}
+              aria-label={`Snapshot Capital (${capitalUnit})`}
               value={spec.baselineCapitalM}
               onChange={(e) =>
                 updateSpec((s) => ({ ...s, baselineCapitalM: Math.max(1, Number(e.target.value) || 1) }))
@@ -620,11 +622,11 @@ export function BusinessPlanning({
             />
           </label>
           <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Target Pro-Forma Capital ({unitM})
+            Target Pro-Forma Capital ({capitalUnit})
             <input
               type="number"
               min={1}
-              aria-label={`Target Pro-Forma Capital (${unitM})`}
+              aria-label={`Target Pro-Forma Capital (${capitalUnit})`}
               value={spec.targetCapitalM}
               onChange={(e) =>
                 updateSpec((s) => ({ ...s, targetCapitalM: Math.max(1, Number(e.target.value) || 1) }))
