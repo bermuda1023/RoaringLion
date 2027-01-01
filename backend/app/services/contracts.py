@@ -2406,8 +2406,12 @@ class ContractStore:
                     drec.extracted_json = json.dumps(d_obj)
                     changed_any = True
 
+        # Close the write either way. The two deletes above take SQLite's write lock also when they
+        # match no row, and the start-up steps that follow write through their own session.
         if changed_any:
             db.commit()
+        else:
+            db.rollback()
 
     def ensure_seeded(self, default_sim_set_id: str) -> None:
         from app.exposure.stored_exposure import backfill_seeded_demo_flags, seed_demo_book_enabled
