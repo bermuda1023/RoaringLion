@@ -32,10 +32,20 @@ export function fmtOptimizerCompute(
   return `${fmtInt(cores)} ${coreWord} · ${fmtInt(memory)} GB`;
 }
 
+/** Text in front of an amount. No currency means US dollars. A code without a symbol is printed. */
+export function moneyPrefix(currency: string | null | undefined): string {
+  const code = (currency ?? '').trim().toUpperCase() || 'USD';
+  if (code === 'USD') return '$';
+  if (code === 'GBP') return '£';
+  if (code === 'EUR') return '€';
+  if (code === 'JPY') return '¥';
+  return `${code} `;
+}
+
 export function fmtMoneyM(
   value: number | null | undefined,
   decimals = 2,
-  opts?: { signed?: boolean },
+  opts?: { signed?: boolean; currency?: string | null },
 ): string {
   if (value == null || !Number.isFinite(value)) return '—';
   const neg = value < 0;
@@ -44,7 +54,7 @@ export function fmtMoneyM(
     maximumFractionDigits: decimals,
   });
   const sign = neg ? '-' : opts?.signed && value > 0 ? '+' : '';
-  return `${sign}$${abs}m`;
+  return `${sign}${moneyPrefix(opts?.currency)}${abs}m`;
 }
 
 export function fmtMoneyB(value: number | null | undefined, decimals = 2): string {

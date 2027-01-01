@@ -9,6 +9,7 @@ import copy
 import json
 import re
 import uuid
+from contextvars import ContextVar
 from datetime import date, datetime
 from typing import Any, Callable, Literal
 
@@ -20,6 +21,7 @@ from app.db.models import BusinessPlanRecord
 from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import evaluate_portfolio_rollup
 from app.services.calc_dispatch import dispatch_portfolio_comparison
+from app.services.currency import book_currency, fx_rate, programme_currency, shown_currency
 from app.services.fund_assumptions import rollup_rate_kwargs
 from app.models.common import CamelModel
 from app.models.domain import MAX_BROKERAGE_PCT, PortfolioCompareResponse, ProgrammeDeal
@@ -197,6 +199,10 @@ class ProjectedDealRow(CamelModel):
     baseline_rol_pct: float
     projected_rol_pct: float
     layers: list[ProjectedLayerRow]
+    # Currency of the amounts on this row: the plan currency, the same as the totals.
+    currency: str = "USD"
+    # The deal's own currency. The layer rows and the terms typed in a plan are in it.
+    deal_currency: str = "USD"
 
 
 class BusinessPlanCounts(CamelModel):
@@ -568,6 +574,8 @@ def _project_existing_deal(
         baseline_rol_pct=round(b_rol_deal, 3),
         projected_rol_pct=0.0 if projected_out is None else round(p_rol_deal, 3),
         layers=layer_rows,
+        currency=programme_currency(base_deal),
+        deal_currency=programme_currency(base_deal),
     )
     return projected_out, row
 
@@ -886,6 +894,23 @@ def build_business_plan_portfolios(
     return snapshot_deals, proforma_deals, rows, counts, proforma_lookup
 
 
+def _deal_row_in(row: ProjectedDealRow, target: str) -> ProjectedDealRow:
+    """The row with its deal-level amounts in `target`. Layer rows stay in the deal's currency."""
+    rate = fx_rate(row.deal_currency, target)
+    money = ("baseline_our_limit_m", "projected_our_limit_m", "baseline_our_premium_m", "projected_our_premium_m")
+    return row.model_copy(
+        update={"currency": target, **{name: round(getattr(row, name) * rate, 4) for name in money}}
+    )
+
+
+# (loss tables by sim set id, currency) a caller that prices several books has already worked
+# out. The live-drift report sets it around its one plan run, so the plan stands on the same
+# tables and in the same currency as the books it is compared with. Arguments given win.
+_SHARED_BASIS: ContextVar[tuple[dict[str, YeltTable] | None, str | None]] = ContextVar(
+    "business_plan_shared_basis", default=(None, None)
+)
+
+
 def evaluate_business_plan(
     spec: BusinessPlanSpec,
     *,
@@ -897,13 +922,28 @@ def evaluate_business_plan(
     ind_sim_id: str,
     portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     unl_snapshot_loader: Callable[[], tuple[list[ProgrammeDeal], dict[str, ProgrammeDeal]]] | None = None,
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    target_currency: str | None = None,
 ) -> BusinessPlanEvaluateResponse:
+    """Price the plan against the snapshot book. Everything is stated in one plan currency.
+
+    That is the currency the snapshot and the plan share, else the reporting currency.
+    `target_currency` fixes it for a caller that compares more books.
+    """
+    shared_tables, shared_currency = _SHARED_BASIS.get()
+    yelt_by_sim_id = yelt_by_sim_id if yelt_by_sim_id is not None else shared_tables
+    target_currency = target_currency or shared_currency
     snapshot_deals, proforma_deals, rows, counts, proforma_lookup = build_business_plan_portfolios(
         spec,
         all_contracts,
         base_sim_id=base_sim_id,
         ind_sim_id=ind_sim_id,
     )
+
+    target = target_currency or book_currency(
+        (d.currency for d in [*snapshot_deals, *proforma_deals]), fallback=shown_currency(yelt.currency)
+    )
+    rows = [_deal_row_in(row, target) for row in rows]
 
     comparison = dispatch_portfolio_comparison(
         label_a=f"Pro-Forma ({spec.target_date})",
@@ -923,6 +963,8 @@ def evaluate_business_plan(
         portfolio_unl_resolver=portfolio_unl_resolver,
         unl_snapshot_loader=unl_snapshot_loader,
         unl_yelt=yelt,
+        yelt_by_sim_id=yelt_by_sim_id,
+        target_currency=target,
     )
 
     return BusinessPlanEvaluateResponse(
@@ -1087,6 +1129,8 @@ class PlanDealDriftRow(CamelModel):
     planned_rol_pct: float
     drift_tag: str  # ON_TRACK | UNDER_LINE | OVER_LINE | PIPELINE_PENDING | HYPOTHETICAL_TARGET | UNPLANNED_BOUND
     layers: list[PlanDealLayerRow] = Field(default_factory=list)
+    # Currency of every amount on this row and its layers: the same as the totals.
+    currency: str = "USD"
 
 
 class VarianceBridgeStep(CamelModel):
@@ -1120,6 +1164,8 @@ class BusinessPlanVarianceResponse(CamelModel):
     bridge: VarianceBridge
     ep_curve: list[PlanEpDriftPoint] = Field(default_factory=list)
     deal_rows: list[PlanDealDriftRow] = Field(default_factory=list)
+    # Currency of every amount in this answer.
+    currency: str = "USD"
 
 
 _BRIDGE_FIELDS = ("gross_premium_m", "expected_loss_m", "expected_profit_m", "aep_100_m", "tvar_250_m")
@@ -1272,6 +1318,14 @@ def build_variance_layers(deal: ProgrammeDeal | None, planned: ProjectedDealRow 
     return rows
 
 
+def _layers_in(rows: list[PlanDealLayerRow], rate: float) -> list[PlanDealLayerRow]:
+    """Layer rows with their amounts multiplied by one currency rate."""
+    if abs(rate - 1.0) <= 1e-15:
+        return rows
+    money = ("our_limit_m", "planned_our_limit_m", "our_premium_m", "planned_our_premium_m")
+    return [row.model_copy(update={name: round(getattr(row, name) * rate, 3) for name in money}) for row in rows]
+
+
 def _pack_delta(after: PlanPortfolioKpiPack, before: PlanPortfolioKpiPack) -> dict[str, float]:
     return {field: round(float(getattr(after, field) - getattr(before, field)), 3) for field in _BRIDGE_FIELDS}
 
@@ -1400,20 +1454,42 @@ def evaluate_current_vs_planned_variance(
 
     cap = float(eff_spec.target_capital_m or total_capital_m or 450.0)
     all_contracts = contract_store.list_contracts()
+    sim_base = base_sim_id or yelt.sim_set_id
     ind_table = industry_yelt if industry_yelt is not None else yelt
-    plan_eval = evaluate_business_plan(
-        eff_spec,
-        all_contracts=all_contracts,
-        yelt=yelt,
-        ind_yelt=ind_table,
-        lineage=LineageRegistry(persist=False),
-        base_sim_id=base_sim_id or yelt.sim_set_id,
-        ind_sim_id=ind_sim_id or ind_table.sim_set_id,
-        portfolio_unl_resolver=portfolio_unl_resolver,
-        unl_snapshot_loader=unl_snapshot_loader,
-    )
-
+    sim_ind = ind_sim_id or ind_table.sim_set_id
     all_deals = {c.programme_id: contract_to_programme_deal(c) for c in all_contracts}
+    snapshot_deals, proforma_deals, _, _, _ = build_business_plan_portfolios(
+        eff_spec,
+        all_contracts,
+        base_sim_id=sim_base,
+        ind_sim_id=sim_ind,
+    )
+    # One currency for every book compared here: theirs when they share one, else the
+    # reporting currency. Otherwise a GBP book would be subtracted from a USD plan.
+    live_statuses = {*_BOUND_STATUSES, ProgrammeStatus.FIRM_ORDER, ProgrammeStatus.QUOTED}
+    target = book_currency(
+        (
+            d.currency
+            for d in [*snapshot_deals, *proforma_deals, *(x for x in all_deals.values() if x.status in live_statuses)]
+        ),
+        fallback=shown_currency(getattr(yelt, "currency", None)),
+    )
+    basis = _SHARED_BASIS.set((yelt_by_sim_id, target))
+    try:
+        plan_eval = evaluate_business_plan(
+            eff_spec,
+            all_contracts=all_contracts,
+            yelt=yelt,
+            ind_yelt=ind_table,
+            lineage=LineageRegistry(persist=False),
+            base_sim_id=sim_base,
+            ind_sim_id=sim_ind,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+            unl_snapshot_loader=unl_snapshot_loader,
+        )
+    finally:
+        _SHARED_BASIS.reset(basis)
+
     pipe_statuses = {ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS, ProgrammeStatus.FIRM_ORDER, ProgrammeStatus.QUOTED}
 
     bound_deals = [all_deals[c.programme_id] for c in all_contracts if c.status in _BOUND_STATUSES]
@@ -1423,14 +1499,6 @@ def evaluate_current_vs_planned_variance(
     pipe_assumed = [deal for deal in pipe_only if not is_hedge_direction(deal.direction)]
     pipe_hedges = [deal for deal in pipe_only if is_hedge_direction(deal.direction)]
 
-    sim_base = base_sim_id or yelt.sim_set_id
-    sim_ind = ind_sim_id or ind_table.sim_set_id
-    _, proforma_deals, _, _, _ = build_business_plan_portfolios(
-        eff_spec,
-        all_contracts,
-        base_sim_id=sim_base,
-        ind_sim_id=sim_ind,
-    )
     proforma_by_id = {deal.programme_id: deal for deal in proforma_deals}
 
     def _ep_val(pts: list[Any], rp: float, attr: str) -> float:
@@ -1479,6 +1547,7 @@ def evaluate_current_vs_planned_variance(
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
             yelt_by_sim_id=yelt_by_sim_id,
+            target_currency=target,
             **rollup_rate_kwargs(),
         )
 
@@ -1665,7 +1734,8 @@ def evaluate_current_vs_planned_variance(
                     current_rol_pct=0.0,
                     planned_rol_pct=round(pd.projected_rol_pct, 2),
                     drift_tag="HYPOTHETICAL_TARGET",
-                    layers=build_variance_layers(None, pd),
+                    layers=_layers_in(build_variance_layers(None, pd), fx_rate(pd.deal_currency, target)),
+                    currency=target,
                 )
             )
             continue
@@ -1678,7 +1748,9 @@ def evaluate_current_vs_planned_variance(
         deal = all_deals[pid]
         hedge = is_hedge_direction(deal.direction)
         is_bound = lc.status in _BOUND_STATUSES
+        to_target = fx_rate(programme_currency(deal), target)
         cur_share, cur_limit, cur_gwp = _programme_our_position(deal)
+        cur_limit, cur_gwp = round(cur_limit * to_target, 3), round(cur_gwp * to_target, 3)
         cur_rol = float(lc.rol or 0.0) * 100.0
 
         p_disp = pd.disposition if pd else "UNPLANNED"
@@ -1713,7 +1785,8 @@ def evaluate_current_vs_planned_variance(
                 current_rol_pct=round(cur_rol, 2),
                 planned_rol_pct=round(p_rol, 2),
                 drift_tag=tag,
-                layers=build_variance_layers(deal, pd),
+                layers=_layers_in(build_variance_layers(deal, pd), to_target),
+                currency=target,
             )
         )
 
@@ -1735,5 +1808,6 @@ def evaluate_current_vs_planned_variance(
         bridge=bridge,
         ep_curve=ep_pts,
         deal_rows=drift_rows,
+        currency=target,
     )
 

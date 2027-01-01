@@ -97,6 +97,36 @@ def resolve_pricing_links(
     return links
 
 
+def node_currency_is_guess(graph: GraphSpec, node_id: str, yelt: YeltTable) -> bool:
+    """True when a node's losses come from a table that does not state its currency.
+
+    Such a table is read as the programme's currency. That is a guess, and it stays one until
+    an FX conversion node on the way states the currency.
+    """
+    from app.services.currency import is_stated_currency
+
+    if is_stated_currency(yelt.currency):
+        return False
+    nodes = {n.node_id: n for n in graph.nodes}
+    feeds: dict[str, list[str]] = {}
+    for edge in graph.edges:
+        feeds.setdefault(edge.target, []).append(edge.source)
+    todo, seen = [node_id], set()
+    while todo:
+        nid = todo.pop()
+        node = nodes.get(nid)
+        if node is None or nid in seen:
+            continue
+        seen.add(nid)
+        if node.node_type == NodeType.FX_CONVERSION:
+            continue
+        sources = feeds.get(nid, [])
+        if not sources and node.node_type not in (NodeType.PORTFOLIO_ROLLUP, NodeType.INDUSTRY_INDEX_SOURCE):
+            return True
+        todo.extend(sources)
+    return False
+
+
 def node_yelt_table(
     yelt: YeltTable,
     events: np.ndarray,

@@ -8,15 +8,55 @@ import time
 import numpy as np
 import roaring_lion_engine as rle
 
+from app.engine.occurrences import occurrence_index
 from app.engine.sim_generator import YeltTable, rp_keys_for
 from app.models.domain import BreadcrumbStep
 from app.models.enums import ContractDirection, IlwTriggerType
 from app.models.phase1 import IlwPriceRequest, IlwPriceResponse
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.region_taxonomy import build_area_lookup, load_region_taxonomy
 
 
 class UnknownRegionPerilError(ValueError):
     """The request names a region-peril the industry table does not have."""
+
+
+def _us_wind_ids(key_to_id: dict[str, int]) -> list[int]:
+    """Ids of the US wind keys of a table. A wind key whose country is not known is an error."""
+    taxonomy = load_region_taxonomy()
+    exact, _labels = build_area_lookup(taxonomy.regions)
+    regions = {r.region_code.strip().upper(): r for r in taxonomy.regions}
+    ids: list[int] = []
+    unclear: list[str] = []
+    for key, idx in key_to_id.items():
+        area, _, peril = key.rpartition("-")
+        if peril != "WS":
+            continue
+        if area == "US" or area.startswith("US-"):
+            ids.append(idx)
+            continue
+        hit = exact.get(area)
+        region = regions.get(hit[0]) if hit is not None else None
+        if region is not None:
+            in_us = {str(a).strip().upper().startswith("US-") for a in region.areas if str(a).strip()}
+            country = region.country.strip().upper()
+            if country:
+                in_us.add(country in ("US", "USA"))
+            if in_us == {True}:
+                ids.append(idx)
+                continue
+            if in_us == {False}:
+                continue
+        elif len(area.split("-", 1)[0]) == 2:
+            # JP-KANTO, EU-DE, CA-BC: the key itself starts with another country's code.
+            continue
+        unclear.append(key)
+    if unclear:
+        raise UnknownRegionPerilError(
+            f"US-ALL-WS cannot tell whether {', '.join(sorted(unclear)[:8])} is US wind. "
+            "Name the region-perils you want, or give the region's country in the region map."
+        )
+    return ids
 
 
 def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tuple[np.ndarray, float, float]:
@@ -32,12 +72,13 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
     else:
         # US-ALL-WS means every US wind key this table has, read from the table's own
         # key list (US-FL-WS, US-TX-WS, ... on the house table; state keys on a state
-        # table). Any other code in the same selection stays.
+        # table; client region keys such as GULF-WS when the region map says the region is
+        # in the US). Any other code in the same selection stays.
         wanted = {str(k).strip().upper() for k in allowed if str(k).strip()}
         allowed_ids: set[int] = set()
         if "US-ALL-WS" in wanted:
             wanted.discard("US-ALL-WS")
-            us_wind = [idx for key, idx in key_to_id.items() if key.startswith("US-") and key.endswith("-WS")]
+            us_wind = _us_wind_ids(key_to_id)
             if not us_wind:
                 raise UnknownRegionPerilError(
                     "US-ALL-WS matches no key on this industry table. "
@@ -69,67 +110,24 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
     trig = req.trigger_bn
     exh = req.exhaustion_bn if (req.exhaustion_bn is not None and req.exhaustion_bn > trig) else trig
 
-    # Collapse multi-row events sharing (trial_id, event_id) before occurrence/trigger checks.
-    ev_trials = ind_yelt.trial_ids
-    ev_ids = ind_yelt.event_ids
-    ev_days = ind_yelt.day_of_year
-    ev_vals = ind_vals
-    if len(ev_vals) > 1 and req.trigger_type != IlwTriggerType.AGGREGATE:
-        te_order = np.lexsort((ev_ids, ev_trials))
-        ts = ev_trials[te_order]
-        es = ev_ids[te_order]
-        is_new = np.empty(len(ts), dtype=bool)
-        is_new[0] = True
-        is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
-        if not np.all(is_new):
-            starts = np.flatnonzero(is_new)
-            ev_trials = ts[starts]
-            ev_ids = es[starts]
-            ev_days = ev_days[te_order][starts]
-            ev_vals = np.add.reduceat(ind_vals[te_order], starts)
+    # Rows with the same trial, event and day are one occurrence. The trigger sees its total.
+    # The same event on another day is another occurrence.
+    occ = occurrence_index(ind_yelt.trial_ids, ind_yelt.event_ids, ind_yelt.day_of_year)
+    occ_vals = occ.totals(ind_vals)
 
     if req.trigger_type == IlwTriggerType.BINARY:
         # Per-trial max industry event >= trigger => full limit payout
-        max_ev = np.zeros(n_trials, dtype=np.float64)
-        np.maximum.at(max_ev, ev_trials - 1, ev_vals)
+        max_ev = occ.max_by_trial(ind_vals, n_trials)
         hit = max_ev >= trig
         payout = np.where(hit, req.limit_m, 0.0)
         attach_prob = float(np.mean(hit)) * 100.0
         exhaust_prob = attach_prob
     elif req.trigger_type == IlwTriggerType.PRO_RATA:
-        # Each triggering event recovers on its own index, in catalogue order, until the
-        # limit is used up. The year pays min(limit, sum of those recoveries), not the
-        # single largest event.
+        # Each triggering occurrence recovers on its own index total, until the limit is used
+        # up. The year pays min(limit, sum of those recoveries), not the largest one.
         span = max(exh - trig, 1e-6)
-        raw_ev = np.clip((ev_vals - trig) / span, 0.0, 1.0) * req.limit_m
-        order = np.lexsort((
-            np.arange(len(ev_vals), dtype=np.int64),
-            ev_ids,
-            ev_days,
-            ev_trials,
-        ))
-        raw_ord = raw_ev[order]
-        trial_ord = ev_trials[order]
-        change = np.empty(len(raw_ord), dtype=bool)
-        if len(raw_ord):
-            change[0] = True
-            if len(raw_ord) > 1:
-                change[1:] = trial_ord[1:] != trial_ord[:-1]
-            cs = np.cumsum(raw_ord)
-            prev = np.zeros(len(raw_ord), dtype=np.float64)
-            if len(raw_ord) > 1:
-                prev[1:] = cs[:-1]
-            seg = cs - np.maximum.accumulate(np.where(change, prev, 0.0))
-            capped = np.minimum(seg, req.limit_m)
-            prev_cap = np.zeros(len(raw_ord), dtype=np.float64)
-            if len(raw_ord) > 1:
-                prev_cap[1:] = capped[:-1]
-            prev_cap[change] = 0.0
-            pay = np.zeros(len(raw_ord), dtype=np.float64)
-            pay[order] = capped - prev_cap
-        else:
-            pay = raw_ev
-        payout = np.bincount(ev_trials - 1, weights=pay, minlength=n_trials)
+        recovery = np.clip((occ_vals - trig) / span, 0.0, 1.0) * req.limit_m
+        payout = np.minimum(np.bincount(occ.occ_trial, weights=recovery, minlength=n_trials), req.limit_m)
         attach_prob = float(np.mean(payout > 1e-12)) * 100.0
         exhaust_prob = float(np.mean(payout >= req.limit_m - 1e-9)) * 100.0
     elif req.trigger_type == IlwTriggerType.AGGREGATE:
@@ -145,10 +143,10 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
             attach_prob = float(np.mean(hit)) * 100.0
             exhaust_prob = attach_prob
     else:
-        # SECOND_EVENT: triggers only if >= 2 distinct events in the same trial exceed trigger_bn
+        # SECOND_EVENT: triggers only if >= 2 occurrences in the same trial reach trigger_bn
         exceed_counts = np.bincount(
-            ev_trials - 1,
-            weights=(ev_vals >= trig).astype(np.float64),
+            occ.occ_trial,
+            weights=(occ_vals >= trig).astype(np.float64),
             minlength=n_trials,
         )
         hit = exceed_counts >= 2.0
@@ -169,6 +167,12 @@ def price_ilw_with_portfolio_hedge(
 ) -> IlwPriceResponse:
     """Price an ILW standalone AND quantify exact basis-risk & TVaR hedge impact against a portfolio."""
     t0 = time.perf_counter()
+    if int(ind_yelt.num_trials) != len(portfolio_gross_loss_by_trial):
+        raise ValueError(
+            f"Industry table '{ind_yelt.name or ind_yelt.sim_set_id}' has {int(ind_yelt.num_trials):,} years and "
+            f"the book has {len(portfolio_gross_loss_by_trial):,}. The hedge is compared with the book year by year, "
+            "so use an industry table with the book's number of years."
+        )
     payout, attach_prob, exhaust_prob = evaluate_ilw_trial_payouts(ind_yelt, req)
 
     el_m = float(np.mean(payout))

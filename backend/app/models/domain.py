@@ -575,6 +575,8 @@ class PortfolioRollupResponse(CamelModel):
     ep_by_region_peril: list[PortfolioEpSlice] = []
     layer_allocations: list[LayerAllocationRow]
     manifest: RunManifest
+    # Plain-word warnings the user must see, e.g. a loss table whose currency was assumed.
+    warnings: list[str] = Field(default_factory=list)
 
 
 class HedgeAccretionSummary(CamelModel):

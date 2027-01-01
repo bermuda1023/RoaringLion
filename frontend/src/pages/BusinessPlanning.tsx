@@ -694,29 +694,29 @@ export function BusinessPlanning({
           <div className="grid-kpi">
             <div className="kpi">
               <div className="kpi-label">Deployed Collateral</div>
-              <div className="kpi-val">{fmtMoneyM(proforma.deployedCollateral, 1)}</div>
+              <div className="kpi-val">{fmtMoneyM(proforma.deployedCollateral, 1, { currency: proforma.currency })}</div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                Was {fmtMoneyM(baseline.deployedCollateral, 1)} (
-                {fmtMoneyM(proforma.deployedCollateral - baseline.deployedCollateral, 1, { signed: true })})
+                Was {fmtMoneyM(baseline.deployedCollateral, 1, { currency: proforma.currency })} (
+                {fmtMoneyM(proforma.deployedCollateral - baseline.deployedCollateral, 1, { signed: true, currency: proforma.currency })})
               </div>
             </div>
             <div className="kpi">
               <div className="kpi-label">Net Written Premium</div>
-              <div className="kpi-val">{fmtMoneyM(proforma.netPremium ?? proforma.grossPremium, 2)}</div>
+              <div className="kpi-val">{fmtMoneyM(proforma.netPremium ?? proforma.grossPremium, 2, { currency: proforma.currency })}</div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                Was {fmtMoneyM(baseline.netPremium ?? baseline.grossPremium, 2)} (
-                {fmtMoneyM(delta.deltaNetPremiumM, 2, { signed: true })})
+                Was {fmtMoneyM(baseline.netPremium ?? baseline.grossPremium, 2, { currency: proforma.currency })} (
+                {fmtMoneyM(delta.deltaNetPremiumM, 2, { signed: true, currency: proforma.currency })})
               </div>
             </div>
             <div className="kpi">
               <div className="kpi-label">Expected Loss</div>
               <div className="kpi-val">
-                {proforma.lossDataIncomplete ? 'unknown' : fmtMoneyM(proforma.expectedLoss, 2)}
+                {proforma.lossDataIncomplete ? 'unknown' : fmtMoneyM(proforma.expectedLoss, 2, { currency: proforma.currency })}
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                 {proforma.lossDataIncomplete
                   ? 'A deal in this view has no loss file. Expected loss is unknown, not zero.'
-                  : `Was ${fmtMoneyM(baseline.expectedLoss, 2)} (${fmtMoneyM(delta.deltaExpectedLossM, 2, { signed: true })})`}
+                  : `Was ${fmtMoneyM(baseline.expectedLoss, 2, { currency: proforma.currency })} (${fmtMoneyM(delta.deltaExpectedLossM, 2, { signed: true, currency: proforma.currency })})`}
               </div>
             </div>
             <div className="kpi">
@@ -725,11 +725,11 @@ export function BusinessPlanning({
                 className="kpi-val"
                 style={{ color: delta.deltaExpectedProfitM >= 0 ? 'var(--positive)' : 'var(--text-strong)' }}
               >
-                {fmtMoneyM(proforma.expectedProfit, 2)}
+                {fmtMoneyM(proforma.expectedProfit, 2, { currency: proforma.currency })}
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                Was {fmtMoneyM(baseline.expectedProfit, 2)} (
-                {fmtMoneyM(delta.deltaExpectedProfitM, 2, { signed: true })})
+                Was {fmtMoneyM(baseline.expectedProfit, 2, { currency: proforma.currency })} (
+                {fmtMoneyM(delta.deltaExpectedProfitM, 2, { signed: true, currency: proforma.currency })})
               </div>
             </div>
             <div className="kpi">
@@ -743,9 +743,9 @@ export function BusinessPlanning({
             </div>
             <div className="kpi">
               <div className="kpi-label">1-in-250 TVaR (Tail)</div>
-              <div className="kpi-val">{fmtMoneyM(proforma.portfolioTvar250, 1)}</div>
+              <div className="kpi-val">{fmtMoneyM(proforma.portfolioTvar250, 1, { currency: proforma.currency })}</div>
               <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                Was {fmtMoneyM(baseline.portfolioTvar250, 1)} ({fmtMoneyM(delta.deltaTvar250M, 1, { signed: true })})
+                Was {fmtMoneyM(baseline.portfolioTvar250, 1, { currency: proforma.currency })} ({fmtMoneyM(delta.deltaTvar250M, 1, { signed: true, currency: proforma.currency })})
               </div>
             </div>
           </div>
@@ -1465,18 +1465,18 @@ export function BusinessPlanning({
                             )}
                           </td>
                           <td className="num">
-                            {fmtMoneyM(d.projectedOurLimitM, 1)}
+                            {fmtMoneyM(d.projectedOurLimitM, 1, { currency: d.currency })}
                             {!isHyp && Math.abs(d.projectedOurLimitM - d.baselineOurLimitM) > 0.05 && (
                               <span style={{ display: 'block', fontSize: 10, color: 'var(--text-faint)' }}>
-                                was {fmtMoneyM(d.baselineOurLimitM, 1)}
+                                was {fmtMoneyM(d.baselineOurLimitM, 1, { currency: d.currency })}
                               </span>
                             )}
                           </td>
                           <td className="num">
-                            {fmtMoneyM(d.projectedOurPremiumM, 2)}
+                            {fmtMoneyM(d.projectedOurPremiumM, 2, { currency: d.currency })}
                             {!isHyp && Math.abs(d.projectedOurPremiumM - d.baselineOurPremiumM) > 0.01 && (
                               <span style={{ display: 'block', fontSize: 10, color: 'var(--text-faint)' }}>
-                                was {fmtMoneyM(d.baselineOurPremiumM, 2)}
+                                was {fmtMoneyM(d.baselineOurPremiumM, 2, { currency: d.currency })}
                               </span>
                             )}
                           </td>
@@ -1570,7 +1570,7 @@ export function BusinessPlanning({
                                         </td>
                                         <td className="num">
                                           {isHyp ? (
-                                            fmtMoneyM(lr.projectedLimit1xM, 1)
+                                            fmtMoneyM(lr.projectedLimit1xM, 1, { currency: d.dealCurrency })
                                           ) : (
                                             <input
                                               type="number"
@@ -1645,7 +1645,7 @@ export function BusinessPlanning({
                                             />
                                           )}
                                         </td>
-                                        <td className="num">{fmtMoneyM(lr.projectedOurPremiumM, 2)}</td>
+                                        <td className="num">{fmtMoneyM(lr.projectedOurPremiumM, 2, { currency: d.dealCurrency })}</td>
                                       </tr>
                                     );
                                   })}
@@ -1763,12 +1763,12 @@ export function BusinessPlanning({
                   {splitRows.map((r) => (
                     <tr key={r.key}>
                       <td style={{ fontWeight: 600 }}>{r.label}</td>
-                      <td className="num">{fmtMoneyM(r.aalB, 2)}</td>
-                      <td className="num">{fmtMoneyM(r.aalA, 2)}</td>
-                      <td className="num">{fmtMoneyM(r.deltaAal, 2, { signed: true })}</td>
-                      <td className="num">{fmtMoneyM(r.aep250B, 1)}</td>
-                      <td className="num">{fmtMoneyM(r.aep250A, 1)}</td>
-                      <td className="num">{fmtMoneyM(r.deltaAep250, 1, { signed: true })}</td>
+                      <td className="num">{fmtMoneyM(r.aalB, 2, { currency: proforma?.currency })}</td>
+                      <td className="num">{fmtMoneyM(r.aalA, 2, { currency: proforma?.currency })}</td>
+                      <td className="num">{fmtMoneyM(r.deltaAal, 2, { signed: true, currency: proforma?.currency })}</td>
+                      <td className="num">{fmtMoneyM(r.aep250B, 1, { currency: proforma?.currency })}</td>
+                      <td className="num">{fmtMoneyM(r.aep250A, 1, { currency: proforma?.currency })}</td>
+                      <td className="num">{fmtMoneyM(r.deltaAep250, 1, { signed: true, currency: proforma?.currency })}</td>
                     </tr>
                   ))}
                 </tbody>

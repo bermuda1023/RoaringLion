@@ -21,6 +21,7 @@ from app.engine.pricing_link import (
     graph_uses_explicit_pricing_links,
 )
 from app.engine.sim_generator import REGION_PERILS, YeltTable
+from app.engine.snapshot_table import PortfolioSnapshot, RowUnion, same_rows
 from app.models.enums import (
     ContractDirection,
     InstrumentType,
@@ -728,9 +729,10 @@ def make_snapshot_resolver(
             plan_id = scope.planned_portfolio_id or ""
             planned, status = _plans(plan_id) if plan_id else ([], "missing")
             if status != "ok":
-                result = (
+                result = PortfolioSnapshot(
                     np.zeros_like(yelt.losses, dtype=np.float64),
                     canonical_hash({"missingPlan": plan_id, "view": view.value, "scope": scope.cache_token()}),
+                    yelt,
                 )
                 cache.put(key, result)
                 return result
@@ -745,9 +747,10 @@ def make_snapshot_resolver(
             )
         included = apply_scope(candidates, scope)
         if not included:
-            result = (
+            result = PortfolioSnapshot(
                 np.zeros_like(yelt.losses, dtype=np.float64),
                 canonical_hash({"empty": True, "view": view.value, "scope": scope.cache_token()}),
+                yelt,
             )
             cache.put(key, result)
             return result
@@ -774,6 +777,8 @@ def make_snapshot_resolver(
         return result
 
     _resolve.cache = cache  # type: ignore[attr-defined]
+    # A remote worker needs the same programme tables to rebuild the snapshot.
+    _resolve.load_yelt_by_sim_id = load_yelt_by_sim_id  # type: ignore[attr-defined]
     return _resolve
 
 
@@ -877,19 +882,21 @@ def _rolled_up_programme_events(
     return total
 
 
-_EVENT_KEY_DTYPE = np.dtype([("t", np.int64), ("e", np.int64)])
-
-
-def _pack_event_keys(trial_ids: np.ndarray, event_ids: np.ndarray) -> np.ndarray:
-    keys = np.empty(len(trial_ids), dtype=_EVENT_KEY_DTYPE)
-    keys["t"] = np.asarray(trial_ids, dtype=np.int64)
-    keys["e"] = np.asarray(event_ids, dtype=np.int64)
-    return keys
+def _row_key_hash(table: YeltTable, rp_ids: np.ndarray, rows: np.ndarray | slice) -> np.ndarray:
+    """One 64-bit number per row from its trial, event, day and region. A match is always re-checked."""
+    mixed = table.event_ids[rows].astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)
+    mixed ^= mixed >> np.uint64(32)
+    mixed += table.trial_ids[rows].astype(np.uint64)
+    mixed *= np.uint64(0xBF58476D1CE4E5B9)
+    mixed ^= mixed >> np.uint64(29)
+    mixed += (table.day_of_year[rows].astype(np.uint64) << np.uint64(32)) | rp_ids.astype(np.uint32).astype(np.uint64)
+    mixed *= np.uint64(0x94D049BB133111EB)
+    return mixed ^ (mixed >> np.uint64(32))
 
 
 def _build_house_event_index(house: YeltTable) -> tuple[np.ndarray, np.ndarray]:
-    """Sorted (trial_id, event_id) keys and stable row indices for vectorized UNL scatter."""
-    keys = _pack_event_keys(house.trial_ids, house.event_ids)
+    """Sorted (trial, event, day, region) row keys of the master and the row each belongs to."""
+    keys = _row_key_hash(house, house.rp_ids, slice(None))
     order = np.argsort(keys, kind="stable")
     return keys[order], order
 
@@ -900,47 +907,65 @@ def _accumulate_unl_events(
     contrib: np.ndarray,
     prog_yelt: YeltTable,
     house_index: tuple[np.ndarray, np.ndarray] | None = None,
+    extra: tuple[RowUnion, list[np.ndarray]] | None = None,
 ) -> None:
-    """Add one programme's events onto the house index.
+    """Add one programme's event losses onto the master's rows.
 
-    Matching shapes add in place. A different event count is scattered by trial and
-    event id via vectorized binary search. Events the house catalogue does not contain
-    are left out. Nothing is invented for a missing loss file.
+    A row goes onto the master row with the same trial, event, day and region. A row the
+    master does not have is appended to `extra` as a row of its own, so two storms of one
+    year stay two storms. Only a caller that passes no `extra` gets the old fallback, which
+    puts such a row on the first master row of its year: right for the year total, wrong for
+    anything per event. The snapshot itself always passes `extra`.
     """
     arr = np.asarray(contrib, dtype=np.float64)
-    if arr.shape == total.shape:
+    if arr.ndim != 1 or arr.size == 0:
+        return
+    if prog_yelt.trial_ids.shape[0] != arr.shape[0]:
+        raise ValueError(
+            f"Event losses ({arr.shape[0]:,}) do not line up with loss table "
+            f"'{prog_yelt.name or prog_yelt.sim_set_id}' ({prog_yelt.trial_ids.shape[0]:,} rows)."
+        )
+    if arr.shape == total.shape and same_rows(prog_yelt, house):
         total += arr
         return
-    if arr.ndim != 1 or arr.size == 0 or prog_yelt.trial_ids.shape[0] != arr.shape[0]:
+    rows = np.flatnonzero(arr)
+    if rows.size == 0:
         return
-    if house.trial_ids.shape[0] != total.shape[0] or house.event_ids.shape[0] != total.shape[0] or total.size == 0:
+    if int(prog_yelt.num_trials) != int(house.num_trials):
+        raise ValueError(
+            f"Loss table '{prog_yelt.name or prog_yelt.sim_set_id}' has {int(prog_yelt.num_trials):,} years and "
+            f"the book has {int(house.num_trials):,}. They cannot be added. Use the table's book view."
+        )
+    union = extra[0] if extra is not None else RowUnion(house)
+    rp_ids = union.key_ids(prog_yelt, rows)
+    matched = np.zeros(rows.size, dtype=bool)
+    if total.size:
+        sorted_keys, order = house_index if house_index is not None else _build_house_event_index(house)
+        prog_keys = _row_key_hash(prog_yelt, rp_ids, rows)
+        pos = np.minimum(np.searchsorted(sorted_keys, prog_keys, side="left"), total.size - 1)
+        dest = order[pos]
+        matched = (
+            (sorted_keys[pos] == prog_keys)
+            & (house.trial_ids[dest] == prog_yelt.trial_ids[rows])
+            & (house.event_ids[dest] == prog_yelt.event_ids[rows])
+            & (house.day_of_year[dest] == prog_yelt.day_of_year[rows])
+            & (house.rp_ids[dest] == rp_ids)
+        )
+        if np.any(matched):
+            np.add.at(total, dest[matched], arr[rows[matched]])
+    left = rows[~matched]
+    if left.size == 0:
         return
-    sorted_keys, order = house_index if house_index is not None else _build_house_event_index(house)
-    prog_keys = _pack_event_keys(prog_yelt.trial_ids, prog_yelt.event_ids)
-    pos = np.searchsorted(sorted_keys, prog_keys, side="right") - 1
-    valid = (pos >= 0) & (sorted_keys[np.maximum(pos, 0)] == prog_keys)
-    if np.any(valid):
-        dest = order[pos[valid]]
-        np.add.at(total, dest, arr[valid])
-    unmatched = ~valid
-    # A 100k book view keeps vendor EventIDs, which are not house catalogue ids.
-    # Place those occurrence losses on the same book year so UNL still sees them.
-    if np.any(unmatched) and int(prog_yelt.num_trials) == int(house.num_trials):
-        first_row = np.full(int(house.num_trials) + 1, -1, dtype=np.int64)
-        house_trials = house.trial_ids.astype(np.int64)
-        if house_trials.size:
-            change = np.empty(house_trials.size, dtype=bool)
-            change[0] = True
-            change[1:] = house_trials[1:] != house_trials[:-1]
-            first_idx = np.flatnonzero(change)
-            first_row[house_trials[first_idx]] = first_idx
-        dest_trial = prog_yelt.trial_ids[unmatched].astype(np.int64)
-        in_range = (dest_trial >= 1) & (dest_trial <= int(house.num_trials))
-        rows = np.full(dest_trial.shape, -1, dtype=np.int64)
-        rows[in_range] = first_row[dest_trial[in_range]]
-        placed = rows >= 0
-        if np.any(placed):
-            np.add.at(total, rows[placed], arr[unmatched][placed])
+    if extra is not None:
+        union.add(prog_yelt, left)
+        extra[1].append(arr[left])
+        return
+    first_row = np.full(int(house.num_trials) + 1, -1, dtype=np.int64)
+    trials, first_idx = np.unique(house.trial_ids, return_index=True)
+    first_row[trials] = first_idx
+    dest_rows = first_row[prog_yelt.trial_ids[left]]
+    placed = dest_rows >= 0
+    np.add.at(total, dest_rows[placed], arr[left][placed])
 
 
 def compute_unl_portfolio_events(
@@ -956,6 +981,10 @@ def compute_unl_portfolio_events(
 ) -> tuple[np.ndarray, str]:
     """Sum event-level losses of the given programmes. Pass only the layers that stay in scope.
 
+    Returns `(event losses, hash)` with a `table` attribute: the loss table the losses sit
+    on. It is the master `yelt`, plus one row for every loss row of a programme on its own
+    table that the master does not have (key: trial, event, day, region).
+
     The result is in the reporting currency. Each programme is priced in its own
     currency and then converted at the plan rate, so a book of several currencies is
     summed correctly. A PORTFOLIO_ROLLUP node converts the stream to its own
@@ -968,6 +997,8 @@ def compute_unl_portfolio_events(
 
     total = np.zeros_like(yelt.losses, dtype=np.float64)
     house_index: tuple[np.ndarray, np.ndarray] | None = None
+    union = RowUnion(yelt)
+    extra_values: list[np.ndarray] = []
     sig_parts: list[dict[str, Any]] = []
     ordered_deals = sorted(deals, key=lambda p: p.programme_id)
     deals_by_id = {d.programme_id: d for d in deals}
@@ -992,9 +1023,11 @@ def compute_unl_portfolio_events(
         if contrib is not None and abs(prog_rate - 1.0) > 1e-15:
             contrib = contrib * prog_rate
         if contrib is not None:
-            if contrib.shape != total.shape and house_index is None and total.size > 0:
+            if prog_yelt is not yelt and house_index is None and total.size > 0 and np.any(contrib):
                 house_index = _build_house_event_index(yelt)
-            _accumulate_unl_events(total, yelt, contrib, prog_yelt, house_index=house_index)
+            _accumulate_unl_events(
+                total, yelt, contrib, prog_yelt, house_index=house_index, extra=(union, extra_values)
+            )
         ev_map.clear()
         layer_ids = [n.node_id for n in _layer_nodes(prog)]
         sig_parts.append({
@@ -1018,4 +1051,11 @@ def compute_unl_portfolio_events(
         "scope": scope_token,
         "deals": sig_parts,
     })
-    return total, snap_hash
+    if not extra_values:
+        return PortfolioSnapshot(total, snap_hash, yelt)
+    added = np.concatenate(extra_values)
+    table = union.table(
+        np.concatenate([yelt.losses, np.zeros(added.size)]),
+        canonical_hash({"snapshot_rows": snap_hash}),
+    )
+    return PortfolioSnapshot(np.concatenate([total, added]), snap_hash, table)

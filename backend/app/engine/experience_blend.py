@@ -609,6 +609,7 @@ def refresh_saved_peril_el_snapshots(
             return
 
         from app.engine.slice_runner import _priced_placed_share, evaluate_programme_dag
+        from app.engine.snapshot_table import event_table
         from app.models.enums import ViewOfRisk
         from app.services.contracts import contract_to_programme_deal
         from app.services.lineage import LineageRegistry
@@ -666,6 +667,8 @@ def refresh_saved_peril_el_snapshots(
             )
             ev_adj = (vecs or {}).get("events", {}).get(ViewOfRisk.ADJUSTED.value, {})
             ev_unadj = (vecs or {}).get("events", {}).get(ViewOfRisk.UNADJUSTED.value, {})
+            yelt = event_table(ev_adj, yelt)
+            y_rp_keys = rp_keys_for(yelt)
             l_map: dict[str, tuple[dict[str, float], dict[str, float]]] = {}
             for node in prog_obj.graph.nodes:
                 if node.node_id in unl_fed_nodes:

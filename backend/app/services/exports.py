@@ -67,6 +67,13 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
     fx_rows = sorted((k, v) for k, v in hashes.items() if k.startswith("fx_"))
     for key, value in fx_rows:
         w.writerow(["FX" if key == "fx_profile" else f"FX {key.split(':', 1)[-1]}", value])
+    # Conversions inside one programme (its loss table, or a rate typed on an FX node).
+    for key, value in sorted(hashes.items()):
+        programme, sep, what = key.partition(":")
+        if sep and programme != "fx_conversion" and what.startswith("fx_") and what != "fx_profile":
+            w.writerow([f"FX {programme} {what}", value])
+    for line in getattr(rollup, "warnings", None) or []:
+        w.writerow(["Check", line])
     w.writerow(["Trials", rollup.num_trials])
     w.writerow(["Manifest ID", rollup.manifest.manifest_id])
     w.writerow(["Output Hash", rollup.manifest.output_hash])
@@ -184,7 +191,7 @@ def build_portfolio_csv(rollup: PortfolioRollupResponse) -> str:
 
 def build_portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
     """Render the portfolio tear-sheet. Amounts are printed in the book's currency."""
-    token = _MONEY_PREFIX.set(money_prefix(rollup.currency))
+    token = _MONEY_PREFIX.set(html.escape(money_prefix(rollup.currency)))
     try:
         return _portfolio_tearsheet_html(rollup)
     finally:
@@ -194,6 +201,7 @@ def build_portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
 def _portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
     """Render a self-contained, print-to-PDF institutional portfolio tear-sheet."""
     esc = html.escape
+    warning_html = "".join(f"<p class='meta'><b>Check:</b> {esc(line)}</p>" for line in getattr(rollup, "warnings", None) or [])
     ep_rows = "".join(
         f"<tr><td>1-in-{int(pt.return_period)}</td><td class='num'>{pt.probability * 100.0:.2f}%</td>"
         f"<td class='num'>{_cur()}{pt.oep:.2f}m</td><td class='num'>{_cur()}{pt.oep_tvar:.2f}m</td>"
@@ -280,6 +288,7 @@ def _portfolio_tearsheet_html(rollup: PortfolioRollupResponse) -> str:
   <div><h1>ROARING LION — Portfolio Tear-Sheet</h1><div class="meta">{esc(rollup.portfolio_name)} · View: <b>{esc(rollup.view.value)}</b> · Currency: {esc(rollup.currency)} · {rollup.num_trials:,} trials</div></div>
   <div class="meta">Manifest: <code>{esc(rollup.manifest.manifest_id)}</code> · Hash: <code>#{esc(rollup.manifest.output_hash[:12])}</code></div>
 </div>
+{warning_html}
 <div class="kpis">
   <div class="kpi"><div class="lbl">Mean ROC</div><div class="val">{rollup.mean_roc_pct:.2f}%</div></div>
   <div class="kpi"><div class="lbl">Return on 1-in-250 TVaR</div><div class="val">{rollup.return_on_tvar_pct:.2f}%</div></div>
@@ -535,7 +544,7 @@ def _render_model_yoy_ep_html(model_yoy_ep: Any | None) -> str:
 
 def build_programme_tearsheet_html(programme: ProgrammeDeal, dag_eval: DagEvalResponse, **kwargs: Any) -> str:
     """Render the programme tear-sheet. Amounts are printed in the programme's currency."""
-    token = _MONEY_PREFIX.set(money_prefix(programme.currency))
+    token = _MONEY_PREFIX.set(html.escape(money_prefix(programme.currency)))
     try:
         return _programme_tearsheet_html(programme, dag_eval, **kwargs)
     finally:
@@ -607,6 +616,7 @@ def _programme_tearsheet_html(
 
     # ── Deal Analytics Sections (KPIs, RoC Profile, EP Curves, Marginal Impact, Region/Peril, Retro Drag) ──
     analytics_sections = ""
+    analytics_notes: list[str] = []
     line_meta_str = ""
     if deal_analytics is not None:
         da = deal_analytics
@@ -845,6 +855,7 @@ def _programme_tearsheet_html(
 <table><thead><tr><th>Vendor</th><th>Native Table</th><th>Book View</th><th>Format</th></tr></thead><tbody>{mv_rows}</tbody></table>"""
 
             lim_html = ""
+            analytics_notes = list(da.limitations)
             if da.limitations:
                 lim_items = "".join(f"<li>{esc(line)}</li>" for line in da.limitations)
                 lim_html = f"<ul class='meta'>{lim_items}</ul>"
@@ -896,6 +907,7 @@ def _programme_tearsheet_html(
   <div class="meta" style="text-align:right;white-space:nowrap;">Graph v{dag_eval.graph_version}<br/>Manifest: <code>{esc(dag_eval.manifest.manifest_id)}</code></div>
 </div>
 {f"<p class='meta'><b>Rate change:</b> {esc(rate_line)}</p>" if rate_line else ""}
+{"".join(f"<p class='meta'><b>Check:</b> {esc(line)}</p>" for line in dag_eval.warnings if line not in analytics_notes)}
 {analytics_sections}
 {model_yoy_html}
 <h2>Layer Structure &amp; DAG Statistics (Unadjusted vs Adjusted, {esc(programme.currency)} M)</h2>

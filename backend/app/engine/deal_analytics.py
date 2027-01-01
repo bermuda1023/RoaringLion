@@ -41,8 +41,10 @@ from app.engine.pricing_link import (
     node_rip_cap_terms,
 )
 from app.engine.sim_generator import YeltTable, rp_keys_for
+from app.engine.snapshot_table import add_to_snapshot, event_table
 from app.engine.slice_runner import (
     _compute_portfolio_ep_splits,
+    _fx_manifest_entries,
     _resolve_prog_yelt,
     book_filter_error,
     evaluate_programme_dag,
@@ -837,6 +839,25 @@ class _LayerStream:
     line: np.ndarray
     profit_full: float
     profit_line: float
+    # The same losses on the deal's book-view table, when that is not its own table.
+    book_full: np.ndarray | None = None
+    book_line: np.ndarray | None = None
+
+
+def _book_chunk(events: np.ndarray, table: YeltTable, yelt: YeltTable) -> list[tuple[np.ndarray, ...]]:
+    """Nonzero event losses of another table as one chunk beside the book's own rows."""
+    rows = np.flatnonzero(np.abs(events) > 1e-12)
+    if rows.size == 0:
+        return []
+    return [
+        (
+            np.ascontiguousarray(events[rows], dtype=np.float64),
+            table.trial_ids[rows],
+            table.event_ids[rows],
+            _rows_in_union(table, yelt, rows),
+            table.day_of_year[rows],
+        )
+    ]
 
 
 @dataclass
@@ -1285,13 +1306,31 @@ def build_deal_analytics(
             "Expected profit on the adjusted view uses a saved experience mix where that layer and peril's "
             "weights total 100%. The loss curve and tails stay on the adjusted model. Rate change stays on the model."
         )
+    # A currency nobody stated is a guess the reader must see, as on the pricing page.
+    limitations.extend(_fx_manifest_entries(subject, subject_yelt)[2])
     subject_hedge = is_hedge_direction(subject.direction)
     claims = _pricing_claims(_analytics_link_programmes(subject, list(all_programmes.values()) or [subject, *book]))
     subject_nodes = {node.node_id: node for node in subject.graph.nodes}
 
+    # The book lines use the deal's book view. It differs from the deal's own table when that
+    # table has another number of years or another vendor's catalogue.
+    subject_book_view = _resolve_prog_yelt(subject, yelt, book_map, industry_yelt)
+    needs_book_view = n_trials != int(yelt.num_trials) or (
+        subject_book_view is not subject_yelt
+        and (subject.sim_set_id or "").strip() in (book_map or {})
+        and subject_book_view.content_hash != subject_yelt.content_hash
+    )
+    port_tables: dict[str, YeltTable] = {}
     _, subject_vecs = _eval_both(
         subject, subject_yelt, industry_yelt, portfolio_unl_resolver, need_events=True
     )
+    # A hedge on our own book is priced on the book snapshot's rows, not on its own table.
+    own_yelt = subject_yelt
+    subject_yelt = event_table(subject_vecs["events"][_VIEWS[0].value], own_yelt)
+    if subject_yelt is not own_yelt:
+        needs_book_view = False
+    n_subject_events = len(subject_yelt.losses)
+    n_trials = int(subject_yelt.num_trials)
     nodes_by_view: dict[str, list[NodeEp]] = {view.value: [] for view in _VIEWS}
     programme_full: dict[str, EpPack] = {}
     programme_line: dict[str, EpPack] = {}
@@ -1542,11 +1581,12 @@ def build_deal_analytics(
         port_yelt = subject_yelt
         port_full = signed_full
         port_line = signed_line
-        if int(subject_yelt.num_trials) != int(yelt.num_trials):
-            port_yelt = _resolve_prog_yelt(subject, yelt, book_map, industry_yelt)
+        if needs_book_view:
+            port_yelt = subject_book_view
             _, port_vecs = _eval_both(
                 subject, port_yelt, industry_yelt, portfolio_unl_resolver, need_events=True
             )
+            port_yelt = event_table(port_vecs["events"][key], port_yelt)
             port_curve_full = np.zeros(len(port_yelt.losses), dtype=np.float64)
             port_curve_line = np.zeros(len(port_yelt.losses), dtype=np.float64)
             port_ev_map = port_vecs["events"][key]
@@ -1567,34 +1607,19 @@ def build_deal_analytics(
                 line_ev = full_ev if abs(line_share - 1.0) < 1e-12 else full_ev * line_share
                 port_curve_full += full_ev
                 port_curve_line += line_ev
+                for stream in streams[key]:
+                    if stream.layer_id == str(entry.layer_id) and stream.book_full is None:
+                        stream.book_full, stream.book_line = full_ev, line_ev
+                        break
             port_full = np.negative(port_curve_full) if subject_hedge else port_curve_full
             port_line = np.negative(port_curve_line) if subject_hedge else port_curve_line
+        port_tables[key] = port_yelt
         if port_yelt is yelt and len(port_full) == n_events:
             full_bucket.events = port_full
             line_bucket.events = port_line
         else:
-            nz_f = np.flatnonzero(np.abs(port_full) > 1e-12)
-            if nz_f.size > 0:
-                full_bucket.extra_chunks.append(
-                    (
-                        np.ascontiguousarray(port_full[nz_f], dtype=np.float64),
-                        port_yelt.trial_ids[nz_f],
-                        port_yelt.event_ids[nz_f],
-                        _rows_in_union(port_yelt, yelt, nz_f),
-                        port_yelt.day_of_year[nz_f],
-                    )
-                )
-            nz_l = np.flatnonzero(np.abs(port_line) > 1e-12)
-            if nz_l.size > 0:
-                line_bucket.extra_chunks.append(
-                    (
-                        np.ascontiguousarray(port_line[nz_l], dtype=np.float64),
-                        port_yelt.trial_ids[nz_l],
-                        port_yelt.event_ids[nz_l],
-                        _rows_in_union(port_yelt, yelt, nz_l),
-                        port_yelt.day_of_year[nz_l],
-                    )
-                )
+            full_bucket.extra_chunks.extend(_book_chunk(port_full, port_yelt, yelt))
+            line_bucket.extra_chunks.extend(_book_chunk(port_line, port_yelt, yelt))
         if subject_hedge:
             full_bucket.hedge_premium = prem_full
             full_bucket.hedge_recovery = el_full
@@ -1638,7 +1663,8 @@ def build_deal_analytics(
     repriced_any = False
     if eligible_ids and portfolio_unl_resolver is not None:
         base_resolver = portfolio_unl_resolver
-        mismatch_noted = False
+        # The deal joins the snapshot on its own book-view rows, like every other programme.
+        subject_book_yelt = subject_book_view
 
         def _contributions(scope):
             token = scope.cache_token()
@@ -1647,7 +1673,7 @@ def build_deal_analytics(
                 cached = programme_scope_contributions(
                     prepared_subject,
                     scope,
-                    yelt,
+                    subject_book_yelt,
                     list(_VIEWS),
                     industry_yelt,
                 )
@@ -1660,27 +1686,24 @@ def build_deal_analytics(
             return base_resolver(scope, view)
 
         def _with_subject(scope, view):
-            nonlocal mismatch_noted
             if not programme_in_rollup_scope(prepared_subject, scope):
                 return base_resolver(scope, view)
             stripped = scope_excluding_programme(scope, prepared_subject.programme_id)
-            base_vec, base_hash = base_resolver(stripped, view)
+            base = base_resolver(stripped, view)
             contrib = _contributions(scope).get(view.value)
-            if contrib is None or contrib.shape != base_vec.shape:
-                if not mismatch_noted:
-                    limitations.append(
-                        "In-place UNL retro was left unchanged because this deal's loss stream does not line up with the portfolio snapshot."
-                    )
-                    mismatch_noted = True
-                return base_vec, base_hash
-            if not _vectors_move({view.value: contrib}):
-                return base_vec, base_hash
-            combined = np.add(base_vec, contrib)
-            return combined, canonical_hash({
-                "base": base_hash,
-                "plus": prepared_subject.programme_id,
-                "view": view.value,
-            })
+            if contrib is None or not _vectors_move({view.value: contrib}):
+                return base
+            return add_to_snapshot(
+                base,
+                yelt,
+                contrib,
+                subject_book_yelt,
+                canonical_hash({
+                    "base": base[1],
+                    "plus": prepared_subject.programme_id,
+                    "view": view.value,
+                }),
+            )
 
         book_resolver = _without_subject
         with_resolver = _with_subject
@@ -1769,9 +1792,9 @@ def build_deal_analytics(
             else ("current_gross" if bound else "planned_gross")
         ]
         for entry in entries:
-            _accumulate_entry(bucket, entry, ev_m, prog_yelt, yelt)
+            _accumulate_entry(bucket, entry, ev_m, event_table(ev_m, prog_yelt), yelt)
             if sides is not None:
-                _accumulate_entry(sides[key], entry, ev_m, prog_yelt, yelt)
+                _accumulate_entry(sides[key], entry, ev_m, event_table(ev_m, prog_yelt), yelt)
             if open_retro:
                 cover = _retro_cover(entry, prog, all_programmes, yelt, fx=_to_subject_rate(prog))
                 if cover is not None:
@@ -1798,7 +1821,7 @@ def build_deal_analytics(
                     )
                     ev_with = vecs_with["events"][k_w]
                     for entry in entries_with:
-                        _accumulate_entry(fresh, entry, ev_with, prog_yelt, yelt)
+                        _accumulate_entry(fresh, entry, ev_with, event_table(ev_with, prog_yelt), yelt)
                     ev_with.clear()
                     uplifts[slot][k_w].append(_recovery_delta(fresh, sides[k_w]))
                     fresh.extra_chunks.clear()
@@ -1851,20 +1874,27 @@ def build_deal_analytics(
                     )
                 )
             layer_rows: list[LayerDragRow] = []
+
+            def _layer_added(values: np.ndarray) -> list[float]:
+                table = port_tables[key]
+                if table is yelt:
+                    return [
+                        _added_el(base_events, values, cover, yelt, mean, base_chunks)
+                        for cover, mean in zip(covers, means)
+                    ]
+                chunk = _book_chunk(values, table, yelt) if covers else []
+                return [
+                    _recovery_mean(base_events, cover, yelt, [*(base_chunks or []), *chunk]) - mean
+                    for cover, mean in zip(covers, means)
+                ]
+
             for stream in streams[key]:
-                signed_full = np.negative(stream.full) if subject_hedge else stream.full
-                signed_line = np.negative(stream.line) if subject_hedge else stream.line
-                same_len = len(signed_full) == len(base_events)
-                layer_full = (
-                    [_added_el(base_events, signed_full, cover, yelt, mean, base_chunks) for cover, mean in zip(covers, means)]
-                    if same_len
-                    else [0.0 for _ in covers]
-                )
-                layer_line = (
-                    [_added_el(base_events, signed_line, cover, yelt, mean, base_chunks) for cover, mean in zip(covers, means)]
-                    if same_len
-                    else [0.0 for _ in covers]
-                )
+                signed_full = stream.full if stream.book_full is None else stream.book_full
+                signed_line = stream.line if stream.book_line is None else stream.book_line
+                if subject_hedge:
+                    signed_full, signed_line = np.negative(signed_full), np.negative(signed_line)
+                layer_full = _layer_added(signed_full)
+                layer_line = _layer_added(signed_line)
                 layer_cost_full = _priced(layer_full, covers)
                 layer_cost_line = _priced(layer_line, covers)
                 layer_rows.append(
@@ -1923,7 +1953,7 @@ def build_deal_analytics(
         del bucket.events
     for layer_streams in streams.values():
         for stream in layer_streams:
-            del stream.full, stream.line
+            del stream.full, stream.line, stream.book_full, stream.book_line
 
     return DealAnalyticsResponse(
         programme_id=subject.programme_id,
@@ -2018,7 +2048,7 @@ def tail_basis_view(
         )
         ev_map = vecs["events"][key]
         for entry in entries:
-            _accumulate_entry(bucket, entry, ev_map, prog_yelt, yelt)
+            _accumulate_entry(bucket, entry, ev_map, event_table(ev_map, prog_yelt), yelt)
         ev_map.clear()
         del vecs, entries
 

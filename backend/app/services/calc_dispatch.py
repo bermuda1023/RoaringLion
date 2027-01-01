@@ -40,6 +40,7 @@ from app.engine.deal_analytics import build_deal_analytics, tail_basis_view
 from app.engine.pricing_link import PricingLink, extract_rollup_layers, link_catalog_for_programmes
 from app.engine.pricing_periods_fx import compare_model_versions
 from app.engine.sim_generator import YeltTable
+from app.engine.snapshot_table import with_event_table
 from app.engine.slice_runner import (
     book_filter_error,
     evaluate_portfolio_comparison,
@@ -57,7 +58,7 @@ from app.models.domain import (
     ProgrammeDeal,
     RunManifest,
 )
-from app.models.enums import ViewOfRisk
+from app.models.enums import NodeType, ViewOfRisk
 from app.services.fund_assumptions import rollup_rate_kwargs
 from app.services.lineage import LineageRegistry
 from app.engine.experience_blend import (
@@ -291,7 +292,10 @@ def _present_vectors(
         return vecs
     only = set(event_node_ids)
     events = {
-        view: {node_id: values for node_id, values in nodes.items() if node_id in only}
+        view: with_event_table(
+            {node_id: values for node_id, values in nodes.items() if node_id in only},
+            getattr(nodes, "table", None),
+        )
         for view, nodes in vecs.get("events", {}).items()
     }
     return {"annual": {}, "rip": {}, "events": events}
@@ -303,6 +307,10 @@ def _encode_vectors(vecs: dict[str, Any]) -> dict[str, Any]:
         "rip": _encode_view_map(vecs.get("rip", {}), only_nodes=None),
         "events": _encode_view_map(vecs.get("events", {}), only_nodes=None),
     }
+    table = next((t for t in (getattr(m, "table", None) for m in vecs.get("events", {}).values()) if t is not None), None)
+    if table is not None:
+        # The event losses sit on the book snapshot's rows, so the rows travel with them.
+        encoded["event_table"] = encode_yelt(table, is_industry=False)
     if "occurrence" in vecs:
         encoded["occurrence"] = _encode_view_map(vecs["occurrence"], only_nodes=None)
     return encoded
@@ -316,9 +324,18 @@ def _decode_vectors(raw: dict[str, Any] | None) -> dict[str, Any]:
         "rip": _decode_view_map(raw.get("rip")),
         "events": _decode_view_map(raw.get("events")),
     }
+    if raw.get("event_table"):
+        table = decode_yelt(raw["event_table"])
+        vecs["events"] = {view: with_event_table(nodes, table) for view, nodes in vecs["events"].items()}
     if raw.get("occurrence"):
         vecs["occurrence"] = _decode_view_map(raw.get("occurrence"))
     return vecs
+
+
+def _reads_snapshot(deals: list[Any] | None) -> bool:
+    return deals is None or any(
+        node.node_type == NodeType.PORTFOLIO_ROLLUP for deal in deals for node in deal.graph.nodes
+    )
 
 
 def _unl_fields(
@@ -327,6 +344,7 @@ def _unl_fields(
     unl_yelt: YeltTable | None,
     exclude_programme_id: str | None,
     scope_deals: list[Any] | None = None,
+    resolver: PortfolioUnlResolver | None = None,
 ) -> dict[str, Any]:
     if loader is None:
         return {}
@@ -341,10 +359,21 @@ def _unl_fields(
         "exclude_programme_id": exclude_programme_id,
     }
     plan_ids = referenced_plan_ids(scope_deals)
+    # The worker rebuilds the snapshot, so it needs the book view of every programme that is
+    # on its own table. Without it those programmes would count as no loss.
+    load_tables = getattr(resolver, "load_yelt_by_sim_id", None)
+    if load_tables is not None and (plan_ids or _reads_snapshot(scope_deals)):
+        fields["unl_yelt_by_sim_id"] = {
+            key: encode_yelt(table, is_industry=False) for key, table in (load_tables(deals) or {}).items()
+        }
     if plan_ids:
         from app.services.portfolio_snapshot import serialize_planned_books
 
         fields["planned_books"] = serialize_planned_books(plan_ids, base_sim_id=snapshot.sim_set_id)
+        if load_tables is not None:
+            planned = [ProgrammeDeal.model_validate(raw) for book in fields["planned_books"].values() for raw in book]
+            for key, table in (load_tables(planned) or {}).items():
+                fields["unl_yelt_by_sim_id"].setdefault(key, encode_yelt(table, is_industry=False))
     return fields
 
 
@@ -359,6 +388,7 @@ def _resolver_from_payload(
     yelt = decode_yelt(payload["unl_yelt"]) if payload.get("unl_yelt") is not None else fallback_yelt
     industry = _load_yelt(payload.get("industry_yelt"))
     planned_raw = payload.get("planned_books") or {}
+    tables = {key: decode_yelt(raw) for key, raw in (payload.get("unl_yelt_by_sim_id") or {}).items()}
 
     def _plan_loader(plan_id: str):
         blob = planned_raw.get(plan_id)
@@ -372,6 +402,7 @@ def _resolver_from_payload(
         load_industry_yelt=lambda: industry,
         plan_loader=_plan_loader,
         extra_deals=lambda: extras,
+        load_yelt_by_sim_id=(lambda _deals: tables) if tables else None,
     )
 
 
@@ -408,22 +439,35 @@ def bound_gross_loss_vector(
     yelt: YeltTable,
     view: ViewOfRisk,
     all_deals: dict[str, ProgrammeDeal],
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    industry_yelt: YeltTable | None = None,
 ) -> np.ndarray:
-    """Sum bound assumed-layer losses. Same loop the ILW price used in-process."""
+    """Sum bound assumed-layer losses by trial. Each deal runs on the book view of its own table."""
+    from app.engine.slice_runner import _resolve_prog_yelt
+
     ann_by_prog: dict[str, dict[str, np.ndarray]] = {}
     rip_by_prog: dict[str, dict[str, np.ndarray]] = {}
     for prog in bound:
+        prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
+        if int(prog_yelt.num_trials) != int(yelt.num_trials):
+            raise ValueError(
+                f"{prog.programme_name} runs on a loss table of {int(prog_yelt.num_trials):,} years and the book "
+                f"has {int(yelt.num_trials):,}. Their losses cannot be added year by year."
+            )
         try:
             _, vecs = evaluate_programme_dag(
                 prog,
-                yelt,
+                prog_yelt,
                 LineageRegistry(persist=False),
                 views=[view],
+                industry_yelt=industry_yelt,
                 compute_metrics=False,
                 need_events=False,
             )
         except RegionFilterError as exc:
-            raise book_filter_error(((p, yelt) for p in bound), exc) from exc
+            raise book_filter_error(
+                ((p, _resolve_prog_yelt(p, yelt, yelt_by_sim_id, industry_yelt)) for p in bound), exc
+            ) from exc
         ann_by_prog[prog.programme_id] = vecs["annual"][view.value]
         rip_by_prog[prog.programme_id] = vecs["rip"][view.value]
     total = np.zeros(yelt.num_trials, dtype=np.float64)
@@ -598,6 +642,7 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 view_b=ViewOfRisk(payload["view_b"]),
                 total_capital_b=float(payload["total_capital_b"]),
                 include_hedges_b=bool(payload["include_hedges_b"]),
+                target_currency=payload.get("target_currency"),
                 lineage=lineage,
                 yelt_by_sim_id=yelt_by_sim_id,
                 collateral_yield_pct=float(payload.get("collateral_yield_pct", 0.0) or 0.0),
@@ -683,6 +728,8 @@ def _run_calc_payload(payload: dict[str, Any]) -> dict[str, Any]:
             yelt=yelt,
             view=ViewOfRisk(payload["view"]),
             all_deals=_load_deal_map(payload["all_deals"]) or {},
+            yelt_by_sim_id={k: decode_yelt(v) for k, v in (payload.get("yelt_by_sim_id") or {}).items()} or None,
+            industry_yelt=_load_yelt(payload.get("industry_yelt")),
         )
         return {"operation": operation, "result": _encode_array(total), "manifests": []}
 
@@ -750,7 +797,7 @@ def dispatch_programme_dag(
             "return_vectors": return_vectors,
             "event_node_ids": event_node_ids,
             "technicalPricingAssumptions": technical.record(),
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, [programme]),
+            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, [programme], portfolio_unl_resolver),
         }
 
     def hydrate(envelope: dict[str, Any]) -> tuple[DagEvalResponse, dict[str, Any]]:
@@ -827,7 +874,7 @@ def dispatch_portfolio_rollup(
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             "include_hedges": include_hedges,
             **rates,
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, programmes),
+            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, programmes, portfolio_unl_resolver),
         }
 
     def hydrate(envelope: dict[str, Any]) -> PortfolioRollupResponse:
@@ -890,7 +937,7 @@ def dispatch_portfolio_hedge_comparison(
             "all_programmes": _dump_deal_map(all_programmes),
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             **rates,
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, programmes),
+            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, programmes, portfolio_unl_resolver),
         }
 
     def hydrate(envelope: dict[str, Any]) -> PortfolioHedgeComparisonResponse:
@@ -932,6 +979,7 @@ def dispatch_portfolio_comparison(
     management_fee_pct: float | None = None,
     performance_fee_pct: float | None = None,
     performance_hurdle_pct: float | None = None,
+    target_currency: str | None = None,
 ) -> PortfolioCompareResponse:
     rates = _page_fund_rates(collateral_yield_pct, management_fee_pct, performance_fee_pct, performance_hurdle_pct)
 
@@ -953,6 +1001,7 @@ def dispatch_portfolio_comparison(
             industry_yelt=industry_yelt,
             portfolio_unl_resolver=portfolio_unl_resolver,
             yelt_by_sim_id=yelt_by_sim_id,
+            target_currency=target_currency,
             **rates,
         )
 
@@ -969,6 +1018,7 @@ def dispatch_portfolio_comparison(
             "view_b": view_b.value,
             "total_capital_b": total_capital_b,
             "include_hedges_b": include_hedges_b,
+            "target_currency": target_currency,
             "yelt": encode_yelt(yelt, is_industry=False),
             "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
             "all_programmes": _dump_deal_map(all_programmes),
@@ -980,6 +1030,7 @@ def dispatch_portfolio_comparison(
                 unl_yelt,
                 exclude_programme_id,
                 list(programmes_a) + list(programmes_b),
+                portfolio_unl_resolver,
             ),
         }
 
@@ -1099,7 +1150,7 @@ def dispatch_deal_analytics(
             "book_yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (book_yelt_by_sim_id or {}).items()},
             "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
             "all_programmes": _dump_deal_map(all_programmes),
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, [subject, *book]),
+            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, [subject, *book], portfolio_unl_resolver),
         }
 
     def hydrate(envelope: dict[str, Any]) -> DealAnalyticsResponse:
@@ -1164,7 +1215,14 @@ def dispatch_tail_basis(
             ],
             "include_in_force_hedges": include_in_force_hedges,
             "view": view.value,
-            **_unl_fields(unl_snapshot_loader, yelt, unl_yelt, exclude_programme_id, list(programmes.values())),
+            **_unl_fields(
+                unl_snapshot_loader,
+                yelt,
+                unl_yelt,
+                exclude_programme_id,
+                list(programmes.values()),
+                portfolio_unl_resolver,
+            ),
         }
 
     def hydrate(envelope: dict[str, Any]) -> TailBasisView:
@@ -1179,10 +1237,19 @@ def dispatch_bound_gross_loss(
     yelt: YeltTable,
     view: ViewOfRisk,
     all_deals: dict[str, ProgrammeDeal],
+    yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    industry_yelt: YeltTable | None = None,
     env: Mapping[str, str] | None = None,
 ) -> np.ndarray:
     def run_local() -> np.ndarray:
-        return bound_gross_loss_vector(bound=bound, yelt=yelt, view=view, all_deals=all_deals)
+        return bound_gross_loss_vector(
+            bound=bound,
+            yelt=yelt,
+            view=view,
+            all_deals=all_deals,
+            yelt_by_sim_id=yelt_by_sim_id,
+            industry_yelt=industry_yelt,
+        )
 
     def build_payload() -> dict[str, Any]:
         return {
@@ -1191,6 +1258,8 @@ def dispatch_bound_gross_loss(
             "yelt": encode_yelt(yelt, is_industry=False),
             "view": view.value,
             "all_deals": _dump_deal_map(all_deals),
+            "yelt_by_sim_id": {k: encode_yelt(v, is_industry=False) for k, v in (yelt_by_sim_id or {}).items()},
+            "industry_yelt": _yelt_field(industry_yelt, is_industry=True),
         }
 
     def hydrate(envelope: dict[str, Any]) -> np.ndarray:

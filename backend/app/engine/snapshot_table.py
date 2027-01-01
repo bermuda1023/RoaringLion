@@ -1,0 +1,308 @@
+"""The loss table that a portfolio snapshot sits on.
+
+A snapshot is the event losses of our own book, one value per row of a loss table. Most of
+the book is priced on the master table, so most of a snapshot sits on the master's rows. A
+programme priced on its own table can hold events the master does not have. Those rows are
+kept as rows of their own behind the master's rows, each with its own trial, event, day and
+region, so different storms of one year never end up on one row.
+
+`PortfolioSnapshot` is the `(event losses, hash)` pair every snapshot resolver returns, plus
+the table those losses sit on. `align_snapshot_inputs` is what a programme fed by a snapshot
+uses: it is priced on the snapshot's rows, not on its own loss table.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+import numpy as np
+
+from app.engine.sim_generator import YeltTable, rp_keys_for
+from app.services.lineage import canonical_hash
+
+
+@dataclass
+class SnapshotTable(YeltTable):
+    """Master rows first, then the rows the master does not have. `base` is the master."""
+
+    base: YeltTable | None = field(default=None)
+
+
+class PortfolioSnapshot(tuple):
+    """`(event losses, content hash)`, with the loss table the losses line up with."""
+
+    table: YeltTable
+
+    def __new__(cls, events: np.ndarray, content_hash: str, table: YeltTable) -> "PortfolioSnapshot":
+        self = super().__new__(cls, (events, content_hash))
+        self.table = table
+        return self
+
+
+class EventMap(dict):
+    """Node id to event losses, when those losses sit on another table than the one passed in."""
+
+    table: YeltTable | None = None
+
+
+def with_event_table(events: dict[str, np.ndarray], table: YeltTable | None) -> dict[str, np.ndarray]:
+    if table is None:
+        return events
+    out = EventMap(events)
+    out.table = table
+    return out
+
+
+def event_table(events: Any, default: YeltTable) -> YeltTable:
+    """Loss table that the rows of an event map belong to."""
+    table = getattr(events, "table", None)
+    return default if table is None else table
+
+
+def same_rows(a: YeltTable, b: YeltTable) -> bool:
+    """True when row i of both tables is the same trial, event, day and region."""
+    if a is b:
+        return True
+    if len(a.trial_ids) != len(b.trial_ids) or int(a.num_trials) != int(b.num_trials):
+        return False
+    return (
+        np.array_equal(a.trial_ids, b.trial_ids)
+        and np.array_equal(a.event_ids, b.event_ids)
+        and np.array_equal(a.day_of_year, b.day_of_year)
+        and np.array_equal(a.rp_ids, b.rp_ids)
+        and rp_keys_for(a) == rp_keys_for(b)
+    )
+
+
+class RowUnion:
+    """Collects rows of other tables behind the rows of a base table, on one key list."""
+
+    def __init__(self, base: YeltTable) -> None:
+        self.base = base
+        self.keys = list(rp_keys_for(base))
+        self._key_id = {key: idx for idx, key in enumerate(self.keys)}
+        self._parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        self.size = len(base.trial_ids)
+
+    def key_ids(self, table: YeltTable, rows: np.ndarray | slice) -> np.ndarray:
+        """Region-peril ids of the chosen rows in this union's key list. Unknown ids become -1."""
+        raw = table.rp_ids[rows]
+        keys = rp_keys_for(table)
+        if keys == self.keys[: len(keys)]:
+            return raw
+        lut = np.empty(len(keys) + 1, dtype=np.int32)
+        for idx, key in enumerate(keys):
+            mapped = self._key_id.get(key)
+            if mapped is None:
+                mapped = len(self.keys)
+                self.keys.append(key)
+                self._key_id[key] = mapped
+            lut[idx] = mapped
+        lut[len(keys)] = -1
+        return lut[np.where((raw >= 0) & (raw < len(keys)), raw, len(keys))]
+
+    def add(self, table: YeltTable, rows: np.ndarray | slice) -> slice:
+        """Append rows of `table`. Returns where they sit in the union."""
+        rp = self.key_ids(table, rows)
+        start = self.size
+        self._parts.append((table.trial_ids[rows], table.event_ids[rows], table.day_of_year[rows], rp))
+        self.size += len(rp)
+        return slice(start, self.size)
+
+    def table(self, losses: np.ndarray, content_hash: str) -> YeltTable:
+        """The union as a loss table. The base table itself when nothing was added."""
+        base = self.base
+        return SnapshotTable(
+            # An id of its own, so a worker is sent these rows and not a reference to the master.
+            sim_set_id=f"{base.sim_set_id}+snapshot",
+            name=base.name,
+            event_catalog_id=base.event_catalog_id,
+            num_trials=int(base.num_trials),
+            currency=base.currency,
+            trial_ids=np.concatenate([base.trial_ids, *(p[0] for p in self._parts)]).astype(np.uint32),
+            event_ids=np.concatenate([base.event_ids, *(p[1] for p in self._parts)]).astype(np.uint64),
+            day_of_year=np.concatenate([base.day_of_year, *(p[2] for p in self._parts)]).astype(np.uint16),
+            rp_ids=np.concatenate([base.rp_ids, *(p[3] for p in self._parts)]).astype(np.int32),
+            losses=losses,
+            content_hash=content_hash,
+            region_peril_keys=list(self.keys),
+            base=base,
+        )
+
+
+def add_to_snapshot(
+    snapshot: tuple[np.ndarray, str],
+    master: YeltTable,
+    events: np.ndarray,
+    table: YeltTable,
+    content_hash: str,
+) -> PortfolioSnapshot:
+    """A snapshot plus one more programme, whose `events` sit on `table`."""
+    base_events = np.asarray(snapshot[0], dtype=np.float64)
+    base_table = getattr(snapshot, "table", None) or master
+    values = np.asarray(events, dtype=np.float64)
+    if len(values) != len(table.trial_ids) or len(base_events) != len(base_table.trial_ids):
+        raise ValueError("A programme's event losses do not line up with its loss table.")
+    if same_rows(table, base_table):
+        return PortfolioSnapshot(base_events + values, content_hash, base_table)
+    rows = np.flatnonzero(values)
+    if rows.size == 0:
+        return PortfolioSnapshot(base_events, content_hash, base_table)
+    _require_book_years(table, base_table)
+    union = RowUnion(base_table)
+    union.add(table, rows)
+    merged = union.table(
+        np.concatenate([base_table.losses, np.zeros(rows.size)]),
+        canonical_hash({"snapshot_rows": content_hash}),
+    )
+    # Keep the real master as the base, so its rows stay recognisable.
+    merged.base = getattr(base_table, "base", None) or base_table
+    return PortfolioSnapshot(np.concatenate([base_events, values[rows]]), content_hash, merged)
+
+
+def _require_book_years(table: YeltTable, master: YeltTable) -> None:
+    if int(table.num_trials) != int(master.num_trials):
+        raise ValueError(
+            f"Loss table '{table.name or table.sim_set_id}' has {int(table.num_trials):,} years and the book "
+            f"has {int(master.num_trials):,}. They cannot be added. Use the table's book view."
+        )
+
+
+def align_snapshot_inputs(
+    programme: Any,
+    yelt: YeltTable,
+    views: list[Any],
+    industry_yelt: YeltTable | None,
+    resolver: Callable[[Any, Any], tuple[np.ndarray, str]],
+) -> tuple[YeltTable, YeltTable | None, Callable[[Any, Any], tuple[np.ndarray, str]]]:
+    """Put a snapshot-fed programme and its snapshots on one set of rows.
+
+    Returns `(table, industry table, resolver)`. A snapshot-fed programme reads our book, so
+    it is priced on the book's rows. Its own loss table is used only when a loss source in
+    its graph feeds something, and then its rows are added to the book's rows.
+    `table is yelt` means nothing had to change.
+    """
+    from app.models.enums import NodeType
+    from app.services.portfolio_snapshot import scope_from_params
+
+    graph = programme.graph
+    scopes = {}
+    for node in graph.nodes:
+        if node.node_type == NodeType.PORTFOLIO_ROLLUP:
+            scope = scope_from_params(
+                node.params,
+                as_of_fallback=programme.portfolio_snapshot_date,
+                exclude_programme_id=programme.programme_id,
+            )
+            scopes[scope.cache_token()] = scope
+    snaps = {(token, view.value): resolver(scope, view) for token, scope in scopes.items() for view in views}
+
+    def serve(aligned: dict[tuple[str, str], tuple[np.ndarray, str]]):
+        def _resolve(scope: Any, view: Any) -> tuple[np.ndarray, str]:
+            hit = aligned.get((scope.cache_token(), view.value))
+            return hit if hit is not None else resolver(scope, view)
+
+        return _resolve
+
+    tables: dict[int, YeltTable] = {}
+    for snap in snaps.values():
+        table = getattr(snap, "table", None)
+        if table is None:
+            # A bare vector is taken to line up with the programme's table.
+            table = yelt
+        if len(snap[0]) != len(table.trial_ids):
+            raise ValueError(
+                f"The portfolio snapshot ({len(snap[0]):,} values) does not line up with its loss table "
+                f"({len(table.trial_ids):,} rows)."
+            )
+        tables[id(table)] = table
+    if all(same_rows(table, yelt) for table in tables.values()):
+        return yelt, industry_yelt, serve(snaps)
+
+    first = next(iter(tables.values()))
+    base = getattr(first, "base", None) or first
+    n_base = len(base.trial_ids)
+    fed = {edge.target for edge in graph.edges}
+    feeds = {edge.source for edge in graph.edges}
+    quiet = {NodeType.PORTFOLIO_ROLLUP, NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT}
+    if industry_yelt is not None:
+        quiet.add(NodeType.INDUSTRY_INDEX_SOURCE)
+    needs_own = len(yelt.trial_ids) > 0 and any(
+        node.node_id not in fed
+        and node.node_type not in quiet
+        and (node.node_id in feeds or node.node_type != NodeType.LOSS_SOURCE)
+        for node in graph.nodes
+    )
+
+    union = RowUnion(base)
+    own_rows: slice | None = None
+    if same_rows(yelt, base):
+        own_rows = slice(0, n_base)
+    elif needs_own:
+        if int(yelt.num_trials) != int(base.num_trials):
+            raise ValueError(
+                f"This programme reads both the portfolio snapshot and its own loss table "
+                f"'{yelt.name or yelt.sim_set_id}'. The book has {int(base.num_trials):,} years and the table "
+                f"has {int(yelt.num_trials):,}, so they cannot be priced together. Disconnect the loss source, "
+                "or use a loss table with the book's number of years."
+            )
+        own_rows = union.add(yelt, slice(None))
+    spots: dict[int, slice] = {}
+    for key, table in tables.items():
+        table_base = getattr(table, "base", None) or table
+        if not same_rows(table_base, base):
+            raise ValueError("The portfolio snapshots of this programme sit on different master loss tables.")
+        spots[key] = union.add(table, slice(n_base, None)) if table is not table_base else slice(n_base, n_base)
+
+    losses = np.zeros(union.size, dtype=np.float64)
+    if own_rows is not None:
+        losses[own_rows] = yelt.losses
+    table_out = union.table(
+        losses,
+        canonical_hash({
+            "base": base.content_hash,
+            "own": yelt.content_hash if own_rows is not None else "",
+            "snapshots": sorted(str(snap[1]) for snap in snaps.values()),
+        }),
+    )
+    # The book snapshot is converted on its own. This is the currency of the programme's own rows.
+    table_out.currency = yelt.currency
+    if own_rows is not None:
+        table_out.peril_vendor_map = yelt.peril_vendor_map
+        if yelt.group_losses:
+            padded = {}
+            for name, values in yelt.group_losses.items():
+                padded[name] = np.zeros(union.size, dtype=np.float64)
+                padded[name][own_rows] = values
+            table_out.group_losses = padded
+
+    industry_out = industry_yelt
+    if industry_yelt is not None:
+        # The index has to sit on the same rows too. It has no loss on the added rows.
+        at = own_rows if own_rows is not None else slice(0, n_base)
+        if np.array_equal(industry_yelt.trial_ids, table_out.trial_ids[at]):
+            ind_losses = np.zeros(union.size, dtype=np.float64)
+            ind_losses[at] = industry_yelt.losses
+            ind_rp = np.zeros(union.size, dtype=np.int32)
+            ind_rp[at] = industry_yelt.rp_ids
+            industry_out = replace(
+                industry_yelt,
+                trial_ids=table_out.trial_ids,
+                event_ids=table_out.event_ids,
+                day_of_year=table_out.day_of_year,
+                rp_ids=ind_rp,
+                losses=ind_losses,
+            )
+
+    aligned: dict[tuple[str, str], tuple[np.ndarray, str]] = {}
+    for key, snap in snaps.items():
+        values = np.asarray(snap[0], dtype=np.float64)
+        table = getattr(snap, "table", None)
+        spot = spots[id(table if table is not None else yelt)]
+        out = np.zeros(union.size, dtype=np.float64)
+        out[:n_base] = values[:n_base]
+        out[spot] = values[n_base:]
+        aligned[key] = (out, snap[1])
+    return table_out, industry_out, serve(aligned)

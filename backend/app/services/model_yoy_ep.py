@@ -18,6 +18,7 @@ from pydantic import Field
 from app.engine.experience_blend import cascading_tower_events_100
 from app.engine.occurrence_groups import occurrence_totals
 from app.engine.sim_generator import YeltTable, blank_yelt, rp_keys_for
+from app.engine.snapshot_table import event_table
 from app.engine.slice_runner import _PERIL_LABELS, _priced_placed_share, _rounded_ep_points
 from app.models.common import CamelModel
 from app.models.domain import GraphNodeSpec, GraphSpec, PortfolioEpPoint, ProgrammeDeal
@@ -386,6 +387,7 @@ def _eval_node_ep_splits(
         event_node_ids=needed_ids,
     )
     ev_view = (vectors or {}).get("events", {}).get(view.value, {})
+    yelt = event_table(ev_view, yelt)
     raw_ev = ev_view.get(target_node.node_id)
     if raw_ev is None or len(raw_ev) != len(yelt.losses):
         return ModelYoyVendorYearCurves(

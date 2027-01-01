@@ -119,7 +119,7 @@ def require_known_currency(raw: Any, *, what: str = "Currency") -> str:
         raise CurrencyError(f"{what} is blank. Use one of: {', '.join(allowed)}.")
     if code not in allowed:
         raise CurrencyError(
-            f"{what} '{code}' is not in the FX rate table {FX_PLAN_PROFILE_ID}. "
+            f"{what} '{code[:40]}' is not in the FX rate table {FX_PLAN_PROFILE_ID}. "
             f"Use one of: {', '.join(allowed)}."
         )
     return code
@@ -131,6 +131,15 @@ def fx_rate(from_ccy: Any, to_ccy: Any, profile_id: str = FX_PLAN_PROFILE_ID) ->
     Raises `ValueError` when either currency is not in the table.
     """
     return fx_rate_between(normalise_currency(from_ccy) or "USD", normalise_currency(to_ccy) or "USD", profile_id=profile_id)
+
+
+def capital_in_currency(total_capital: float, target: Any) -> float:
+    """Fund capital restated in the currency of the book it is measured against.
+
+    Fund capital is always typed in the reporting currency. A book in one other currency
+    stays in its own currency, so the capital is converted before the two are compared.
+    """
+    return float(total_capital) * fx_rate(REPORTING_CURRENCY, target)
 
 
 def fx_tag(from_ccy: Any, to_ccy: Any, rate: float) -> str:
@@ -251,8 +260,11 @@ def currency_from_values(values: Iterable[Any], *, what: str = "The loss file") 
     if not seen:
         return None
     if len(seen) > 1:
+        # A wrongly mapped column can hold thousands of values, so name only the first few.
+        shown = ", ".join(value[:20] for value in sorted(seen)[:8])
+        more = f" and {len(seen) - 8:,} more" if len(seen) > 8 else ""
         raise CurrencyError(
-            f"{what} holds more than one currency ({', '.join(sorted(seen))}). "
+            f"{what} holds more than one currency ({shown}{more}). "
             "Split it by currency and upload each part on its own."
         )
     return require_known_currency(next(iter(seen)), what=f"{what} currency")
@@ -338,9 +350,11 @@ def convert_rollup_entries(entries: Iterable[Any], currency_of: dict[str, str], 
     maps a programme id to the currency that programme is priced in.
 
     Two rates can apply to one entry. Terms (limit, premium, attachment, RIP cap) are
-    in the currency of the programme that owns the layer. Loss and reinstatement
-    vectors come from the programme that models the layer, which a pricing link can
-    make a different programme. Each part is converted from its own currency.
+    in the currency of the programme that owns the layer. Loss vectors come from the
+    programme that models the layer, which a pricing link can make a different programme.
+    Reinstatement amounts follow the model too, unless the link already restated them on
+    the owner's premium (`rip_in_owner_currency`). Each part is converted from its own
+    currency.
 
     Returns `(programme id, layer id) -> loss rate` for entries that were converted,
     so a caller can restate amounts it adds later (such as an experience blend).
@@ -374,15 +388,17 @@ def convert_rollup_entries(entries: Iterable[Any], currency_of: dict[str, str], 
         if abs(loss_rate - 1.0) > 1e-15:
             # New arrays: the originals can be shared with the programme's own result maps.
             entry.loss_vec = entry.loss_vec * loss_rate
-            entry.rip_vec = entry.rip_vec * loss_rate
             entry.loss_vec_1x = entry.loss_vec_1x * loss_rate
-            entry.rip_vec_1x = entry.rip_vec_1x * loss_rate
             entry.occ_vec_1x = entry.occ_vec_1x * loss_rate
-            entry.expected_rip = float(entry.expected_rip) * loss_rate
-            entry.expected_rip_1x = float(entry.expected_rip_1x) * loss_rate
             # Event streams are scaled by `event_scale` when they are added to the book.
             entry.event_scale = float(entry.event_scale) * loss_rate
             if entry.event_scale_1x is not None:
                 entry.event_scale_1x = float(entry.event_scale_1x) * loss_rate
+        rip_rate = term_rate if getattr(entry, "rip_in_owner_currency", False) else loss_rate
+        if abs(rip_rate - 1.0) > 1e-15:
+            entry.rip_vec = entry.rip_vec * rip_rate
+            entry.rip_vec_1x = entry.rip_vec_1x * rip_rate
+            entry.expected_rip = float(entry.expected_rip) * rip_rate
+            entry.expected_rip_1x = float(entry.expected_rip_1x) * rip_rate
         converted[(entry.programme_id, entry.layer_id)] = loss_rate
     return converted

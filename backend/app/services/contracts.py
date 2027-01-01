@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 import threading
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_session
@@ -2803,12 +2803,38 @@ class ContractStore:
                 q = q.filter(ContractRecord.structure.notin_(excluded))
             return {ProgrammeStatus(status): int(n) for status, n in q.group_by(ContractRecord.status).all()}
 
+    def optimizer_universe_currency(self, statuses: Iterable[ProgrammeStatus]) -> str:
+        """Book currency of the whole optimizer book for these statuses. Column-only SQL.
+
+        The book is every non-ILW programme in the statuses plus the ILW hedges already bought.
+        """
+        from app.services.currency import book_currency
+
+        wanted = list(statuses)
+        held = [s.value for s in wanted if s in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS)]
+        hedges = [d.value for d in ContractDirection if is_hedge_direction(d)]
+        with get_session() as db:
+            rows = (
+                db.query(ContractRecord.currency)
+                .filter(
+                    ContractRecord.status.in_([s.value for s in wanted]),
+                    or_(
+                        ContractRecord.structure != StructureType.ILW.value,
+                        and_(ContractRecord.status.in_(held), ContractRecord.direction.in_(hedges)),
+                    ),
+                )
+                .distinct()
+                .all()
+            )
+        return book_currency(row[0] for row in rows)
+
     def summarize_optimizer_universe(
         self,
         *,
         statuses: Iterable[ProgrammeStatus],
         link_target_statuses: Iterable[ProgrammeStatus],
         exclude_structures: Iterable[StructureType] = (StructureType.ILW,),
+        target_currency: str | None = None,
     ) -> dict[str, object]:
         """Lightweight column-only SQL summary of auto-calculated Deployed Capital and max 1x limits.
 
@@ -2950,22 +2976,18 @@ class ContractStore:
                 lim1x, prem1x, share, lbl = _node_terms_1x(node, lim, signed)
                 rolled_layers.append((ced, lbl, cur, lim1x, prem1x, share, h_flag))
 
-        # Respect currency separation: never silently mix currencies in aggregate sums
-        currencies = {cur for _, _, cur, _, _, _, _ in rolled_layers}
-        if len(currencies) > 1:
-            return {
-                "deployed_capital_m": 0.0,
-                "max_layer_limit_1x_m": 0.0,
-                "max_layer_label": "",
-                "max_cedent_limit_1x_m": 0.0,
-                "max_cedent_name": "",
-            }
+        # Never add two currencies one-for-one: each layer is converted to the book currency first.
+        from app.services.currency import book_currency, fx_rate
+
+        target = target_currency or book_currency(cur for _, _, cur, _, _, _, _ in rolled_layers)
 
         u_deployed = 0.0
         u_max_layer = 0.0
         u_max_layer_label = ""
         u_cedent_totals: dict[str, float] = {}
-        for ced, lbl, _, lim1x, prem1x, share, h_flag in rolled_layers:
+        for ced, lbl, cur, lim1x, prem1x, share, h_flag in rolled_layers:
+            rate = fx_rate(cur or target, target)
+            lim1x, prem1x = lim1x * rate, prem1x * rate
             u_deployed += deployed_capital_m(lim1x * share, prem1x * share, is_hedge=h_flag)
             if not h_flag:
                 if lim1x > u_max_layer:
@@ -3436,6 +3458,15 @@ class ContractStore:
                         f"Programme ID '{rec.programme_id}' is immutable once assigned and cannot be modified"
                     )
                 data.pop("programme_id", None)
+            if data.pop("currency", None) is not None:
+                from app.services.currency import normalise_currency
+
+                wanted, held = normalise_currency(patch.currency), normalise_currency(rec.currency)
+                if wanted != held:
+                    raise ValueError(
+                        f"The currency of a saved deal cannot be changed (it is {held}, '{wanted[:20]}' was sent). "
+                        "Its limits and premiums are amounts in that currency. Create a new deal in the other currency."
+                    )
             rewire_needed = False
             if "is_hedge" in data and data["is_hedge"] is not None:
                 want_hedge = bool(data.pop("is_hedge"))
