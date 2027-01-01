@@ -147,6 +147,28 @@ def contract_written_line(deal: Any) -> float | None:
     return typed if typed is not None else _opt(getattr(deal, "written_line", None))
 
 
+def _unlined_layer_share(deal: Any) -> float | None:
+    """The signed line of a layer with no line of its own: the contract line as typed.
+
+    When no layer of the deal has its own line, the deal's average line is the typed line. An
+    average of zero beside a typed line then means the deal was set to hold nothing, and the
+    typed line must not bring a share back. Where some layer states a line, a zero average says
+    nothing about the layers without one, so the typed line stays."""
+    line = contract_signed_line(deal)
+    if line and _opt(getattr(deal, "signed_line", None)) == 0.0:
+        nodes = getattr(getattr(deal, "graph", None), "nodes", None) or []
+        if not any(_states_a_line(n) for n in nodes if _is_layer_kind(_node_type(n))):
+            return 0.0
+    return line
+
+
+def _states_a_line(node: Any) -> bool:
+    params = _params(node)
+    subs = params.get("layers") if _node_type(node) == "CASCADING_TOWER" else None
+    parts = [params, *(s for s in (subs if isinstance(subs, list) else []) if isinstance(s, dict))]
+    return any(_opt(p.get("placedShare")) is not None for p in parts)
+
+
 def _is_layer_kind(kind: str) -> bool:
     return kind in _LAYER_LIMIT_KEYS or kind in ("SURPLUS_SHARE", "CASCADING_TOWER")
 
@@ -223,7 +245,7 @@ def layer_share(deal: Any, node: Any | None = None) -> tuple[float | None, str, 
     params = _params(node) if node is not None else {}
     placed = _placed_share(node) if node is not None else None
     if placed is None:
-        placed = contract_signed_line(deal) if node is not None else _opt(getattr(deal, "signed_line", None))
+        placed = _unlined_layer_share(deal) if node is not None else _opt(getattr(deal, "signed_line", None))
     layer_est = _opt(params.get("estimatedSignedLine")) if node is not None else None
     programme_est = _opt(getattr(deal, "estimated_signed_line", None))
     estimated = layer_est if layer_est is not None else programme_est
