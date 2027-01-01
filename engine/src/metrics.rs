@@ -918,13 +918,10 @@ pub fn eval_retro_cat_xl_batch_occurrences(
                 return ann;
             }
             for (&tid, &ev) in eff_trials.iter().zip(eff_losses.iter()) {
-                if ev > attachment && tid >= 1 {
-                    let idx = (tid - 1) as usize;
-                    if idx < num_trials {
-                        let rec = (ev - attachment).min(limit);
-                        let next = ann[idx] + rec;
-                        ann[idx] = if next > annual_cap { annual_cap } else { next };
-                    }
+                // Trial ids were checked above: each is in 1..=num_trials.
+                if ev > attachment {
+                    let total = &mut ann[(tid - 1) as usize];
+                    *total = (*total + (ev - attachment).min(limit)).min(annual_cap);
                 }
             }
             ann

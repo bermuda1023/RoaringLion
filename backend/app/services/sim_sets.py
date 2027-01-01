@@ -40,6 +40,7 @@ from app.engine.trial_map import (
     BOOK_MAPPER_VERSION,
     BOOK_TRIALS,
     BookYearMap,
+    LOADER_EVENT_BLOCK,
     OccurrenceProbe,
     TableLinks,
     book_sim_set_id,
@@ -50,7 +51,7 @@ from app.engine.trial_map import (
     map_to_book_view,
     merge_sketches,
     table_links,
-    ties_fall_short,
+    table_should_rank_years,
     year_map_hash,
 )
 from app.services.event_rates import apply_event_rates, join_event_rates_with_day_source
@@ -874,25 +875,25 @@ class SimSetStore:
     ) -> tuple[BookYearMap, bool]:
         """The family's year map, and whether it was built now.
 
-        The stored map is kept while it gives this table the tie to the master it asks for.
-        When it does not, the map is built again with this table ranking the years too. Every
-        other table of the family is then checked against the new map in the same go, so that
-        one change of the map settles all of them.
+        The stored map is kept while it gives this table the tie to the master it asks for, and
+        also when a new map could not bring that tie clearly closer (`table_should_rank_years`).
+        Otherwise the map is built again with this table ranking the years too. Every other
+        table of the family is then checked against the new map in the same go, so that one
+        change of the map settles all of them.
         """
         sid = native.sim_set_id
         refs = list(family.get("reference_ids") or [])
         year_map: BookYearMap | None = None
         if family.get("map_hash") and family.get("master_sig") == ctx.master_sig:
             year_map = self._load_family_map(family)
-        links = self._links_of(native, target, ctx)
-        if year_map is not None and (sid in refs or not ties_fall_short(links, year_map, target)):
+        if year_map is not None and sid in refs:
             return year_map, False
 
         n = int(native.num_trials)
 
         def _member_links(member: str) -> TableLinks | None:
             if member == sid:
-                return links
+                return self._links_of(native, target, ctx)
             try:
                 table = self.get_yelt(member)
             except KeyError:
@@ -900,9 +901,22 @@ class SimSetStore:
             return self._links_of(table, target, ctx) if int(table.num_trials) == n else None
 
         ref_links = {rid: found for rid in refs if (found := _member_links(rid)) is not None}
-        if not ref_links or year_map is not None:
-            ref_links[sid] = links
-        others = [m for m in (family.get("members") or {}) if m not in ref_links]
+
+        def _add(members: list[str], on_map: BookYearMap) -> bool:
+            """Let those of `members` rank the years too that gain by it. True when there was one."""
+            added = False
+            for member in members:
+                found = _member_links(member)
+                if found is not None and table_should_rank_years(found, list(ref_links.values()), on_map, target):
+                    ref_links[member] = found
+                    added = True
+            return added
+
+        if year_map is not None and not _add([sid], year_map):
+            return year_map, False
+        if not ref_links:
+            ref_links[sid] = _member_links(sid)
+        others = list(family.get("members") or {})
         while True:
             year_map = build_book_year_map(
                 list(ref_links.values()),
@@ -913,15 +927,8 @@ class SimSetStore:
                 peril_region_rho=ctx.settings.peril_region_rho,
                 region_members=ctx.region_members,
             )
-            short: dict[str, TableLinks] = {}
-            for member in others:
-                found = _member_links(member)
-                if found is not None and ties_fall_short(found, year_map, target):
-                    short[member] = found
-            if not short:
+            if not _add([m for m in others if m not in ref_links], year_map):
                 break
-            ref_links.update(short)
-            others = [m for m in others if m not in short]
 
         self._year_map_builds += 1
         family.update(year_map.to_payload())
@@ -1359,7 +1366,7 @@ class SimSetStore:
             # The numbering starts at a place set by the file's content. Two files that both
             # counted 1, 2, 3, ... would look as if they shared events. Ids stay below 2^53.
             file_block = int.from_bytes(hashlib.sha256(raw_bytes).digest()[:8], "big") % (1 << 27) + 1
-            first_id = (file_block << 25) + 1
+            first_id = file_block * LOADER_EVENT_BLOCK + 1
             df = df.with_columns(pl.arange(first_id, first_id + df.height, dtype=pl.Int64).alias("_synth_event_id"))
             event_col = "_synth_event_id"
         header_unit = unit_from_header(loss_col)
