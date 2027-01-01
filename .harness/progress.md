@@ -41,3 +41,8 @@ Harness installed in observe mode. Features start failing until verify.py proves
 - Did: a saved blend follows a hedge's new terms and a new loss table; a page that asked before a save was done asks again; graph, layer, uplift and renewal saves also refuse what the deal list cannot read; plain renewals hold collateral layer by layer.
 - Broke: the first version ignored new terms asked for on a renewal; an existing test caught it and it was put right before `main`. Full runs: 2,267 backend and 619 frontend tests passed.
 - Next: the owner's answer on quoted deals with a signed and an estimated line, then changing a deal to or from ILW, then F-001.
+
+## 2027-01-01 - F-026: the Optimizer after a renewal
+- Did: a late answer is now kept and asked for once more instead of dropped, and the deal-count check in the header acts once per difference (`frontend/src/utils/bookCountSync.ts`).
+- Broke: the version before this left the Optimizer on "Loading deals" for up to 30 seconds after a renewal; the reviewer found it. In a real browser it now takes 3.3 seconds with one request.
+- Next: the owner's answer on quoted deals with a signed and an estimated line, then changing a deal to or from ILW, then F-001.

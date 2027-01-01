@@ -26,6 +26,7 @@ import { SubmissionsInbox } from './pages/SubmissionsInbox';
 import { UnderwritingNotes } from './pages/UnderwritingNotes';
 import { UserManual } from './pages/UserManual';
 import type { HealthStatus, ViewOfRisk } from './types/contracts';
+import { useBookCountSync } from './utils/bookCountSync';
 import { openProgrammeId } from './utils/browserSelection';
 import { fmtOptimizerCompute } from './utils/format';
 import { useContentOverflowsY } from './utils/sidebarOverflow';
@@ -393,27 +394,7 @@ export function App() {
   const [sidebarEl, setSidebarEl] = useState<HTMLElement | null>(null);
   const sidebarOverflows = useContentOverflowsY(sidebarEl);
 
-  // Keep header Programmes pill and CMS Contracts ledger in sync across backend deploys/restarts.
-  useEffect(() => {
-    const serverCount = healthQ.data?.programmesLoaded;
-    if (typeof serverCount !== 'number') return;
-    if (programmesQ.data && programmesQ.data.length !== serverCount && !programmesQ.isFetching) {
-      qc.invalidateQueries({ queryKey: ['programmes'] });
-    }
-    const cachedContracts = qc.getQueryData<unknown[]>(['contracts']);
-    if (Array.isArray(cachedContracts) && cachedContracts.length !== serverCount) {
-      qc.invalidateQueries({ queryKey: ['contracts'] });
-    }
-  }, [healthQ.data?.programmesLoaded, programmesQ.data?.length, programmesQ.isFetching, qc]);
-
-  useEffect(() => {
-    const progCount = programmesQ.data?.length;
-    if (typeof progCount !== 'number') return;
-    const cachedContracts = qc.getQueryData<unknown[]>(['contracts']);
-    if (Array.isArray(cachedContracts) && cachedContracts.length !== progCount) {
-      qc.invalidateQueries({ queryKey: ['contracts'] });
-    }
-  }, [programmesQ.data?.length, qc]);
+  useBookCountSync(programmesQ, healthQ);
   const selectedProgId = openProgrammeId(programmesQ.data, sessionProgrammeId);
   const pendingUrlProgId = programmesQ.isPending && sessionProgrammeId ? sessionProgrammeId : '';
   const selectedProg = programmesQ.data?.find((p) => p.programmeId === selectedProgId);

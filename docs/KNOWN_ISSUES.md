@@ -43,7 +43,7 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 
 - Uploading many deals on one event catalogue: about 0.6 seconds each when the deals cover the same regions. When every deal brings new regions, an upload that changes the shared year order takes about 3.5 to 5.5 seconds; others take about 0.3 seconds.
 - After the last upload, the shared year order can settle for up to about 10 seconds. Until then all deals use the older order together.
-- Saving a layer on a deal with a saved mix takes about 0.2 to 0.3 seconds longer, because the mix is worked out again.
+- Saving a layer or the Programs page on a deal with a saved mix takes about 0.2 to 0.3 seconds longer, and up to about 1 second for a hedge of the book, because the mix is worked out again.
 - After this update every stored book view is built again once, on first use.
 - Portfolio pages on a book of 30 deals, each with its own loss table, peak at about 1.8 GB. Deal analytics peaks at about 2.4 GB, which is above the 2 GB of the default server.
 - One retro calculation in the kernel is 10% to 18% slower than before the checks on bad input were added.

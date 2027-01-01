@@ -49,14 +49,21 @@ export class BookQueryClient extends QueryClient {
   private marking = false;
   /** Queries whose fetch began in this turn of the event loop, so after the save. */
   private readonly justAsked = new Set<string>();
+  /** Queries on screen whose fetch began before the save: ask once more when the answer is in. */
+  private readonly askOnceMore = new Set<string>();
 
   constructor(config?: QueryClientConfig) {
     super(config);
     this.getQueryCache().subscribe((event) => {
-      if (event.type !== 'updated' || event.action.type !== 'fetch') return;
-      const { queryHash } = event.query;
-      this.justAsked.add(queryHash);
-      setTimeout(() => this.justAsked.delete(queryHash), 0);
+      if (event.type !== 'updated') return;
+      const { queryHash, queryKey } = event.query;
+      if (event.action.type === 'fetch') {
+        this.askOnceMore.delete(queryHash);
+        this.justAsked.add(queryHash);
+        setTimeout(() => this.justAsked.delete(queryHash), 0);
+      } else if (event.action.type === 'success' && this.askOnceMore.delete(queryHash)) {
+        queueMicrotask(() => void super.invalidateQueries({ queryKey, exact: true }));
+      }
     });
   }
 
@@ -70,7 +77,7 @@ export class BookQueryClient extends QueryClient {
       this.marking = true;
       queueMicrotask(() => {
         this.marking = false;
-        this.askAgain('contracts');
+        this.noteLateAnswers('contracts');
         for (const result of RESULTS_OF_THE_BOOK) this.mark(result);
         for (const result of FETCHED_WHEN_OPENED) this.mark(result, 'none');
       });
@@ -79,18 +86,19 @@ export class BookQueryClient extends QueryClient {
   }
 
   private mark(result: string, refetchType?: 'none'): void {
-    this.askAgain(result);
+    this.noteLateAnswers(result);
     void super
       .cancelQueries({ queryKey: [result], type: 'inactive' })
       .then(() => super.invalidateQueries({ queryKey: [result], refetchType }, { cancelRefetch: false }));
   }
 
-  /** An answer asked for before the save must not arrive after it and count as fresh: drop it and ask again. */
-  private askAgain(result: string): void {
+  /**
+   * An answer asked for before the save must not count as fresh. It is not dropped: saves that
+   * follow each other closely would then keep a page loading for ever.
+   */
+  private noteLateAnswers(result: string): void {
     for (const query of this.getQueryCache().findAll({ queryKey: [result], type: 'active', fetchStatus: 'fetching' })) {
-      if (this.justAsked.has(query.queryHash)) continue;
-      void query.cancel({ silent: true });
-      void super.invalidateQueries({ queryKey: query.queryKey, exact: true });
+      if (!this.justAsked.has(query.queryHash)) this.askOnceMore.add(query.queryHash);
     }
   }
 }
