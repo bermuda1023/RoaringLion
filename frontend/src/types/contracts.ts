@@ -130,6 +130,8 @@ export interface ProgrammeDeal {
   /** The contract lines as typed: what a layer with no line of its own uses. `writtenLine` and `signedLine` are averages of the layers. */
   contractWrittenLine?: number | null;
   contractSignedLine?: number | null;
+  /** False when the contract signed line has not been set yet (TBD), true once explicitly set (including 0%). */
+  contractSignedLineSet?: boolean | null;
   /** Share (0–1) for a written deal that is not yet signed. Null until set. */
   estimatedSignedLine?: number | null;
   depositPremium: number;

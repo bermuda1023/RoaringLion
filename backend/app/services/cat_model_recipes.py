@@ -183,6 +183,7 @@ class BookRevaluationResponse(CamelModel):
     target_peril: str
     to_version: str
     scope: str
+    currency: str = "USD"
     affected_deals_count: int
     total_deals_evaluated: int
     before_portfolio_el_m: float
@@ -1145,6 +1146,7 @@ def run_book_model_revaluation(
             target_peril=req.target_peril,
             to_version=req.to_version,
             scope=req.scope,
+            currency=roll_before.currency or "USD",
             affected_deals_count=len(deal_out),
             total_deals_evaluated=len(scope_deals),
             before_portfolio_el_m=b_port_el,

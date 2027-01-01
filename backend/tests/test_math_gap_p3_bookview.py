@@ -658,7 +658,7 @@ def test_grouping_matches_brute_force(seed, shuffle):
     order = r.permutation(len(t)) if shuffle else np.lexsort((e, d, t))
     t, d, e, rp = t[order], d[order], e[order], rp[order]
     uniq = sorted(set(rp.tolist()))
-    assert tm._event_connected_rp_groups(t, e, rp, uniq, d) == _brute_groups(t, e, d, rp, use_days=True)
+    assert tm._event_connected_rp_groups(t, e, rp, uniq, d) == _brute_groups(t, e, d, rp, use_days=False)
     assert tm._event_connected_rp_groups(t, e, rp, uniq) == _brute_groups(t, e, d, rp, use_days=False)
 
 

@@ -102,6 +102,7 @@ interface BookRevaluationResponse {
   targetPeril: string;
   toVersion: string;
   scope: string;
+  currency?: string;
   campaignId?: string | null;
   branchId?: string | null;
   branchName?: string | null;
@@ -148,7 +149,6 @@ export function CatModelRecipeWorkbench({
   revaluationDefaultCollapsed?: boolean;
 }) {
   const qc = useQueryClient();
-  const dealCurrency = (id: string) => programmes.find((p) => p.programmeId === id)?.currency;
   const [recipeCollapsed, setRecipeCollapsed] = useState(recipeDefaultCollapsed);
   const [revalCollapsed, setRevalCollapsed] = useState(revaluationDefaultCollapsed);
   const edmsQ = useQuery({
@@ -773,7 +773,9 @@ export function CatModelRecipeWorkbench({
           </div>
         )}
 
-        {revalResult && (
+        {revalResult && (() => {
+          const revalCcy = revalResult.currency ?? 'USD';
+          return (
           <div>
             <div
               data-testid="shadow-study-banner"
@@ -823,24 +825,23 @@ export function CatModelRecipeWorkbench({
                 </div>
               </div>
               <div className="kpi">
-                <div className="kpi-label">Portfolio EL Impact</div>
+                <div className="kpi-label">Portfolio EL Impact ({revalCcy})</div>
                 <div className="kpi-val" style={{ color: revalResult.deltaPortfolioElM > 0 ? 'var(--warning)' : 'var(--positive)' }}>
-                  {fmtMoneyM(revalResult.beforePortfolioElM, 2)} → {fmtMoneyM(revalResult.afterPortfolioElM, 2)} (
+                  {fmtMoneyM(revalResult.beforePortfolioElM, 2, { currency: revalCcy })} → {fmtMoneyM(revalResult.afterPortfolioElM, 2, { currency: revalCcy })} (
                   {fmtPct(revalResult.deltaPortfolioElPct, 1, { signed: true })})
                 </div>
               </div>
               <div className="kpi">
-                <div className="kpi-label">Expected Net Profit</div>
+                <div className="kpi-label">Expected Net Profit ({revalCcy})</div>
                 <div className="kpi-val">
-                  {fmtMoneyM(revalResult.beforeExpectedProfitM, 2)} → {fmtMoneyM(revalResult.afterExpectedProfitM, 2)}
+                  {fmtMoneyM(revalResult.beforeExpectedProfitM, 2, { currency: revalCcy })} → {fmtMoneyM(revalResult.afterExpectedProfitM, 2, { currency: revalCcy })}
                 </div>
               </div>
               <div className="kpi">
-                <div className="kpi-label">1-in-250 AEP TVaR</div>
+                <div className="kpi-label">1-in-250 AEP TVaR ({revalCcy})</div>
                 <div className="kpi-val" style={{ color: revalResult.deltaTvar250M > 0 ? 'var(--negative)' : 'var(--positive)' }}>
-                  {fmtMoneyM(revalResult.beforeTvar250M, 1)} → {fmtMoneyM(revalResult.afterTvar250M, 1)} (
-                  {revalResult.deltaTvar250M >= 0 ? '+' : ''}
-                  {fmtMoneyM(revalResult.deltaTvar250M, 1)})
+                  {fmtMoneyM(revalResult.beforeTvar250M, 1, { currency: revalCcy })} → {fmtMoneyM(revalResult.afterTvar250M, 1, { currency: revalCcy })} (
+                  {fmtMoneyM(revalResult.deltaTvar250M, 1, { signed: true, currency: revalCcy })})
                 </div>
               </div>
             </div>
@@ -854,9 +855,9 @@ export function CatModelRecipeWorkbench({
                       <SortableTh column="edm" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))}>EDM / Portfolios Replayed</SortableTh>
                       <SortableTh column="shift" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))}>Model Shift</SortableTh>
                       <SortableTh column="job" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))}>Shadow Job</SortableTh>
-                      <SortableTh column="before" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">Before EL</SortableTh>
-                      <SortableTh column="after" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">After EL</SortableTh>
-                      <SortableTh column="delta" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">Δ EL</SortableTh>
+                      <SortableTh column="before" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">Before EL ({revalCcy})</SortableTh>
+                      <SortableTh column="after" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">After EL ({revalCcy})</SortableTh>
+                      <SortableTh column="delta" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">Δ EL ({revalCcy})</SortableTh>
                       <SortableTh column="lr" sort={revalSort} onSort={(column) => setRevalSort((current) => toggleSort(current, column))} className="num">Loss Ratio Shift</SortableTh>
                     </tr>
                   </thead>
@@ -885,11 +886,10 @@ export function CatModelRecipeWorkbench({
                         <td className="mono" style={{ fontSize: 10.5 }}>
                           {d.shadowJobId ? <span className="badge">{d.shadowJobId}</span> : '—'}
                         </td>
-                        <td className="num">{fmtMoneyM(d.beforeElM, 2, { currency: dealCurrency(d.programmeId) })}</td>
-                        <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(d.afterElM, 2, { currency: dealCurrency(d.programmeId) })}</td>
+                        <td className="num">{fmtMoneyM(d.beforeElM, 2, { currency: revalCcy })}</td>
+                        <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(d.afterElM, 2, { currency: revalCcy })}</td>
                         <td className="num" style={{ color: d.deltaElM > 0 ? 'var(--negative)' : 'var(--positive)' }}>
-                          {d.deltaElM >= 0 ? '+' : ''}
-                          {fmtMoneyM(d.deltaElM, 2, { currency: dealCurrency(d.programmeId) })} ({fmtPct(d.deltaElPct, 1, { signed: true })})
+                          {fmtMoneyM(d.deltaElM, 2, { signed: true, currency: revalCcy })} ({fmtPct(d.deltaElPct, 1, { signed: true })})
                         </td>
                         <td className="num">
                           {d.beforeLrPct != null && d.afterLrPct != null
@@ -906,7 +906,8 @@ export function CatModelRecipeWorkbench({
               {revalResult.note} · Lineage Manifest: <code>{revalResult.manifestId}</code>
             </div>
           </div>
-        )}
+          );
+        })()}
         </>
         )}
       </div>

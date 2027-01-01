@@ -63,12 +63,13 @@ def _make_tower(status: str, first: float | None, second: float | None, **lines)
 
 
 @pytest.mark.parametrize("first, second, estimated, want", [
-    (0.0, 0.0, 0.2, [0.2, 0.2]),
-    (0.4, 0.0, 0.2, [0.4, 0.2]),
-    (0.0, 0.0, None, [0.5, 0.5]),
+    (None, None, 0.2, [0.2, 0.2]),
+    (0.4, None, 0.2, [0.4, 0.2]),
+    (0.4, 0.0, 0.2, [0.4, 0.0]),
+    (None, None, None, [0.5, 0.5]),
 ])
 def test_exposure_gives_each_tranche_the_line_in_use(first, second, estimated, want):
-    pid, _ = _make_tower("QUOTED", first, second, signedLine=0.0, estimatedSignedLine=estimated, writtenLine=0.5)
+    pid, _ = _make_tower("QUOTED", first, second, signedLine=None, estimatedSignedLine=estimated, writtenLine=0.5)
     assert [t.share for t in layers_from_contract(CONTRACT_STORE.get_contract(pid))] == want
 
 
@@ -92,12 +93,14 @@ _MONEY = ("prem_1x", "contract_limit_1x", "capital_1x", "el_1x", "profit_1x", "n
 
 
 @pytest.mark.parametrize("lines, layers, want", [
-    ({"signedLine": 0.0, "estimatedSignedLine": 0.2, "writtenLine": 0.5}, [{}, {}], 0.2),
-    ({"signedLine": 0.0, "writtenLine": 0.5}, [{}, {}], 0.5),
-    # One layer signed, the other not and with no estimate: that one is at its written line.
-    ({"signedLine": 0.0, "writtenLine": 0.5}, [{"signedLine": 0.3}, {"signedLine": 0.0}], 0.4),
-    # One layer signed, the other at its estimate.
-    ({"signedLine": 0.0, "writtenLine": 0.5}, [{"signedLine": 0.3}, {"signedLine": 0.0, "estimatedSignedLine": 0.1, "brokeragePct": 0.2}], 0.2),
+    ({"signedLine": None, "estimatedSignedLine": 0.2, "writtenLine": 0.5}, [{}, {}], 0.2),
+    ({"signedLine": None, "writtenLine": 0.5}, [{}, {}], 0.5),
+    # One layer signed, the other unsigned (None) with no estimate: that one is at its written line.
+    ({"signedLine": None, "writtenLine": 0.5}, [{"signedLine": 0.3}, {"signedLine": None}], 0.4),
+    # One layer signed, the other unsigned (None) with an estimate.
+    ({"signedLine": None, "writtenLine": 0.5}, [{"signedLine": 0.3}, {"signedLine": None, "estimatedSignedLine": 0.1, "brokeragePct": 0.2}], 0.2),
+    # Explicit 0% signed line on layer 2 stays 0% (average 0.15).
+    ({"signedLine": None, "writtenLine": 0.5}, [{"signedLine": 0.3}, {"signedLine": 0.0}], 0.15),
 ])
 def test_an_open_deal_is_on_one_line_in_the_deal_level_optimizer(lines, layers, want):
     pid = _make(layers=layers, **lines)
@@ -113,7 +116,7 @@ def test_an_open_deal_is_on_one_line_in_the_deal_level_optimizer(lines, layers, 
 
 
 def test_an_open_deal_with_a_mixed_tower_is_on_one_line_in_the_deal_level_optimizer():
-    pid, _ = _make_tower("QUOTED", 0.4, 0.0, signedLine=0.0, estimatedSignedLine=0.2, writtenLine=0.5)
+    pid, _ = _make_tower("QUOTED", 0.4, None, signedLine=None, estimatedSignedLine=0.2, writtenLine=0.5)
     (deal,), _mat, _occ = _vectors(pid, "DEAL")
     line = (40.0 * 0.4 + 80.0 * 0.2) / 120.0
     assert deal["current_share"] == pytest.approx(line)
@@ -122,7 +125,7 @@ def test_an_open_deal_with_a_mixed_tower_is_on_one_line_in_the_deal_level_optimi
 
 
 def test_a_deal_with_no_line_keeps_a_share_of_zero_and_is_shown_at_full_size():
-    pid = _make(layers=[{}, {}], signedLine=0.0, estimatedSignedLine=0.0, writtenLine=0.5)
+    pid = _make(layers=[{}, {}], signedLine=None, estimatedSignedLine=0.0, writtenLine=0.5)
     (deal,), mat, _ = _vectors(pid, "DEAL")
     assert deal["current_share"] == 0.0
     assert (deal["prem_1x"], deal["limit_1x"]) == pytest.approx((20.0, 100.0))
@@ -145,7 +148,7 @@ def _tower_pages(pid: str, node_id: str) -> dict[str, tuple[float, float]]:
 
 
 def test_every_page_gives_each_tranche_of_an_open_tower_its_own_line():
-    pid, node_id = _make_tower("QUOTED", 0.4, 0.0, signedLine=0.0, estimatedSignedLine=0.2, writtenLine=0.5)
+    pid, node_id = _make_tower("QUOTED", 0.4, None, signedLine=None, estimatedSignedLine=0.2, writtenLine=0.5)
     pages = _tower_pages(pid, node_id)
     loss = pages["canvas"][0]
     assert loss > 0.0
@@ -174,8 +177,8 @@ def test_a_tower_on_one_line_and_a_bound_tower_read_as_before():
 
 
 @pytest.mark.parametrize("first, second, lines", [
-    (0.4, 0.0, {"signedLine": 0.0, "estimatedSignedLine": 0.2, "writtenLine": 0.5}),
-    (0.0, 0.3, {"signedLine": 0.0, "writtenLine": 0.5}),
+    (0.4, None, {"signedLine": None, "estimatedSignedLine": 0.2, "writtenLine": 0.5}),
+    (None, 0.3, {"signedLine": None, "writtenLine": 0.5}),
 ])
 def test_an_open_mixed_tower_has_one_premium_in_the_optimizer_and_in_collateral(first, second, lines):
     pid, _ = _make_tower("QUOTED", first, second, **lines)

@@ -28,6 +28,10 @@ export const RESULTS_OF_THE_BOOK = [
   'portfolioSnapshotInfo',
   'inwards-retro-points',
   'retro-market-curves',
+  'layerElBlends',
+  'layerPerilFits',
+  'layerPerilCatEl',
+  'pricingBindings',
 ] as const;
 
 /** Heavy ones: only marked, and fetched when next opened. */

@@ -10,13 +10,12 @@ once per layer and used for both figures.
 * "The programme line" for a layer with no line of its own is the contract line as
   typed (``contract_signed_line``, ``contract_written_line``). The average of the
   layers' lines is never a fallback: it moves each time a layer is edited.
-* Any other status uses the signed line when there is one, otherwise the estimated
-  signed line, otherwise the written line (layer ``writtenLine`` or
-  ``authorizedLine``). For each of the three the layer's own value comes before
-  the programme's. A signed line of zero means "not signed yet", also when another
-  layer of the deal is signed. One limit: on such a deal a layer at zero with no estimate
-  and no written line of its own stays at zero; the contract's written line does not
-  stand in. An estimated line of zero is an estimate of zero.
+* Any other status uses the signed line when it is explicitly set (including an
+  explicit 0%), otherwise the estimated signed line, otherwise the written line
+  (layer ``writtenLine`` or ``authorizedLine``). For each of the three the layer's
+  own value comes before the programme's. A missing/None signed line means "not
+  signed yet" (TBD), whereas an explicit 0% signed line stays 0% and does NOT
+  fall back. An estimated line of zero is an estimate of zero.
 * A cascading tower on such an open deal has each tranche on its own line. Its share is the
   average of those lines, weighted by limit; its limit and premium are summed per tranche.
 
@@ -120,12 +119,34 @@ def layer_hundred(node: Any) -> tuple[float | None, float | None]:
     return limit, _opt(params.get("depositPremium"))
 
 
+def _effective_status(deal: Any, node: Any | None = None) -> str:
+    """Resolve the active status for line-order rules.
+
+    Programme-level PLANNED/DECLINED/NTU/EXPIRED override layer status.
+    On a BOUND/BOUND_FOR_OPS deal (or an open deal with an individual BOUND/DECLINED layer),
+    a layer's own `params['status']` governs so partly-bound deals keep open layers priced
+    on their open-deal line rather than zeroing them out.
+    """
+    deal_status = _status(deal)
+    if node is None or deal_status in {"PLANNED", "DECLINED", "NTU", "EXPIRED"}:
+        return deal_status
+    raw = _params(node).get("status")
+    if raw is not None and str(raw).strip():
+        return str(raw).strip().upper()
+    return deal_status
+
+
 def _placed_share(node: Any) -> float | None:
     params = _params(node)
     if _node_type(node) == "CASCADING_TOWER":
         subs = params.get("layers") or []
-        if isinstance(subs, list) and subs and isinstance(subs[0], dict):
-            return _opt(subs[0].get("placedShare"))
+        if isinstance(subs, list):
+            for sub in subs:
+                if isinstance(sub, dict):
+                    val = _opt(sub.get("placedShare"))
+                    if val is not None:
+                        return val
+        return _opt(params.get("placedShare"))
     return _opt(params.get("placedShare"))
 
 
@@ -141,9 +162,18 @@ def contract_signed_line(deal: Any) -> float | None:
     """The signed line typed for the contract: what a layer with no line of its own uses.
 
     ``deal.signed_line`` is the limit-weighted average of the layers, so it is only used
-    for an object that does not carry the typed line."""
+    for an object that does not carry the typed line. When ``contract_signed_line_set`` is
+    explicitly False, the contract has no signed line yet (TBD -> None)."""
+    if getattr(deal, "contract_signed_line_set", None) is False:
+        return None
     typed = _opt(getattr(deal, "contract_signed_line", None))
-    return typed if typed is not None else _opt(getattr(deal, "signed_line", None))
+    if typed is not None:
+        return typed
+    # Distinguish explicit None on contract_signed_line when profile explicitly marks unset
+    prof = getattr(deal, "profile", None)
+    if prof is not None and getattr(prof, "contract_signed_line_set", None) is False:
+        return None
+    return _opt(getattr(deal, "signed_line", None))
 
 
 def contract_written_line(deal: Any) -> float | None:
@@ -244,20 +274,20 @@ def _counts_in_bound_totals(deal: Any, node: Any) -> bool:
     return layer_counts_in_bound_totals(_status(deal), _params(node))
 
 
-def signed_line_only(deal: Any) -> bool:
-    """Bound, planned and closed deals use the signed line only."""
-    return _status(deal) in _SIGNED_STATUSES
+def signed_line_only(deal: Any, node: Any | None = None) -> bool:
+    """Bound, planned and closed deals/layers use the signed line only."""
+    return _effective_status(deal, node) in _SIGNED_STATUSES
 
 
 def tower_amounts(deal: Any, node: Any) -> tuple[float, float, float, float, float] | None:
     """An open tower with each tranche on its own line: share, premium at 100%, our premium,
     limit at 100%, our limit. None for any other layer, and for a tower of a bound, planned or
-    closed deal, which stays on its first tranche's signed line."""
-    if _node_type(node) != "CASCADING_TOWER" or signed_line_only(deal):
+    closed deal, which stays on its signed line."""
+    if _node_type(node) != "CASCADING_TOWER" or signed_line_only(deal, node):
         return None
     subs = _params(node).get("layers")
     tranches = [t for t in subs if isinstance(t, dict)] if isinstance(subs, list) else []
-    if not tranches or layer_share(deal, tranche_node(node, tranches[0]))[0] is None:
+    if not tranches or all(layer_share(deal, tranche_node(node, t))[0] is None for t in tranches):
         return None
     from app.engine.pricing_link import cascade_participation
 
@@ -265,49 +295,81 @@ def tower_amounts(deal: Any, node: Any) -> tuple[float, float, float, float, flo
 
 
 def layer_share(deal: Any, node: Any | None = None) -> tuple[float | None, str, str]:
-    """Return (share, basis, label) for one layer, or for the programme when node is None."""
-    status = _status(deal)
+    """Return (share, basis, label) for one layer, or for the programme when node is None.
+
+    Rule 1 (explicit 0% vs TBD null):
+    - An explicit signed line (including 0.0%) is authoritative and never falls back.
+    - Only None (not signed yet / TBD) falls back to estimatedSignedLine, then writtenLine.
+    """
+    status = _effective_status(deal, node)
     tower = tower_amounts(deal, node)
     if tower is not None:
         ruled = [layer_share(deal, tranche_node(node, t))[1:] for t in _params(node)["layers"] if isinstance(t, dict)]
         return tower[0], ruled[0][0], ruled[0][1] if len(set(ruled)) == 1 else "Our share"
     params = _params(node) if node is not None else {}
-    placed = _placed_share(node) if node is not None else None
-    if placed is None:
-        placed = _unlined_layer_share(deal) if node is not None else _opt(getattr(deal, "signed_line", None))
+    own_placed = _placed_share(node) if node is not None else None
+    explicit_unsigned_layer = node is not None and "placedShare" in params and own_placed is None
+    if own_placed is not None:
+        placed: float | None = own_placed
+    elif explicit_unsigned_layer:
+        placed = None
+    elif node is not None:
+        placed = _unlined_layer_share(deal)
+    else:
+        if getattr(deal, "contract_signed_line_set", None) is False or (
+            getattr(deal, "profile", None) is not None
+            and getattr(getattr(deal, "profile", None), "contract_signed_line_set", None) is False
+        ):
+            placed = None
+        else:
+            placed = _opt(getattr(deal, "signed_line", None))
     layer_est = _opt(params.get("estimatedSignedLine")) if node is not None else None
     programme_est = _opt(getattr(deal, "estimated_signed_line", None))
     estimated = layer_est if layer_est is not None else programme_est
-    own_written = written = _written_share(node) if node is not None else None
-    if written is None:
+    own_written = _written_share(node) if node is not None else None
+    explicit_no_written = node is not None and "writtenLine" in params and own_written is None
+    if own_written is not None:
+        written: float | None = own_written
+    elif explicit_no_written:
+        written = None
+    else:
         written = contract_written_line(deal) if node is not None else _opt(getattr(deal, "written_line", None))
 
     if status in _SIGNED_STATUSES:
         label = "Planned line" if status == "PLANNED" else "Signed line"
-        return placed, "SIGNED", label
-    if placed is not None and placed > _DUST:
+        if own_placed is not None:
+            bound_placed: float | None = own_placed
+        elif explicit_unsigned_layer:
+            bound_placed = 0.0
+        elif node is not None:
+            unlined = _unlined_layer_share(deal)
+            bound_placed = unlined if unlined is not None else _opt(getattr(deal, "signed_line", None))
+        else:
+            bound_placed = _opt(getattr(deal, "signed_line", None))
+        return bound_placed, "SIGNED", label
+    if placed is not None:
         return placed, "SIGNED", "Signed line"
     if estimated is not None:
         return estimated, "ESTIMATED_SIGNED", "Estimated signed line"
-    if own_written is None and node is not None and _placed_share(node) is not None:
-        if (_opt(getattr(deal, "signed_line", None)) or 0.0) > _DUST:
-            return placed, "SIGNED", "Signed line"
     if written is not None:
         return written, "WRITTEN", "Written line"
-    if placed is not None:
-        return placed, "SIGNED", "Signed line"
+    if explicit_unsigned_layer and explicit_no_written:
+        return 0.0, "SIGNED", "Signed line"
     return None, "SIGNED", "Signed line"
 
 
 def tranche_node(node: Any, tranche: dict[str, Any]) -> Any:
     """One tranche of a tower, for ``layer_share``: its own lines, else those typed on the tower."""
-    shared = {k: v for k, v in _params(node).items() if k in ("estimatedSignedLine", "writtenLine", "authorizedLine")}
+    shared = {
+        k: v
+        for k, v in _params(node).items()
+        if k in ("estimatedSignedLine", "writtenLine", "authorizedLine", "status")
+    }
     return SimpleNamespace(params={**shared, **tranche}, node_type="OCC_XL")
 
 
 def state_layer_line(node: Any, line: float) -> None:
-    """Put a what-if line on a layer, on every tranche of a tower. Zero means zero here, so the
-    estimate is set too: on an open deal a signed line of zero alone can mean "not signed yet"."""
+    """Put a what-if line on a layer, on every tranche of a tower."""
     lines = {"placedShare": line, "estimatedSignedLine": line}
     node.params = {**_params(node), **lines}
     if _node_type(node) == "CASCADING_TOWER":

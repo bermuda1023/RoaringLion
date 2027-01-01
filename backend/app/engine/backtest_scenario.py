@@ -37,7 +37,33 @@ class _BookAsIf:
         self._known: set[str] | None = None
 
     def premium(self) -> float:
-        return sum(p.deposit_premium * p.signed_line * self.rates[p.programme_id] for p in self.programmes)
+        """Net book premium across active layers using per-layer participation and brokerage (`H-11.4`)."""
+        from app.engine.pricing_link import LAYER_NODE_TYPES, _node_brokerage_pct, book_participation
+        from app.models.enums import is_hedge_direction
+        from app.services.layer_bind import layer_counts_in_bound_totals
+        from app.services.our_share import layer_our_amount
+
+        total = 0.0
+        for p in self.programmes:
+            rate = self.rates[p.programme_id]
+            is_hedge = is_hedge_direction(p.direction)
+            sign = -1.0 if is_hedge else 1.0
+            default_brok = 0.0 if is_hedge else float(getattr(p, "brokerage_pct", 0.0) or 0.0)
+            layer_nodes = [
+                n
+                for n in p.graph.nodes
+                if n.node_type in LAYER_NODE_TYPES and layer_counts_in_bound_totals(p.status, n.params or {})
+            ]
+            if layer_nodes:
+                for node in layer_nodes:
+                    ours = layer_our_amount(p, node)
+                    prem_ours = float(ours.our_premium or 0.0)
+                    brok = 0.0 if is_hedge else _node_brokerage_pct(node, is_hedge=False, default_brokerage=default_brok)
+                    total += sign * prem_ours * (1.0 - brok) * rate
+            else:
+                share = float(book_participation(None, p)[0] or 0.0)
+                total += sign * float(p.deposit_premium) * share * (1.0 - default_brok) * rate
+        return total
 
     def _known_keys(self, rows: list[DeterministicLossRow]) -> set[str] | None:
         """Keys of any deal's loss table. An event in a state only one deal has modelled is valid for the book."""

@@ -16,8 +16,6 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Saved uplifts from before this update | They were fitted with the old rules | Recalibrate them |
 | Claims typed before this update on a deal not in dollars | They were stored as dollars | Type them again |
 | Aggregate layers in the layer-loss calibration | Always | The fit does not reach its target. The note on screen says so |
-| Reverse stress and backtest | The book holds outwards covers | Cover amounts are added with the same sign as inwards business |
-| Cascading tower whose tranches have different own lines | Bound, planned or closed deals. An open deal uses each tranche's line everywhere | The layer row, dossier and price use the first tranche's line for loss, premium and limit, while the optimizer and the book use each tranche's own loss. On one made-up tower at 40% and 0% the loss was 1.62 and 0.61. Give every tranche one line before it is bound |
 | `limit`, `attachment`, `depositPremium` or `rol` changed on the contract | Only a direct API call to `PUT /api/contracts/{id}`; no screen sends them | The contract shows the new terms and the layers keep the old ones, so loss and premium do not move. Change the terms on the layers |
 | A renewal that asks for a new limit, attachment, rate on line or signed line | Only a direct API call to `/renew`; the Renew button sends no terms | The new contract shows the new terms and its layers keep last year's. Change the terms on the layers |
 | A layer's own line is lost when the contract line passes through it | Direct API call only: a layer typed at 35%, the contract set to 35% and then to 20% | The layer ends at 20%. A layer at the contract's line follows it, and the platform cannot tell a typed 35% from an inherited one. Set the layer's line again |
@@ -25,7 +23,6 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Structure changed to ILW on a deal with several layers | Programs page | The layers keep their own terms but read the industry losses. Losses came out about 85% too low in one test. Do not switch such a deal |
 | Structure changed to ILW on a bound deal with one layer | Programs page | The deal stays bound but its layer goes back to quoted, and its estimated line and rate change are lost |
 | A layer changed on a deal whose saved mix uses a Pareto or burn loss | Layers & Lines | The model part of the mix is updated at once. The Pareto and burn parts are for the old terms until the mix panel in the Studio is opened, because only the screen works them out |
-| The small "Blend" loss ratio under a layer's loss ratio is wrong | Layers & Lines, a layer with a saved Pareto or burn weight and a line below 100% | It divides the model loss at our line, and the burn and Pareto loss at 100%, by the premium at 100%. The model part is too small. The loss ratio above it is right. Read from the code |
 | A model view sent with a loss table that does not exist | Direct API call only | It is accepted |
 | A frontier point can buy more retro layers than the cap | The server is very busy. Seen once in a test run with the cap at 2 and 3 layers bought; the same test passed on a quieter machine | The solve probably ran out of its time limit and kept an answer worked out without the cap. Count the layers, or run it again |
 | A layer sent with no line, next to a signed one, is filed as signed at its written line | Direct API call that creates a deal; the new-deal form always sends the lines | An estimate typed on that layer later does not count until its signed line is set to 0 |
@@ -39,7 +36,6 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | A slip that says "signed 20%" or "written 40%" without the word line or share, or "signed line (est.) 20%", is filed at written 100% | Text slips. A bare "signed 100%" can mean the whole placement, so it is not read as our line | Type the line on the review card |
 | A slip row that names another share before ours, such as "loss share 50% line 10%", is filed at the first one | Text slips | Correct the line on the review card |
 | A sheet that states signed 0% and written 0% is filed at written 100% | Always | Correct the written line on the review card |
-| Quota share rows in the Excel tear sheet show a limit of 0 | The quota share has only an event cap or no cap. Seen by the reviewer on a test deal | Read the limit on the layer page |
 | Optimizer run by deal, open surplus deal with two layers that state no limit | Direct API call only; the screen runs by layer | The deal's limit is counted once per layer, 160 where 80 is right |
 
 ## 2. Can block a page
@@ -73,6 +69,5 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 
 ## 5. Waiting for a decision
 
-- **Fund capital.** The optimizer and the gross-to-net card read it in the book's currency. Every other page reads it in dollars. The optimizer page says so.
 - **Two loss ratios for one deal.** The contract page divides the loss by premium plus expected reinstatement premium, as the user manual says. Deal analytics and the Excel tear sheet divide by premium alone. One test deal shows 32.7% and 34.1%. Loss, premium and profit are the same.
-- **Screens that still print `$` for any currency:** the gross-to-net card, revaluation, saved optimizer runs and optimizer conflicts.
+- **Screens that still print `$` for any currency:** saved optimizer runs and optimizer conflicts.

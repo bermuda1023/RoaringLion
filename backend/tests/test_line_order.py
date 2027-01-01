@@ -56,21 +56,24 @@ def full_loss() -> float:
         (0.2, {"estimatedSignedLine": 0.15}, (0.15, "ESTIMATED_SIGNED")),
         (None, {}, (0.5, "WRITTEN")),
         (None, {"writtenLine": None}, (0.0, "SIGNED")),  # no written line of its own either
+        (0.2, {"placedShare": 0.0}, (0.0, "SIGNED")),  # explicit 0% signed stays 0%
     ],
 )
 def test_an_unsigned_layer_of_a_partly_signed_deal(deal_estimate, own, want):
     deal = NS(status="QUOTED", signed_line=0.25, estimated_signed_line=deal_estimate, written_line=0.5, graph=NS(nodes=[], edges=[]))
-    node = NS(node_id="L", node_type="OCC_XL", params={"placedShare": 0.0, "writtenLine": 0.5, **own})
+    node = NS(node_id="L", node_type="OCC_XL", params={"placedShare": None, "writtenLine": 0.5, **own})
     assert layer_share(deal, node)[:2] == want
 
 
-# signed, estimated, written -> the line in use on an open deal
+# signed (None = TBD, 0.0 = explicit 0%), estimated, written -> the line in use on an open deal
 ORDER = [
     (0.3, 0.2, 0.5, 0.3, "SIGNED"),
     (0.3, None, 0.5, 0.3, "SIGNED"),
-    (0.0, 0.2, 0.5, 0.2, "ESTIMATED_SIGNED"),
-    (0.0, 0.0, 0.5, 0.0, "ESTIMATED_SIGNED"),
-    (0.0, None, 0.5, 0.5, "WRITTEN"),
+    (0.0, 0.2, 0.5, 0.0, "SIGNED"),
+    (0.0, None, 0.5, 0.0, "SIGNED"),
+    (None, 0.2, 0.5, 0.2, "ESTIMATED_SIGNED"),
+    (None, 0.0, 0.5, 0.0, "ESTIMATED_SIGNED"),
+    (None, None, 0.5, 0.5, "WRITTEN"),
 ]
 
 
@@ -79,14 +82,18 @@ ORDER = [
 def test_the_order_on_an_open_deal_and_only_signed_once_bound(on_layer, signed, estimated, written, line, basis):
     own = {"placedShare": signed, "estimatedSignedLine": estimated, "writtenLine": written} if on_layer else {}
     deal = NS(
-        status="QUOTED", signed_line=0.0 if on_layer else signed, written_line=0.9 if on_layer else written,
-        estimated_signed_line=None if on_layer else estimated, graph=NS(nodes=[], edges=[]),
+        status="QUOTED",
+        signed_line=0.0 if (on_layer or signed is None) else signed,
+        contract_signed_line_set=(False if (on_layer or signed is None) else True),
+        written_line=0.9 if on_layer else written,
+        estimated_signed_line=None if on_layer else estimated,
+        graph=NS(nodes=[], edges=[]),
     )
     node = NS(node_id="L", node_type="OCC_XL", params=own)
     assert layer_share(deal, node)[:2] == (line, basis)
     for status in ("BOUND", "BOUND_FOR_OPS", "PLANNED"):
         deal.status = status
-        assert layer_share(deal, node)[:2] == (signed, "SIGNED")
+        assert layer_share(deal, node)[:2] == (0.0 if signed is None else signed, "SIGNED")
 
 
 @pytest.mark.parametrize("signed, estimated, written, line, basis", ORDER)
@@ -118,7 +125,7 @@ def test_every_page_uses_that_line(full_loss, signed, estimated, written, line, 
 
 
 def test_a_branch_sets_the_line_of_an_open_deal_also_to_zero():
-    pid = _make("QUOTED", signedLine=0.0, estimatedSignedLine=0.2, writtenLine=0.5)
+    pid = _make("QUOTED", signedLine=None, estimatedSignedLine=0.2, writtenLine=0.5)
     deal = CONTRACT_STORE.get_contract(pid)
     for line in (0.35, 0.0):
         moved = apply_branch_overrides([deal], NS(excluded_programme_ids=[], signed_line_overrides={pid: line}, sim_set_overrides={}))[0]
@@ -128,7 +135,7 @@ def test_a_branch_sets_the_line_of_an_open_deal_also_to_zero():
 
 
 def test_the_tail_view_keeps_a_solved_line_of_zero():
-    pid = _make("QUOTED", signedLine=0.0, estimatedSignedLine=0.2, writtenLine=0.5)
+    pid = _make("QUOTED", signedLine=None, estimatedSignedLine=0.2, writtenLine=0.5)
     ids = [r["nodeId"] for r in client.get(f"/api/contracts/{pid}/layers").json()]
 
     def loss(*shares: float) -> float:
@@ -151,9 +158,9 @@ def test_each_tranche_of_an_open_tower_has_its_own_line():
 
     tower = NS(node_id="T", label="T", node_type=NodeType.CASCADING_TOWER, params={"estimatedSignedLine": 0.2, "layers": [
         {"occLimit": 10.0, "occAttachment": 0.0, "depositPremium": 2.0, "placedShare": 0.4},
-        {"occLimit": 30.0, "occAttachment": 10.0, "depositPremium": 3.0, "placedShare": 0.0},
+        {"occLimit": 30.0, "occAttachment": 10.0, "depositPremium": 3.0, "placedShare": None},
     ]})
-    deal = NS(status="QUOTED", signed_line=0.0, estimated_signed_line=None, written_line=0.5, graph=NS(nodes=[tower], edges=[]))
+    deal = NS(status="QUOTED", signed_line=0.0, contract_signed_line_set=False, estimated_signed_line=None, written_line=0.5, graph=NS(nodes=[tower], edges=[]))
     assert _applied_shares(tower, deal) == [0.4, 0.2]
     share, _, premium, _, limit = book_participation(tower, deal)
     assert (share, premium, limit) == pytest.approx((0.25, 1.4, 10.0))
@@ -162,11 +169,17 @@ def test_each_tranche_of_an_open_tower_has_its_own_line():
 
 
 def test_a_deal_with_every_layer_at_zero_is_not_signed_whatever_the_contract_line_says():
-    """The typed contract line has no layer left to go on, so the deal's own line is zero."""
+    """Explicit 0% signed line holds 0%; clearing every layer to None unsigns and falls back to written."""
     pid = _make("QUOTED", signedLine=0.35, writtenLine=0.5)
     ids = [r["nodeId"] for r in client.get(f"/api/contracts/{pid}/layers").json()]
     version = client.get(f"/api/contracts/{pid}/dossier").json()["contract"]["version"]
-    res = client.put(f"/api/contracts/{pid}/layers", json={"expectedVersion": version, "layers": [{"nodeId": i, "signedLine": 0.0} for i in ids]})
+    res_zero = client.put(f"/api/contracts/{pid}/layers", json={"expectedVersion": version, "layers": [{"nodeId": i, "signedLine": 0.0} for i in ids]})
+    assert res_zero.status_code == 200, res_zero.text
+    rows_zero = client.get(f"/api/contracts/{pid}/layers").json()
+    assert [r["ourShare"] for r in rows_zero] == [0.0, 0.0]
+
+    version = client.get(f"/api/contracts/{pid}/dossier").json()["contract"]["version"]
+    res = client.put(f"/api/contracts/{pid}/layers", json={"expectedVersion": version, "layers": [{"nodeId": i, "signedLine": None} for i in ids]})
     assert res.status_code == 200, res.text
     rows = client.get(f"/api/contracts/{pid}/layers").json()
     line = client.get(f"/api/programmes/{pid}/deal-analytics").json()["views"]["ADJUSTED"]["programmeLine"]

@@ -291,10 +291,32 @@ pub fn betainc_reg(x: f64, a: f64, b: f64, ln_beta: f64) -> f64 {
     }
 }
 
-/// Exact inverse Beta CDF via monotone 52-step bisection (~2e-16 precision on `[0, 1]`).
+/// Exact inverse Beta CDF via monotone bisection, with log-space refinement for extreme
+/// small-`a` EQ distributions where the quantile lies below `1e-12`.
 #[inline]
 pub fn beta_ppf(u: f64, a: f64, b: f64, ln_beta: f64) -> f64 {
     let uc = u.clamp(1e-12, 1.0 - 1e-12);
+    // For tiny shape parameter `a < 1`, standard [0, 1] bisection bottoms out at 2^-53 while
+    // I_{2^-52}(a, b) can exceed 0.85. Bisect in log(x) when the quantile lies below 1e-12.
+    if a < 1.0 && betainc_reg(1e-12, a, b, ln_beta) >= uc {
+        let mut lo_ln = -700.0_f64;
+        let mut hi_ln = (1e-12_f64).ln();
+        for _ in 0..48 {
+            let mid_ln = 0.5 * (lo_ln + hi_ln);
+            let x = mid_ln.exp();
+            if x <= 0.0 {
+                lo_ln = mid_ln;
+                continue;
+            }
+            let cdf = betainc_reg(x, a, b, ln_beta);
+            if cdf < uc {
+                lo_ln = mid_ln;
+            } else {
+                hi_ln = mid_ln;
+            }
+        }
+        return (0.5 * (lo_ln + hi_ln)).exp();
+    }
     let mut lo = 0.0_f64;
     let mut hi = 1.0_f64;
     for _ in 0..52 {
@@ -451,26 +473,23 @@ pub fn elt_input_report_core(
     Ok(rep)
 }
 
-/// Day for the `rep`-th repeat of an event inside one trial (`rep` 0 is the first hit).
+/// Distinct synthetic event ID for the `rep`-th repeat hit of `eid` in one trial (`rep == 0`
+/// keeps `eid` unchanged).
 ///
-/// The first hit keeps the catalogue day. Repeats walk forward one day at a time
-/// to day 365, then backward from the day before the catalogue day. `None` means
-/// the year has run out of free days.
+/// Keeping the true catalogue `day_of_year` intact prevents repeat compound-Poisson hits from
+/// spilling across `DATE_WINDOW_FILTER` boundaries or inverting order at day 365/366, while
+/// tagging bit 62 keeps every value strictly positive in signed `i64` (Parquet/NumPy-safe)
+/// and identical across all areas and deals sharing the catalogue.
 #[inline]
-fn repeat_day(day: u16, rep: usize) -> Option<u16> {
+pub fn repeat_event_id(eid: u64, rep: usize) -> u64 {
     if rep == 0 {
-        return Some(day);
+        return eid;
     }
-    let fwd = if day < 365 { (365 - day) as usize } else { 0 };
-    if rep <= fwd {
-        return Some(day + rep as u16);
-    }
-    let back = rep - fwd;
-    let base = day.min(366) as usize;
-    if back < base {
-        Some((base - back) as u16)
+    if eid < (1u64 << 46) && rep < (1usize << 16) {
+        (1u64 << 62) | ((rep as u64) << 46) | eid
     } else {
-        None
+        (splitmix64(eid ^ (rep as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) & ((1u64 << 62) - 1))
+            | (1u64 << 62)
     }
 }
 
@@ -482,86 +501,66 @@ fn repeat_day(day: u16, rep: usize) -> Option<u16> {
 /// `s = StdDevI + StdDevC`. This picks `q` so that the SD of the total is
 /// `sqrt(sum StdDevI^2) + sum StdDevC`.
 ///
-/// One number is solved for, along a path that never lowers any row:
-/// - first half: `q = w^theta` with `w = StdDevC / s`, from "only fully
-///   correlated rows follow" (`theta` large) to "every row with some StdDevC
-///   follows" (`theta` 0). Rows with more correlated SD follow more often.
-/// - second half: rows with no StdDevC start to follow too, up to "all follow".
-///   This is only reached when the rule asks for more than the first half gives.
+/// Because `want >= (sum StdDevC)^2 - sum StdDevC^2` holds identically for all
+/// non-negative `(StdDevI, StdDevC)`, parameterizing `q_j(t) = w_j + t * (1 - w_j)`
+/// with `w_j = StdDevC_j / (StdDevI_j + StdDevC_j)` on `t in [0, 1]` is strictly
+/// monotone, preserves `q_j = 1.0` continuously for fully-correlated rows (no cliff),
+/// and never forces mostly-independent rows to `q = 1.0`.
 fn tie_probabilities(sdi: &[f64], sdc: &[f64], out: &mut [f64]) {
     let k = sdi.len();
     let mut sum_s = 0.0_f64;
     let mut sum_s2 = 0.0_f64;
     let mut sum_i2 = 0.0_f64;
     let mut sum_c = 0.0_f64;
+    let mut w = vec![0.0_f64; k];
     for j in 0..k {
         let s = sdi[j] + sdc[j];
         sum_s += s;
         sum_s2 += s * s;
         sum_i2 += sdi[j] * sdi[j];
         sum_c += sdc[j];
-        out[j] = 0.0;
+        w[j] = if s > 0.0 {
+            (sdc[j] / s).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        out[j] = w[j];
     }
     let target_sd = sum_i2.sqrt() + sum_c;
     let want = target_sd * target_sd - sum_s2;
     let most = sum_s * sum_s - sum_s2;
-    if !(most > 0.0) || !(want > 1e-12 * sum_s2) {
+    if !(most > 0.0) || !(sum_c > 0.0) {
+        for j in 0..k {
+            out[j] = w[j];
+        }
         return;
     }
     if want >= most * (1.0 - 1e-12) {
         for j in 0..k {
-            if sdi[j] + sdc[j] > 0.0 {
-                out[j] = 1.0;
-            }
+            out[j] = if sdi[j] + sdc[j] > 0.0 { 1.0 } else { 0.0 };
         }
         return;
     }
-    // ln(w) per row; rows with no SD never follow and add nothing.
-    let lnw: Vec<f64> = (0..k)
-        .map(|j| {
-            let s = sdi[j] + sdc[j];
-            if s > 0.0 && sdc[j] > 0.0 {
-                (sdc[j] / s).min(1.0).ln()
-            } else {
-                f64::NEG_INFINITY
-            }
-        })
-        .collect();
-    let q_at = |x: f64, j: usize| -> f64 {
-        let s = sdi[j] + sdc[j];
-        if !(s > 0.0) {
-            return 0.0;
-        }
-        let l = lnw[j];
-        if x <= 1.0 {
-            if l == f64::NEG_INFINITY {
-                0.0
-            } else if l >= 0.0 {
-                1.0
-            } else if x <= 0.0 {
-                0.0
-            } else {
-                (l * (1.0 - x) / x).exp()
-            }
-        } else if l == f64::NEG_INFINITY {
-            x - 1.0
-        } else {
-            1.0
-        }
-    };
-    let cross_at = |x: f64| -> f64 {
+    let cross_at = |t: f64| -> f64 {
         let mut a = 0.0_f64;
         let mut b = 0.0_f64;
         for j in 0..k {
-            let qs = q_at(x, j) * (sdi[j] + sdc[j]);
-            a += qs;
-            b += qs * qs;
+            let s = sdi[j] + sdc[j];
+            if s > 0.0 {
+                let q = w[j] + t * (1.0 - w[j]);
+                let qs = q * s;
+                a += qs;
+                b += qs * qs;
+            }
         }
         a * a - b
     };
+    if want <= cross_at(0.0) + 1e-15 * sum_s2 {
+        return;
+    }
     let mut lo = 0.0_f64;
-    let mut hi = 2.0_f64;
-    for _ in 0..48 {
+    let mut hi = 1.0_f64;
+    for _ in 0..52 {
         let mid = 0.5 * (lo + hi);
         if cross_at(mid) < want {
             lo = mid;
@@ -569,9 +568,14 @@ fn tie_probabilities(sdi: &[f64], sdc: &[f64], out: &mut [f64]) {
             hi = mid;
         }
     }
-    let x = 0.5 * (lo + hi);
+    let t = 0.5 * (lo + hi);
     for j in 0..k {
-        out[j] = q_at(x, j).clamp(0.0, 1.0);
+        let s = sdi[j] + sdc[j];
+        out[j] = if s > 0.0 {
+            (w[j] + t * (1.0 - w[j])).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 }
 
@@ -741,7 +745,10 @@ pub fn simulate_elt_beta_keyed_core(
     let (ex_ev, ex_tr, ex_dy, ex_zc): (&[u64], &[u32], &[u16], &[f64]) = if e_len == 0 {
         (&[], &[], &[], &[])
     } else {
-        let already_sorted = existing_occ_events.windows(2).all(|w| w[0] <= w[1]);
+        let already_sorted = (0..e_len.saturating_sub(1)).all(|i| {
+            (existing_occ_events[i], existing_occ_trials[i])
+                <= (existing_occ_events[i + 1], existing_occ_trials[i + 1])
+        });
         if already_sorted {
             (
                 existing_occ_events,
@@ -851,21 +858,7 @@ pub fn simulate_elt_beta_keyed_core(
             for _ in 0..total {
                 z_corr.push(rng.next_normal());
             }
-            let mut days_v = Vec::with_capacity(total);
-            let mut rep = 0usize;
-            for k in 0..total {
-                rep = if k > 0 && trials[k] == trials[k - 1] { rep + 1 } else { 0 };
-                match repeat_day(day, rep) {
-                    Some(d) => days_v.push(d),
-                    None => {
-                        return Err(format!(
-                            "ELT EventID {eid} (annual rate {rate}) lands more than 365 times in one \
-                             simulated year. Each occurrence needs its own day of year, so one event \
-                             can occur at most 365 times a year. Lower the rate or split the event."
-                        ));
-                    }
-                }
-            }
+            let days_v = vec![day; total];
             Ok(Some(EventOccSlice {
                 event_id: eid,
                 trials,
@@ -1032,7 +1025,16 @@ pub fn simulate_elt_beta_keyed_core(
                 losses_out.resize(total, mean);
             }
 
-            let ev_out = vec![eid; total];
+            let mut ev_out = Vec::with_capacity(total);
+            let mut rep = 0usize;
+            for k in 0..total {
+                rep = if k > 0 && tr_slice[k] == tr_slice[k - 1] {
+                    rep + 1
+                } else {
+                    0
+                };
+                ev_out.push(repeat_event_id(eid, rep));
+            }
             let rp_out = vec![rp_ids[i]; total];
             (
                 tr_slice.to_vec(),
@@ -1109,41 +1111,38 @@ pub fn simulate_elt_beta_keyed_core(
     })
 }
 
-/// Sum losses per occurrence `(trial_id, event_id, day)`, sorted by that key.
-/// With no day column the day part of the key is 0 for every row.
+/// Sum losses and row counts per occurrence `(trial_id, event_id)`, sorted by that key.
 fn sum_by_occurrence_sorted(
     trials: &[u32],
     events: &[u64],
-    days: Option<&[u16]>,
     losses: &[f64],
-) -> Vec<((u32, u64, u16), f64)> {
+) -> Vec<((u32, u64), (f64, usize))> {
     let n = losses.len();
     if n == 0 {
         return Vec::new();
     }
-    let key = |i: usize| (trials[i], events[i], days.map_or(0u16, |d| d[i]));
+    let key = |i: usize| (trials[i], events[i]);
     let mut order: Vec<usize> = (0..n).collect();
     order.par_sort_unstable_by_key(|&i| key(i));
 
-    let mut out: Vec<((u32, u64, u16), f64)> = Vec::new();
+    let mut out: Vec<((u32, u64), (f64, usize))> = Vec::new();
     let mut i = 0usize;
     while i < n {
         let k = key(order[i]);
         let mut sum = 0.0_f64;
+        let mut cnt = 0usize;
         while i < n && key(order[i]) == k {
             sum += losses[order[i]];
+            cnt += 1;
             i += 1;
         }
-        out.push((k, sum));
+        out.push((k, (sum, cnt)));
     }
     out
 }
 
 /// Parallel Rust reconciliation: scales area-level losses so `sum(areas) == portfolio ALL`
 /// on every matching `(trial_id, event_id)` pair. Zero Python dict overhead at 20M+ rows.
-///
-/// This form has no day column, so two occurrences of one event in one trial are
-/// scaled together. Product code calls `reconcile_area_yelt_to_all_occurrences_core`.
 pub fn reconcile_area_yelt_to_all_core(
     area_trials: &[u32],
     area_events: &[u64],
@@ -1165,8 +1164,8 @@ pub fn reconcile_area_yelt_to_all_core(
 }
 
 /// Scale area-level losses so the areas add up to the portfolio ALL loss on every
-/// matching occurrence `(trial_id, event_id, day_of_year)`. Give the day columns for
-/// both tables or for neither.
+/// matching occurrence `(trial_id, event_id)`. Day columns are validated if provided
+/// for backwards API compatibility, while matching ignores day differences between Area and ALL.
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_area_yelt_to_all_occurrences_core(
     area_trials: &[u32],
@@ -1197,21 +1196,24 @@ pub fn reconcile_area_yelt_to_all_occurrences_core(
     }
 
     let (all_totals, area_totals) = rayon::join(
-        || sum_by_occurrence_sorted(all_trials, all_events, all_days, all_losses),
-        || sum_by_occurrence_sorted(area_trials, area_events, area_days, area_losses),
+        || sum_by_occurrence_sorted(all_trials, all_events, all_losses),
+        || sum_by_occurrence_sorted(area_trials, area_events, area_losses),
     );
 
     let out: Vec<f64> = (0..area_losses.len())
         .into_par_iter()
         .map(|i| {
-            let key = (area_trials[i], area_events[i], area_days.map_or(0u16, |d| d[i]));
+            let key = (area_trials[i], area_events[i]);
             let base = area_losses[i];
             if let Ok(all_pos) = all_totals.binary_search_by_key(&key, |&(k, _)| k) {
-                let target = all_totals[all_pos].1;
+                let target = all_totals[all_pos].1 .0;
                 if let Ok(area_pos) = area_totals.binary_search_by_key(&key, |&(k, _)| k) {
-                    let denom = area_totals[area_pos].1;
+                    let (denom, cnt) = area_totals[area_pos].1;
                     if denom > 1e-15 {
                         return base * (target / denom);
+                    } else if target > 0.0 && cnt > 0 {
+                        // Extreme small-a Beta draws underflowed all areas; distribute evenly rather than dropping ALL loss.
+                        return target / (cnt as f64);
                     }
                 }
             }
@@ -1497,35 +1499,12 @@ mod tests {
     }
 
     #[test]
-    fn test_repeat_day_walks_forward_then_backward() {
-        assert_eq!(repeat_day(200, 0), Some(200));
-        assert_eq!(repeat_day(200, 1), Some(201));
-        assert_eq!(repeat_day(200, 165), Some(365));
-        assert_eq!(repeat_day(200, 166), Some(199));
-        assert_eq!(repeat_day(200, 364), Some(1));
-        assert_eq!(repeat_day(200, 365), None);
-        assert_eq!(repeat_day(365, 1), Some(364));
-        assert_eq!(repeat_day(366, 1), Some(365));
-        assert_eq!(repeat_day(366, 365), Some(1));
-        assert_eq!(repeat_day(366, 366), None);
-        assert_eq!(repeat_day(1, 364), Some(365));
-        assert_eq!(repeat_day(1, 365), None);
-        // Every day handed out for one catalogue day is different.
-        for day in [1u16, 2, 200, 364, 365, 366] {
-            let mut seen = std::collections::HashSet::new();
-            let mut rep = 0usize;
-            while let Some(d) = repeat_day(day, rep) {
-                assert!((1..=366).contains(&d));
-                assert!(seen.insert(d), "day {d} handed out twice for catalogue day {day}");
-                rep += 1;
-            }
-            assert!(rep >= 365);
-        }
-    }
-
-    #[test]
-    fn test_repeat_hits_of_one_event_each_get_their_own_day() {
-        // One event at rate 1.0: about a quarter of the trials see it twice or more.
+    fn test_repeat_event_id_is_distinct_and_keeps_catalogue_day() {
+        assert_eq!(repeat_event_id(7, 0), 7);
+        assert_ne!(repeat_event_id(7, 1), 7);
+        assert_ne!(repeat_event_id(7, 1), repeat_event_id(7, 2));
+        assert!(repeat_event_id(7, 1) < (1u64 << 63));
+        // One event at rate 1.0: repeats keep catalogue day 200 and get distinct synthetic event_ids.
         let sim = sim_keyed(
             &[7u64], &[1.0], &[20.0], &[3.0], &[3.0], &[50.0], &[200u16], &[0i32], 4_000, None,
         )
@@ -1535,13 +1514,13 @@ mod tests {
         let mut keys = std::collections::HashSet::new();
         let mut repeats = 0usize;
         for k in 0..n {
-            assert!(keys.insert((sim.trial_ids[k], sim.event_ids[k], sim.day_of_year[k])));
+            assert_eq!(sim.day_of_year[k], 200, "catalogue day stays intact on repeats");
+            assert!(keys.insert((sim.trial_ids[k], sim.event_ids[k])));
             if k > 0 && sim.trial_ids[k] == sim.trial_ids[k - 1] {
-                // Rows are sorted by (trial, day): a repeat is on the next day.
-                assert_eq!(sim.day_of_year[k], sim.day_of_year[k - 1] + 1);
+                assert_ne!(sim.event_ids[k], 7);
                 repeats += 1;
             } else {
-                assert_eq!(sim.day_of_year[k], 200, "the first hit keeps the catalogue day");
+                assert_eq!(sim.event_ids[k], 7, "the first hit keeps the catalogue event_id");
             }
         }
         // Poisson(1): repeats per trial average e^-1 = 0.368.
@@ -1726,15 +1705,16 @@ mod tests {
     }
 
     #[test]
-    fn test_reconcile_scales_each_occurrence_on_its_own_when_days_are_given() {
-        // Trial 1, event 9 hits twice: day 200 (areas 6 + 4, ALL 20) and day 201 (areas 3 + 1, ALL 2).
+    fn test_reconcile_scales_each_occurrence_on_its_own_by_event_id() {
+        // Trial 1: event 9 (areas 6 + 4, ALL 20) and repeat event repeat_event_id(9, 1) (areas 3 + 1, ALL 2).
+        let e1 = repeat_event_id(9, 1);
         let a_tr = [1u32, 1, 1, 1];
-        let a_ev = [9u64, 9, 9, 9];
-        let a_dy = [200u16, 200, 201, 201];
+        let a_ev = [9u64, 9, e1, e1];
+        let a_dy = [200u16, 200, 200, 200];
         let a_ls = [6.0, 4.0, 3.0, 1.0];
         let p_tr = [1u32, 1];
-        let p_ev = [9u64, 9];
-        let p_dy = [200u16, 201];
+        let p_ev = [9u64, e1];
+        let p_dy = [200u16, 200];
         let p_ls = [20.0, 2.0];
         let out = reconcile_area_yelt_to_all_occurrences_core(
             &a_tr, &a_ev, Some(&a_dy), &a_ls, &p_tr, &p_ev, Some(&p_dy), &p_ls,
@@ -1748,5 +1728,23 @@ mod tests {
             &a_tr, &a_ev, Some(&a_dy), &a_ls, &p_tr, &p_ev, None, &p_ls
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_tie_probabilities_no_cliff_and_no_independent_hijack() {
+        // H-02.1: 90%-independent FL row (sdi=9, sdc=1) + pure-indep GA row (sdi=1, sdc=0)
+        // must NOT lock FL to q=1.0!
+        let mut q = vec![0.0; 2];
+        tie_probabilities(&[9.0, 1.0], &[1.0, 0.0], &mut q);
+        assert!(q[0] < 0.25, "90%-independent row hijacked to q={}", q[0]);
+        assert!(q[1] > 0.0 && q[1] < 0.25);
+        // H-02.2: fully correlated row (sdi=0, sdc=100) + tiny independent row must stay at q=1.0 (no cliff).
+        tie_probabilities(&[0.0, 2e-12], &[100.0, 0.0], &mut q);
+        assert_eq!(q[0], 1.0);
+        // H-03.2: extreme small-a Beta PPF stays strictly > 0 below 1e-12.
+        let (a, b) = (0.0043, 43.4);
+        let lnb = ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b);
+        let x50 = beta_ppf(0.5, a, b, lnb);
+        assert!(x50 > 0.0 && x50 < 1e-12, "small-a median should be resolved in log space, got {x50}");
     }
 }

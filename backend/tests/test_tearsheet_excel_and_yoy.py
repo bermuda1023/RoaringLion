@@ -162,7 +162,7 @@ def test_quoted_estimated_line_deal_analytics_and_excel_rp_override_no_double_co
             "limit": 40.0,
             "attachment": 60.0,
             "depositPremium": 8.0,
-            "signedLine": 0.0,
+            "signedLine": None,
             "estimatedSignedLine": 0.1,
             "writtenLine": 0.1,
             "simSetId": "sim-synth-cat-v1-100k",

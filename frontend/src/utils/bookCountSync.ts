@@ -29,7 +29,10 @@ export function useBookCountSync(programmes: Answer<readonly unknown[]>, health:
     const once = (difference: string, keys: string[]) => {
       if (handled.current === difference) return;
       handled.current = difference;
-      for (const key of keys) void qc.invalidateQueries({ queryKey: [key] });
+      Promise.all(keys.map((key) => qc.invalidateQueries({ queryKey: [key] }))).catch(() => {
+        // Never permanently latch `handled` if a transient network error occurred (`H-15.3`).
+        if (handled.current === difference) handled.current = '';
+      });
     };
 
     if (typeof onServer === 'number' && listed !== onServer) {

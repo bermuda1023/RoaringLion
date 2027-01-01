@@ -939,7 +939,7 @@ def _compute_bound_gross_loss_vector(
     bound = [
         all_deals[c.programme_id]
         for c in all_contracts
-        if c.status == ProgrammeStatus.BOUND and c.direction == ContractDirection.ASSUMED and c.structure != StructureType.ILW
+        if c.status == ProgrammeStatus.BOUND and c.direction == ContractDirection.ASSUMED
     ]
     yelt = _active_master_yelt()
     vec = dispatch_bound_gross_loss(

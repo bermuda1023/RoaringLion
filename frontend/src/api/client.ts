@@ -88,6 +88,7 @@ export interface ProgrammeProfile {
   pricingAnalyst?: string | null;
   claimHandler?: string | null;
   offeredLine?: number | null;
+  contractSignedLineSet?: boolean | null;
   estimatedSignedPct: number;
   limitBasis: string;
   claimTrigger: string;

@@ -12,7 +12,7 @@ afterEach(() => {
 it('shows each line of an unsigned layer and edits them one by one', async () => {
   const layer = {
     layerCode: 'L1', name: 'Layer 1', layerType: 'OCC_XL', limit: 25, attachment: 50, depositPremium: 4.5, rol: 0.18,
-    writtenLine: 0.4, signedLine: 0, estimatedSignedLine: null, reinstatements: 1, confidence: 0.9,
+    writtenLine: 0.4, signedLine: null, estimatedSignedLine: null, reinstatements: 1, confidence: 0.9,
   };
   const draft = {
     draftId: 'sub-1', door: 'DROP_IN', status: 'PENDING_REVIEW', sourceFilename: 'a.txt', sourceFileType: 'TXT', sourceRef: 'a',
@@ -27,11 +27,11 @@ it('shows each line of an unsigned layer and edits them one by one', async () =>
   render(<SubmissionReviewCard draft={draft} onConfirmed={vi.fn()} onDiscarded={vi.fn()} />);
 
   const box = (name: string) => screen.getByLabelText(`${name} for L1`) as HTMLInputElement;
-  expect([box('Written line').value, box('Estimated signed line').value, box('Signed line').value]).toEqual(['40', '', '0']);
+  expect([box('Written line').value, box('Estimated signed line').value, box('Signed line').value]).toEqual(['40', '', '']);
   fireEvent.change(box('Signed line'), { target: { value: '30' } });
   fireEvent.change(box('Signed line'), { target: { value: '' } });
   fireEvent.change(box('Estimated signed line'), { target: { value: '12.5' } });
   fireEvent.click(screen.getByTestId('confirm-draft-btn'));
   await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
-  expect(confirm.mock.calls[0][1]?.extracted?.layers[0]).toMatchObject({ writtenLine: 0.4, estimatedSignedLine: 0.125, signedLine: 0 });
+  expect(confirm.mock.calls[0][1]?.extracted?.layers[0]).toMatchObject({ writtenLine: 0.4, estimatedSignedLine: 0.125, signedLine: null });
 });

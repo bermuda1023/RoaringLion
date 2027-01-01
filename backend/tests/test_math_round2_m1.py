@@ -46,14 +46,14 @@ def _f(x):
     return np.ascontiguousarray(x, dtype=np.float64)
 
 
-def _occurrence_dict(trial, event, day, loss) -> dict[tuple[int, int, int], float]:
-    out: dict[tuple[int, int, int], float] = defaultdict(float)
-    for t, e, d, v in zip(trial.tolist(), event.tolist(), day.tolist(), loss.tolist()):
-        out[(t, e, d)] += v
+def _occurrence_dict(trial, event, day, loss) -> dict[tuple[int, int], float]:
+    out: dict[tuple[int, int], float] = defaultdict(float)
+    for t, e, v in zip(trial.tolist(), event.tolist(), loss.tolist()):
+        out[(t, e)] += v
     return dict(out)
 
 
-def _layer_el(occs: dict[tuple[int, int, int], float], num_trials: int, att: float, lim: float) -> float:
+def _layer_el(occs: dict[tuple[int, int], float], num_trials: int, att: float, lim: float) -> float:
     """Expected loss of `lim` xs `att` per occurrence, no annual cap, by hand."""
     return sum(min(max(v - att, 0.0), lim) for v in occs.values()) / num_trials
 
@@ -91,22 +91,22 @@ def _kernel_uplift(table, rules, num_trials):
 
 
 def _brute_uplift(table, rules):
-    """The written rule, one occurrence at a time."""
+    """The written rule, one occurrence at a time (Rule 2: grouped strictly on (trial, event_id))."""
     t, e, d, rp, loss = table
-    groups: dict[tuple[int, int, int], list[int]] = defaultdict(list)
-    for i, key in enumerate(zip(t.tolist(), e.tolist(), d.tolist())):
+    groups: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for i, key in enumerate(zip(t.tolist(), e.tolist())):
         groups[key].append(i)
     out = np.zeros(len(loss))
     for rows in groups.values():
         now = {i: float(loss[i]) for i in rows if loss[i] > 0.0}
         size = None
         for r in rules:
-            pts = [(c["loss_threshold"], c["factor"]) for c in r["curve_points"]]
-            if pts and size is None:
-                size = sum(now.values())
             cover = [i for i in now if r["region_peril_id"] in (-1, int(rp[i]))]
             if not cover:
                 continue
+            pts = [(c["loss_threshold"], c["factor"]) for c in r["curve_points"]]
+            if pts and size is None:
+                size = sum(now.values())
             factor = float(np.interp(size, [p[0] for p in pts], [p[1] for p in pts])) if pts else 1.0
             for i in cover:
                 now[i] *= r["flat_severity_factor"] * factor
@@ -277,16 +277,16 @@ def test_both_python_modules_group_rows_the_same_way(with_days):
         if seed % 3 == 0:
             loss = loss - 15.0
         days = d if with_days else None
-        ref = _occurrence_dict(t, e, d if with_days else np.zeros_like(d), loss)
+        ref = _occurrence_dict(t, e, d, loss)
         group, group_trial = og.occurrence_index(t, e, days)
         trials, totals = og.occurrence_totals(loss, t, e, days)
         assert np.array_equal(trials, group_trial) and trials.dtype == t.dtype
         index = occ.build_occurrence_index(t, e, days)
         assert np.array_equal(group, index.row_occ) and np.array_equal(totals, index.totals(loss))
-        for i, key in enumerate(zip(t.tolist(), e.tolist(), (d if with_days else np.zeros_like(d)).tolist())):
+        for i, key in enumerate(zip(t.tolist(), e.tolist())):
             assert totals[group[i]] == pytest.approx(ref[key], abs=1e-9) and trials[group[i]] == key[0]
         want = np.zeros(40)
-        for (trial, _e, _d), v in ref.items():
+        for (trial, _e), v in ref.items():
             want[trial - 1] = max(want[trial - 1], v)
         assert np.allclose(og.largest_occurrence_by_trial(loss, t, e, days, 40), want, atol=1e-9)
 
@@ -325,26 +325,28 @@ def test_upload_with_the_assign_days_box_keeps_repeat_hits_apart_when_days_are_s
     _, on = _upload(client, "box on", rows, box=True, cat="M1_BOX_OFF")
     for name in ("trial_ids", "event_ids", "day_of_year", "rp_ids", "losses"):
         assert np.array_equal(getattr(off, name), getattr(on, name)), name
-    # Hits are counted without using the day: every hit of an event writes one row per state.
+    # Hits are kept separate via bit-62 repeat event IDs while preserving true catalogue days (Rule 2).
     occs = _occurrence_dict(on.trial_ids, on.event_ids, on.day_of_year, on.losses)
     assert len(occs) == len(on.losses) // 3
-    merged = _occurrence_dict(on.trial_ids, on.event_ids, np.zeros_like(on.day_of_year), on.losses)
-    assert len(merged) < 0.95 * len(occs), "the table must hold repeat hits for this test to mean anything"
+    merged_by_day = _occurrence_dict(on.trial_ids, on.day_of_year.astype(np.uint64), on.day_of_year, on.losses)
+    assert len(merged_by_day) < 0.95 * len(occs), "the table must hold repeat hits for this test to mean anything"
     el = float(rle.eval_occ_xl_yelt(
         on.trial_ids, on.losses, on.num_trials, _OCC.replace('"occ_attachment": 10.0', '"occ_attachment": 120.0'),
         on.event_ids, on.day_of_year)[1].mean())
     assert el == pytest.approx(_layer_el(occs, on.num_trials, 120.0, 100.0), rel=1e-9)
-    # The old dating priced this layer about a third too high or more.
-    assert _layer_el(merged, on.num_trials, 120.0, 100.0) > 1.15 * el
+    assert _layer_el(merged_by_day, on.num_trials, 120.0, 100.0) > 1.15 * el
 
 
 def test_only_an_event_whose_day_was_made_up_keeps_one_day(client):
-    # Event 1 states its day, event 2 leaves the cell empty.
+    # Event 1 states its day (90), event 2 leaves the cell empty (assigned non-seasonal day).
+    # Both keep their day and separate repeat hits via bit-62 repeat event IDs (Rule 2).
     rows = [(1, 0.5, 40, 5, 5, 200, "US-CA-EQ", 90), (2, 0.5, 40, 5, 5, 200, "US-CA-EQ", "")]
     _, table = _upload(client, "mixed", rows, box=True, cat="M1_MIXED")
-    one, two = table.event_ids == 1, table.event_ids == 2
-    assert len(set(zip(table.trial_ids[one].tolist(), table.day_of_year[one].tolist()))) == int(one.sum())
-    assert set(table.day_of_year[two].tolist()) == {es.deterministic_non_seasonal_day("M1_MIXED", 2)}
+    one = table.day_of_year == 90
+    two = table.day_of_year == es.deterministic_non_seasonal_day("M1_MIXED", 2)
+    assert int(one.sum()) + int(two.sum()) == len(table.losses)
+    assert len(set(zip(table.trial_ids[one].tolist(), table.event_ids[one].tolist()))) == int(one.sum())
+    assert len(set(zip(table.trial_ids[two].tolist(), table.event_ids[two].tolist()))) == int(two.sum())
 
 
 @pytest.mark.parametrize("reconcile", [False, True])
@@ -377,9 +379,9 @@ def test_rdm_pull_of_an_earthquake_table_with_vendor_days_keeps_repeat_hits_apar
     y = SIM_STORE.get_yelt(detail.sim_set_id)
     occs = _occurrence_dict(y.trial_ids, y.event_ids, y.day_of_year, y.losses)
     assert len(y.losses) % 2 == 0 and len(occs) == len(y.losses) // 2
-    years = _occurrence_dict(y.trial_ids, y.event_ids, np.zeros_like(y.day_of_year), y.losses)
+    years = _occurrence_dict(y.trial_ids, y.day_of_year.astype(np.uint64), y.day_of_year, y.losses)
     assert len(years) < 0.9 * len(occs)
-    assert {77, 78} <= set(y.day_of_year.tolist()) and {250, 251} <= set(y.day_of_year.tolist())
+    assert set(y.day_of_year.tolist()) == {77, 250}
 
 
 def test_every_product_call_passes_which_days_were_made_up():
@@ -639,7 +641,7 @@ def test_a_rate_the_cap_allows_never_fails_on_the_day_limit():
     log_p = [k * math.log(250.0) - 250.0 - math.lgamma(k + 1) for k in range(366, 900)]
     assert sum(math.exp(v) for v in log_p) * 1_000_000 < 1e-4
     table = _sim("M1_CAP", [1], rate=250.0, trials=400)
-    assert len(set(zip(table.trial_ids.tolist(), table.day_of_year.tolist()))) == len(table.losses)
+    assert len(set(zip(table.trial_ids.tolist(), table.event_ids.tolist()))) == len(table.losses)
     with pytest.raises(ValueError, match="exceeds maximum allowed rate"):
         _sim("M1_CAP", [1], rate=300.0, trials=400)
 

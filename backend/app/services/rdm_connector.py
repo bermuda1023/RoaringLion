@@ -520,7 +520,12 @@ def ingest_rdm_elt_table(
             repeat_days=repeat_days_for(allow_non_seasonal_days),
             assigned_days=all_made_up_days,
         )
-        table = reconcile_area_yelt_to_portfolio_all(table, all_yelt)
+        area_caps = {
+            (int(ev_arr[idx]), int(rp_ids[idx])): float(cap_arr[idx])
+            for idx in range(len(ev_arr))
+            if float(cap_arr[idx]) > 0.0 and np.isfinite(float(cap_arr[idx]))
+        }
+        table = reconcile_area_yelt_to_portfolio_all(table, all_yelt, area_caps=area_caps or None)
 
     uploaded = files_from_keys(key_list, sim_set_id=sim_id, name=name, vendor=vendor)
     sim_aal = round(float(table.losses.sum()) / max(table.num_trials, 1), 4)

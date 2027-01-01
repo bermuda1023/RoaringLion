@@ -112,17 +112,17 @@ def _split_table(
     )
 
 
-def _occurrence_dict(table: YeltTable, values: np.ndarray | None = None) -> dict[tuple[int, int, int], float]:
-    """Plain-Python occurrence totals keyed by (trial, event id, day)."""
+def _occurrence_dict(table: YeltTable, values: np.ndarray | None = None) -> dict[tuple[int, int], float]:
+    """Plain-Python occurrence totals keyed strictly by (trial, event id) (Rule 2)."""
     vals = table.losses if values is None else values
-    out: dict[tuple[int, int, int], float] = defaultdict(float)
-    for t, e, d, v in zip(table.trial_ids.tolist(), table.event_ids.tolist(), table.day_of_year.tolist(), vals.tolist()):
-        out[(t, e, d)] += v
+    out: dict[tuple[int, int], float] = defaultdict(float)
+    for t, e, v in zip(table.trial_ids.tolist(), table.event_ids.tolist(), vals.tolist()):
+        out[(t, e)] += v
     return dict(out)
 
 
 def _brute_cat_xl(
-    occ: dict[tuple[int, int, int], float],
+    occ: dict[tuple[int, int], float],
     n_trials: int,
     attachment: float,
     limit: float,
@@ -130,15 +130,15 @@ def _brute_cat_xl(
 ) -> np.ndarray:
     """Cat XL year recovery: each occurrence pays up to one limit, the year up to (1 + reinstatements) limits."""
     annual = [0.0] * n_trials
-    for (trial, _event, _day), loss in occ.items():
+    for (trial, _event), loss in occ.items():
         annual[trial - 1] += min(max(loss - attachment, 0.0), limit)
     cap = (1.0 + reinstatements) * limit
     return np.array([min(v, cap) for v in annual])
 
 
-def _brute_largest_by_trial(occ: dict[tuple[int, int, int], float], n_trials: int) -> np.ndarray:
+def _brute_largest_by_trial(occ: dict[tuple[int, int], float], n_trials: int) -> np.ndarray:
     best = [0.0] * n_trials
-    for (trial, _event, _day), loss in occ.items():
+    for (trial, _event), loss in occ.items():
         best[trial - 1] = max(best[trial - 1], loss)
     return np.array(best)
 
@@ -196,9 +196,9 @@ def _loss(loss_id: str, name: str, when: str, key: str, amount: float) -> Determ
 def test_occurrence_totals_match_a_plain_dictionary_and_keep_days_apart():
     table = _split_table(400, seed=11, repeat_event_ids=True)
     ref = _occurrence_dict(table)
-    # The table really has one event id on two days in a trial, so the day matters.
+    # Rule 2: rows sharing (trial, event_id) aggregate across regional days into one occurrence.
     by_trial_event: dict[tuple[int, int], set[int]] = defaultdict(set)
-    for trial, event, day in ref:
+    for trial, event, day in zip(table.trial_ids.tolist(), table.event_ids.tolist(), table.day_of_year.tolist()):
         by_trial_event[(trial, event)].add(day)
     assert any(len(days) > 1 for days in by_trial_event.values())
 
@@ -222,14 +222,21 @@ def test_occurrence_totals_match_a_plain_dictionary_and_keep_days_apart():
     )
     assert np.allclose(largest, _brute_largest_by_trial(ref, table.num_trials), rtol=0, atol=1e-9)
 
-    # Hand case: event 7 on day 10 (60 + 60) and again on day 200 (90) are two occurrences.
+    # Hand case: event 7 across day 10 (60 + 60) and day 200 (90) aggregates to 210; distinct event IDs stay separate.
     _, hand = occurrence_totals(
         np.array([60.0, 60.0, 90.0]),
         np.array([1, 1, 1], dtype=np.uint32),
         np.array([7, 7, 7], dtype=np.uint64),
         np.array([10, 10, 200], dtype=np.uint16),
     )
-    assert hand.tolist() == [120.0, 90.0]
+    assert hand.tolist() == [210.0]
+    _, hand_sep = occurrence_totals(
+        np.array([60.0, 60.0, 90.0]),
+        np.array([1, 1, 1], dtype=np.uint32),
+        np.array([7, 7, 8], dtype=np.uint64),
+        np.array([10, 10, 200], dtype=np.uint16),
+    )
+    assert hand_sep.tolist() == [120.0, 90.0]
     # No event ids: every row stands alone (the old behaviour for callers with one row per event).
     _, alone = occurrence_totals(np.array([60.0, 60.0]), np.array([1, 1], dtype=np.uint32), None)
     assert alone.tolist() == [60.0, 60.0]

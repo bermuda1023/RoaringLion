@@ -577,7 +577,7 @@ export function SubmissionReviewCard({
                   <SortableTh column="premium" sort={layerSort} onSort={onLayerSort} className="num">Premium ({unitM})</SortableTh>
                   <SortableTh column="written" sort={layerSort} onSort={onLayerSort} className="num">Written (%)</SortableTh>
                   <SortableTh column="estimated" sort={layerSort} onSort={onLayerSort} className="num" title="Used while the layer is not signed.">Est. signed (%)</SortableTh>
-                  <SortableTh column="line" sort={layerSort} onSort={onLayerSort} className="num" title="0 = not signed yet: the estimated line counts, else the written line.">Signed (%)</SortableTh>
+                  <SortableTh column="line" sort={layerSort} onSort={onLayerSort} className="num" title="Blank = not signed yet: the estimated line counts, else the written line. 0 = 0% signed.">Signed (%)</SortableTh>
                 </tr>
               </thead>
               <tbody>
@@ -627,7 +627,7 @@ export function SubmissionReviewCard({
                           value={lyr[key] == null ? '' : Number((lyr[key] * 100).toFixed(4))}
                           style={{ width: 70, textAlign: 'right' }}
                           onChange={(e) => {
-                            const blank = key === 'estimatedSignedLine' && e.target.value === '';
+                            const blank = (key === 'estimatedSignedLine' || key === 'signedLine') && e.target.value === '';
                             updateLayer(idx, { [key]: blank ? null : Math.min(1, Math.max(0, (Number(e.target.value) || 0) / 100)) });
                           }}
                         />

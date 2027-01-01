@@ -680,6 +680,17 @@ def build_programme_tearsheet_excel(
     excluded_layer_nodes: list[tuple[Any, str]] = []
     supporting_nodes: list[Any] = []
 
+    from app.engine.pricing_link import pricing_wired_layer_ids
+
+    wired_layer_ids = pricing_wired_layer_ids(programme.graph, programme.programme_id)
+    deal_no_loss = bool(getattr(deal_analytics, "no_loss_data", False)) or (
+        not str(getattr(programme, "sim_set_id", "") or "").strip()
+        and not any(
+            n.node_type in (NodeType.PORTFOLIO_ROLLUP, NodeType.INDUSTRY_INDEX_SOURCE)
+            for n in programme.graph.nodes
+        )
+    )
+
     for a in adj_list:
         if a.node_type not in _LAYER_NODE_TYPES:
             supporting_nodes.append(a)
@@ -694,6 +705,10 @@ def build_programme_tearsheet_excel(
         if not counts:
             st = layer_status(params, programme.status).value
             excluded_layer_nodes.append((a, f"Excluded ({st})"))
+            continue
+        # Respect explicit pricing links on open deals too so unlinked canvas layers stay out of totals (`H-15.1`).
+        if wired_layer_ids is not None and a.node_id not in wired_layer_ids:
+            excluded_layer_nodes.append((a, "Unlinked canvas layer"))
             continue
         active_layer_nodes.append(a)
 
@@ -738,6 +753,11 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_layers, row_idx, 11, brok_pct, num_fmt=_FMT_PCT_1, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 12, f"=J{row_idx}*K{row_idx}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 13, f"=IF(E{row_idx}>0,I{row_idx}/E{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        if deal_no_loss:
+            # Never fabricate $0.000m EL or 100%-net-premium profit when no loss file is loaded (`H-15.1`).
+            for c_blank in range(14, 25):
+                _set_cell(ws_layers, row_idx, c_blank, "n/a" if c_blank in (14, 15, 22) else None, font=_FONT_MUTED, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+            return
         _set_cell(ws_layers, row_idx, 14, round(u_el, 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 15, round(a_el, 4), num_fmt=_FMT_MONEY_3, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 16, f"=IF(N{row_idx}>0,(O{row_idx}-N{row_idx})/N{row_idx},0)", num_fmt=_FMT_PCT_SIGNED, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
@@ -1391,27 +1411,36 @@ def build_programme_tearsheet_excel(
     _set_cell(ws_exec, er, 4, "Linked to Deal Analytics / Active Programme Layers", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
 
-    # Without Deal Analytics the workbook has loss and RIP at our line only (from the layer
-    # sheet). The 100% loss, RIP and everything built on them are then not available. An empty
-    # cell would count as 0 and show 100% profit as premium less brokerage, so say "n/a".
-    full_basis_missing = "el_full" not in marg_refs and layer_tot_row is not None
+    # Without Deal Analytics (or when no loss file is loaded) avoid evaluating blank cells as $0.00m (`H-15.1`).
+    full_basis_missing = deal_no_loss or ("el_full" not in marg_refs)
+    line_loss_missing = deal_no_loss or ("el_line" not in marg_refs and layer_tot_row is None)
     _NA = "n/a"
 
     r_eel = er
     _set_cell(ws_exec, er, 1, "Expected Loss (Adjusted / Mix)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
-    if "el_full" in marg_refs:
+    if deal_no_loss:
+        _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    elif "el_full" in marg_refs:
         _set_cell(ws_exec, er, 2, f"={marg_refs['el_full']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"={marg_refs['el_line']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     elif layer_tot_row is not None:
         _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"='Layer Structure'!O{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    else:
+        _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     _set_cell(
         ws_exec,
         er,
         4,
-        "Deal Analytics unavailable: 100% basis not available; At Line is modelled loss from Layer Structure"
-        if full_basis_missing
-        else "Includes active Experience Mix weights",
+        "No loss file loaded — expected loss is unknown (not zero)"
+        if deal_no_loss
+        else (
+            "Deal Analytics unavailable: 100% basis not available; At Line is modelled loss from Layer Structure"
+            if full_basis_missing
+            else "Includes active Experience Mix weights"
+        ),
         font=_FONT_MUTED,
         align=_ALIGN_LEFT,
         border=_BORDER_CELL,
@@ -1420,12 +1449,18 @@ def build_programme_tearsheet_excel(
 
     r_erip = er
     _set_cell(ws_exec, er, 1, "Expected RIP", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)
-    if "rip_full" in marg_refs:
+    if deal_no_loss:
+        _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    elif "rip_full" in marg_refs:
         _set_cell(ws_exec, er, 2, f"={marg_refs['rip_full']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"={marg_refs['rip_line']}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     elif layer_tot_row is not None:
         _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_exec, er, 3, f"='Layer Structure'!Q{layer_tot_row}", num_fmt=_FMT_MONEY_3, font=_FONT_LINK, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    else:
+        _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_exec, er, 3, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     er += 1
 
     r_eprof = er
@@ -1434,7 +1469,10 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_exec, er, 2, _NA, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
     else:
         _set_cell(ws_exec, er, 2, f"=B{r_eel}-B{r_eprem}-B{r_erip}" if is_hedge else f"=B{r_eprem}-B{r_ebrok}+B{r_erip}-B{r_eel}", num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
-    _set_cell(ws_exec, er, 3, f"=C{r_eel}-C{r_eprem}-C{r_erip}" if is_hedge else f"=C{r_eprem}-C{r_ebrok}+C{r_erip}-C{r_eel}", num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+    if line_loss_missing:
+        _set_cell(ws_exec, er, 3, _NA, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
+    else:
+        _set_cell(ws_exec, er, 3, f"=C{r_eel}-C{r_eprem}-C{r_erip}" if is_hedge else f"=C{r_eprem}-C{r_ebrok}+C{r_erip}-C{r_eel}", num_fmt=_FMT_MONEY_2, font=_FONT_BOLD, fill=_TOTAL_FILL, align=_ALIGN_RIGHT, border=_BORDER_TOTAL)
     _set_cell(ws_exec, er, 4, "= EL - Prem - RIP" if is_hedge else "= Prem - Brok + RIP - EL", font=_FONT_MUTED, fill=_TOTAL_FILL, align=_ALIGN_LEFT, border=_BORDER_TOTAL)
     er += 1
 
@@ -1443,7 +1481,10 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     else:
         _set_cell(ws_exec, er, 2, f"=IF(B{r_eprem}>0,B{r_eel}/B{r_eprem},0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-    _set_cell(ws_exec, er, 3, f"=IF(C{r_eprem}>0,C{r_eel}/C{r_eprem},0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    if line_loss_missing:
+        _set_cell(ws_exec, er, 3, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    else:
+        _set_cell(ws_exec, er, 3, f"=IF(C{r_eprem}>0,C{r_eel}/C{r_eprem},0)", num_fmt=_FMT_PCT_1, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     _set_cell(ws_exec, er, 4, "= Expected Loss / Premium", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
 
@@ -1452,9 +1493,19 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_exec, er, 2, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     else:
         _set_cell(ws_exec, er, 2, f"=IF(B{r_lim}>0,B{r_eel}/B{r_lim},0)", num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-    _set_cell(ws_exec, er, 3, f"=IF(C{r_lim}>0,C{r_eel}/C{r_lim},0)", num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    if line_loss_missing:
+        _set_cell(ws_exec, er, 3, _NA, font=_FONT_MUTED, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+    else:
+        _set_cell(ws_exec, er, 3, f"=IF(C{r_lim}>0,C{r_eel}/C{r_lim},0)", num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, align=_ALIGN_RIGHT, border=_BORDER_CELL)
     _set_cell(ws_exec, er, 4, "= Expected Loss / Limit", font=_FONT_MUTED, align=_ALIGN_LEFT, border=_BORDER_CELL)
     er += 1
+
+    # Surface DAG warnings (e.g. unstated loss-table currency `XXX`) on Executive Summary (`H-15.1`).
+    for w_msg in (getattr(dag_eval, "warnings", None) or []):
+        _set_cell(ws_exec, er, 1, "Warning", font=_FONT_BOLD, fill=_WARN_FILL, align=_ALIGN_LEFT, border=_BORDER_CELL)
+        ws_exec.merge_cells(start_row=er, start_column=2, end_row=er, end_column=4)
+        _set_cell(ws_exec, er, 2, str(w_msg), font=_FONT_TEXT, fill=_WARN_FILL, align=_ALIGN_LEFT, border=_BORDER_CELL, text=True)
+        er += 1
 
     if "delta_profit" in marg_refs:
         _set_cell(ws_exec, er, 1, "Portfolio Profit Δ (Current Net)", font=_FONT_BOLD, align=_ALIGN_LEFT, border=_BORDER_CELL)

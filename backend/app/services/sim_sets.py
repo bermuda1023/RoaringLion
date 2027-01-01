@@ -259,6 +259,8 @@ def write_yelt_parquet(table: YeltTable, path: Path, *, trim: bool = True, sourc
     vmeta: dict[str, Any] = {"peril_vendor_map": dict(pvm)} if isinstance(pvm, dict) and pvm else {}
     if sources:
         vmeta["sources"] = list(sources)
+    if getattr(table, "cross_vendor_mapped", False):
+        vmeta["cross_vendor_mapped"] = True
     try:
         if vmeta:
             tmp_vm = vm_path.with_name(f".{vm_path.name}.{uuid.uuid4().hex[:8]}.tmp")
@@ -292,7 +294,8 @@ def read_yelt_parquet(rec: SimSetRecord) -> YeltTable:
             c[len(_GROUP_COL_PREFIX) :]: np.ascontiguousarray(pa_table[c].to_numpy(), dtype=np.float64)
             for c in grp_cols
         }
-    raw_pvm = _read_vmeta(Path(rec.parquet_path)).get("peril_vendor_map")
+    vmeta = _read_vmeta(Path(rec.parquet_path))
+    raw_pvm = vmeta.get("peril_vendor_map")
     pvm = {str(k): str(v) for k, v in raw_pvm.items()} if isinstance(raw_pvm, dict) else None
     out = YeltTable(
         sim_set_id=rec.sim_set_id,
@@ -309,6 +312,7 @@ def read_yelt_parquet(rec: SimSetRecord) -> YeltTable:
         region_peril_keys=_stored_rp_keys(rec),
         group_losses=group_losses,
         peril_vendor_map=pvm,
+        cross_vendor_mapped=bool(vmeta.get("cross_vendor_mapped", False)),
     )
     del pa_table
     pa.default_memory_pool().release_unused()
@@ -412,6 +416,7 @@ class SimSetStore:
         self._aal_cache: OrderedDict[tuple[str, str], float] = OrderedDict()
         # Catalogue year-map index files read from disk, keyed by path, with the file stamp they were read at.
         self._year_map_index_memo: dict[str, tuple[tuple[int, int], dict]] = {}
+        self._cache_lock = threading.RLock()
         self._year_map_memo: OrderedDict[tuple[str, str], BookYearMap] = OrderedDict()
         # Counts year-map builds, so a caller loading several book views can tell that one changed under it.
         self._year_map_builds = 0
@@ -427,11 +432,12 @@ class SimSetStore:
 
     def _remember_aal(self, sim_set_id: str, content_hash: str, aal: float) -> None:
         key = (sim_set_id, content_hash or "")
-        if key in self._aal_cache:
-            self._aal_cache.move_to_end(key)
-        self._aal_cache[key] = aal
-        while len(self._aal_cache) > 256:
-            self._aal_cache.popitem(last=False)
+        with self._cache_lock:
+            if key in self._aal_cache:
+                self._aal_cache.move_to_end(key)
+            self._aal_cache[key] = aal
+            while len(self._aal_cache) > 256:
+                self._aal_cache.popitem(last=False)
 
     def remember_yelt(self, table: YeltTable) -> None:
         """Keep a loaded table, dropping the least recently used past the cap."""
@@ -441,12 +447,13 @@ class SimSetStore:
             getattr(table, "content_hash", "") or "",
             round(float(table.losses.sum()) / max(table.num_trials, 1), 4),
         )
-        if sid in self._cache:
-            self._cache.move_to_end(sid)
-        self._cache[sid] = table
-        cap = _effective_yelt_cache_max()
-        while len(self._cache) > cap:
-            self._cache.popitem(last=False)
+        with self._cache_lock:
+            if sid in self._cache:
+                self._cache.move_to_end(sid)
+            self._cache[sid] = table
+            cap = _effective_yelt_cache_max()
+            while len(self._cache) > cap:
+                self._cache.popitem(last=False)
 
     def ensure_seeded(self, num_trials: int = 100_000) -> tuple[YeltTable, YeltTable]:
         with get_session() as db:
@@ -546,7 +553,8 @@ class SimSetStore:
         sid = (sim_set_id or "").strip()
         if not sid:
             return
-        self._cache.pop(sid, None)
+        with self._cache_lock:
+            self._cache.pop(sid, None)
         try:
             path: Path | None = _sim_parquet_path(sid)
         except ValueError:
@@ -570,13 +578,11 @@ class SimSetStore:
                 pass
 
     def get_yelt(self, sim_set_id: str) -> YeltTable:
-        cached = self._cache.get(sim_set_id)
-        if cached is not None:
-            try:
+        with self._cache_lock:
+            cached = self._cache.get(sim_set_id)
+            if cached is not None:
                 self._cache.move_to_end(sim_set_id)
-            except KeyError:  # another thread dropped it just now; the copy in hand is still good
-                pass
-            return cached
+                return cached
         with get_session() as db:
             rec = db.get(SimSetRecord, sim_set_id)
             if not rec:
@@ -596,9 +602,10 @@ class SimSetStore:
 
     def invalidate_book_views_cache(self) -> None:
         """Evict cached book views after the active master catalogue or rho settings change."""
-        for key in list(self._cache.keys()):
-            if is_book_sim_set_id(key):
-                self._cache.pop(key, None)
+        with self._cache_lock:
+            for key in list(self._cache.keys()):
+                if is_book_sim_set_id(key):
+                    self._cache.pop(key, None)
 
     def _book_meta_path(self, book_id: str) -> Path:
         return _sim_dir() / f"{book_id}.meta.json"
@@ -621,7 +628,13 @@ class SimSetStore:
         payload: dict[str, Any] = {"master_sig": sig}
         if info is not None:
             payload["book_view"] = info
-        meta_path.write_text(json.dumps(payload), encoding="utf-8")
+        tmp_path = meta_path.with_name(f".{meta_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, meta_path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
     def book_view_info(self, sim_set_id: str) -> dict | None:
         """What the book mapper applied to this table: rho per key, master keys tied, keys not tied."""

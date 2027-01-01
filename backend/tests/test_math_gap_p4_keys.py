@@ -603,7 +603,8 @@ def test_clones_never_merge_into_an_occurrence_that_is_already_there():
         after = _occurrences(out)
         assert len(after) == 30  # 6 source occurrences x 5
         for (_trial, event, _day), r in after.items():
-            assert sorted(r) == rows_of_event[event]
+            base_event = event & ((1 << 46) - 1) if (event & (1 << 62)) else event
+            assert sorted(r) == rows_of_event[base_event]
 
 
 # ───────────────────────── 4. Synthetic generator keeps the requested key ─────────────────────────

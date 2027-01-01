@@ -342,17 +342,46 @@ pub fn emit_mapped_years_core(
         ));
     }
 
-    // Build exact (start, end) spans for native years 1..=num_native_trials via binary search.
+    // Sort by trial_id if input is unsorted so rows are never silently dropped.
+    let is_sorted = trial_ids.windows(2).all(|w| w[0] <= w[1]);
+    let sorted_storage: Option<(Vec<u32>, Vec<u64>, Vec<u16>, Vec<i32>, Vec<f64>, Vec<Vec<f64>>)> =
+        if is_sorted {
+            None
+        } else {
+            let mut idx: Vec<usize> = (0..n).collect();
+            idx.sort_by_key(|&i| trial_ids[i]);
+            let st: Vec<u32> = idx.iter().map(|&i| trial_ids[i]).collect();
+            let se: Vec<u64> = idx.iter().map(|&i| event_ids[i]).collect();
+            let sd: Vec<u16> = idx.iter().map(|&i| day_of_year[i]).collect();
+            let sr: Vec<i32> = idx.iter().map(|&i| rp_ids[i]).collect();
+            let sl: Vec<f64> = idx.iter().map(|&i| losses[i]).collect();
+            let sg: Vec<Vec<f64>> = group_cols
+                .iter()
+                .map(|g| idx.iter().map(|&i| g[i]).collect())
+                .collect();
+            Some((st, se, sd, sr, sl, sg))
+        };
+    let (tr_in, ev_in, dy_in, rp_in, ls_in): (&[u32], &[u64], &[u16], &[i32], &[f64]) =
+        match &sorted_storage {
+            Some((st, se, sd, sr, sl, _)) => (st, se, sd, sr, sl),
+            None => (trial_ids, event_ids, day_of_year, rp_ids, losses),
+        };
+    let grp_in: Vec<&[f64]> = match &sorted_storage {
+        Some((_, _, _, _, _, sg)) => sg.iter().map(|v| v.as_slice()).collect(),
+        None => group_cols.to_vec(),
+    };
+
+    // Build exact (start, end) spans for native years 1..=num_native_trials.
     let mut starts = vec![0usize; num_native_trials];
     let mut ends = vec![0usize; num_native_trials];
     let mut cursor = 0usize;
     for yr in 0..num_native_trials {
         let target = (yr + 1) as u32;
-        while cursor < n && trial_ids[cursor] < target {
+        while cursor < n && tr_in[cursor] < target {
             cursor += 1;
         }
         starts[yr] = cursor;
-        while cursor < n && trial_ids[cursor] == target {
+        while cursor < n && tr_in[cursor] == target {
             cursor += 1;
         }
         ends[yr] = cursor;
@@ -397,7 +426,7 @@ pub fn emit_mapped_years_core(
         }
         // Per region-peril: (native loss sum, mapped loss sum before scaling).
         let (mut lo, mut hi) = (i32::MAX, i32::MIN);
-        for &rp in rp_ids {
+        for &rp in rp_in {
             lo = lo.min(rp);
             hi = hi.max(rp);
         }
@@ -423,9 +452,9 @@ pub fn emit_mapped_years_core(
             for yr in 0..num_native_trials {
                 let w = uses[yr] as f64;
                 for i in starts[yr]..ends[yr] {
-                    let k = (rp_ids[i] as i64 - rp_lo) as usize;
-                    native_sum[k] += losses[i];
-                    mapped_sum[k] += losses[i] * w;
+                    let k = (rp_in[i] as i64 - rp_lo) as usize;
+                    native_sum[k] += ls_in[i];
+                    mapped_sum[k] += ls_in[i] * w;
                 }
             }
             rp_factor = (0..width).map(|k| factor(native_sum[k], mapped_sum[k])).collect();
@@ -434,9 +463,9 @@ pub fn emit_mapped_years_core(
             for yr in 0..num_native_trials {
                 let w = uses[yr] as f64;
                 for i in starts[yr]..ends[yr] {
-                    let e = sums.entry(rp_ids[i]).or_insert((0.0, 0.0));
-                    e.0 += losses[i];
-                    e.1 += losses[i] * w;
+                    let e = sums.entry(rp_in[i]).or_insert((0.0, 0.0));
+                    e.0 += ls_in[i];
+                    e.1 += ls_in[i] * w;
                 }
             }
             for (&rp, &(native_sum, mapped_sum)) in &sums {
@@ -472,20 +501,20 @@ pub fn emit_mapped_years_core(
         let len = e - s;
         let dest_trial = (d + 1) as u32;
         out_t[dst..dst + len].fill(dest_trial);
-        out_e[dst..dst + len].copy_from_slice(&event_ids[s..e]);
-        out_d[dst..dst + len].copy_from_slice(&day_of_year[s..e]);
-        out_r[dst..dst + len].copy_from_slice(&rp_ids[s..e]);
+        out_e[dst..dst + len].copy_from_slice(&ev_in[s..e]);
+        out_d[dst..dst + len].copy_from_slice(&dy_in[s..e]);
+        out_r[dst..dst + len].copy_from_slice(&rp_in[s..e]);
         if apply_scale {
             for k in 0..len {
-                let f = factor_of(rp_ids[s + k]);
-                out_l[dst + k] = losses[s + k] * f;
-                for (dst_col, &src_col) in out_g.iter_mut().zip(group_cols.iter()) {
+                let f = factor_of(rp_in[s + k]);
+                out_l[dst + k] = ls_in[s + k] * f;
+                for (dst_col, &src_col) in out_g.iter_mut().zip(grp_in.iter()) {
                     dst_col[dst + k] = src_col[s + k] * f;
                 }
             }
         } else {
-            out_l[dst..dst + len].copy_from_slice(&losses[s..e]);
-            for (dst_col, &src_col) in out_g.iter_mut().zip(group_cols.iter()) {
+            out_l[dst..dst + len].copy_from_slice(&ls_in[s..e]);
+            for (dst_col, &src_col) in out_g.iter_mut().zip(grp_in.iter()) {
                 dst_col[dst..dst + len].copy_from_slice(&src_col[s..e]);
             }
         }
@@ -906,16 +935,20 @@ fn oep_aep_stream(
         }
         let mut m = 0.0_f64;
         let mut a = 0.0_f64;
+        let mut active_occ = 0u32;
         for &l in vals {
             if l > m {
                 m = l;
+            }
+            if l > 0.0 {
+                active_occ = active_occ.saturating_add(1);
             }
             a += l;
         }
         let ti = (t - 1) as usize;
         oep[ti] = m;
         aep[ti] = a;
-        counts[ti] = vals.len().min(u32::MAX as usize) as u32;
+        counts[ti] = active_occ;
         s = e;
     }
     Some(sum_loss)
@@ -985,7 +1018,9 @@ pub fn oep_aep_and_rps_occurrences_core(
                     oep[ti] = l;
                 }
                 aep[ti] += l;
-                counts[ti] = counts[ti].saturating_add(1);
+                if l > 0.0 {
+                    counts[ti] = counts[ti].saturating_add(1);
+                }
             } else {
                 check_trial_ids(trial_ids, num_trials)?;
             }
@@ -1011,7 +1046,7 @@ pub fn oep_aep_and_rps_occurrences_core(
                 1usize
             } else {
                 ((num_trials as f64) / rp)
-                    .round_ties_even()
+                    .round()
                     .clamp(1.0, num_trials as f64) as usize
             };
             let idx = num_trials.saturating_sub(k).min(num_trials - 1);

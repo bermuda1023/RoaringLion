@@ -240,7 +240,7 @@ def _disagreements(label: str, figures: dict[str, dict]) -> list[str]:
 def test_screens_agree_on_quoted_surplus_quota_hedge_and_no_loss_deals():
     quoted = _create(
         "QuotedOcc",
-        signedLine=0.0,
+        signedLine=None,
         estimatedSignedLine=0.1,
         writtenLine=0.1,
     )

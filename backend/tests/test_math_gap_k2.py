@@ -161,14 +161,14 @@ def test_tables_have_the_shapes_they_claim():
 
 
 def ref_occurrences(tab: Table) -> dict[int, list[list[int]]]:
-    """trial id -> row lists of its occurrences, in occurrence order (day, then first row)."""
-    by_trial: dict[int, dict[tuple[int, int], list[int]]] = {}
+    """trial id -> row lists of its occurrences, grouped strictly on (trial, event_id), ordered by (min_day, first_row)."""
+    by_trial: dict[int, dict[int, list[int]]] = {}
     for i in range(tab.n):
-        key = (int(tab.event[i]), int(tab.day[i]))
+        key = int(tab.event[i])
         by_trial.setdefault(int(tab.trial[i]), {}).setdefault(key, []).append(i)
     out = {}
     for t, groups in by_trial.items():
-        occs = sorted(groups.items(), key=lambda kv: (kv[0][1], kv[1][0]))
+        occs = sorted(groups.items(), key=lambda kv: (min(int(tab.day[j]) for j in kv[1]), kv[1][0]))
         out[t] = [rows for _key, rows in occs]
     return out
 
@@ -267,8 +267,11 @@ def ref_ilw(tab: Table, losses, trigger, exhaustion, cap, kind):
                 pay = cap if total >= trigger else 0.0
             ann[t - 1] = pay
             if total > 1e-12:
-                for i in rows:
-                    ev[i] = pay * float(losses[i]) / total
+                pos = sum(max(float(losses[i]), 0.0) for i in rows)
+                if pos > 1e-12:
+                    for i in rows:
+                        v = max(float(losses[i]), 0.0)
+                        ev[i] = pay * v / pos if v > 0.0 else 0.0
         _ann, mx = ref_stream_stats(tab, ev)
         return ev, ann, mx
 
@@ -316,14 +319,13 @@ def _day_in_window(day: int, start: int, end: int) -> bool:
 
 
 def ref_date_window(tab: Table, losses, start, end):
-    """Keep an occurrence when its day is in the window. One decision per occurrence."""
+    """Keep an occurrence when its inception day (min day across its rows) is in the window. One decision per occurrence."""
     losses = np.asarray(losses, dtype=np.float64)
     out = np.zeros(tab.n)
     for _t, occs in ref_occurrences(tab).items():
         for rows in occs:
-            days = {int(tab.day[i]) for i in rows}
-            assert len(days) == 1  # rows of one occurrence share the day
-            if _day_in_window(days.pop(), start, end):
+            min_day = min(int(tab.day[i]) for i in rows)
+            if _day_in_window(min_day, start, end):
                 for i in rows:
                     out[i] = losses[i]
     return out

@@ -332,45 +332,36 @@ def _occurrence_groups(
     days: np.ndarray,
     rows: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Group the given rows into occurrences: rows that share (trial, event, day).
+    """Group the given rows into occurrences: rows that share (trial_id, event_id).
 
-    Returns ``(rows_in_group_order, group_starts, group_counts)``. Loaders keep a table
-    sorted by (trial, day, event), so the rows of one occurrence already sit together
-    and no sort is needed; an unsorted table is sorted here.
+    Returns ``(rows_in_group_order, group_starts, group_counts)``. Grouping strictly on
+    `(trial_id, event_id)` ensures multi-day storms are never split (`H-01`).
     """
     if rows.size == 0:
         empty = np.zeros(0, dtype=np.int64)
         return rows.astype(np.int64), empty, empty
     t = t_ids[rows]
     e = e_ids[rows]
-    d = days[rows]
-    in_order = bool(
-        np.all(
-            (t[1:] > t[:-1])
-            | ((t[1:] == t[:-1]) & ((d[1:] > d[:-1]) | ((d[1:] == d[:-1]) & (e[1:] >= e[:-1]))))
-        )
-    )
+    in_order = bool(np.all((t[1:] > t[:-1]) | ((t[1:] == t[:-1]) & (e[1:] >= e[:-1]))))
     ordered = rows.astype(np.int64)
     if not in_order:
-        order = np.lexsort((e, d, t))
+        order = np.lexsort((e, t))
         ordered = ordered[order]
-        t, e, d = t[order], e[order], d[order]
+        t, e = t[order], e[order]
     is_new = np.empty(ordered.size, dtype=bool)
     is_new[0] = True
-    is_new[1:] = (t[1:] != t[:-1]) | (e[1:] != e[:-1]) | (d[1:] != d[:-1])
+    is_new[1:] = (t[1:] != t[:-1]) | (e[1:] != e[:-1])
     starts = np.flatnonzero(is_new).astype(np.int64)
     counts = np.diff(np.append(starts, ordered.size)).astype(np.int64)
     return ordered, starts, counts
 
 
-def _occurrence_tag(t: np.ndarray, e: np.ndarray, d: np.ndarray) -> np.ndarray:
-    """One 64-bit tag per (trial, event, day). Equal occurrences always get equal tags.
-
-    Two different occurrences can share a tag by chance; the caller only uses a tag to
-    ask "might this year already hold this event on this day", and redraws when it might.
-    """
-    year_day = (t.astype(np.uint64) << np.uint64(16)) | d.astype(np.uint64)
-    return (e.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) ^ (year_day * np.uint64(0xC2B2AE3D27D4EB4F))
+def _occurrence_tag(t: np.ndarray, e: np.ndarray, _d: np.ndarray | None = None) -> np.ndarray:
+    """One 64-bit tag per `(trial_id, event_id)`. Equal occurrences always get equal tags."""
+    with np.errstate(over="ignore"):
+        return (e.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) ^ (
+            t.astype(np.uint64) * np.uint64(0xC2B2AE3D27D4EB4F)
+        )
 
 
 def _holds(blocks: list[np.ndarray], tags: np.ndarray) -> np.ndarray:
@@ -390,47 +381,51 @@ def _free_slots(blocks: list[np.ndarray], tags: np.ndarray) -> np.ndarray:
     return free & ~_holds(blocks, tags)
 
 
-def _move_to_free_days(
+def _move_to_free_events(
     trials: np.ndarray,
     events: np.ndarray,
-    clone_days: np.ndarray,
     blocks: list[np.ndarray],
 ) -> np.ndarray:
-    """Keep each clone's year and move it to the next day on which that year does not hold its event.
+    """Keep each clone's year and day, assigning a bit-62 tagged `repeat_event_id` on collision.
 
-    ``blocks`` are the sorted tags of the occurrences already there.
+    Prevents cloned occurrences (in POISSON, NEGATIVE_BINOMIAL, YEAR_BLOCK, OEP, or AEP shaping)
+    from colliding on `(trial_id, event_id)` and merging into 2x-severity mega-storms (`H-08.4`).
     """
-    new_days = clone_days.astype(np.uint16).copy()
+    from app.engine.elt_simulator import _repeat_event_id
+
+    base_events = events.astype(np.uint64)
+    new_events = base_events.copy()
     blocks = list(blocks)
     pending = np.arange(int(trials.size))
-    for _ in range(366):
-        tags = _occurrence_tag(trials[pending], events[pending], new_days[pending])
+    rep = 0
+    while pending.size > 0 and rep < 512:
+        tags = _occurrence_tag(trials[pending], new_events[pending])
         free = _free_slots(blocks, tags)
         blocks.append(np.sort(tags[free]))
         pending = pending[~free]
         if pending.size == 0:
             break
-        new_days[pending] = new_days[pending] % 365 + 1
-    return new_days
+        rep += 1
+        for pos in pending.tolist():
+            new_events[pos] = _repeat_event_id(int(base_events[pos]), rep)
+    return new_events
 
 
-def _free_days_in_years(
+def _free_events_in_years(
     trials: np.ndarray,
     events: np.ndarray,
-    clone_days: np.ndarray,
     t_ids: np.ndarray,
     e_ids: np.ndarray,
-    days: np.ndarray,
 ) -> np.ndarray:
-    """`_move_to_free_days` against a loss table: only the rows of the clones' own years matter."""
+    """`_move_to_free_events` against a loss table: only the rows of the clones' own years matter."""
     if trials.size == 0:
-        return clone_days.astype(np.uint16)
+        return events.astype(np.uint64)
     top = int(max(int(trials.max()), int(t_ids.max()) if t_ids.size else 0))
     wanted = np.zeros(top + 1, dtype=bool)
     wanted[trials] = True
     near = wanted[t_ids]
-    return _move_to_free_days(
-        trials, events, clone_days, [np.sort(_occurrence_tag(t_ids[near], e_ids[near], days[near]))]
+    return _move_to_free_events(
+        trials, events, [np.sort(_occurrence_tag(t_ids[near], e_ids[near]))]
     )
 
 
@@ -443,35 +438,25 @@ def _place_clones(
     days: np.ndarray,
     draw_years,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Years and days for cloned occurrences, so that no clone lands on an occurrence that is already there.
-
-    A clone that fell into a year which already holds the same event on the same day
-    would be read as one bigger event, not as one more event. Such a clone gets a new
-    year from ``draw_years``. If a free year cannot be found (the event already sits on that
-    day in nearly every year), the clone moves to the next free day, which makes it a
-    separate occurrence by definition.
-    """
+    """Years and collision-free event IDs for cloned occurrences (keeping true `day_of_year`)."""
     new_trials = new_trials.copy()
-    new_days = clone_days.astype(np.uint16).copy()
-    # Sorted tags of every slot in use: the table first, then the clones settled in each round.
-    blocks = [np.sort(_occurrence_tag(t_ids, e_ids, days))]
+    new_events = clone_events.astype(np.uint64).copy()
+    blocks = [np.sort(_occurrence_tag(t_ids, e_ids))]
     pending = np.arange(int(new_trials.size))
     for _ in range(40):
-        tags = _occurrence_tag(new_trials[pending], clone_events[pending], new_days[pending])
+        tags = _occurrence_tag(new_trials[pending], new_events[pending])
         free = _free_slots(blocks, tags)
         blocks.append(np.sort(tags[free]))
         n_before = int(pending.size)
         pending = pending[~free]
         if pending.size == 0:
-            return new_trials, new_days
+            return new_trials, new_events
         new_trials[pending] = draw_years(int(pending.size))
         if n_before > 1000 and n_before - int(pending.size) < 0.02 * n_before:
-            break  # Almost no free year is left for these events.
-    # Not enough free years: keep the year just drawn and move to a free day in it.
-    new_days[pending] = _move_to_free_days(
-        new_trials[pending], clone_events[pending], new_days[pending], blocks
-    )
-    return new_trials, new_days
+            break
+    if pending.size > 0:
+        new_events[pending] = _move_to_free_events(new_trials[pending], new_events[pending], blocks)
+    return new_trials, new_events
 
 
 def _rows_of_groups(
@@ -571,8 +556,19 @@ def reshape_yelt_curve(
                         if add_idx_list:
                             chosen = np.concatenate(add_idx_list)
                             new_trials = np.concatenate(add_t_list)
+                            # Guard YEAR_BLOCK clones against (trial_id, event_id) collisions so
+                            # duplicate or cross-state blocks never merge into 2x mega-storms (`H-08.4`).
+                            blk_rows, blk_starts, blk_counts = _occurrence_groups(
+                                new_trials, e_ids[chosen], days[chosen], np.arange(chosen.size, dtype=np.int64)
+                            )
+                            blk_first = blk_rows[blk_starts]
+                            free_ev = _free_events_in_years(
+                                new_trials[blk_first], e_ids[chosen[blk_first]], t_ids, e_ids
+                            )
+                            new_ev = np.empty(chosen.size, dtype=np.uint64)
+                            new_ev[blk_rows] = np.repeat(free_ev, blk_counts)
                             t_ids = np.concatenate([t_ids, new_trials])
-                            e_ids = np.concatenate([e_ids, e_ids[chosen]])
+                            e_ids = np.concatenate([e_ids, new_ev])
                             days = np.concatenate([days, days[chosen]])
                             rp_ids = np.concatenate([rp_ids, rp_ids[chosen]])
                             losses = np.concatenate([losses, losses[chosen]])
@@ -625,13 +621,13 @@ def reshape_yelt_curve(
                         return rng.integers(1, n_trials + 1, size=size, dtype=np.uint32)
 
                     first_row = occ_rows[occ_starts[picked]]
-                    new_trials, new_days = _place_clones(
+                    new_trials, new_events = _place_clones(
                         _draw_years(n_add), e_ids[first_row], days[first_row], t_ids, e_ids, days, _draw_years
                     )
                     chosen, cnt = _rows_of_groups(occ_rows, occ_starts, occ_counts, picked)
                     t_ids = np.concatenate([t_ids, np.repeat(new_trials, cnt)])
-                    e_ids = np.concatenate([e_ids, e_ids[chosen]])
-                    days = np.concatenate([days, np.repeat(new_days, cnt)])
+                    e_ids = np.concatenate([e_ids, np.repeat(new_events, cnt)])
+                    days = np.concatenate([days, days[chosen]])
                     rp_ids = np.concatenate([rp_ids, rp_ids[chosen]])
                     losses = np.concatenate([losses, losses[chosen]])
             else:
@@ -677,25 +673,21 @@ def reshape_yelt_curve(
             delta = target_count - cur_count
 
             if delta > 0:
-                # Inject real in-band events into quiet years (OEP < window_low)
+                # Inject real in-band events into quiet years (OEP <= window_low).
+                # Never fall back to events > window_high, which would corrupt already-fitted tail RPs (`H-08.4`).
                 band_occ = np.flatnonzero((occ_total > window_low) & (occ_total <= window_high))
-                if band_occ.size == 0:
-                    # Fallback: allow events >= window_low if upper band was sparse
-                    band_occ = np.flatnonzero(occ_total > window_low)
                 quiet_years = np.flatnonzero(cur_oep <= window_low) + 1  # 1-based trial_ids
                 n_inj = min(delta, int(quiet_years.size)) if band_occ.size else 0
                 if n_inj > 0:
                     picked_years = rng.choice(quiet_years, size=n_inj, replace=False).astype(np.uint32)
                     picked_occ = rng.choice(band_occ, size=n_inj, replace=(n_inj > band_occ.size))
                     first_row = occ_first[picked_occ]
-                    # The year may already hold this event on this day: then it goes on the next free day.
-                    new_days = _free_days_in_years(
-                        picked_years, e_ids[first_row], days[first_row], t_ids, e_ids, days
-                    )
+                    # Keep true day_of_year and assign collision-free event_id if this year holds the event.
+                    new_events = _free_events_in_years(picked_years, e_ids[first_row], t_ids, e_ids)
                     chosen, cnt = _rows_of_groups(occ_rows, occ_starts, occ_counts, picked_occ)
                     t_ids = np.concatenate([t_ids, np.repeat(picked_years, cnt)])
-                    e_ids = np.concatenate([e_ids, e_ids[chosen]])
-                    days = np.concatenate([days, np.repeat(new_days, cnt)])
+                    e_ids = np.concatenate([e_ids, np.repeat(new_events, cnt)])
+                    days = np.concatenate([days, days[chosen]])
                     rp_ids = np.concatenate([rp_ids, rp_ids[chosen]])
                     losses = np.concatenate([losses, losses[chosen]])
                     notes.append(
@@ -779,31 +771,38 @@ def reshape_yelt_curve(
                             pick = int(s_idx[rng.integers(lo_pos, hi_pos)])
                             inj_t.append(int(yr))
                             inj_ev.append(pick)
-                        elif lo_pos < n_pool:
+                        elif not np.isfinite(upper) and lo_pos < n_pool:
                             pick = int(s_idx[rng.integers(lo_pos, n_pool)])
                             inj_t.append(int(yr))
                             inj_ev.append(pick)
                         else:
-                            # Single event is smaller than gap: stack top-quartile events until aggregate exceeds aep_low
+                            # Single event is smaller than gap (or would breach upper band):
+                            # stack smaller events without exceeding `aep_high` (`H-08.4`).
                             acc = a0
-                            for _ in range(4):
-                                pick = int(s_idx[rng.integers(top_start, n_pool)])
-                                inj_t.append(int(yr))
-                                inj_ev.append(pick)
-                                acc += float(occ_total[pick])
-                                if acc > aep_low:
-                                    break
+                            max_pool = hi_pos if np.isfinite(upper) else n_pool
+                            if max_pool > 0:
+                                sub_start = min(top_start, max_pool - 1)
+                                for _ in range(4):
+                                    rem_cap = (aep_high - acc) if np.isfinite(aep_high) else float("inf")
+                                    cap_pos = int(np.searchsorted(s_vals[:max_pool], rem_cap, side="right")) if np.isfinite(rem_cap) else max_pool
+                                    if cap_pos <= 0:
+                                        break
+                                    lo_k = min(sub_start, cap_pos - 1)
+                                    pick = int(s_idx[rng.integers(lo_k, cap_pos)])
+                                    inj_t.append(int(yr))
+                                    inj_ev.append(pick)
+                                    acc += float(occ_total[pick])
+                                    if acc > aep_low:
+                                        break
                     if inj_ev:
                         ev_arr = np.asarray(inj_ev, dtype=np.int64)
                         t_arr = np.asarray(inj_t, dtype=np.uint32)
                         first_row = occ_rows[occ_starts[ev_arr]]
-                        new_days = _free_days_in_years(
-                            t_arr, e_ids[first_row], days[first_row], t_ids, e_ids, days
-                        )
+                        new_events = _free_events_in_years(t_arr, e_ids[first_row], t_ids, e_ids)
                         chosen, cnt = _rows_of_groups(occ_rows, occ_starts, occ_counts, ev_arr)
                         t_ids = np.concatenate([t_ids, np.repeat(t_arr, cnt)])
-                        e_ids = np.concatenate([e_ids, e_ids[chosen]])
-                        days = np.concatenate([days, np.repeat(new_days, cnt)])
+                        e_ids = np.concatenate([e_ids, np.repeat(new_events, cnt)])
+                        days = np.concatenate([days, days[chosen]])
                         rp_ids = np.concatenate([rp_ids, rp_ids[chosen]])
                         losses = np.concatenate([losses, losses[chosen]])
                         notes.append(
@@ -929,17 +928,18 @@ def table_to_deal_rate(programme: Any, yelt: YeltTable) -> float:
     """Number that turns an amount of the loss table into the currency the layers are written in.
 
     It is the rate pricing uses: the automatic plan rate, or the rate of the graph's own FX
-    nodes when those do the whole conversion.
+    nodes when wired FX nodes override the conversion rate (`H-08.3`).
     """
     from app.engine.slice_runner import _fx_explicit_only, _fx_node_plans, _programme_fx_rate, _table_currency
     from app.services.currency import CurrencyError, fx_rate_between
 
     rate, _tag = _programme_fx_rate(programme, yelt)
+    fx_plans = _fx_node_plans(programme, yelt)
+    wired_rates = {float(plan["rate"]) for plan in fx_plans.values() if plan.get("wired") and "rate" in plan}
+    if len(wired_rates) == 1:
+        return wired_rates.pop()
     if not _fx_explicit_only(programme.graph):
         return float(rate)
-    node_rates = {float(plan["multiplier"]) for plan in _fx_node_plans(programme, yelt).values() if plan["wired"]}
-    if len(node_rates) == 1:
-        return node_rates.pop()
     try:
         return float(fx_rate_between(_table_currency(yelt), programme.currency))
     except ValueError as exc:
@@ -1196,7 +1196,7 @@ def _occurrence_layer_el(
 
 
 _MIN_FACTOR, _MAX_FACTOR = 0.2, 5.0
-_MAX_THRESHOLD = 1_000_000.0  # CurvePoint's own limit
+_MAX_THRESHOLD = 1e12  # CurvePoint's own limit (supports high-unit currencies such as JPY)
 
 
 def _calibration_knots(layers: list[LayerElTarget]) -> list[float]:
@@ -1212,27 +1212,31 @@ def _calibration_knots(layers: list[LayerElTarget]) -> list[float]:
 
 
 def _knots_on_size(knots: list[float], amount: np.ndarray, size: np.ndarray) -> list[float]:
-    """Where the knots sit on the size the curve is read at.
+    """Where the knots sit on the occurrence size the curve is read at.
 
-    The knots start as layer attachments, which are amounts of the fitted rows. When those rows
-    are the whole occurrence the two are the same. When they are a part of it (one state of a
-    wide event), the curve is read at the larger total, so each knot moves to the size that as
-    many occurrences exceed as exceed the attachment.
+    Pairs each scoped `amount` with its own occurrence's `size` (sorted by `amount`, NOT
+    independently sorting `size` — `H-08.1`), so a knot at attachment `A` lands on the actual
+    occurrence size of the storm(s) crossing `A`.
     """
     lossy = amount > 0.0
     if not lossy.any() or np.allclose(amount[lossy], size[lossy], rtol=1e-9, atol=0.0):
         return knots
-    by_amount = np.sort(amount[lossy])
-    by_size = np.sort(size[lossy])
+    amt_l = amount[lossy]
+    sz_l = size[lossy]
+    order = np.argsort(amt_l, kind="stable")
+    by_amount = amt_l[order]
+    paired_size = sz_l[order]
     out: list[float] = []
     for knot in knots:
         at = int(np.searchsorted(by_amount, knot, side="right"))
         if at == 0:
-            moved = 0.0 if knot <= 0.0 else float(by_size[0])
+            moved = 0.0 if knot <= 0.0 else float(paired_size[0])
         elif at >= by_amount.size:
-            moved = float(by_size[-1]) * knot / float(by_amount[-1])
+            moved = float(paired_size[-1]) * knot / float(by_amount[-1])
         else:
-            moved = float(by_size[at])
+            lo_w = max(0, at - 2)
+            hi_w = min(paired_size.size, at + 3)
+            moved = float(np.median(paired_size[lo_w:hi_w])) if (hi_w - lo_w) >= 3 else float(paired_size[at])
         moved = round(moved, 3)
         if out and moved <= out[-1]:
             moved = round(out[-1] + 0.001, 3)
@@ -1369,17 +1373,18 @@ def _joint_solve(
 
 def _curve_from_knots(knots: list[float], factors: np.ndarray) -> list[CurvePoint]:
     points: list[CurvePoint] = []
-    seen: set[float] = set()
+    index_by_thr: dict[float, int] = {}
     for threshold, factor in zip(knots, factors):
         thr = round(float(threshold), 3)
-        if thr in seen:
-            continue
-        seen.add(thr)
-        points.append(
-            CurvePoint(
-                loss_threshold=thr, factor=round(max(_MIN_FACTOR, min(_MAX_FACTOR, float(factor))), 4)
-            )
+        pt = CurvePoint(
+            loss_threshold=thr, factor=round(max(_MIN_FACTOR, min(_MAX_FACTOR, float(factor))), 4)
         )
+        if thr in index_by_thr:
+            # Keep the last factor for any collided threshold so it matches `np.interp` (`H-08.2`).
+            points[index_by_thr[thr]] = pt
+        else:
+            index_by_thr[thr] = len(points)
+            points.append(pt)
     return points
 
 
@@ -1441,10 +1446,10 @@ def _fit_layer_el_curve(
         # Events a year: occurrences with a loss, not loss-table rows.
         rate = float(np.count_nonzero(base_occ > 0.0)) / float(num_trials)
         if rate > 1e-12:
-            raw_freq = max(0.05, min(1.0, float(annual_frequency_lambda) / rate))
+            raw_freq = max(0.0, min(1.0, float(annual_frequency_lambda) / rate))
             freq = 1.0 + w * (raw_freq - 1.0)
     if freq < 0.999:
-        amount_occ = np.where(frequency_keep_mask(occ_event, freq), amount_occ, 0.0)
+        amount_occ = np.where(frequency_keep_mask(occ_event, freq, trial_ids=occ_trials), amount_occ, 0.0)
 
     # An occurrence that cannot reach the lowest layer even at the largest factor adds nothing.
     lowest = min(float(layer.attachment) for layer in usable)

@@ -147,44 +147,41 @@ def build_occurrence_index(
         if d.shape[0] != n:
             raise ValueError(f"day_of_year length ({d.shape[0]}) does not match trial_ids length ({n})")
 
-    # Compare each row with the row above it on (trial, day, event id).
+    # Fast path when rows are already sorted by (trial, event_id) with non-decreasing day within
+    # each trial: multi-day occurrences of the same (trial, event_id) are guaranteed adjacent,
+    # and the table is already in (trial, min_day, first_row) order.
     t_eq = t[1:] == t[:-1]
-    if d is not None:
-        d_eq = d[1:] == d[:-1]
-        same = t_eq & d_eq & (e[1:] == e[:-1])
-        after = (t[1:] > t[:-1]) | (t_eq & ((d[1:] > d[:-1]) | (d_eq & (e[1:] > e[:-1]))))
-    else:
-        same = t_eq & (e[1:] == e[:-1])
-        after = (t[1:] > t[:-1]) | (t_eq & (e[1:] > e[:-1]))
-    if bool(after.all()):
-        # Strictly increasing keys: one row per occurrence, already in order.
+    e_gt = e[1:] > e[:-1]
+    e_eq = e[1:] == e[:-1]
+    same = t_eq & e_eq
+    te_after = (t[1:] > t[:-1]) | (t_eq & e_gt)
+    day_nondec = True if d is None else bool(((t[1:] > t[:-1]) | (d[1:] >= d[:-1])).all())
+    if day_nondec and bool(te_after.all()):
+        # Strictly increasing (trial, event_id) and non-decreasing day: one row per occurrence, in order.
         return OccurrenceIndex(n, None, t0)
-    if bool((after | same).all()):
-        # Sorted, with some occurrences on two or more neighbouring rows.
+    if day_nondec and bool((te_after | same).all()):
+        # Sorted by (trial, event_id), with multi-row occurrences adjacent and earliest day first.
         is_new = np.empty(n, dtype=bool)
         is_new[0] = True
         np.logical_not(same, out=is_new[1:])
         row_occ = np.cumsum(is_new, dtype=np.int64) - 1
         return OccurrenceIndex(n, row_occ, t0[is_new])
 
-    # Rows in any other order: sort once on (trial, day, event id). The sort is stable, so the
-    # first row of each group in sorted order is its first row in the table.
-    keys = (e, d, t) if d is not None else (e, t)
-    order = np.lexsort(keys)
+    # General case: group strictly on (trial_id, event_id), never splitting multi-day storms.
+    # The stable lexsort keeps the first row of each group in table order at `order[starts]`.
+    order = np.lexsort((e, t))
     ts, es = t[order], e[order]
     is_new = np.empty(n, dtype=bool)
     is_new[0] = True
     is_new[1:] = (ts[1:] != ts[:-1]) | (es[1:] != es[:-1])
-    if d is not None:
-        ds = d[order]
-        is_new[1:] |= ds[1:] != ds[:-1]
     starts = np.flatnonzero(is_new)
     grp_sorted = np.cumsum(is_new, dtype=np.int64) - 1
     first_row = order[starts]
     g_trial = t0[first_row]
-    # Occurrence order: trial, then day, then first row.
+    # Occurrence order: trial, then earliest day of the occurrence, then first row.
     if d is not None:
-        rank_order = np.lexsort((first_row, d[first_row], g_trial))
+        min_day = np.minimum.reduceat(d[order], starts)
+        rank_order = np.lexsort((first_row, min_day, g_trial))
     else:
         rank_order = np.lexsort((first_row, g_trial))
     rank = np.empty(starts.shape[0], dtype=np.int64)

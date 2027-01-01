@@ -57,13 +57,14 @@ def ref_layer(terms: dict, *, rate: float = 1.0, factor: dict[str, float] | None
     """(expected loss, expected RIP) at 100%: occurrence layer, one reinstatement at 100%.
 
     `rate` converts the rows first, `cut` scales the terms (a layer typed in another currency).
+    Rule 2: occurrences group strictly on (trial, event) across regional days.
     """
-    occ: dict[tuple[int, int, int], float] = {}
-    for trial, event, day, key, loss in ROWS:
-        occ[(trial, event, day)] = occ.get((trial, event, day), 0.0) + loss * rate * (factor or {}).get(key, 1.0)
+    occ: dict[tuple[int, int], float] = {}
+    for trial, event, _day, key, loss in ROWS:
+        occ[(trial, event)] = occ.get((trial, event), 0.0) + loss * rate * (factor or {}).get(key, 1.0)
     limit, attachment, premium = (terms[k] * cut for k in ("limit", "attachment", "premium"))
     used = np.zeros(N + 1)
-    for (trial, _event, _day), loss in occ.items():
+    for (trial, _event), loss in occ.items():
         used[trial] += min(max(loss - attachment, 0.0), limit)
     return float(np.minimum(used, 2 * limit).sum() / N), float((premium * np.minimum(used, limit) / limit).sum() / N)
 
@@ -239,23 +240,27 @@ def test_every_contract_value_that_moves_a_layer_moves_its_cached_result(make):
         check_warm_is_cold(pid, want_both(line))
     put(pid, estimatedSignedLine=0.2)  # a signed line beats an estimate
     check_warm_is_cold(pid, want_both(0.1))
-    put(pid, contractSignedLine=0.0)
-    for line in (0.2, 0.4):  # the contract's estimated line, while nothing is signed
-        put(pid, estimatedSignedLine=line)
-        check_warm_is_cold(pid, want_both(line))
-    put(pid, contractBrokeragePct=0.2)
-    want = ref_money(A, 0.4) + ref_money(B, 0.4, rate=0.2)
-    check_warm_is_cold(pid, want)
-    put(pid, status="AUTHORIZED")
-    check_warm_is_cold(pid, want)
-    put(pid, status="NTU")  # no longer a quote: the signed line of zero counts, not the estimate
+    put(pid, contractSignedLine=0.0)  # explicit 0% signed line stays 0% (Rule 1)
     check_warm_is_cold(pid, want_both(0.0))
-    put(pid, contractSignedLine=0.1)
-    check_warm_is_cold(pid, ref_money(A, 0.1) + ref_money(B, 0.1, rate=0.2))
+
+    # An unsigned open deal (signedLine=None / TBD) follows estimatedSignedLine until status closes.
+    open_pid = make("N4 open", line=None)
+    for line in (0.2, 0.4):
+        put(open_pid, estimatedSignedLine=line)
+        check_warm_is_cold(open_pid, want_both(line))
+    put(open_pid, contractBrokeragePct=0.2)
+    want = ref_money(A, 0.4) + ref_money(B, 0.4, rate=0.2)
+    check_warm_is_cold(open_pid, want)
+    put(open_pid, status="AUTHORIZED")
+    check_warm_is_cold(open_pid, want)
+    put(open_pid, status="NTU")  # no longer a quote: the signed line of zero counts, not the estimate
+    check_warm_is_cold(open_pid, want_both(0.0))
+    put(open_pid, contractSignedLine=0.1)
+    check_warm_is_cold(open_pid, ref_money(A, 0.1) + ref_money(B, 0.1, rate=0.2))
     rules = [{"regionPerilKey": "US-TX-WS", "flatSeverityFactor": 1.25}]
-    ok(client.put(f"/api/programmes/{pid}/uplifts", params={"expectedVersion": version(pid)}, json=rules))
+    ok(client.put(f"/api/programmes/{open_pid}/uplifts", params={"expectedVersion": version(open_pid)}, json=rules))
     up = {"factor": {"US-TX-WS": 1.25}}
-    check_warm_is_cold(pid, ref_money(A, 0.1, **up) + ref_money(B, 0.1, rate=0.2, **up), "ADJUSTED")
+    check_warm_is_cold(open_pid, ref_money(A, 0.1, **up) + ref_money(B, 0.1, rate=0.2, **up), "ADJUSTED")
 
 
 def test_two_deals_with_one_graph_and_two_lines_do_not_share_a_result(make):
@@ -391,20 +396,21 @@ def test_tear_sheet_uses_the_result_deal_analytics_already_has(make):
 
 
 @pytest.mark.parametrize(
-    "own,own_estimate,contract_estimate,line",
+    "contract_signed,own,own_estimate,contract_estimate,line",
     [
-        (None, None, None, 0.35),  # the contract's signed line
-        (None, None, 0.22, 0.35),  # a signed line beats an estimate
-        (None, 0.15, None, 0.35),
-        (0.30, None, 0.22, 0.30),
-        (0.30, 0.15, None, 0.30),
-        (0.0, None, 0.22, 0.22),  # nothing signed: the estimate
-        (0.0, 0.15, 0.22, 0.15),
-        (0.0, None, None, 0.50),  # no estimate either: the written line
+        (0.35, None, None, None, 0.35),  # the contract's signed line
+        (0.35, None, None, 0.22, 0.35),  # a signed line beats an estimate
+        (0.35, None, 0.15, None, 0.35),
+        (0.35, 0.30, None, 0.22, 0.30),
+        (0.35, 0.30, 0.15, None, 0.30),
+        (0.35, 0.0, None, 0.22, 0.0),    # explicit 0% signed line on layer stays 0% (Rule 1)
+        (None, None, None, 0.22, 0.22),  # nothing signed: the estimate
+        (None, None, 0.15, 0.22, 0.15),
+        (None, None, None, None, 0.50),  # no estimate either: the written line
     ],
 )
-def test_loss_and_premium_of_a_row_use_one_share(make, own, own_estimate, contract_estimate, line):
-    pid = make("N4 share", **({} if contract_estimate is None else {"estimatedSignedLine": contract_estimate}))
+def test_loss_and_premium_of_a_row_use_one_share(make, contract_signed, own, own_estimate, contract_estimate, line):
+    pid = make("N4 share", line=contract_signed, **({} if contract_estimate is None else {"estimatedSignedLine": contract_estimate}))
     set_params(pid, placedShare=own, estimatedSignedLine=own_estimate)
     assert block_money(evaluate(pid)) == pytest.approx(want_both(line), abs=2e-4)
 

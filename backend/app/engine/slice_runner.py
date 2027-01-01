@@ -238,7 +238,9 @@ def apply_deal_view(
                 )
             else:
                 v_adj = rle.apply_uplifts_yelt(losses_c, rps_c, rules_json)
-                v_thinned = thin_losses_for_rules(v_adj, events_c, rps_c, v_rules, rp_keys=keys)
+                v_thinned = thin_losses_for_rules(
+                    v_adj, events_c, rps_c, v_rules, rp_keys=keys, trial_ids=trials_c
+                )
             mask = np.isin(rps_c, allowed_rp_ids)
             out[mask] = v_thinned[mask]
         return out
@@ -268,7 +270,9 @@ def apply_deal_view(
             int(yelt.num_trials),
         )
     adjusted = rle.apply_uplifts_yelt(losses_c, rps_c, rules_json)
-    return thin_losses_for_rules(adjusted, yelt.event_ids, rps_c, effective_rules, rp_keys=y_keys)
+    return thin_losses_for_rules(
+        adjusted, yelt.event_ids, rps_c, effective_rules, rp_keys=y_keys, trial_ids=yelt.trial_ids
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1287,6 +1291,11 @@ def _validate_node_params(node: Any) -> None:
                 raise ValueError(f"Node {node.node_id} layer {i} occAttachment must be >= 0")
             if _opt_float(layer.get("depositPremium"), 0.0) < 0:
                 raise ValueError(f"Node {node.node_id} layer {i} depositPremium must be >= 0")
+            for skey in ("placedShare", "writtenLine", "estimatedSignedLine", "authorizedLine"):
+                if skey in layer and not _is_blank_param(layer.get(skey)):
+                    sval = float(layer[skey])
+                    if not np.isfinite(sval) or not 0.0 <= sval <= 1.0:
+                        raise ValueError(f"Node {node.node_id} layer {i} {skey} must be between 0 and 1")
     elif t == NodeType.EVENT_ORDER_FILTER:
         min_order = _num(node, "minOrder", 2.0)
         if min_order < 1:
@@ -1333,11 +1342,11 @@ def _validate_node_params(node: Any) -> None:
             if key in node.params and not _is_blank_param(node.params.get(key)):
                 if _num(node, key, 1.0) <= 0:
                     raise ValueError(f"Node {node.node_id} FX rate must be > 0")
-    for key in placed_keys:
-        if key in node.params:
-            share = _num(node, key, 1.0)
-            if not 0.0 <= share <= 1.5:
-                raise ValueError(f"Node {node.node_id} placedShare must be between 0 and 1.5")
+    for key in ("placedShare", "writtenLine", "estimatedSignedLine", "authorizedLine"):
+        if key in node.params and not _is_blank_param(node.params.get(key)):
+            share = _num(node, key)
+            if not 0.0 <= share <= 1.0:
+                raise ValueError(f"Node {node.node_id} {key} must be between 0 and 1")
 
 
 def validate_dag_acyclic(graph: GraphSpec) -> list[str]:
@@ -2188,6 +2197,7 @@ def evaluate_programme_dag(
                 "shares": _applied_shares(node, programme),
                 # Source pairs a filter picks from. They can come from the saved loss-file list.
                 "pairs": sorted(filter_universe.get(nid) or ()) if node.node_type == NodeType.REGION_PERIL_FILTER else None,
+                "tax": region_taxonomy_signature() if node.node_type == NodeType.REGION_PERIL_FILTER else "",
             })
             node_hashes[nid] = node_key
 
@@ -2224,10 +2234,9 @@ def evaluate_programme_dag(
                     combined = np.zeros_like(base_losses)
                     for e in in_edges:
                         combined += (e.sign * e.weight) * node_event_streams[e.source]
-                    # A combination is allowed to go negative on one event so that gain offsets
-                    # a later loss in the same trial. Term nodes still refuse a negative subject.
-                    if node.node_type != NodeType.COMBINATION:
-                        combined = np.maximum(combined, 0.0)
+                    # Do not clamp per-row before occurrence summation so subtractive COMBINATION
+                    # inputs net across rows of the same occurrence identically whether weight=1.0
+                    # or weight!=1.0 (`H-06.2`, matching `engine/src/dag.rs`).
                 else:
                     # An output with nothing feeding it is empty. A loss source still reads the
                     # programme loss table in its own branch below.
@@ -2370,9 +2379,16 @@ def evaluate_programme_dag(
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.DATE_WINDOW_FILTER:
                     _require_catalog_alignment(combined, yelt.day_of_year, "date")
-                    mask = _in_date_window(
-                        node, _as_if(yelt).calendar_days if _as_if(yelt) is not None else yelt.day_of_year
-                    )
+                    days_src = _as_if(yelt).calendar_days if _as_if(yelt) is not None else yelt.day_of_year
+                    grouped = _find_trial_event_groups(yelt.trial_ids, ev_ids_u64, yelt.day_of_year) if _as_if(yelt) is None else None
+                    if grouped is not None:
+                        te_ord, starts, grp_idx = grouped
+                        occ_min_days = np.minimum.reduceat(days_src[te_ord], starts)
+                        row_days = np.empty(len(days_src), dtype=days_src.dtype)
+                        row_days[te_ord] = occ_min_days[grp_idx]
+                        mask = _in_date_window(node, row_days)
+                    else:
+                        mask = _in_date_window(node, days_src)
                     ev_out = np.where(mask, combined, 0.0)
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.LOSS_SIZE_FILTER:
@@ -2567,11 +2583,16 @@ def evaluate_programme_dag(
                             ann = np.clip((ann_ind - trig) / (exh - trig), 0.0, 1.0) * cap
                         else:
                             ann = np.where(ann_ind >= trig, cap, 0.0)
-                        trial_sum = ann_ind[trial_idx]
+                        # Distribute aggregate ILW payout pro-rata over positive subject rows only
+                        # (falling back to even split if none positive) so max_occ <= cap (`H-06.1`).
+                        pos_comb = np.maximum(combined, 0.0)
+                        pos_sum = np.bincount(trial_idx, weights=pos_comb, minlength=yelt.num_trials)
+                        row_cnt = np.bincount(trial_idx, minlength=yelt.num_trials).astype(np.float64)
+                        p_denom = pos_sum[trial_idx]
                         ev_out = np.where(
-                            trial_sum > 1e-12,
-                            ann[trial_idx] * (combined / np.maximum(trial_sum, 1e-12)),
-                            0.0,
+                            p_denom > 1e-12,
+                            ann[trial_idx] * (pos_comb / np.maximum(p_denom, 1e-12)),
+                            ann[trial_idx] / np.maximum(row_cnt[trial_idx], 1.0),
                         )
                         if compute_metrics:
                             mx = _max_occ_by_trial(
@@ -2908,6 +2929,12 @@ def _resolve_prog_yelt(
     from app.engine.sim_generator import blank_yelt
 
     sid = (prog.sim_set_id or "").strip()
+    if yelt_by_sim_id:
+        # Per-programme view override (`prog:<programme_id>`) prevents cross-deal loss
+        # contamination when multiple deals share a base sim_set_id (`C-01`).
+        by_prog = yelt_by_sim_id.get(f"prog:{prog.programme_id}")
+        if by_prog is not None:
+            return by_prog
     if not sid:
         return blank_yelt(num_trials=default_yelt.num_trials)
     if yelt_by_sim_id:
@@ -2945,20 +2972,44 @@ def _compute_portfolio_ep_splits(
     Aggregate is the full-year sum. The same `compute_ep_stats` routine supplies VaR and TVaR.
     """
     if extra_event_chunks:
+        from app.engine.snapshot_table import build_master_peak_event_lookup, pair_cross_vendor_peak_events
+
+        master_peaks: dict[tuple[int, int], tuple[int, int]] | None = None
+        if any(len(c) > 5 and bool(c[5]) for c in extra_event_chunks) and len(port_events) > 0 and np.any(port_events):
+            master_peaks = build_master_peak_event_lookup(
+                yelt.trial_ids, yelt.event_ids, yelt.day_of_year, yelt.rp_ids, port_events
+            )
         ev_parts = [np.ascontiguousarray(port_events, dtype=np.float64)]
         tr_parts = [np.ascontiguousarray(yelt.trial_ids, dtype=np.uint32)]
         eid_parts = [np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)]
         rp_parts = [np.ascontiguousarray(yelt.rp_ids, dtype=np.int32)]
-        # Occurrence key is (trial, event id, day). The day is used only when every part has it.
+        # Occurrence key is (trial, event id). Days are carried along for ordering/display.
         day_parts: list[np.ndarray] | None = [np.ascontiguousarray(yelt.day_of_year, dtype=np.uint16)]
         for chunk in extra_event_chunks:
             ev_c, tr_c, eid_c, rp_c = chunk[0], chunk[1], chunk[2], chunk[3]
             if len(ev_c):
+                day_c = _chunk_day(chunk)
+                is_xvend = len(chunk) > 5 and bool(chunk[5])
+                if is_xvend and master_peaks:
+                    d_arr = (
+                        np.ascontiguousarray(day_c, dtype=np.uint16)
+                        if day_c is not None
+                        else np.ones(len(ev_c), dtype=np.uint16)
+                    )
+                    eid_c, d_paired = pair_cross_vendor_peak_events(
+                        np.ascontiguousarray(tr_c, dtype=np.uint32),
+                        np.ascontiguousarray(eid_c, dtype=np.uint64),
+                        d_arr,
+                        np.ascontiguousarray(rp_c, dtype=np.int32),
+                        np.ascontiguousarray(ev_c, dtype=np.float64),
+                        master_peaks,
+                    )
+                    if day_c is not None:
+                        day_c = d_paired
                 ev_parts.append(np.ascontiguousarray(ev_c, dtype=np.float64))
                 tr_parts.append(np.ascontiguousarray(tr_c, dtype=np.uint32))
                 eid_parts.append(np.ascontiguousarray(eid_c, dtype=np.uint64))
                 rp_parts.append(np.ascontiguousarray(rp_c, dtype=np.int32))
-                day_c = _chunk_day(chunk)
                 if day_c is None:
                     day_parts = None
                 elif day_parts is not None:
@@ -3286,6 +3337,7 @@ def evaluate_portfolio_rollup(
                         prog_yelt.event_ids[nz],
                         mapped_rps,
                         prog_yelt.day_of_year[nz],
+                        bool(getattr(prog_yelt, "cross_vendor_mapped", False)),
                     )
                 )
 
@@ -3341,6 +3393,7 @@ def evaluate_portfolio_rollup(
         p.programme_id
         for p in active_progs
         if (p.sim_set_id or "").strip()
+        and f"prog:{p.programme_id}" not in (yelt_by_sim_id or {})
         and (p.sim_set_id or "").strip() not in (yelt_by_sim_id or {})
         and _resolve_prog_yelt(p, yelt, yelt_by_sim_id, industry_yelt).content_hash == "blank-yelt"
     }
@@ -4777,6 +4830,20 @@ def _spread_occurrence_steps(
     return out
 
 
+def _is_multi_year_treaty(programme: ProgrammeDeal) -> bool:
+    """True when the contract's inception-to-expiry span exceeds one treaty year (> 370 days)."""
+    inc = getattr(programme, "inception_date", None)
+    exp = getattr(programme, "expiry_date", None)
+    if not inc or not exp:
+        return False
+    try:
+        d_inc = datetime.fromisoformat(str(inc).strip()[:10]).date()
+        d_exp = datetime.fromisoformat(str(exp).strip()[:10]).date()
+        return (d_exp - d_inc).days > 370
+    except ValueError:
+        return False
+
+
 def evaluate_deterministic_run(
     req: DeterministicRunRequest,
     programme: ProgrammeDeal,
@@ -4791,6 +4858,15 @@ def evaluate_deterministic_run(
     Rows with the same event name on the same date are one occurrence: occurrence terms see
     their total, and the statement still shows one line per row.
 
+    Treaty-year reset rule (`C-09` / Rule 4):
+    - On a standard 1-year treaty (`expiry - inception <= 370 days`, or dates unset), each
+      calendar year in a multi-year historical loss list runs as its own independent treaty
+      year (trial) so annual `AGG_XL` attachments/caps, `OCC_XL` / `CASCADING_TOWER`
+      reinstatements, `QUOTA_SHARE` `aggCap`, `ILW_OPTION` caps/2nd-event triggers, and
+      `EVENT_ORDER_FILTER` reset cleanly each year.
+    - On a genuinely multi-year treaty (`expiry - inception > 370 days`), all rows run in
+      one multi-year trial (`num_trials = 1`) so terms span across the contract term.
+
     Money: each row states its own currency. Everything is converted to the programme's
     currency at the plan rate before it is added, and every amount that comes back is in it
     (`currency` on the response). In the adjusted view the uplift runs in the loss table's
@@ -4799,6 +4875,8 @@ def evaluate_deterministic_run(
     `deal_info` saves the store look-ups when one programme is run many times. `known_keys`
     are region-peril keys accepted on top of the house list and the programme's own.
     """
+    from app.services.layer_bind import layer_counts_in_bound_totals
+
     validate_dag_acyclic(programme.graph)
     deal = deal_info if deal_info is not None else AsIfDeal(programme, sim_files)
     chronological = sorted(
@@ -4829,24 +4907,46 @@ def evaluate_deterministic_run(
     total_rip_all = 0.0
     table_ccy = deal_ccy
     n = len(ordered_losses)
-    # The same DAG the stochastic run uses, on this ordered list as a one-trial year.
-    # Occurrence and aggregate layers then replay the Rust step trace on that subject
-    # so inuring signs, weights, and filters stay in the statement.
+    # Determine which layers count in programme-level totals (`H-11.4`): exclude unbound layers
+    # on bound deals and unlinked/inuring canvas layers when explicit pricing links are in use.
+    has_explicit_links = graph_uses_explicit_pricing_links(programme.graph)
+    priced_layer_ids: set[str] = set()
+    if has_explicit_links:
+        for px in programme.graph.nodes:
+            if px.node_type != NodeType.PRICING_OUTPUT:
+                continue
+            cid = str(px.params.get("contractId") or "").strip()
+            lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
+            if lid and (not cid or cid == programme.programme_id):
+                priced_layer_ids.add(lid)
+
     events: dict[str, np.ndarray] = {}
     rip_by_node: dict[str, np.ndarray] = {}
     if n:
         calendar_days = np.array([_loss_day_of_year(r.occurrence_datetime) for r in ordered_losses], dtype=np.uint16)
-        # The kernel works through a trial in day order. A list can cover several years, so its
-        # "day" is the rank of the calendar date: real time order, with one value per date.
         dates = [_loss_calendar_date(r.occurrence_datetime) for r in ordered_losses]
-        rank = {date: i + 1 for i, date in enumerate(sorted(set(dates)))}
+        years = [int(d[:4]) for d in dates]
+        unique_years = sorted(set(years))
+        multi_year = _is_multi_year_treaty(programme)
+        split_by_year = (not multi_year) and len(unique_years) > 1
+        if split_by_year:
+            yr_to_trial = {yr: idx + 1 for idx, yr in enumerate(unique_years)}
+            row_trials = np.array([yr_to_trial[yr] for yr in years], dtype=np.uint32)
+            num_det_trials = len(unique_years)
+            mini_days = calendar_days.copy()
+        else:
+            rank = {date: i + 1 for i, date in enumerate(sorted(set(dates)))}
+            row_trials = np.ones(n, dtype=np.uint32)
+            num_det_trials = 1
+            mini_days = np.array([rank[date] for date in dates], dtype=np.uint16)
+
         mini = YeltTable(
             sim_set_id=programme.sim_set_id,
             name="deterministic",
             event_catalog_id="deterministic",
-            num_trials=1,
+            num_trials=num_det_trials,
             currency=deal_ccy,
-            trial_ids=np.ones(n, dtype=np.uint32),
+            trial_ids=row_trials,
             # Rows of one occurrence share an event id, so the kernel adds them up before
             # an occurrence term attaches.
             event_ids=occ_numbers,
@@ -4888,7 +4988,7 @@ def evaluate_deterministic_run(
                 root = np.where(lifted == index_losses, raw_amounts, lifted * back)
                 index_losses = lifted
         mini.losses = root
-        mini.day_of_year = np.array([rank[date] for date in dates], dtype=np.uint16)
+        mini.day_of_year = mini_days
         mini.as_if = AsIfList(
             calendar_days=calendar_days, index_losses=index_losses, deal_keys=lambda: deal.own_keys
         )
@@ -4923,13 +5023,17 @@ def evaluate_deterministic_run(
         # Occurrence number of each row, from 0, and the number of occurrences.
         row_occ = occ_numbers.astype(np.int64) - 1
         n_occ = int(row_occ.max()) + 1
+        trial_groups: list[np.ndarray] = (
+            [np.flatnonzero(row_trials == tid) for tid in range(1, num_det_trials + 1)]
+            if split_by_year
+            else [np.arange(n, dtype=np.int64)]
+        )
 
         for node in programme.graph.nodes:
             if node.node_type not in LAYER_NODE_TYPES:
                 continue
             subject = subject_for(node.node_id)
-            # The layer's terms act on the occurrence total, not on each row.
-            occ_subject = np.bincount(row_occ, weights=subject, minlength=n_occ).astype(np.float64)
+            raw_steps: list[dict[str, Any]] = [None] * n  # type: ignore[list-item]
             if node.node_type == NodeType.OCC_XL:
                 p_json = json.dumps({
                     "occ_limit": float(node.params["occLimit"]),
@@ -4940,9 +5044,17 @@ def evaluate_deterministic_run(
                     "deposit_premium": _opt_float(node.params.get("depositPremium"), 0.0),
                     "placed_share": _priced_placed_share(node, programme=programme),
                 })
-                raw_steps = _spread_occurrence_steps(
-                    json.loads(rle.trace_occ_xl(occ_subject.tolist(), p_json)), subject, occ_subject, row_occ
-                )
+                for grp_rows in trial_groups:
+                    if grp_rows.size == 0:
+                        continue
+                    sub_s = subject[grp_rows]
+                    _, inv = np.unique(row_occ[grp_rows], return_inverse=True)
+                    occ_sub = np.bincount(inv, weights=sub_s, minlength=int(inv.max()) + 1).astype(np.float64)
+                    sub_steps = _spread_occurrence_steps(
+                        json.loads(rle.trace_occ_xl(occ_sub.tolist(), p_json)), sub_s, occ_sub, inv
+                    )
+                    for pos_i, row_idx in enumerate(grp_rows.tolist()):
+                        raw_steps[row_idx] = sub_steps[pos_i]
             elif node.node_type == NodeType.AGG_XL:
                 p_json = json.dumps({
                     "agg_limit": float(node.params["aggLimit"]),
@@ -4951,44 +5063,52 @@ def evaluate_deterministic_run(
                     "per_event_cap": _opt_nullable_float(node, "perEventCap"),
                     "placed_share": _priced_placed_share(node, programme=programme),
                 })
-                raw_steps = _spread_occurrence_steps(
-                    json.loads(rle.trace_agg_xl(occ_subject.tolist(), p_json)), subject, occ_subject, row_occ
-                )
+                for grp_rows in trial_groups:
+                    if grp_rows.size == 0:
+                        continue
+                    sub_s = subject[grp_rows]
+                    _, inv = np.unique(row_occ[grp_rows], return_inverse=True)
+                    occ_sub = np.bincount(inv, weights=sub_s, minlength=int(inv.max()) + 1).astype(np.float64)
+                    sub_steps = _spread_occurrence_steps(
+                        json.loads(rle.trace_agg_xl(occ_sub.tolist(), p_json)), sub_s, occ_sub, inv
+                    )
+                    for pos_i, row_idx in enumerate(grp_rows.tolist()):
+                        raw_steps[row_idx] = sub_steps[pos_i]
             else:
                 ceded_vec = np.asarray(events.get(node.node_id, np.zeros(n)), dtype=np.float64)
                 if len(ceded_vec) != n:
                     raise ValueError(f"Layer '{node.label}' does not line up with the loss list.")
-                # RIP from the DAG is the year's total, not one event. Share it by ceded loss.
-                rip_annual = float(np.sum(rip_by_node.get(node.node_id, np.zeros(1))))
-                ceded_weight = np.maximum(ceded_vec, 0.0)
-                weight_sum = float(ceded_weight.sum())
-                if weight_sum > 1e-12:
-                    rip_each = rip_annual * ceded_weight / weight_sum
-                else:
-                    rip_each = np.zeros(n, dtype=np.float64)
-                    if n and rip_annual:
-                        rip_each[-1] = rip_annual
-                # Remaining limit is in 100% units, matching the occurrence and aggregate traces.
-                # A quota share with no aggregate cap, and a surplus share, do not run out.
-                # An ILW pays `limit * placedShare`, so the line is exhausted when `limit` is used.
-                # A cascading tower keeps its caps on the sub-layers, not on the node.
-                # Limit use is walked one occurrence at a time. Each row shows its occurrence's state.
-                limit_states = _burn_limit_states(node, occ_subject)
-                raw_steps = []
+                rip_vec = np.asarray(rip_by_node.get(node.node_id, np.zeros(num_det_trials)), dtype=np.float64)
                 placed = _priced_placed_share(node, programme=programme)
-                for i in range(n):
-                    ceded = float(ceded_vec[i])
-                    # ceded is the placed amount. loss_to_layer is that amount before the line.
-                    pre_share = ceded / placed if abs(placed) > 1e-12 else 0.0
-                    before_state, after_state = limit_states[int(row_occ[i])]
-                    raw_steps.append({
-                        "subject_loss": float(subject[i]),
-                        "loss_to_layer": pre_share,
-                        "ceded_loss": ceded,
-                        "rip_due": float(rip_each[i]),
-                        "state_before": before_state,
-                        "state_after": after_state,
-                    })
+                for tid_zero, grp_rows in enumerate(trial_groups):
+                    if grp_rows.size == 0:
+                        continue
+                    sub_s = subject[grp_rows]
+                    sub_ceded = ceded_vec[grp_rows]
+                    rip_annual = float(rip_vec[tid_zero]) if tid_zero < len(rip_vec) else 0.0
+                    ceded_weight = np.maximum(sub_ceded, 0.0)
+                    weight_sum = float(ceded_weight.sum())
+                    if weight_sum > 1e-12:
+                        rip_each = rip_annual * ceded_weight / weight_sum
+                    else:
+                        rip_each = np.zeros(grp_rows.size, dtype=np.float64)
+                        if grp_rows.size and rip_annual:
+                            rip_each[-1] = rip_annual
+                    _, inv = np.unique(row_occ[grp_rows], return_inverse=True)
+                    occ_sub = np.bincount(inv, weights=sub_s, minlength=int(inv.max()) + 1).astype(np.float64)
+                    limit_states = _burn_limit_states(node, occ_sub)
+                    for pos_i, row_idx in enumerate(grp_rows.tolist()):
+                        ceded = float(sub_ceded[pos_i])
+                        pre_share = ceded / placed if abs(placed) > 1e-12 else 0.0
+                        before_state, after_state = limit_states[int(inv[pos_i])]
+                        raw_steps[row_idx] = {
+                            "subject_loss": float(sub_s[pos_i]),
+                            "loss_to_layer": pre_share,
+                            "ceded_loss": ceded,
+                            "rip_due": float(rip_each[pos_i]),
+                            "state_before": before_state,
+                            "state_after": after_state,
+                        }
 
             steps_out: list[DeterministicStepResult] = []
             layer_ceded = 0.0
@@ -5017,8 +5137,12 @@ def evaluate_deterministic_run(
                     )
                 )
 
-            total_ceded_all += layer_ceded
-            total_rip_all += layer_rip
+            counts_in_total = layer_counts_in_bound_totals(programme.status, node.params or {}) and (
+                not has_explicit_links or node.node_id in priced_layer_ids
+            )
+            if counts_in_total:
+                total_ceded_all += layer_ceded
+                total_rip_all += layer_rip
             layer_statements.append(
                 DeterministicLayerStatement(
                     layer_id=node.node_id,

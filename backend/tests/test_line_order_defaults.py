@@ -74,7 +74,7 @@ def test_what_is_stored_when_no_line_is_sent():
     body = _make("SUBMISSION")
     assert (body["signedLine"], body["writtenLine"]) == (0.0, 1.0)
     assert (body["contractSignedLine"], body["contractWrittenLine"]) == (0.0, 1.0)
-    assert [(p["placedShare"], p["writtenLine"]) for p in _layer_params(body)] == [(0.0, 1.0)]
+    assert [(p.get("placedShare"), p["writtenLine"]) for p in _layer_params(body)] == [(None, 1.0)]
     bound = _make("BOUND")
     assert (bound["signedLine"], bound["contractSignedLine"], _layer_params(bound)[0]["placedShare"]) == (1.0, 1.0, 1.0)
 
@@ -113,8 +113,8 @@ def test_collateral_keeps_the_line_in_use_after_an_edit():
 
 
 TEXT = [
-    ("L1: $25M xs $50M premium $5M", 0.0, 1.0),
-    ("L1: $25M xs $50M premium $5M written line 20%", 0.0, 0.2),
+    ("L1: $25M xs $50M premium $5M", None, 1.0),
+    ("L1: $25M xs $50M premium $5M written line 20%", None, 0.2),
     ("L1: $25M xs $50M premium $5M signed line 100%", 1.0, 1.0),
     ("L1: $25M xs $50M premium $5M line 12%", 0.12, 0.12),
 ]
@@ -127,13 +127,13 @@ def test_the_line_read_from_text(line, signed, written):
 
 
 SHEET = [
-    ([], [], 0.0, 1.0),
-    (["Line"], [None], 0.0, 1.0),
-    (["Line"], ["TBC"], 0.0, 1.0),
+    ([], [], None, 1.0),
+    (["Line"], [None], None, 1.0),
+    (["Line"], ["TBC"], None, 1.0),
     (["Line"], ["12%"], 0.12, 0.12),
     (["Signed Line"], ["100%"], 1.0, 1.0),
-    (["Written Line"], ["20%"], 0.0, 0.2),
-    (["Signed Line", "Written Line"], [None, "20%"], 0.0, 0.2),
+    (["Written Line"], ["20%"], None, 0.2),
+    (["Signed Line", "Written Line"], [None, "20%"], None, 0.2),
     (["Signed Line", "Written Line"], ["10%", "20%"], 0.1, 0.2),
 ]
 
@@ -149,12 +149,12 @@ def test_the_line_read_from_a_sheet(heads, cells, signed, written):
     book.save(buf)
     (layer,) = _parse_excel_bytes(buf.getvalue(), filename="slip.xlsx").extracted.layers
     assert (layer.signed_line, layer.written_line) == (signed, written)
-    assert ("line not stated" in layer.name) == (signed == 0.0 and written == 1.0)
+    assert ("line not stated" in layer.name) == (signed is None and written == 1.0)
 
 
 def test_a_draft_layer_with_no_line_is_not_signed():
     layer = IntakeLayerDraft(limit=25.0, attachment=50.0)
-    assert (layer.signed_line, layer.written_line) == (0.0, 1.0)
+    assert (layer.signed_line, layer.written_line) == (None, 1.0)
 
 
 def _confirmed(text: str) -> dict:
@@ -196,8 +196,8 @@ def test_an_unstated_line_attached_to_a_bound_deal_is_as_before():
 
 
 @pytest.mark.parametrize("status, sent, line, share", [
-    ("QUOTED", {"estimatedSignedLine": 0.1}, 0.0, 0.1),
-    ("QUOTED", {}, 0.0, 1.0),
+    ("QUOTED", {"estimatedSignedLine": 0.1}, None, 0.1),
+    ("QUOTED", {}, None, 1.0),
     ("QUOTED", {"signedLine": 0.3}, 0.3, 0.3),
     ("PLANNED", {"signedLine": 0.3}, 1.0, 1.0),
 ])
@@ -244,7 +244,8 @@ MIXED = [
     ([{"signedLine": 0.5}, {"writtenLine": 0.4}], {}, [0.5, 0.4]),
     ([{"signedLine": 0.5}, {"estimatedSignedLine": 0.1}], {}, [0.5, 0.1]),
     ([{"signedLine": 0.5}, {}], {"estimatedSignedLine": 0.1}, [0.5, 0.1]),
-    ([{"signedLine": 0.5}, {"signedLine": 0.0}], {}, [0.5, 1.0]),  # sent as 0: not signed yet
+    ([{"signedLine": 0.5}, {"signedLine": None}], {}, [0.5, 1.0]),  # None = not signed yet (TBD)
+    ([{"signedLine": 0.5}, {"signedLine": 0.0}], {}, [0.5, 0.0]),  # explicit 0% signed stays 0%
 ]
 
 
@@ -253,7 +254,11 @@ def test_a_layer_with_no_line_beside_a_signed_one(own, sent, shares):
     pid = _make("QUOTED", layers=[{**LAYER, **lines} for lines in own], **sent)["programmeId"]
     assert [r["ourShare"] for r in client.get(f"/api/contracts/{pid}/layers").json()] == shares
     blanks = client.get("/api/graph-templates", params={"programmeId": pid}).json()
-    assert all(t["params"]["placedShare"] > 0 for t in blanks if t["source"] == "BLANK" and "placedShare" in t["params"])
+    assert all(
+        (t["params"]["placedShare"] is None or t["params"]["placedShare"] > 0)
+        for t in blanks
+        if t["source"] == "BLANK" and "placedShare" in t["params"]
+    )
 
 
 def test_a_file_that_states_one_of_two_lines():
@@ -261,7 +266,7 @@ def test_a_file_that_states_one_of_two_lines():
         "Cedent: Two Line Re\nProgramme: Two Line 2027\nInception: 2027-01-01\nRegion: US-FL-WS\n"
         "Layer 1: $25M xs $50M premium $5M\nLayer 2: $25M xs $75M premium $4M line 10%\n"
     )
-    assert [(p["placedShare"], p["writtenLine"]) for p in _layer_params(body)] == [(0.0, 1.0), (0.1, 0.1)]
+    assert [(p.get("placedShare"), p["writtenLine"]) for p in _layer_params(body)] == [(None, 1.0), (0.1, 0.1)]
 
 
 def test_a_layer_with_no_signed_line_cannot_be_bound():
@@ -293,18 +298,18 @@ def test_a_renewal_keeps_the_estimated_line():
 @pytest.mark.parametrize("words, want", [
     ("written line 40% signed line 20%", (0.4, None, 0.2)),
     ("signed line 20% written line 40%", (0.4, None, 0.2)),
-    ("estimated signed line 20%", (1.0, 0.2, 0.0)),
-    ("est. signed 20% written line 40%", (0.4, 0.2, 0.0)),
+    ("estimated signed line 20%", (1.0, 0.2, None)),
+    ("est. signed 20% written line 40%", (0.4, 0.2, None)),
     ("share 15%", (0.15, None, 0.15)),
     ("signed   line :  12.5 %", (0.125, None, 0.125)),
-    ("estimated line 20%", (1.0, 0.2, 0.0)),
-    ("expected signed line 20%", (1.0, 0.2, 0.0)),
+    ("estimated line 20%", (1.0, 0.2, None)),
+    ("expected signed line 20%", (1.0, 0.2, None)),
     ("interest signed line 20%", (0.2, None, 0.2)),
     ("signed line 33.3333333333%", (0.3333, None, 0.3333)),
-    ("written line 12.5000000000000000%", (0.125, None, 0.0)),
-    ("estimated signed line 33.33333333333333333333%", (1.0, 0.3333, 0.0)),
+    ("written line 12.5000000000000000%", (0.125, None, None)),
+    ("estimated signed line 33.33333333333333333333%", (1.0, 0.3333, None)),
     ("slip signed 100%, our line 10%", (0.1, None, 0.1)),  # the whole placement, then our line
-    ("underwritten line 30%", (0.3, None, 0.0)),
+    ("underwritten line 30%", (0.3, None, None)),
 ])
 def test_each_line_named_in_a_slip_is_read_as_itself(words, want):
     body = _confirmed(
@@ -312,7 +317,7 @@ def test_each_line_named_in_a_slip_is_read_as_itself(words, want):
         f"Layer 1: $25M xs $50M premium $5M {words}\n"
     )
     (params,) = _layer_params(body)
-    assert (params["writtenLine"], params.get("estimatedSignedLine"), params["placedShare"]) == want
+    assert (params["writtenLine"], params.get("estimatedSignedLine"), params.get("placedShare")) == want
 
 
 @pytest.mark.parametrize("words", ["est signed", "written", "signed line", "est signed line 1", "premium"])

@@ -735,12 +735,16 @@ def _to_millions(raw: Any) -> float | None:
     return round(num / 1_000_000.0, 4)
 
 
-def _to_fraction(raw: Any, default: float | None = None) -> float | None:
+def _to_fraction(raw: Any, default: float | None = None, *, header_is_pct: bool = False) -> float | None:
     if raw is None:
         return default
     if isinstance(raw, (int, float)):
         v = float(raw)
-        return round(v / 100.0, 4) if v > 1.0 else round(v, 4)
+        # When the column header explicitly denotes percentage points (e.g. `ROL (%)`, `line_pct`),
+        # divide every value by 100 so `1` (`1%`) and `0.5` (`0.5%`) don't jump 100x (`H-14.4`).
+        if header_is_pct or v > 1.0:
+            return round(v / 100.0, 4)
+        return round(v, 4)
     s = str(raw).strip()
     if not s:
         return default
@@ -749,7 +753,7 @@ def _to_fraction(raw: Any, default: float | None = None) -> float | None:
     if not m:
         return default
     v = float(m.group(1))
-    if has_pct or v > 1.0:
+    if has_pct or header_is_pct or v > 1.0:
         return round(v / 100.0, 4)
     return round(v, 4)
 
@@ -847,18 +851,38 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
         code = code.upper()
 
         prem_m = re.search(r"(?:prem(?:ium)?|deposit)\s*[:=@]?\s*\$?(\d+(?:\.\d+)?)\s*(?:m|mm|mn|million)?", raw_line, re.I)
-        rol_m = re.search(r"(?:rol\s*[:=@]?\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*rol)", raw_line, re.I)
+        # Match both `ROL` and `Rate on Line` so `Rate on Line: 12.5%` is never misread as signed line (`H-14.1`).
+        rol_m = re.search(
+            r"(?:\b(?:rol|rate on line)\s*[:=@]?\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*(?:rol|rate on line)\b)",
+            raw_line,
+            re.I,
+        )
         lines_text = raw_line
+        if rol_m:
+            lines_text = lines_text.replace(rol_m.group(0), " ")
+        # Strip non-participation phrases (`Placement Share`, `Quota Share`, `decline`, `baseline`, `guideline`) (`H-14.2`).
+        lines_text = re.sub(
+            r"\b(?:placement|quota|cession)\s+share\b", " ", lines_text, flags=re.I
+        )
         pct = r" ?[:=@]? ?(\d{1,6}(?:\.\d{1,9})?) ?%"
+        prefix_pct = r"(\d{1,6}(?:\.\d{1,9})?) ?% ?"
         est_m = re.search(
             r"\b(?:est\.?|estimated|expected) ?(?:signed(?: ?line| ?share)?|line|share)" + pct, lines_text, re.I
+        ) or re.search(
+            prefix_pct + r"(?:est\.?|estimated|expected) ?(?:signed(?: ?line| ?share)?|line|share)\b", lines_text, re.I
         )
         if est_m:
             lines_text = lines_text.replace(est_m.group(0), " ")
-        writ_m = re.search(r"written ?(?:line|share)" + pct, lines_text, re.I)
+        writ_m = re.search(r"\bwritten ?(?:line|share)" + pct, lines_text, re.I) or re.search(
+            prefix_pct + r"written ?(?:line|share)\b", lines_text, re.I
+        )
         if writ_m:
             lines_text = lines_text.replace(writ_m.group(0), " ")
-        sign_m = re.search(r"(?:line|share)" + pct, lines_text, re.I)
+        # Exclude negated words like "unwritten line: 20%" from matching bare "line" as signed line (H-14.2).
+        lines_text = re.sub(r"\bun(?:written|signed|placed)\s+(?:line|share)\b" + pct, " ", lines_text, flags=re.I)
+        sign_m = re.search(r"\b(?:signed ?(?:line|share)|line|share)" + pct, lines_text, re.I) or re.search(
+            prefix_pct + r"signed ?(?:line|share)\b", lines_text, re.I
+        )
         agg_m = re.search(r"\b(?:agg|aggregate)\b", raw_line, re.I)
 
         rol: float | None = None
@@ -888,7 +912,7 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
                 rol=rol,
                 written_line=written,
                 estimated_signed_line=estimated,
-                signed_line=signed or 0.0,
+                signed_line=signed,
                 confidence=0.88 if (prem > 0 or rol is not None) else 0.72,
             )
         )
@@ -2142,6 +2166,7 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
                 has_att = any(c in {"attachment", "attachment_m", "retention", "excess_of"} for c in norm_cells)
                 if has_limit and has_att:
                     layer_headers = {c: i for i, c in enumerate(norm_cells) if c}
+                    layer_raw_headers = {i: str(v or "") for i, v in enumerate(vals)}
                     loss_headers = None
                     continue
 
@@ -2173,13 +2198,19 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
                         code = re.sub(r"(?i)^layer\s*", "L", raw_code).upper()
                         name = str(vals[name_idx]).strip() if name_idx is not None and name_idx < len(vals) and vals[name_idx] else f"Layer {idx} ({lim:g}M xs {att:g}M)"
                         prem = _to_millions(vals[prem_idx]) if prem_idx is not None and prem_idx < len(vals) else None
-                        rol = _to_fraction(vals[rol_idx], None) if rol_idx is not None and rol_idx < len(vals) else None
-                        signed = _to_fraction(vals[sign_idx], None) if sign_idx is not None and sign_idx < len(vals) else None
-                        written = _to_fraction(vals[writ_idx], None) if writ_idx is not None and writ_idx < len(vals) else None
+                        def _hdr_is_pct(col_idx: int | None) -> bool:
+                            if col_idx is None:
+                                return False
+                            raw_h = layer_raw_headers.get(col_idx, "") if "layer_raw_headers" in locals() else ""
+                            return "%" in raw_h or "pct" in _norm_col(raw_h) or "percent" in raw_h.lower()
+
+                        rol = _to_fraction(vals[rol_idx], None, header_is_pct=_hdr_is_pct(rol_idx)) if rol_idx is not None and rol_idx < len(vals) else None
+                        signed = _to_fraction(vals[sign_idx], None, header_is_pct=_hdr_is_pct(sign_idx)) if sign_idx is not None and sign_idx < len(vals) else None
+                        written = _to_fraction(vals[writ_idx], None, header_is_pct=_hdr_is_pct(writ_idx)) if writ_idx is not None and writ_idx < len(vals) else None
                         line_stated = signed is not None or written is not None
-                        # A signed line the sheet does not state is 0, "not signed yet".
-                        signed = min(1.0, max(0.0, signed or 0.0))
-                        written = min(1.0, max(0.0, written or signed or 1.0))
+                        # A signed line the sheet does not state stays None ("not signed yet"); explicit 0 stays 0.0.
+                        signed = None if signed is None else min(1.0, max(0.0, signed))
+                        written = min(1.0, max(0.0, written if written is not None else (signed if signed is not None else 1.0)))
                         if not line_stated:
                             name = f"{name} — line not stated"
                         if (prem is None or prem == 0.0) and rol is not None:

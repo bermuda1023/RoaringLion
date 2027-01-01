@@ -61,6 +61,8 @@ class YeltTable:
     group_losses: dict[str, np.ndarray] | None = field(default=None)
     # Optional per-peril vendor provenance (e.g. {'WS': 'RMS', 'CS': 'AIR'}) when missing perils are bridged.
     peril_vendor_map: dict[str, str] | None = field(default=None)
+    # True when this table is a cross-vendor copula-mapped book view (Option 3A peak-event pairing at book rollup/snapshot).
+    cross_vendor_mapped: bool = field(default=False)
     # Set only on the one-trial table of an as-if (deterministic) run: see `AsIfList` in slice_runner.
     as_if: Any | None = field(default=None)
 

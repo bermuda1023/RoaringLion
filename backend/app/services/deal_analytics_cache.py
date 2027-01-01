@@ -258,11 +258,21 @@ def _extract_layer_baselines(
             float(prem_100),
         )
         cached_rip = float(n_ep.full.expected_rip)
-        # If RIP was adjusted by an active mix, invert only when linear & unclamped; else fall back.
-        if rip_rate > 1e-12 and cached_delta is not None and abs(cached_delta) > 1e-9:
+        # Forward `economics_expected_rip` scales multiplicatively: eff_rip = raw_rip * (blended_el / model_el)
+        # (and falls back to additive `rip_rate * (blended_el - model_el)` only when raw_rip == 0).
+        # Invert multiplicatively for both OCC_XL and CASCADING_TOWER; fall back to full compute if
+        # clamped at max_rip, near-zero EL, or potentially from the raw_rip == 0 additive branch (C-06).
+        if cached_delta is not None and abs(cached_delta) > 1e-9:
             if max_rip is not None and cached_rip >= max_rip - 1e-4:
                 return (), False
-            raw_rip_1x = max(0.0, cached_rip - rip_rate * float(cached_delta))
+            if cached_rip > 1e-12:
+                if cached_el <= 1e-6 or model_el_1x <= 1e-6:
+                    return (), False
+                if rip_rate > 1e-12 and cached_delta > 1e-9 and abs(cached_rip - rip_rate * float(cached_delta)) <= 1e-4:
+                    return (), False
+                raw_rip_1x = max(0.0, cached_rip * (model_el_1x / cached_el))
+            else:
+                raw_rip_1x = 0.0
         else:
             raw_rip_1x = cached_rip
 

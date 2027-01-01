@@ -6,10 +6,10 @@
  * leaves out Declined, NTU, and Expired layers. Bound, planned, declined, NTU,
  * and expired deals use the signed line (a planned book's target is already on
  * the placed share). A stored zero stays zero. Other statuses use the signed
- * line when there is one, otherwise the estimated signed line, otherwise the
- * written line. A signed line of zero means "not signed yet", also when another
- * layer of the deal is signed. One limit: on such a deal a layer at zero with no
- * estimate and no written line of its own stays at zero. A tower on such an open
+ * line when it is explicitly set (including explicit 0%), otherwise the estimated
+ * signed line, otherwise the written line. A null/missing signed line means "not
+ * signed yet" (TBD), whereas an explicit 0% signed line stays 0% and does not
+ * fall back. A tower on such an open
  * deal has each tranche on its own line. A layer with no line of its own uses the contract line as typed, never the
  * average of the layers.
  * A missing share is not replaced with 100%.
@@ -39,6 +39,9 @@ export interface ShareDeal {
   /** The contract lines as typed. `signedLine` and `writtenLine` are averages of the layers. */
   contractSignedLine?: number | null;
   contractWrittenLine?: number | null;
+  /** False when an open deal was created without a signed line (TBD), distinguishing null from explicit 0%. */
+  contractSignedLineSet?: boolean | null;
+  profile?: { contractSignedLineSet?: boolean | null } | null;
   limit?: number | null;
   depositPremium?: number | null;
   graph?: { nodes?: ShareNode[] | null; edges?: ShareEdge[] | null } | null;
@@ -166,8 +169,11 @@ function isLayerKind(kind: string): boolean {
   return kind in LAYER_LIMIT_KEYS || kind === 'SURPLUS_SHARE' || kind === 'CASCADING_TOWER';
 }
 
-/** The signed line typed for the contract. The average stands in only when the deal does not carry it. */
+/** The signed line typed for the contract. Returns null when explicitly unsigned/TBD (`contractSignedLineSet === false`). */
 export function contractSignedLine(deal: ShareDeal): number | null {
+  if (deal.contractSignedLineSet === false || deal.profile?.contractSignedLineSet === false) {
+    return null;
+  }
   return opt(deal.contractSignedLine) ?? opt(deal.signedLine);
 }
 
@@ -337,6 +343,15 @@ export function layersLeftOutOfDealTotal(deal: ShareDeal): LeftOutLayer[] {
     });
 }
 
+function effectiveStatus(deal: ShareDeal, node: ShareNode | null): string {
+  const dealSt = String(deal.status ?? '').toUpperCase();
+  if (node == null) return dealSt;
+  if (['PLANNED', 'DECLINED', 'NTU', 'EXPIRED'].includes(dealSt)) return dealSt;
+  const layerSt = String(paramsOf(node).status ?? '').toUpperCase();
+  if (layerSt) return layerSt;
+  return dealSt;
+}
+
 /** An open tower: each tranche on its own line, else those typed on the tower. The share is the
  * average by limit. Null for any other layer, and on a bound, planned or closed deal. */
 function towerAmounts(
@@ -344,15 +359,15 @@ function towerAmounts(
   node: ShareNode | null,
 ): { share: number; basis: ShareBasis; basisLabel: string; ourPremium: number } | null {
   const params = paramsOf(node);
-  if (node?.nodeType !== 'CASCADING_TOWER' || usesSignedLineOnly(String(deal.status ?? '')) || !Array.isArray(params.layers)) return null;
+  if (node?.nodeType !== 'CASCADING_TOWER' || usesSignedLineOnly(effectiveStatus(deal, node)) || !Array.isArray(params.layers)) return null;
   const shared = Object.fromEntries(
-    ['estimatedSignedLine', 'writtenLine', 'authorizedLine'].filter((key) => key in params).map((key) => [key, params[key]]),
+    ['estimatedSignedLine', 'writtenLine', 'authorizedLine', 'status'].filter((key) => key in params).map((key) => [key, params[key]]),
   );
   const rows = (params.layers as Record<string, unknown>[]).map((tranche) => {
     const ruled = layerShare(deal, { nodeType: 'OCC_XL', params: { ...shared, ...tranche } });
     return { ruled, share: ruled.share ?? opt(tranche.placedShare) ?? 0, limit: opt(tranche.occLimit) ?? 0, premium: opt(tranche.depositPremium) ?? 0 };
   });
-  if (!rows.length || rows[0].ruled.share == null) return null;
+  if (!rows.length || rows.every((row) => row.ruled.share == null)) return null;
   const sum = (pick: (row: (typeof rows)[number]) => number) => rows.reduce((total, row) => total + pick(row), 0);
   const limit = sum((row) => row.limit);
   const premium = sum((row) => row.premium);
@@ -369,23 +384,54 @@ function towerAmounts(
 }
 
 export function layerShare(deal: ShareDeal, node: ShareNode | null = null): { share: number | null; basis: ShareBasis; basisLabel: string } {
-  const status = String(deal.status ?? '');
+  const status = effectiveStatus(deal, node);
   const tower = towerAmounts(deal, node);
   if (tower) return tower;
   const params = paramsOf(node);
-  const placed = placedShare(node) ?? (node ? unlinedLayerShare(deal) : opt(deal.signedLine));
+  const ownPlaced = placedShare(node);
+  const explicitUnsignedLayer = node != null && 'placedShare' in params && ownPlaced == null;
+  const dealSigned =
+    deal.contractSignedLineSet === false || deal.profile?.contractSignedLineSet === false
+      ? null
+      : opt(deal.signedLine);
+  const placed =
+    ownPlaced != null
+      ? ownPlaced
+      : explicitUnsignedLayer
+        ? null
+        : node
+          ? unlinedLayerShare(deal)
+          : dealSigned;
   const estimated = (node ? opt(params.estimatedSignedLine) : null) ?? opt(deal.estimatedSignedLine);
-  const staysAtZero = placedShare(node) != null && writtenShare(node) == null && (opt(deal.signedLine) ?? 0) > DUST;
-  const written = writtenShare(node) ?? (node ? contractWrittenLine(deal) : opt(deal.writtenLine));
+  const ownWritten = writtenShare(node);
+  const explicitNoWritten = node != null && 'writtenLine' in params && ownWritten == null;
+  const written =
+    ownWritten != null
+      ? ownWritten
+      : explicitNoWritten
+        ? null
+        : node
+          ? contractWrittenLine(deal)
+          : opt(deal.writtenLine);
 
   if (usesSignedLineOnly(status)) {
-    return { share: placed, basis: 'SIGNED', basisLabel: status === 'PLANNED' ? 'Planned line' : 'Signed line' };
+    const boundPlaced =
+      ownPlaced != null
+        ? ownPlaced
+        : explicitUnsignedLayer
+          ? 0
+          : node
+            ? unlinedLayerShare(deal) ?? opt(deal.signedLine)
+            : opt(deal.signedLine);
+    return { share: boundPlaced, basis: 'SIGNED', basisLabel: status === 'PLANNED' ? 'Planned line' : 'Signed line' };
   }
-  if (placed != null && placed > DUST) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
-  if (estimated != null) return { share: estimated, basis: 'ESTIMATED_SIGNED', basisLabel: 'Estimated signed line' };
-  if (placed != null && staysAtZero) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
-  if (written != null) return { share: written, basis: 'WRITTEN', basisLabel: 'Written line' };
+  // Rule 1 (`C-05`): explicit signed line (including 0.0%) is authoritative; only null/TBD falls back.
   if (placed != null) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
+  if (estimated != null) return { share: estimated, basis: 'ESTIMATED_SIGNED', basisLabel: 'Estimated signed line' };
+  if (written != null) return { share: written, basis: 'WRITTEN', basisLabel: 'Written line' };
+  if (explicitUnsignedLayer && explicitNoWritten) {
+    return { share: 0, basis: 'SIGNED', basisLabel: 'Signed line' };
+  }
   return { share: null, basis: 'SIGNED', basisLabel: 'Signed line' };
 }
 

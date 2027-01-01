@@ -56,7 +56,7 @@ class RunManifest(CamelModel):
 
 
 class CurvePoint(CamelModel):
-    loss_threshold: float = Field(ge=0, le=1_000_000, allow_inf_nan=False)
+    loss_threshold: float = Field(ge=0, le=1e12, allow_inf_nan=False)
     factor: float = Field(ge=0, le=20, allow_inf_nan=False)
 
 
@@ -99,7 +99,7 @@ class UpliftRule(CamelModel):
     le_load: float = Field(default=1.0, ge=0, le=20, allow_inf_nan=False)
     flat_severity_factor: float = Field(default=1.0, ge=0, le=20, allow_inf_nan=False)
     curve_points: list[CurvePoint] = []
-    additive_load: float = Field(default=0.0, ge=-1_000_000, le=1_000_000, allow_inf_nan=False)
+    additive_load: float = Field(default=0.0, ge=-1e12, le=1e12, allow_inf_nan=False)
     min_loss: float | None = None
     max_loss: float | None = None
     note: str | None = None
@@ -107,7 +107,7 @@ class UpliftRule(CamelModel):
     # table can tell it apart from a hand-entered uplift.
     calibration_source: str | None = None
     calibration_mode: str | None = None
-    frequency_factor: float | None = Field(default=None, ge=0.05, le=1.0)
+    frequency_factor: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @model_validator(mode="before")
     @classmethod
@@ -163,7 +163,7 @@ class UpliftRule(CamelModel):
             if not math.isfinite(number) or number >= 0.999:
                 raw["frequency_factor"] = None
             else:
-                raw["frequency_factor"] = max(0.05, min(1.0, number))
+                raw["frequency_factor"] = max(0.0, min(1.0, number))
 
         def present(*names: str) -> bool:
             return any(name in raw and raw[name] is not None for name in names)
@@ -337,6 +337,7 @@ class ProgrammeDeal(CamelModel):
     # hand) means those two stand in.
     contract_written_line: float | None = None
     contract_signed_line: float | None = None
+    contract_signed_line_set: bool | None = None
     deposit_premium: float
     limit: float
     rol: float

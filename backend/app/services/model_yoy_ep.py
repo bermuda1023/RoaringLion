@@ -603,11 +603,16 @@ def build_model_yoy_ep(
     all_region_perils = sorted(rp_rank.keys(), key=lambda k: (-rp_rank[k], k))
     peril_labels = {k: _PERIL_LABELS.get(k, k) for k in all_perils}
 
+    node_currency = (
+        "USD"
+        if (cur_node is not None and cur_node.node_type == NodeType.INDUSTRY_INDEX_SOURCE.value)
+        else (contract.currency or "USD")
+    )
     return ModelYoyEpResponse(
         programme_id=contract.programme_id,
         programme_name=contract.programme_name,
         treaty_year=int(contract.treaty_year),
-        currency=contract.currency or "USD",
+        currency=node_currency,
         prior_programme_id=prior_contract.programme_id if prior_contract is not None else None,
         prior_programme_name=prior_contract.programme_name if prior_contract is not None else None,
         prior_treaty_year=int(prior_contract.treaty_year) if prior_contract is not None else None,

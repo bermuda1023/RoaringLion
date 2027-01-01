@@ -58,11 +58,11 @@ Row = tuple[int, int, int, str, float]  # trial, event id, day, region-peril, lo
 # ---------------------------------------------------------------------------
 
 
-def occurrences(rows: list[Row], keep: set[str] | None = None, rate: float = 1.0) -> dict[tuple[int, int, int], float]:
-    out: dict[tuple[int, int, int], float] = {}
-    for trial, event, day, key, loss in rows:
+def occurrences(rows: list[Row], keep: set[str] | None = None, rate: float = 1.0) -> dict[tuple[int, int], float]:
+    out: dict[tuple[int, int], float] = {}
+    for trial, event, _day, key, loss in rows:
         if keep is None or key in keep:
-            out[(trial, event, day)] = out.get((trial, event, day), 0.0) + loss * rate
+            out[(trial, event)] = out.get((trial, event), 0.0) + loss * rate
     return out
 
 
@@ -307,7 +307,7 @@ def test_own_table_deal_has_one_price_on_every_surface():
     # The fault this guards: the same layer on the house table has a very different loss.
     house = SIM_STORE.get_yelt("sim-synth-cat-v1-100k")
     _u, inverse = np.unique(
-        np.stack([house.trial_ids, house.event_ids, house.day_of_year]).astype(np.int64), axis=1, return_inverse=True
+        np.stack([house.trial_ids, house.event_ids]).astype(np.int64), axis=1, return_inverse=True
     )
     on_house = np.clip(np.bincount(inverse.ravel(), weights=house.losses) - OWN["attachment"], 0.0, OWN["limit"])
     assert abs(OWN_LINE * on_house.sum() / house.num_trials - el) > 0.5
@@ -544,10 +544,11 @@ def _ilw_reference(rows: list[Row], n: int, kind: str, trigger: float, exhaustio
 
 @pytest.mark.parametrize("kind", ["BINARY", "PRO_RATA", "SECOND_EVENT"])
 def test_ilw_counts_a_repeat_hit_as_two_occurrences_in_both_pricers(kind):
+    # Distinct event IDs (e.g. bit-62 tagged repeat hits) count as two occurrences; same (trial, event_id) aggregates.
     hand = [
-        (1, 1, 100, "US-FL-WS", 20.0), (1, 1, 100, "US-GA-WS", 10.0),  # 30, then the same id again: 30
-        (1, 1, 250, "US-FL-WS", 30.0),
-        (2, 2, 100, "US-FL-WS", 50.0), (2, 2, 200, "US-GA-WS", 50.0),  # both over a trigger of 40
+        (1, 1, 100, "US-FL-WS", 20.0), (1, 1, 100, "US-GA-WS", 10.0),  # 30, then repeat hit with distinct event ID: 30
+        (1, (1 << 62) | 1, 250, "US-FL-WS", 30.0),
+        (2, 2, 100, "US-FL-WS", 50.0), (2, (1 << 62) | 2, 200, "US-GA-WS", 50.0),  # both over a trigger of 40
         (3, 3, 100, "US-FL-WS", 45.0),
     ]
     n = 400

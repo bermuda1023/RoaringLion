@@ -49,12 +49,16 @@ export function fmtMoneyM(
   opts?: { signed?: boolean; currency?: string | null },
 ): string {
   if (value == null || !Number.isFinite(value)) return '—';
-  const neg = value < 0;
-  const abs = Math.abs(value).toLocaleString('en-US', {
+  // Avoid printing "-$0.00m" for tiny negative rounding residuals (Tier 4).
+  const factor = Math.pow(10, decimals);
+  const rounded = Math.round(value * factor) / factor;
+  const safeVal = Object.is(rounded, -0) || Math.abs(rounded) === 0 ? 0 : value;
+  const neg = safeVal < 0;
+  const abs = Math.abs(safeVal).toLocaleString('en-US', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   });
-  const sign = neg ? '-' : opts?.signed && value > 0 ? '+' : '';
+  const sign = neg ? '-' : opts?.signed && safeVal > 0 ? '+' : '';
   return `${sign}${currencyMark(opts?.currency)}${abs}m`;
 }
 
@@ -64,8 +68,11 @@ export function fmtMoneyB(
   opts?: { currency?: string | null },
 ): string {
   if (value == null || !Number.isFinite(value)) return '—';
-  const neg = value < 0;
-  const abs = Math.abs(value).toLocaleString('en-US', {
+  const factor = Math.pow(10, decimals);
+  const rounded = Math.round(value * factor) / factor;
+  const safeVal = Object.is(rounded, -0) || Math.abs(rounded) === 0 ? 0 : value;
+  const neg = safeVal < 0;
+  const abs = Math.abs(safeVal).toLocaleString('en-US', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   });

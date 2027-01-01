@@ -3146,14 +3146,36 @@ class SubmissionIntakeService:
     def confirm_draft(self, draft_id: str, req: SubmissionConfirmRequest | None = None) -> SubmissionConfirmResponse:
         """Confirm a draft and write it into CMS as a SUBMISSION draft (never BOUND)."""
         req = req or SubmissionConfirmRequest()
+        # Claim the draft atomically first (`PENDING_REVIEW -> CONFIRMING`) so concurrent double-clicks
+        # cannot create duplicate programmes across separate DB sessions (`H-13.4`).
         with get_session() as db:
-            rec = db.get(SubmissionDraftRecord, draft_id)
+            rec = db.get(SubmissionDraftRecord, draft_id, with_for_update=True)
             if not rec:
                 raise KeyError(f"Submission draft not found: {draft_id}")
             if rec.status != IntakeDraftStatus.PENDING_REVIEW.value:
                 raise ValueError(f"Draft '{draft_id}' is already {rec.status}.")
             if (rec.match_status or "") == IntakeMatchStatus.AMBIGUOUS.value and not req.reviewed_match:
                 raise ValueError("Ambiguous programme match must be reviewed before confirm.")
+            rec.status = "CONFIRMING"
+            rec.updated_at = _utcnow()
+            db.commit()
+
+        try:
+            return self._confirm_draft_claimed(draft_id, req)
+        except Exception:
+            with get_session() as db:
+                r_err = db.get(SubmissionDraftRecord, draft_id)
+                if r_err is not None and r_err.status == "CONFIRMING":
+                    r_err.status = IntakeDraftStatus.PENDING_REVIEW.value
+                    r_err.updated_at = _utcnow()
+                    db.commit()
+            raise
+
+    def _confirm_draft_claimed(self, draft_id: str, req: SubmissionConfirmRequest) -> SubmissionConfirmResponse:
+        with get_session() as db:
+            rec = db.get(SubmissionDraftRecord, draft_id)
+            if not rec:
+                raise KeyError(f"Submission draft not found: {draft_id}")
 
             stored_extracted = IntakeExtractedData(**json.loads(rec.extracted_json or "{}"))
             extracted = req.extracted or stored_extracted
@@ -3188,7 +3210,8 @@ class SubmissionIntakeService:
                         for i, lyr in enumerate(extracted.layers)
                     ]
                     if signed_line_only(contract):
-                        layer_specs = unsigned_beside_signed(layer_specs, 1.0, signed=True, unstated=(0.0,))
+                        # Preserve explicit 0% signed line on bound addendum slips; only fill None (`H-14.3`).
+                        layer_specs = unsigned_beside_signed(layer_specs, 1.0, signed=True, unstated=(None,))
                     updated = self.contract_store.add_layers(contract.programme_id, layer_specs)
                     if updated is None:
                         raise KeyError(f"Programme not found: {contract.programme_id}")
@@ -3234,7 +3257,7 @@ class SubmissionIntakeService:
                     min_att = 0.0
                     total_prem = 0.0
                     eff_rol = 0.0
-                    signed_line = 0.0
+                    signed_line = None
                     written_line = 1.0
 
                 payload = ContractCreate(

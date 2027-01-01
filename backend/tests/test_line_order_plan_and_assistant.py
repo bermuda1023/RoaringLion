@@ -52,7 +52,7 @@ def _deal(status: str = "QUOTED", layers=({}, {}), **lines):
     return deal
 
 
-def _towers(status: str, *towers, signed: float = 0.0, **lines):
+def _towers(status: str, *towers, signed: float | None = 0.0, **lines):
     """The deal with its layers turned into towers. Each tower: (params, one line per tranche)."""
     deal = _deal(status, writtenLine=0.5, signedLine=signed, **lines)
     nodes = [n for n in deal.graph.nodes if n.node_type in bp._LAYER_TYPES]
@@ -97,7 +97,7 @@ def _tranche_lines(deal) -> list[float]:
 @pytest.mark.parametrize("status, second, ours", [("QUOTED", 0.5, (48.0, 6.6)), ("PLANNED", 0.0, (18.0, 3.6))])
 def test_plan_starts_from_the_line_each_layer_has(status, second, ours):
     """An unsigned layer beside a signed one: its written line while open, nothing once planned."""
-    deal = _deal(status, layers=({"placedShare": 0.3}, {"placedShare": 0.0}), writtenLine=0.5, signedLine=0.15)
+    deal = _deal(status, layers=({"placedShare": 0.3}, {"placedShare": None if status == "QUOTED" else 0.0}), writtenLine=0.5, signedLine=0.15)
     row, planned = _plan(deal)
     assert [(l.baseline_share, l.projected_share) for l in row.layers] == [(0.3, 0.3), (second, second)]
     _share, limit, premium = bp._programme_our_position(bp.contract_to_programme_deal(deal))
@@ -108,13 +108,13 @@ def test_plan_starts_from_the_line_each_layer_has(status, second, ours):
 
 def test_plan_line_of_the_deal_comes_from_its_layers():
     """Estimates typed on the layers only: the deal's own written line is not the line in use."""
-    row, _ = _plan(_deal(layers=({"estimatedSignedLine": 0.2}, {"estimatedSignedLine": 0.2}), writtenLine=0.5, signedLine=0.0))
+    row, _ = _plan(_deal(layers=({"estimatedSignedLine": 0.2}, {"estimatedSignedLine": 0.2}), writtenLine=0.5, signedLine=None))
     assert (row.baseline_signed_line, row.projected_signed_line) == (0.2, 0.2)
     assert row.baseline_our_premium_m == 3.6
 
 
 def test_plan_of_an_open_unsigned_tower_has_the_loss_of_its_line():
-    deal = _towers("QUOTED", ({}, (0.0, 0.0)), estimatedSignedLine=0.2)
+    deal = _towers("QUOTED", ({}, (None, None)), signed=None, estimatedSignedLine=0.2)
     row, planned = _plan(deal)
     assert _tranche_lines(planned) == [0.2, 0.2]
     assert (row.projected_signed_line, row.projected_our_limit_m, row.projected_our_premium_m) == (0.2, 20.0, 3.2)
@@ -124,7 +124,7 @@ def test_plan_of_an_open_unsigned_tower_has_the_loss_of_its_line():
 
 
 def test_plan_row_of_an_open_tower_with_two_lines_agrees_with_its_loss():
-    deal = _towers("QUOTED", ({"estimatedSignedLine": 0.2}, (0.4, 0.0)))
+    deal = _towers("QUOTED", ({"estimatedSignedLine": 0.2}, (0.4, None)), signed=None)
     row, planned = _plan(deal)
     assert _tranche_lines(planned) == [0.4, 0.2]
     # 40m at 40% and 60m at 20%; 10m at 40% and 6m at 20%
@@ -179,11 +179,11 @@ def test_each_tower_of_a_deal_counts_its_own_limit_and_premium():
 
 
 def test_assistant_reads_the_lines_of_the_layers():
-    deal = _deal(layers=({"estimatedSignedLine": 0.2}, {"estimatedSignedLine": 0.1}), writtenLine=0.5, signedLine=0.0)
+    deal = _deal(layers=({"estimatedSignedLine": 0.2}, {"estimatedSignedLine": 0.1}), writtenLine=0.5, signedLine=None)
     assert ask._line_size(deal)[0] == 18.0
     assert ask._our_premium(deal)[0] == 3.0
     assert "estimated signed line" in ask._line_size(deal)[1]
-    mixed = _deal(layers=({"placedShare": 0.3}, {"placedShare": 0.0, "estimatedSignedLine": 0.1}), writtenLine=0.5, signedLine=0.15)
+    mixed = _deal(layers=({"placedShare": 0.3}, {"placedShare": None, "estimatedSignedLine": 0.1}), writtenLine=0.5, signedLine=0.15)
     assert ask._line_size(mixed) == (24.0, "our share size (limit × our share of each layer)")
     assert ask._our_premium(mixed) == (4.2, "deposit × our share of each layer")
 
@@ -192,9 +192,9 @@ def test_assistant_names_the_line_that_is_zero():
     bound = _deal("BOUND", layers=({"placedShare": 0.0}, {"placedShare": 0.0}), writtenLine=0.5, signedLine=0.0)
     assert ask._line_size(bound) == (None, "Signed line is 0, so line size was not calculated.")
     assert ask._our_premium(bound) == (None, "Signed line is 0, so our premium was not calculated.")
-    estimate = _deal(writtenLine=0.5, signedLine=0.0, estimatedSignedLine=0.0)
+    estimate = _deal(writtenLine=0.5, signedLine=None, estimatedSignedLine=0.0)
     assert ask._line_size(estimate)[1] == "Signed and estimated lines are 0, so line size was not calculated."
-    nothing = _deal(writtenLine=0.0, signedLine=0.0)
+    nothing = _deal(writtenLine=0.0, signedLine=None)
     assert ask._line_size(nothing)[1] == "Signed, estimated and written lines are 0, so line size was not calculated."
 
 
@@ -202,13 +202,13 @@ def test_assistant_keeps_its_words_for_a_deal_on_one_line():
     signed = _deal("BOUND", writtenLine=0.5, signedLine=0.3)
     assert ask._line_size(signed) == (36.0, "signed line size (limit × signed line)")
     assert ask._our_premium(signed) == (5.4, "deposit × signed line")
-    written = _deal(writtenLine=0.5, signedLine=0.0)
+    written = _deal(writtenLine=0.5, signedLine=None)
     assert ask._line_size(written) == (60.0, "written line size (limit × written line). Signed line is 0.")
     assert ask._our_premium(written) == (9.0, "deposit × written line. Signed line is 0.")
 
 
 def test_assistant_facts_carry_the_estimate_and_the_line_in_use():
-    deal = _deal(writtenLine=0.5, signedLine=0.0, estimatedSignedLine=0.2)
+    deal = _deal(writtenLine=0.5, signedLine=None, estimatedSignedLine=0.2)
     store, plans = NS(list_contracts=lambda: [deal], get_contract=lambda _pid: deal), NS(list_plans=lambda: [])
 
     def context(role):

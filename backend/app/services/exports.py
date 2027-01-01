@@ -611,8 +611,8 @@ def _programme_tearsheet_html(
             f"<tr><td><b>{esc(a.node_label)}</b></td><td><span class='pill'>{esc(a.node_type.value)}</span></td>"
             f"<td><span class='pill'>{esc(st_lbl)}</span></td><td class='num'>{share_str}</td>"
             f"<td class='num'>{_money_or_unknown(u_el, missing, 3)}</td><td class='num'><b>{_money_or_unknown(a.el, missing, 3)}</b></td>"
-            f"<td class='num'>{delta}</td><td class='num'>{_cur()}{a.sd:.3f}m</td>"
-            f"<td class='num'>{_cur()}{a.expected_rip:.3f}m</td><td class='num'>{_cur()}{tvar250:.2f}m</td>"
+            f"<td class='num'>{delta}</td><td class='num'>{_money_or_unknown(a.sd, missing, 3)}</td>"
+            f"<td class='num'>{_money_or_unknown(a.expected_rip, missing, 3)}</td><td class='num'>{_money_or_unknown(tvar250, missing, 2)}</td>"
             f"<td class='num'>{elr_str}</td>{tech_cells}</tr>"
         )
     loss_note = (
@@ -739,20 +739,21 @@ def _programme_tearsheet_html(
                 else {}
             )
             standalone_ep_rows = []
-            for pt in sorted(p_line.ep_curve, key=lambda x: x.return_period, reverse=True):
-                rp_int = int(round(pt.return_period))
-                f_pt = full_by_rp.get(rp_int)
-                u_pt = unadj_line_by_rp.get(rp_int)
-                standalone_ep_rows.append(
-                    f"<tr><td><b>{rp_int:,} yr</b></td><td class='num'>{pt.probability * 100.0:.2f}%</td>"
-                    f"<td class='num'>{_fmt_opt_money(u_pt.aep if u_pt else None, 2)}</td>"
-                    f"<td class='num'>{_fmt_opt_money(pt.oep, 2)}</td>"
-                    f"<td class='num'>{_fmt_opt_money(pt.oep_tvar, 2)}</td>"
-                    f"<td class='num'><b>{_fmt_opt_money(pt.aep, 2)}</b></td>"
-                    f"<td class='num'><b>{_fmt_opt_money(pt.aep_tvar, 2)}</b></td>"
-                    f"<td class='num'>{_fmt_opt_money(f_pt.aep if f_pt else None, 2)}</td>"
-                    f"<td class='num'>{_fmt_opt_money(f_pt.aep_tvar if f_pt else None, 2)}</td></tr>"
-                )
+            if not no_loss:
+                for pt in sorted(p_line.ep_curve, key=lambda x: x.return_period, reverse=True):
+                    rp_int = int(round(pt.return_period))
+                    f_pt = full_by_rp.get(rp_int)
+                    u_pt = unadj_line_by_rp.get(rp_int)
+                    standalone_ep_rows.append(
+                        f"<tr><td><b>{rp_int:,} yr</b></td><td class='num'>{pt.probability * 100.0:.2f}%</td>"
+                        f"<td class='num'>{_fmt_opt_money(u_pt.aep if u_pt else None, 2)}</td>"
+                        f"<td class='num'>{_fmt_opt_money(pt.oep, 2)}</td>"
+                        f"<td class='num'>{_fmt_opt_money(pt.oep_tvar, 2)}</td>"
+                        f"<td class='num'><b>{_fmt_opt_money(pt.aep, 2)}</b></td>"
+                        f"<td class='num'><b>{_fmt_opt_money(pt.aep_tvar, 2)}</b></td>"
+                        f"<td class='num'>{_fmt_opt_money(f_pt.aep if f_pt else None, 2)}</td>"
+                        f"<td class='num'>{_fmt_opt_money(f_pt.aep_tvar if f_pt else None, 2)}</td></tr>"
+                    )
             standalone_ep_html = ""
             if standalone_ep_rows:
                 standalone_ep_html = f"""

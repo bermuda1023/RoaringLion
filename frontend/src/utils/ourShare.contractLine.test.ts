@@ -18,7 +18,7 @@ describe('a layer with no line of its own', () => {
   });
 
   it('uses the contract written line as typed', () => {
-    const deal = { status: 'QUOTED', signedLine: 0, writtenLine: 0.6, contractSignedLine: 0, contractWrittenLine: 0.4 };
+    const deal = { status: 'QUOTED', signedLine: null, writtenLine: 0.6, contractSignedLine: null, contractWrittenLine: 0.4 };
     expect(layerShare(deal, layer({}))).toMatchObject({ share: 0.4, basis: 'WRITTEN' });
     expect(layerShare(deal, null)).toMatchObject({ share: 0.6, basis: 'WRITTEN' });
   });

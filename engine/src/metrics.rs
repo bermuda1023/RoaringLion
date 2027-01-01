@@ -54,8 +54,12 @@ pub fn compute_ep_stats(values: &[f64], return_periods: &[f64]) -> SummaryStats 
         .iter()
         .map(|&rp| {
             let p = 1.0 / rp;
-            // Exact tail count k = max(1, round(p * N)) for TVaR, index k-1 for VaR
-            let k = ((p * nf).round() as usize).clamp(1, n);
+            // Exact tail count k = max(1, round(N / rp)) for TVaR, index k-1 for VaR
+            let k = if rp.is_finite() && rp > 0.0 {
+                ((nf / rp).round() as usize).clamp(1, n)
+            } else {
+                1usize
+            };
             let var_val = sorted[k - 1];
             let tvar_val = prefix[k] / (k as f64);
             EpPoint {
@@ -290,7 +294,6 @@ pub fn compute_portfolio_ep_splits_occurrences(
     struct CompactEventRow {
         trial: u32,
         rp_idx: i32,
-        day: u16,
         event_id: u64,
         loss: f64,
     }
@@ -341,7 +344,6 @@ pub fn compute_portfolio_ep_splits_occurrences(
         buckets[trial / chunk_size].push(CompactEventRow {
             trial: trial as u32,
             rp_idx,
-            day: day_of_year.map(|d| d[i]).unwrap_or(0),
             event_id: event_ids[i],
             loss,
         });
@@ -424,7 +426,8 @@ pub fn compute_portfolio_ep_splits_occurrences(
             let mut rp_oep = vec![f64::NEG_INFINITY; num_present * local_len];
 
             if !rows.is_empty() && local_len > 0 {
-                rows.sort_unstable_by_key(|r| (r.trial, r.event_id, r.day, r.rp_idx));
+                // Group by `(trial, event_id)` across all days so multi-day regional events aggregate.
+                rows.sort_unstable_by_key(|r| (r.trial, r.event_id, r.rp_idx));
 
                 let mut reg_evt_sum = vec![0.0_f64; num_regions];
                 let mut reg_evt_seen = vec![false; num_regions];
@@ -438,21 +441,15 @@ pub fn compute_portfolio_ep_splits_occurrences(
                 while i < n {
                     let cur_trial = rows[i].trial;
                     let cur_event = rows[i].event_id;
-                    let cur_day = rows[i].day;
                     let local_t = (cur_trial as usize) - b_start;
                     let mut evt_total = 0.0_f64;
 
-                    while i < n
-                        && rows[i].trial == cur_trial
-                        && rows[i].event_id == cur_event
-                        && rows[i].day == cur_day
-                    {
+                    while i < n && rows[i].trial == cur_trial && rows[i].event_id == cur_event {
                         let cur_rp = rows[i].rp_idx;
                         let mut rp_net = 0.0_f64;
                         while i < n
                             && rows[i].trial == cur_trial
                             && rows[i].event_id == cur_event
-                            && rows[i].day == cur_day
                             && rows[i].rp_idx == cur_rp
                         {
                             rp_net += rows[i].loss;
@@ -717,8 +714,11 @@ pub fn compute_euler_cotvar(
         return (0.0, 0.0, vec![]);
     }
     let (port, idx) = portfolio_and_order(layer_matrix, num_layers, num_trials);
-    let p = 1.0 / return_period;
-    let k = ((p * (num_trials as f64)).round() as usize).clamp(1, num_trials);
+    let k = if return_period.is_finite() && return_period > 0.0 {
+        (((num_trials as f64) / return_period).round() as usize).clamp(1, num_trials)
+    } else {
+        1usize
+    };
     euler_tail_allocation(layer_matrix, &port, &idx, num_layers, num_trials, k)
 }
 
@@ -737,8 +737,11 @@ pub fn compute_euler_cotvar_multi(
     return_periods
         .iter()
         .map(|&rp| {
-            let p = 1.0 / rp;
-            let k = ((p * (num_trials as f64)).round() as usize).clamp(1, num_trials);
+            let k = if rp.is_finite() && rp > 0.0 {
+                (((num_trials as f64) / rp).round() as usize).clamp(1, num_trials)
+            } else {
+                1usize
+            };
             euler_tail_allocation(layer_matrix, &port, &idx, num_layers, num_trials, k)
         })
         .collect()
@@ -778,9 +781,16 @@ pub fn compute_portfolio_tvar_weighted_f32(
         .collect();
 
     let nf = num_trials as f64;
+    let rp_k = |rp: f64, len: usize| -> usize {
+        if !rp.is_finite() || rp <= 0.0 {
+            1
+        } else {
+            ((nf / rp.max(1.0)).round() as usize).clamp(1, len)
+        }
+    };
     let max_k = return_periods
         .iter()
-        .map(|&rp| ((nf / rp.max(1.0)).round() as usize).clamp(1, num_trials))
+        .map(|&rp| rp_k(rp, num_trials))
         .max()
         .unwrap_or(1);
 
@@ -794,7 +804,7 @@ pub fn compute_portfolio_tvar_weighted_f32(
     return_periods
         .iter()
         .map(|&rp| {
-            let k = ((nf / rp.max(1.0)).round() as usize).clamp(1, work.len());
+            let k = rp_k(rp, work.len());
             let var_val = work[k - 1];
             let tvar_val = work[..k].iter().sum::<f64>() / (k as f64);
             (var_val, tvar_val)
@@ -874,23 +884,21 @@ pub fn eval_retro_cat_xl_batch_occurrences(
                     }
                     Some((c_trials, c_losses))
                 }
-                // Trial ids not sorted: collapse by key instead.
+                // Trial ids not sorted: collapse by `(trial_id, event_id)` instead.
                 _ => {
-                    let mut index_map: std::collections::HashMap<(u32, u64, u16), usize> =
+                    let mut index_map: std::collections::HashMap<(u32, u64), usize> =
                         std::collections::HashMap::with_capacity(trial_ids.len());
                     let mut c_trials: Vec<u32> = Vec::with_capacity(trial_ids.len());
                     let mut c_losses: Vec<f64> = Vec::with_capacity(trial_ids.len());
-                    for (i, ((&t, &e), &l)) in trial_ids
+                    for ((&t, &e), &l) in trial_ids
                         .iter()
                         .zip(eids.iter())
                         .zip(event_subject.iter())
-                        .enumerate()
                     {
-                        let d = days.map(|d| d[i]).unwrap_or(0);
-                        if let Some(&pos) = index_map.get(&(t, e, d)) {
+                        if let Some(&pos) = index_map.get(&(t, e)) {
                             c_losses[pos] += l;
                         } else {
-                            index_map.insert((t, e, d), c_trials.len());
+                            index_map.insert((t, e), c_trials.len());
                             c_trials.push(t);
                             c_losses.push(l);
                         }

@@ -118,10 +118,11 @@ def xl(nid: str, limit: float, attachment: float, reinst: float = 20.0, rip: flo
                 depositPremium=premium, placedShare=share)
 
 
-def deal(nodes, edges, *, ccy="USD", sim=SIM, pid="P", rules=(), premium=10.0, signed=1.0) -> ProgrammeDeal:
+def deal(nodes, edges, *, ccy="USD", sim=SIM, pid="P", rules=(), premium=10.0, signed=1.0, inception_date=None, expiry_date=None) -> ProgrammeDeal:
     return ProgrammeDeal(
         programme_id=pid, cedent_name="C", programme_name=f"Deal {pid}", treaty_year=2027, renewal_period="J27",
         office="BDA", underwriter="UW", broker="B", status=ProgrammeStatus.BOUND, sim_set_id=sim,
+        inception_date=inception_date, expiry_date=expiry_date,
         uplift_set=UpliftSet(uplift_set_id=f"u-{pid}", name="u", rules=list(rules)),
         graph=GraphSpec(
             graph_id=f"g-{pid}", name="g", nodes=nodes,
@@ -242,21 +243,35 @@ def _walk(rows, limit, attachment, annual):
 
 
 def test_multi_year_list_is_worked_through_in_real_time_order(state_sim):
+    # Genuinely multi-year treaty (>370 days): terms span continuously across the full term (Rule 4).
+    my_term = dict(inception_date="2019-01-01", expiry_date="2025-12-31")
     inuring = deal(
         [node("src", NodeType.LOSS_SOURCE), xl("l1", 100.0, 100.0, 1.0), xl("l2", 60.0, 40.0, 5.0)],
         [("src", "l1"), ("l1", "l2")],
+        **my_term,
     )
     tower = deal(
         [node("src", NodeType.LOSS_SOURCE),
          node("t", NodeType.CASCADING_TOWER, placedShare=1.0,
               layers=[{"occLimit": 100.0, "occAttachment": 100.0, "reinstatements": 1.0, "ripRate": 0.0, "placedShare": 1.0}])],
         [("src", "t")],
+        **my_term,
     )
     hand = [loss(1, "2022-03-01", "US-FL-WS", 300.0), loss(2, "2023-11-01", "US-FL-WS", 150.0),
             loss(3, "2024-09-01", "US-FL-WS", 300.0)]
     got = by_layer(run(inuring, hand))
     assert got["l1"] == pytest.approx([100.0, 50.0, 50.0]) and got["l2"] == pytest.approx([60.0, 10.0, 10.0])
     assert by_layer(run(tower, hand))["t"] == pytest.approx([100.0, 50.0, 50.0])
+
+    # Standard 1-year treaty: each historical calendar year resets reinstatements independently (Rule 4).
+    annual_inuring = deal(
+        [node("src", NodeType.LOSS_SOURCE), xl("l1", 100.0, 100.0, 1.0), xl("l2", 60.0, 40.0, 5.0)],
+        [("src", "l1"), ("l1", "l2")],
+        inception_date="2024-01-01",
+        expiry_date="2024-12-31",
+    )
+    got_annual = by_layer(run(annual_inuring, hand))
+    assert got_annual["l1"] == pytest.approx([100.0, 50.0, 100.0])
 
     rng = np.random.default_rng(4)
     used_up = 0
@@ -287,6 +302,8 @@ def test_date_window_reads_the_real_day_and_event_order_reads_real_time(state_si
             node("w2", NodeType.DATE_WINDOW_FILTER, startDay=335, endDay=59),  # December to February
         ],
         [("src", "w"), ("w", "season"), ("src", "o"), ("o", "later"), ("src", "w2"), ("w2", "winter")],
+        inception_date="2022-01-01",
+        expiry_date="2024-12-31",
     )
     rows = [loss(1, "2022-09-01", "US-FL-WS", 10.0), loss(2, "2023-01-15", "US-FL-WS", 20.0),
             loss(3, "2023-06-01", "US-FL-WS", 30.0), loss(4, "2024-02-29", "US-FL-WS", 40.0),

@@ -2402,6 +2402,8 @@ def create_extended_router(
             raise
         if not out:
             raise HTTPException(status_code=404, detail="Contract not found")
+        if on_contracts_changed is not None:
+            on_contracts_changed()
         return out
 
     @router.post("/api/contracts/{programme_id}/renew", response_model=ContractFull)
@@ -2410,9 +2412,14 @@ def create_extended_router(
         payload: RenewProgrammeRequest,
         background: BackgroundTasks,
     ) -> ContractFull:
-        out = contract_store.renew_programme(programme_id, payload, lineage)
+        try:
+            out = contract_store.renew_programme(programme_id, payload, lineage)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not out:
             raise HTTPException(status_code=404, detail="Contract not found")
+        if on_contracts_changed is not None:
+            on_contracts_changed()
         try:
             for generation_id in schedule_renewal_generations(out.programme_id, contract_store):
                 background.add_task(run_renewal_generation, generation_id)
@@ -2885,18 +2892,36 @@ def create_extended_router(
         from app.engine.slice_runner import _deal_currency, _resolve_eval_vendor, _table_currency, _table_currency_stated
 
         # The vendor the new rules are saved for, and the vendor the deal is priced under.
+        # For a bridged multi-vendor composite YELT (`peril_vendor_map`), calibrate against and
+        # save for the peril's actual source vendor (e.g. AIR for bridged CS) so the saved rule
+        # is never dead (`C-08`).
         eff_cal_v = (req.model_vendor or "").strip().upper() or None
-        priced_v = eff_cal_v if eff_cal_v and eff_cal_v != "ALL" else _resolve_eval_vendor(prog, yelt)
+        if eff_cal_v == "ALL":
+            eff_cal_v = None
+        pvm = getattr(yelt, "peril_vendor_map", None)
+        peril_u = (req.peril or "").strip().upper()
+        if peril_u == "SCS":
+            peril_u = "CS"
+        elif peril_u == "FR":
+            peril_u = "WF"
+        bridged_v = None
+        if isinstance(pvm, dict) and peril_u and peril_u != "ALL":
+            bridged_v = str(pvm.get(peril_u) or "").strip().upper() or None
+        priced_v = eff_cal_v or bridged_v or _resolve_eval_vendor(prog, yelt)
         if eff_cal_v is None:
-            scope_set = set(scope)
-            if any(
-                r.region_peril_key in scope_set and (r.model_vendor or "").strip().upper() == priced_v
-                for r in c.uplift_set.rules
-            ):
-                # A rule saved for this vendor would hide a shared one, so the new rule is saved for it too.
-                eff_cal_v = priced_v
+            if bridged_v is not None and len(set(pvm.values())) > 1:
+                eff_cal_v = bridged_v
+            else:
+                scope_set = set(scope)
+                if any(
+                    r.region_peril_key in scope_set and (r.model_vendor or "").strip().upper() == priced_v
+                    for r in c.uplift_set.rules
+                ):
+                    # A rule saved for this vendor would hide a shared one, so the new rule is saved for it too.
+                    eff_cal_v = priced_v
         deal_ccy = _deal_currency(prog, yelt)
-        table_ccy = _table_currency(yelt) if _table_currency_stated(yelt) else deal_ccy
+        table_ccy_stated = _table_currency_stated(yelt)
+        table_ccy = _table_currency(yelt) if table_ccy_stated else "XXX"
         fit = calibrate_uplift_curve(
             yelt,
             req.peril,
@@ -2982,7 +3007,7 @@ def create_extended_router(
             if missed_oep:
                 note += " Target not met within 2% for " + "; ".join(missed_oep)
                 note += ". An uplift curve can only multiply a loss by 0.2 to 5, and it is read at the size of the whole event."
-        if table_ccy != deal_ccy:
+        if table_ccy_stated and table_ccy != deal_ccy:
             note += f" Curve thresholds are in {table_ccy}, the loss table's currency. Other amounts are in {deal_ccy}."
         return CalibrateUpliftResponse(
             programme_id=programme_id,

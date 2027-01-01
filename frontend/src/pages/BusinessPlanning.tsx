@@ -191,7 +191,7 @@ export function BusinessPlanning({
       setStatusMsg(`Saved Business Plan "${saved.name}" (${saved.planId}).`);
       qc.invalidateQueries({ queryKey: ['businessPlans'] });
       qc.invalidateQueries({ queryKey: ['businessPlan', saved.planId] });
-      qc.invalidateQueries({ queryKey: ['portfolioCompareOptions'] });
+      qc.invalidateQueries({ queryKey: ['portfolio', 'compare-options'] });
       // A hedge can be priced on a planned book.
       qc.invalidateQueries({ queryKey: ['portfolio'] });
       evalMut.mutate(saved.spec);
@@ -208,7 +208,7 @@ export function BusinessPlanning({
       setStatusMsg('Deleted saved Business Plan.');
       qc.invalidateQueries({ queryKey: ['businessPlans'] });
       qc.invalidateQueries({ queryKey: ['portfolio'] });
-      qc.invalidateQueries({ queryKey: ['portfolioCompareOptions'] });
+      qc.invalidateQueries({ queryKey: ['portfolio', 'compare-options'] });
     },
   });
 
@@ -1506,8 +1506,10 @@ export function BusinessPlanning({
                                     <SortableTh column="drop" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} resizable={false}>Drop</SortableTh>
                                     <SortableTh column="layer" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))}>Layer</SortableTh>
                                     <SortableTh column="type" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))}>Type</SortableTh>
-                                    <SortableTh column="attach" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">Attachment ({unitM})</SortableTh>
-                                    <SortableTh column="limit" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">100% Limit ({unitM})</SortableTh>
+                                    <SortableTh column="attach" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">
+                                      {d.layers.every((x) => x.layerType === 'ILW_OPTION') ? 'Trigger ($B)' : `Attachment (${moneyIn(d.dealCurrency).unitM})`}
+                                    </SortableTh>
+                                    <SortableTh column="limit" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">100% Limit ({moneyIn(d.dealCurrency).unitM})</SortableTh>
                                     <SortableTh column="rol" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">ROL (%)</SortableTh>
                                     <SortableTh column="line" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">Our Line (%)</SortableTh>
                                     <SortableTh column="prem" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">Projected Our Prem</SortableTh>
@@ -1554,7 +1556,11 @@ export function BusinessPlanning({
                                         </td>
                                         <td className="num">
                                           {isHyp || lr.projectedAttachmentM === null ? (
-                                            lr.projectedAttachmentM ?? '—'
+                                            lr.projectedAttachmentM == null
+                                              ? '—'
+                                              : lr.layerType === 'ILW_OPTION'
+                                                ? `$${lr.projectedAttachmentM}B`
+                                                : fmtMoneyM(lr.projectedAttachmentM, 1, { currency: d.dealCurrency })
                                           ) : (
                                             <input
                                               type="number"

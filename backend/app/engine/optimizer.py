@@ -1145,6 +1145,8 @@ def _stack_market_retro(
     yelt: YeltTable,
     req: OptimizerRequest,
     ind_yelt: YeltTable | None = None,
+    *,
+    book_ccy: str = "USD",
 ) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray | None]:
     """Append suggested market covers (UNL Cat XL / Agg XL, optional Quota Share / Sidecar,
     and optional Multi-Peril Industry ILWs) co-optimized jointly with inwards lines."""
@@ -1156,9 +1158,9 @@ def _stack_market_retro(
         if qs_item is not None:
             market_items.append(qs_item)
     if getattr(req, "include_retro_multi_peril_ilw", False) and ind_yelt is not None:
-        market_items.extend(build_multi_peril_ilw_items(ind_yelt))
+        market_items.extend(build_multi_peril_ilw_items(ind_yelt, currency=book_ccy))
     if getattr(req, "include_retro_peril_unl", False):
-        market_items.extend(build_peril_carved_unl_retro_items(items, mat, shares, yelt, req))
+        market_items.extend(build_peril_carved_unl_retro_items(items, mat, shares, yelt, req, currency=book_ccy))
     if not market_items:
         return items, mat, occ_mat
     annual_rows: list[np.ndarray] = []
@@ -1188,6 +1190,29 @@ def _stack_market_retro(
         occ_mat = np.vstack([occ_mat, np.vstack(occ_rows)]).astype(np.float32)
     items.extend(market_items)
     return items, mat, occ_mat
+
+
+def _req_in_book_capital(
+    req: OptimizerRequest,
+    programmes: list[ProgrammeDeal],
+    yelt: YeltTable,
+    target_currency: str | None = None,
+) -> tuple[OptimizerRequest, str]:
+    """Convert `req.total_capital` and `req.max_deployed_collateral` from reporting currency (USD) into `book_ccy` (`H-10.2` / Rule 5)."""
+    from app.services.currency import capital_in_currency
+
+    book_ccy, _ = optimizer_book_fx(programmes, req, yelt, target_currency)
+    updates: dict[str, Any] = {}
+    cap_in_book = capital_in_currency(float(req.total_capital), book_ccy)
+    if abs(cap_in_book - float(req.total_capital)) > 1e-12:
+        updates["total_capital"] = cap_in_book
+    if req.max_deployed_collateral is not None:
+        mdc_in_book = capital_in_currency(float(req.max_deployed_collateral), book_ccy)
+        if abs(mdc_in_book - float(req.max_deployed_collateral)) > 1e-12:
+            updates["max_deployed_collateral"] = mdc_in_book
+    if not updates:
+        return req, book_ccy
+    return req.model_copy(update=updates), book_ccy
 
 
 def optimizer_book_fx(
@@ -1408,15 +1433,21 @@ def _build_vectors(
     # Deal mode reads the deposit and limit off the programme, so those need the rate too.
     prog_fx = _book_fx_rates(active_progs, book_ccy)
 
-    blank_loss = {
-        p.programme_id
-        for p in active_progs
-        if not str(getattr(p, "sim_set_id", "") or "").strip()
-    }
+    # Identify programmes without real loss data: blank sim_set_id OR unresolvable missing table
+    # (`content_hash == "blank-yelt"`), excluding PORTFOLIO_ROLLUP hedges priced on the UNL snapshot (`H-11.3`).
+    resolved_blank: set[str] = set()
+    for p, py, _v, _ind in opt_jobs:
+        uses_snapshot = any(n.node_type == NodeType.PORTFOLIO_ROLLUP for n in p.graph.nodes)
+        if uses_snapshot:
+            continue
+        if not str(getattr(p, "sim_set_id", "") or "").strip() or getattr(py, "content_hash", "") == "blank-yelt":
+            resolved_blank.add(p.programme_id)
+    blank_loss = resolved_blank
     programmes_by_id = {p.programme_id: p for p in active_progs}
     nodes_by_prog = {p.programme_id: {n.node_id: n for n in p.graph.nodes} for p in active_progs}
     for entry in rollup_entries:
-        entry.no_loss_data = entry.programme_id in blank_loss
+        src_pid = getattr(entry, "source_programme_id", "") or entry.programme_id
+        entry.no_loss_data = (entry.programme_id in blank_loss) or (src_pid in blank_loss)
         if (
             (entry.programme_id, entry.layer_id) not in unplaced_layers
             and float(entry.signed_line or 0.0) > _UNPLACED_SHARE
@@ -1457,11 +1488,25 @@ def _build_vectors(
             rollup_entries[i] = None
             loss_1x = entry.loss_vec_1x
             raw_model_el_1x = float(np.mean(loss_1x))
+            max_valid_share: float | None = None
             if entry.signed_line > _UNPLACED_SHARE and not signed_line_only(programmes_by_id.get(entry.programme_id) or entry):
                 # Tranches of an open tower on different lines: the premium goes on the line that
-                # the loss and limit are on. Any other layer has premium = prem_1x x line already.
+                # the loss and limit are on. Cap `max_valid_share` at `current_share / max(tranche_shares)`
+                # so scaling `w` never exceeds 100% share or 100% legal limit/premium on any tranche (`C-04.2`).
                 if abs(entry.premium - entry.prem_1x * entry.signed_line) > 1e-9:
                     entry.prem_1x = entry.premium / entry.signed_line
+                t_prog = programmes_by_id.get(entry.programme_id)
+                t_node = nodes_by_prog.get(entry.programme_id, {}).get(entry.layer_id)
+                if t_prog is not None and t_node is not None and t_node.node_type == NodeType.CASCADING_TOWER:
+                    from app.services.our_share import tranche_node
+
+                    tranche_shares = [
+                        float(layer_share(t_prog, tranche_node(t_node, tr))[0] or 0.0)
+                        for tr in (t_node.params.get("layers") or [])
+                        if isinstance(tr, dict)
+                    ]
+                    if len(tranche_shares) > 1 and max(tranche_shares) > float(entry.signed_line) + 1e-9:
+                        max_valid_share = min(1.0, float(entry.signed_line) / max(tranche_shares))
             entry_prog = programmes_by_id.get(getattr(entry, "source_programme_id", "") or "") or programmes_by_id.get(entry.programme_id)
             el_1x = _adjusted_mean_el(
                 entry,
@@ -1516,6 +1561,7 @@ def _build_vectors(
                 "layer_structure": entry.layer_structure,
                 "attachment_1x_m": entry.attachment_1x_m,
                 "region_perils": entry.region_perils,
+                **({"max_valid_share": max_valid_share} if max_valid_share is not None else {}),
             })
             if build_matrix:
                 _attach_rip_profit(items[-1], entry.rip_vec_1x, yelt.num_trials, is_hedge=entry.is_hedge)
@@ -1769,7 +1815,7 @@ def _build_vectors(
         row_idx += 1
 
     if req.suggest_retro_from_market and build_matrix and mat.size:
-        items, mat, occ_mat = _stack_market_retro(items, mat, occ_mat, yelt, req, ind_yelt=ind_yelt)
+        items, mat, occ_mat = _stack_market_retro(items, mat, occ_mat, yelt, req, ind_yelt=ind_yelt, book_ccy=book_ccy)
 
     if occurrence_holder is not None and occ_mat is not None:
         occurrence_holder.append(occ_mat)
@@ -1816,7 +1862,12 @@ def list_optimizable_layers(
     out: list[OptimizerLayerCatalogItem] = []
     for it in items:
         display_lim = float(it.get("contract_limit_1x", it["limit_1x"]))
-        rol_pct = (it["prem_1x"] / it["limit_1x"]) * 100.0 if it["limit_1x"] > 0 else (req.retro_ilw_rol * 100.0)
+        # Use `contract_limit_1x` (not solver `limit_1x` which is 0 on hedges) so hedges keep their true ROL (`H-11.3`).
+        rol_pct = (
+            (it["prem_1x"] / display_lim) * 100.0
+            if display_lim > 1e-9
+            else float(it.get("rol_pct") or 0.0)
+        )
         cap_1x = _item_capital_1x(it)
         adeq = it.get("adequacy_multiple")
         att = it.get("attachment_1x_m")
@@ -2229,6 +2280,10 @@ def _resolve_item_bounds_detailed(
                     if lb > 1e-6 and conflict_reason is None:
                         conflict_reason = f"Min share ({lb * 100:.1f}%) conflicts with filter ({filt_reason})"
 
+        if not explicit_exclude and it.get("max_valid_share") is not None:
+            ub = min(ub, float(it["max_valid_share"]))
+            if locked and lb > ub:
+                lb = ub
         lb = min(1.0, max(0.0, lb))
         ub = min(1.0, max(0.0, ub))
         if lb > ub + 1e-6 and conflict_reason is None:
@@ -2297,9 +2352,10 @@ def detect_constraint_conflicts(req: OptimizerRequest, items: list[dict[str, Any
 
     # 1. Fund Capital vs minimum required Deployed Capital from layer min/locked bounds (assumed collateral + hedge premium cost)
     eff_cap = req.effective_max_deployed_capital()
+    retro_credit = _retro_credit_fraction(req)
     all_entries = [(i, it, var_bounds[i]) for i, it in enumerate(items)]
-    min_cap_total = sum(lb * _item_capital_1x(it) for _, it, (lb, _, _) in all_entries)
-    max_cap_total = sum(ub * _item_capital_1x(it) for _, it, (_, ub, _) in all_entries)
+    min_cap_total = sum(lb * _item_capital_after_retro_credit(it, retro_credit) for _, it, (lb, _, _) in all_entries)
+    max_cap_total = sum(ub * _item_capital_after_retro_credit(it, retro_credit) for _, it, (_, ub, _) in all_entries)
     if min_cap_total > eff_cap + 1e-6:
         offending = [
             _detail(it, lb, ub, locked)
@@ -4409,7 +4465,8 @@ def _solve_max_return_on_collateral(
     h = handle.highs
     m = handle.m
     profit = handle.profit_1x
-    capital = np.array([_item_capital_1x(it) for it in items], dtype=np.float64)
+    retro_credit = _retro_credit_fraction(req)
+    capital = np.array([_item_capital_after_retro_credit(it, retro_credit) for it in items], dtype=np.float64)
     solver_name = "HiGHS MILP (Collateral)" if handle.use_milp else "HiGHS LP (Collateral)"
 
     h.run()
@@ -5903,6 +5960,8 @@ def solve_portfolio_optimization(
 ) -> OptimizerResponse:
     """Solve constrained portfolio optimization via HiGHS LP/MILP with tail-scenario reduction & shadow prices."""
     t0 = time.perf_counter()
+    req, _ = _req_in_book_capital(req, programmes, yelt)
+    retro_credit = _retro_credit_fraction(req)
     snapshot_hashes: dict[str, str] = {}
     items, mat, occ_mat = _build_vectors_with_occurrence(
         programmes,
@@ -5925,7 +5984,7 @@ def solve_portfolio_optimization(
     base_tvar_250 = float(base_multi[1][1])
     base_tvar_1000 = float(base_multi[2][1])
     base_profit = float(sum(cur_w[i] * items[i]["profit_1x"] for i in range(m)))
-    base_deployed = float(sum(cur_w[i] * _item_capital_1x(items[i]) for i in range(m)))
+    base_deployed = _deployed_collateral(items, cur_w, retro_credit)
     yield_m = req.total_capital * ((float(req.collateral_yield_pct) - float(req.management_fee_pct)) / 100.0)
     base_roc = ((base_profit + yield_m) / req.total_capital) * 100.0
 
@@ -6008,7 +6067,7 @@ def solve_portfolio_optimization(
     del w_mat_buf, mat
     _trim_memory()
     opt_profit = float(sum(opt_w[i] * items[i]["profit_1x"] for i in range(m)))
-    opt_deployed = float(sum(opt_w[i] * _item_capital_1x(items[i]) for i in range(m)))
+    opt_deployed = _deployed_collateral(items, opt_w, retro_credit)
     opt_roc = ((opt_profit + yield_m) / req.total_capital) * 100.0
 
     def _safe_ratio(p: float, tv: float) -> float:
@@ -6129,6 +6188,8 @@ def compute_efficient_frontier(
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
 ) -> list[FrontierPoint]:
     """Sweep 1-in-250 TVaR budgets to generate the Pareto Efficient Frontier."""
+    req, _ = _req_in_book_capital(req, programmes, yelt)
+    retro_credit = _retro_credit_fraction(req)
     items, mat, occ_mat = _build_vectors_with_occurrence(
         programmes,
         yelt,
@@ -6206,7 +6267,7 @@ def compute_efficient_frontier(
         _, opt_tvar_250, _ = rle.euler_cotvar(_weighted_mat(mat, opt_w, w_mat_buf), 250.0)
         opt_profit = float(sum(opt_w[i] * items[i]["profit_1x"] for i in range(m)))
         opt_roc = ((opt_profit + yield_m) / req.total_capital) * 100.0
-        dep = float(sum(opt_w[i] * _item_capital_1x(items[i]) for i in range(m)))
+        dep = _deployed_collateral(items, opt_w, retro_credit)
         ret_tv250 = (opt_profit / float(opt_tvar_250)) if float(opt_tvar_250) > 1e-6 else 0.0
         return {
             "max_tvar_250_m": round(float(cap), 2),
@@ -6784,6 +6845,7 @@ def explore_efficient_frontier(
     from app.engine.frontier_sweep import make_sweep_axis, realized_metric, resolve_slice, trace_matched_frontier
 
     t0 = time.perf_counter()
+    req, _ = _req_in_book_capital(req, programmes, yelt)
     layer_req = req.model_copy(update={"granularity": req.granularity})
     snapshot_hashes: dict[str, str] = {}
     items, mat, occ_mat = _build_vectors_with_occurrence(
@@ -7343,6 +7405,8 @@ def compute_optimizer_baseline(
 ) -> OptimizerBaselineResponse:
     """Compute exact current-portfolio baseline metrics & pass/breach readouts for every configured constraint."""
     t0 = time.perf_counter()
+    req, _ = _req_in_book_capital(req, programmes, yelt)
+    retro_credit = _retro_credit_fraction(req)
     # Current shares of suggested retro covers are zero, so the live readout does not need those columns.
     layer_req = req.model_copy(update={"granularity": "LAYER", "suggest_retro_from_market": False})
     items, mat, occ_mat = _build_vectors_with_occurrence(
@@ -7376,7 +7440,7 @@ def compute_optimizer_baseline(
     yield_m = total_cap * ((float(req.collateral_yield_pct) - float(req.management_fee_pct)) / 100.0)
     net_income_m = float(sum(cur_w[i] * _item_net_income_1x(items[i]) for i in range(m)))
     expected_profit_m = float(sum(cur_w[i] * float(items[i]["profit_1x"]) for i in range(m)))
-    deployed_capital_m_val = float(sum(cur_w[i] * _item_capital_1x(items[i]) for i in range(m)))
+    deployed_capital_m_val = _deployed_collateral(items, cur_w, retro_credit)
     gross_prem_m = float(
         sum(cur_w[i] * float(items[i]["prem_1x"]) for i in range(m) if not is_hedge_direction(items[i]["direction"]))
     )
@@ -7401,8 +7465,35 @@ def compute_optimizer_baseline(
         v_loss, tv_loss = vt_map[rp]
         var_by_rp[k] = round(v_loss, 4)
         tvar_by_rp[k] = round(tv_loss, 4)
-        roc_var_by_rp[k] = round(((net_income_m + yield_m - v_loss) / total_cap) * 100.0, 2)
-        roc_tvar_by_rp[k] = round(((net_income_m + yield_m - tv_loss) / total_cap) * 100.0, 2)
+        # Include tail-trial RIP shift (`_return_period_roc_pct`) so baseline matches `/solve` (`H-11.3`).
+        roc_var_by_rp[k] = round(
+            _return_period_roc_pct(
+                net_income=net_income_m,
+                yield_m=yield_m,
+                loss_rp=v_loss,
+                total_capital=total_cap,
+                items=items,
+                weights=cur_w,
+                port_loss=port_loss,
+                return_period=rp,
+                metric="VAR",
+            ),
+            2,
+        )
+        roc_tvar_by_rp[k] = round(
+            _return_period_roc_pct(
+                net_income=net_income_m,
+                yield_m=yield_m,
+                loss_rp=tv_loss,
+                total_capital=total_cap,
+                items=items,
+                weights=cur_w,
+                port_loss=port_loss,
+                return_period=rp,
+                metric="TVAR",
+            ),
+            2,
+        )
 
     # Tail caps read VaR or TVaR of the full-year total, or of the largest event, on the layers in scope.
     cap_values: dict[int, float] = {}
@@ -7426,8 +7517,9 @@ def compute_optimizer_baseline(
     oep_roc: dict[int, float] = {}
     oep_rocs = [rc for rc in req.roc_constraints if rc.basis == "OEP" and rc.metric in ("VAR", "TVAR")]
     if oep_rocs and occ_mat is not None:
+        oep_loss_vec = _portfolio_loss_vec(occ_mat, cur_w)
         oep_vt = _eval_var_tvar_at_rps(
-            _portfolio_loss_vec(occ_mat, cur_w),
+            oep_loss_vec,
             sorted({float(rc.return_period or 10.0) for rc in oep_rocs}),
         )
         for idx, rc in enumerate(req.roc_constraints):
@@ -7435,7 +7527,20 @@ def compute_optimizer_baseline(
                 continue
             rp = float(rc.return_period or 10.0)
             loss_rp = tail_statistic(oep_vt[rp][0], oep_vt[rp][1], rc.metric)
-            oep_roc[idx] = round(((net_income_m + yield_m - loss_rp) / total_cap) * 100.0, 2)
+            oep_roc[idx] = round(
+                _return_period_roc_pct(
+                    net_income=net_income_m,
+                    yield_m=yield_m,
+                    loss_rp=loss_rp,
+                    total_capital=total_cap,
+                    items=items,
+                    weights=cur_w,
+                    port_loss=oep_loss_vec,
+                    return_period=rp,
+                    metric=rc.metric,
+                ),
+                2,
+            )
 
     del mat
     if occ_mat is not None:

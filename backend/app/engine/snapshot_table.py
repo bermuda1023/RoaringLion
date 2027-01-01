@@ -87,6 +87,13 @@ class RowUnion:
         self._parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         self.size = len(base.trial_ids)
 
+    def register_keys(self, table: YeltTable) -> None:
+        """Register every region-peril key of `table` in this union's key list (even if 0 loss)."""
+        for key in rp_keys_for(table):
+            if key not in self._key_id:
+                self._key_id[key] = len(self.keys)
+                self.keys.append(key)
+
     def key_ids(self, table: YeltTable, rows: np.ndarray | slice) -> np.ndarray:
         """Region-peril ids of the chosen rows in this union's key list. Unknown ids become -1."""
         raw = table.rp_ids[rows]
@@ -330,13 +337,24 @@ def align_snapshot_inputs(
 
     industry_out = industry_yelt
     if industry_yelt is not None and any(n.node_type == NodeType.INDUSTRY_INDEX_SOURCE for n in graph.nodes):
-        # The index has to sit on the same rows too. It has no loss on the added rows.
+        # The index must sit on the same rows as `table_out` without clobbering its own
+        # (event_id, day_of_year, rp_id) structure. If `industry_yelt` matches the base or own
+        # slice row-for-row, pad it onto `table_out`; otherwise append its rows to `union` so
+        # dual-trigger (PORTFOLIO_ROLLUP + INDUSTRY_INDEX_SOURCE) graphs never crash or mix RPs.
         at = own_rows if own_rows is not None else slice(0, n_base)
-        if np.array_equal(industry_yelt.trial_ids, table_out.trial_ids[at]):
+        same_layout = (
+            len(industry_yelt.trial_ids) == len(table_out.trial_ids[at])
+            and np.array_equal(industry_yelt.trial_ids, table_out.trial_ids[at])
+            and np.array_equal(industry_yelt.event_ids, table_out.event_ids[at])
+            and np.array_equal(industry_yelt.day_of_year, table_out.day_of_year[at])
+        )
+        if same_layout:
             ind_losses = np.zeros(union.size, dtype=np.float64)
             ind_losses[at] = industry_yelt.losses
-            ind_rp = np.zeros(union.size, dtype=np.int32)
-            ind_rp[at] = industry_yelt.rp_ids
+            ind_rp = np.full(union.size, -1, dtype=np.int32)
+            ind_rp[at] = union.key_ids(industry_yelt, slice(None))
+            # Refresh table_out.region_peril_keys in case industry_yelt added keys.
+            table_out.region_peril_keys = list(union.keys)
             industry_out = replace(
                 industry_yelt,
                 trial_ids=table_out.trial_ids,
@@ -344,6 +362,40 @@ def align_snapshot_inputs(
                 day_of_year=table_out.day_of_year,
                 rp_ids=ind_rp,
                 losses=ind_losses,
+                region_peril_keys=list(union.keys),
+            )
+        elif int(industry_yelt.num_trials) == int(base.num_trials):
+            ind_slice = union.add(industry_yelt, slice(None))
+            losses = np.concatenate([losses, np.zeros(len(industry_yelt.losses), dtype=np.float64)])
+            table_out = union.table(
+                losses,
+                canonical_hash({
+                    "base": base.content_hash,
+                    "own": yelt.content_hash if own_rows is not None else "",
+                    "ind": industry_yelt.content_hash,
+                    "snapshots": sorted(str(snap[1]) for snap in snaps.values()),
+                }),
+            )
+            table_out.base = base
+            table_out.currency = yelt.currency
+            if own_rows is not None:
+                table_out.peril_vendor_map = yelt.peril_vendor_map
+                if yelt.group_losses:
+                    padded = {}
+                    for name, values in yelt.group_losses.items():
+                        padded[name] = np.zeros(union.size, dtype=np.float64)
+                        padded[name][own_rows] = values
+                    table_out.group_losses = padded
+            ind_losses = np.zeros(union.size, dtype=np.float64)
+            ind_losses[ind_slice] = industry_yelt.losses
+            industry_out = replace(
+                industry_yelt,
+                trial_ids=table_out.trial_ids,
+                event_ids=table_out.event_ids,
+                day_of_year=table_out.day_of_year,
+                rp_ids=table_out.rp_ids,
+                losses=ind_losses,
+                region_peril_keys=list(union.keys),
             )
 
     aligned: dict[tuple[str, str], tuple[np.ndarray, str]] = {}
@@ -359,3 +411,104 @@ def align_snapshot_inputs(
         np.add.at(out, spot, values[n_base:])  # two rows of one key can share a spot
         aligned[key] = (out, snap[1])
     return table_out, industry_out, serve(aligned)
+
+
+def build_master_peak_event_lookup(
+    master_trials: np.ndarray,
+    master_events: np.ndarray,
+    master_days: np.ndarray,
+    master_rps: np.ndarray,
+    master_losses: np.ndarray,
+) -> dict[tuple[int, int], tuple[int, int]]:
+    """Map `(trial_id, rp_id) -> (peak_event_id, peak_day_of_year)` for active master rows.
+
+    Used by Option 3A (`C-07`) cross-vendor peak-event pairing: only `(trial_id, rp_id)` pairs
+    where the master book actually carries positive loss enter this lookup, so within-catalogue
+    secondary-vendor deals without an active master deal in that `(trial, rp)` keep their exact
+    native event IDs untouched.
+    """
+    nz = np.flatnonzero(np.abs(master_losses) > 1e-12)
+    if nz.size == 0:
+        return {}
+    t = master_trials[nz]
+    e = master_events[nz]
+    d = master_days[nz]
+    r = master_rps[nz]
+    v = np.abs(master_losses[nz])
+    # Group by (trial, rp, event) to get total event loss per (trial, rp), then pick the peak event.
+    order = np.lexsort((e, r, t))
+    ts, rs, es, ds, vs = t[order], r[order], e[order], d[order], v[order]
+    is_new = np.empty(ts.size, dtype=bool)
+    is_new[0] = True
+    is_new[1:] = (ts[1:] != ts[:-1]) | (rs[1:] != rs[:-1]) | (es[1:] != es[:-1])
+    starts = np.flatnonzero(is_new)
+    ev_tot = np.add.reduceat(vs, starts)
+    ev_t = ts[starts]
+    ev_r = rs[starts]
+    ev_e = es[starts]
+    ev_d = np.minimum.reduceat(ds, starts)
+    # Pick the largest `ev_tot` per (trial, rp) (sorted by (trial, rp) already).
+    tr_new = np.empty(ev_t.size, dtype=bool)
+    tr_new[0] = True
+    tr_new[1:] = (ev_t[1:] != ev_t[:-1]) | (ev_r[1:] != ev_r[:-1])
+    tr_starts = np.flatnonzero(tr_new)
+    tr_ends = np.append(tr_starts[1:], ev_t.size)
+    out: dict[tuple[int, int], tuple[int, int]] = {}
+    for s, end in zip(tr_starts.tolist(), tr_ends.tolist()):
+        best = s if end - s == 1 else s + int(np.argmax(ev_tot[s:end]))
+        out[(int(ev_t[best]), int(ev_r[best]))] = (int(ev_e[best]), int(ev_d[best]))
+    return out
+
+
+def pair_cross_vendor_peak_events(
+    trials: np.ndarray,
+    events: np.ndarray,
+    days: np.ndarray,
+    rps: np.ndarray,
+    losses: np.ndarray,
+    master_peaks: dict[tuple[int, int], tuple[int, int]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Option 3A (`C-07`): pair a cross-vendor table's peak event in each `(trial, rp)` with master's.
+
+    Returns `(paired_events, paired_days)`. Only the single peak event of this deal inside each
+    `(trial, rp)` that also has an active master peak is re-tagged to master's `(event_id, day)`.
+    Smaller secondary storms in the same trial keep their native event IDs so multi-event counts
+    and 2nd-event terms stay intact.
+    """
+    if not master_peaks or trials.size == 0:
+        return events, days
+    v = np.abs(losses)
+    order = np.lexsort((events, rps, trials))
+    ts, rs, es, vs = trials[order], rps[order], events[order], v[order]
+    is_new = np.empty(ts.size, dtype=bool)
+    is_new[0] = True
+    is_new[1:] = (ts[1:] != ts[:-1]) | (rs[1:] != rs[:-1]) | (es[1:] != es[:-1])
+    starts = np.flatnonzero(is_new)
+    ends = np.append(starts[1:], ts.size)
+    ev_tot = np.add.reduceat(vs, starts)
+    ev_t = ts[starts]
+    ev_r = rs[starts]
+
+    tr_new = np.empty(ev_t.size, dtype=bool)
+    tr_new[0] = True
+    tr_new[1:] = (ev_t[1:] != ev_t[:-1]) | (ev_r[1:] != ev_r[:-1])
+    tr_starts = np.flatnonzero(tr_new)
+    tr_ends = np.append(tr_starts[1:], ev_t.size)
+
+    new_events: np.ndarray | None = None
+    new_days: np.ndarray | None = None
+    for s, end in zip(tr_starts.tolist(), tr_ends.tolist()):
+        hit = master_peaks.get((int(ev_t[s]), int(ev_r[s])))
+        if hit is None:
+            continue
+        best = s if end - s == 1 else s + int(np.argmax(ev_tot[s:end]))
+        m_ev, m_day = hit
+        if new_events is None:
+            new_events = events.copy()
+            new_days = days.copy()
+        row_slice = order[starts[best] : ends[best]]
+        new_events[row_slice] = m_ev
+        new_days[row_slice] = m_day
+    if new_events is None or new_days is None:
+        return events, days
+    return new_events, new_days

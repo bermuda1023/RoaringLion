@@ -819,13 +819,37 @@ export function StudioPerilBlendPanel({
       graphLayers.map((node) => {
         const p = node.params ?? {};
         const placedShare = shareOfLosses(programme, node);
+        const isIlw = node.nodeType === 'ILW_OPTION';
+        const isQs = node.nodeType === 'QUOTA_SHARE' || node.nodeType === 'AGG_QUOTA_SHARE';
+        const isSurplus = node.nodeType === 'SURPLUS_SHARE';
+        const attachment = isIlw
+          ? 0
+          : isQs
+            ? 0
+            : isSurplus
+              ? numParam(p.retentionLine ?? 0)
+              : numParam(p.occAttachment ?? p.aggAttachment ?? 0);
+        const limit = isIlw
+          ? numParam(p.limit ?? 0)
+          : isQs
+            ? numParam(p.aggCap ?? p.eventCap ?? p.limit ?? 0)
+            : isSurplus
+              ? numParam(p.retentionLine ?? 0) * numParam(p.numLines ?? 0)
+              : numParam(p.occLimit ?? p.aggLimit ?? p.limit ?? 0);
+        const reinstatements =
+          p.reinstatementsUnlimited === true
+            ? null
+            : p.reinstatements != null && p.reinstatements !== ''
+              ? Number(p.reinstatements)
+              : null;
         return {
           layerId: node.nodeId,
           code: String(p.layerCode ?? ''),
           label: String(p.labelName || node.label).split(' — ')[0],
-          attachment: numParam(p.occAttachment ?? p.aggAttachment ?? p.trigger ?? 0),
-          limit: numParam(p.occLimit ?? p.aggLimit ?? p.limit ?? 0),
-          reinstatements: p.reinstatements != null && p.reinstatements !== '' ? Number(p.reinstatements) : null,
+          nodeType: node.nodeType,
+          attachment,
+          limit,
+          reinstatements,
           premium: numParam(p.depositPremium ?? 0),
           placedShare,
         };

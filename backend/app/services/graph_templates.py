@@ -388,6 +388,7 @@ def _fallback_layer_template(contract: ContractFull) -> GraphTemplate:
         StructureType.QUOTA_SHARE: "AGG_QUOTA_SHARE",
         StructureType.ILW: "ILW_OPTION",
     }.get(contract.structure, "OCC_XL")
+    fallback_share = contract.signed_line if signed_line_only(contract) else contract_signed_line(contract)
     if struct_node == "AGG_XL":
         params: dict[str, Any] = {
             "layerCode": "L1",
@@ -396,12 +397,12 @@ def _fallback_layer_template(contract: ContractFull) -> GraphTemplate:
             "perEventFranchise": 0.0,
             "perEventCap": None,
             "depositPremium": contract.deposit_premium,
-            "placedShare": contract.signed_line,
+            "placedShare": fallback_share,
         }
     elif struct_node == "AGG_QUOTA_SHARE":
         params = {
             "layerCode": "L1",
-            # Here the cession carries our line: the one in use, as an unsigned deal is stored at 0.
+            # Here the cession carries our line: the one in use (signed, else estimated, else written).
             "cessionShare": layer_share(contract)[0],
             "eventCap": contract.limit,
             "aggCap": contract.limit,
@@ -416,7 +417,7 @@ def _fallback_layer_template(contract: ContractFull) -> GraphTemplate:
             "trigger": contract.attachment,
             "triggerType": str(ilw_spec.get("triggerType") or ilw_spec.get("trigger_type") or "BINARY"),
             "depositPremium": contract.deposit_premium,
-            "placedShare": contract.signed_line,
+            "placedShare": fallback_share,
         }
     else:
         params = {
@@ -427,7 +428,7 @@ def _fallback_layer_template(contract: ContractFull) -> GraphTemplate:
             "reinstatements": 1.0,
             "ripRate": 1.0,
             "depositPremium": contract.deposit_premium,
-            "placedShare": contract.signed_line,
+            "placedShare": fallback_share,
         }
     return GraphTemplate(
         template_id=f"cms-layer-{contract.programme_id}",
@@ -444,12 +445,10 @@ def _fallback_layer_template(contract: ContractFull) -> GraphTemplate:
 
 
 def _blank_templates(contract: ContractFull | None = None) -> list[GraphTemplate]:
-    # A new layer of an open deal starts on the deal's signed line, 0 when it is not signed yet.
-    # Beside a signed layer a 0 with no estimate would count as 0, so there it keeps 100%.
-    line = 1.0
+    # A new layer of an open deal starts on the deal's explicit signed line, or None when not signed yet.
+    line: float | None = 1.0
     if contract is not None and not signed_line_only(contract):
-        alone = not contract.signed_line or contract.estimated_signed_line is not None
-        line = contract_signed_line(contract) or (0.0 if alone else 1.0)
+        line = contract_signed_line(contract)
     rows: list[tuple[str, str, str, str, dict[str, Any]]] = [
         ("blank-occ-xl", "Financial Terms", "Occurrence XL", "OCC_XL", {
             "occLimit": "", "occAttachment": "", "occFranchise": 0.0, "reinstatements": 0.0,

@@ -127,11 +127,11 @@ def _programme_line_share(prog: ProgrammeDeal) -> float:
     return float(share or 0.0)
 
 
-def _retarget(prog: ProgrammeDeal, share_of) -> ProgrammeDeal:
+def _retarget(prog: ProgrammeDeal, share_of, *, include_towers: bool = False) -> ProgrammeDeal:
     clone = prog.model_copy(deep=True)
     for node in clone.graph.nodes:
         if node.node_type in LAYER_NODE_TYPES:
-            if node.node_type == NodeType.CASCADING_TOWER:
+            if node.node_type == NodeType.CASCADING_TOWER and not include_towers:
                 continue  # the kernel gives each tranche its own line
             state_layer_line(node, float(share_of(node)))
     return clone
@@ -237,6 +237,9 @@ def _accumulate_entry(
     ev_map: dict[str, np.ndarray],
     prog_yelt: YeltTable | None = None,
     base_yelt: YeltTable | None = None,
+    *,
+    view: str = ViewOfRisk.UNADJUSTED.value,
+    active_vendor: Any = None,
 ) -> None:
     ev_nid = getattr(entry, "event_node_id", None)
     if ev_nid and ev_nid in ev_map:
@@ -269,17 +272,41 @@ def _accumulate_entry(
                             prog_yelt.day_of_year[nz],
                         )
                     )
+    model_el = float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
+    raw_rip = float(entry.expected_rip)
+    eff_el = model_el
+    eff_rip = raw_rip
+    if view == ViewOfRisk.ADJUSTED.value and not entry.is_hedge and float(entry.signed_line or 0.0) > 1e-12:
+        # Apply saved Experience Mixes on book deals too so Deal Analytics agrees with Rollup & Optimizer (H-11.1).
+        eff_el = economics_from_candidates(
+            rollup_mix_keys(entry, getattr(entry, "source_programme_id", None) or entry.programme_id),
+            model_el,
+            float(entry.signed_line),
+            active_vendor=active_vendor,
+            rates={entry.programme_id: float(getattr(entry, "owner_mix_rate", 1.0) or 1.0)},
+        )
+        max_rip_1x = getattr(entry, "max_rip_1x", None)
+        max_rip_line = None if max_rip_1x is None else float(max_rip_1x) * float(entry.signed_line)
+        eff_rip = economics_expected_rip(
+            raw_rip,
+            model_el,
+            eff_el,
+            max_rip=max_rip_line,
+            rip_rate_per_loss=float(getattr(entry, "rip_rate_per_loss", 0.0) or 0.0),
+            view=view,
+            is_hedge=False,
+        )
     if entry.is_hedge:
         bucket.hedge_premium += float(entry.premium)
-        bucket.hedge_recovery += float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
-        bucket.hedge_rip += float(entry.expected_rip)
+        bucket.hedge_recovery += eff_el
+        bucket.hedge_rip += eff_rip
     else:
         prem = float(entry.premium)
         brok_pct = float(getattr(entry, "brokerage_pct", 0.0) or 0.0)
         bucket.assumed_premium += prem
         bucket.assumed_brokerage += prem * brok_pct
-        bucket.assumed_el += float(np.mean(entry.loss_vec)) if len(entry.loss_vec) else 0.0
-        bucket.assumed_rip += float(entry.expected_rip)
+        bucket.assumed_el += eff_el
+        bucket.assumed_rip += eff_rip
     _track_entry_collateral(bucket, entry)
 
 
@@ -1341,10 +1368,35 @@ def build_deal_analytics(
                 f"Cross-vendor peril bridge: {summary_bits} mapped onto the {prim_v} 100k master clock via Iman-Conover copula because no {prim_v} run covered {'those perils' if len(bridged) > 1 else 'that peril'}."
             )
 
+    # Check whether subject has any mixed-tranche CASCADING_TOWER on an open deal:
+    # dividing placed loss by limit-weighted average share violates legal tranche limits (C-04).
+    def _has_mixed_tower(prog: ProgrammeDeal) -> bool:
+        from app.services.our_share import layer_share, signed_line_only, tranche_node
+
+        for n in prog.graph.nodes:
+            if n.node_type != NodeType.CASCADING_TOWER or signed_line_only(prog, n):
+                continue
+            subs = n.params.get("layers") or []
+            tranches = [t for t in subs if isinstance(t, dict)] if isinstance(subs, list) else []
+            if len(tranches) >= 2:
+                shs = [float(layer_share(prog, tranche_node(n, t))[0] or 0.0) for t in tranches]
+                if any(abs(s - shs[0]) > 1e-9 for s in shs):
+                    return True
+        return False
+
+    full_subject_vecs = None
+    if _has_mixed_tower(subject):
+        subject_100 = _retarget(subject, lambda _n: 1.0, include_towers=True)
+        _, full_subject_vecs = _eval_both(
+            subject_100, own_yelt, industry_yelt, portfolio_unl_resolver, need_events=True
+        )
+
     for view in _VIEWS:
         key = view.value
         ev_map = subject_vecs["events"][key]
         rip_map = subject_vecs["rip"][key]
+        full_ev_map = full_subject_vecs["events"][key] if full_subject_vecs is not None else None
+        full_rip_map = full_subject_vecs["rip"][key] if full_subject_vecs is not None else None
         for node in subject.graph.nodes:
             kind = _kind(node.node_type)
             if kind is None or node.node_id not in ev_map:
@@ -1355,45 +1407,82 @@ def build_deal_analytics(
             if kind == "LAYER":
                 placed, _ = _layer_share_and_premium(node, programme=subject)
                 line_share, prem_100, prem_line_amount, _, _ = book_participation(node, subject)
-                if placed > 1e-8:
-                    scale_full = 1.0 / placed
-                    prem_used = prem_100
-                    rip_vec = rip_map.get(node.node_id)
-                    rip_at_placed = float(np.mean(rip_vec)) if rip_vec is not None and len(rip_vec) else 0.0
-                    rip_used = rip_at_placed * scale_full
-                else:
-                    scale_full = 0.0
-                    prem_used = 0.0
-                    prem_line_amount = 0.0
-                    rip_used = 0.0
-                    limitations.append(_zero_share_note(node.label))
-                ev_full = ev if abs(scale_full - 1.0) < 1e-12 else ev * scale_full
-                ev_line = ev_full if abs(line_share - 1.0) < 1e-12 else ev_full * line_share
-                el_model = float(np.sum(ev_full)) / n_trials
-                el_1x = view_economics_el(
-                    key,
-                    subject.programme_id,
-                    node.node_id,
-                    el_model,
-                    1.0,
-                    active_vendor=subject.active_model_view,
+                is_mixed_tower = (
+                    full_ev_map is not None
+                    and node.node_type == NodeType.CASCADING_TOWER
+                    and node.node_id in full_ev_map
+                    and len(full_ev_map[node.node_id]) == n_subject_events
                 )
-                if placed > 1e-8:
+                if is_mixed_tower:
+                    ev_full = full_ev_map[node.node_id]
+                    ev_line = ev
+                    prem_used = prem_100
+                    f_rip_vec = (full_rip_map or {}).get(node.node_id)
+                    rip_used = float(np.mean(f_rip_vec)) if f_rip_vec is not None and len(f_rip_vec) else 0.0
+                    l_rip_vec = rip_map.get(node.node_id)
+                    rip_line_used = float(np.mean(l_rip_vec)) if l_rip_vec is not None and len(l_rip_vec) else 0.0
+                    el_model = float(np.sum(ev_full)) / n_trials
+                    el_line_model = float(np.sum(ev_line)) / n_trials
+                    el_1x = view_economics_el(
+                        key, subject.programme_id, node.node_id, el_model, 1.0, active_vendor=subject.active_model_view
+                    )
+                    el_line = (
+                        el_line_model * (el_1x / el_model)
+                        if el_model > 1e-9
+                        else el_line_model
+                    )
                     max_rip_node, rip_per_loss_node = node_rip_cap_terms(
-                        node,
-                        float(_layer_limit_1x(node, subject.limit)),
-                        float(prem_100),
+                        node, float(_layer_limit_1x(node, subject.limit)), float(prem_100)
                     )
                     rip_used = economics_expected_rip(
-                        rip_used,
-                        el_model,
-                        el_1x,
-                        max_rip=max_rip_node,
-                        rip_rate_per_loss=rip_per_loss_node,
-                        view=key,
-                        is_hedge=subject_hedge,
+                        rip_used, el_model, el_1x, max_rip=max_rip_node, rip_rate_per_loss=rip_per_loss_node, view=key, is_hedge=subject_hedge
                     )
-                el_line = el_1x * line_share
+                    rip_line_used = economics_expected_rip(
+                        rip_line_used, el_line_model, el_line,
+                        max_rip=None if max_rip_node is None else max_rip_node * line_share,
+                        rip_rate_per_loss=rip_per_loss_node, view=key, is_hedge=subject_hedge,
+                    )
+                else:
+                    if placed > 1e-8:
+                        scale_full = 1.0 / placed
+                        prem_used = prem_100
+                        rip_vec = rip_map.get(node.node_id)
+                        rip_at_placed = float(np.mean(rip_vec)) if rip_vec is not None and len(rip_vec) else 0.0
+                        rip_used = rip_at_placed * scale_full
+                    else:
+                        scale_full = 0.0
+                        prem_used = 0.0
+                        prem_line_amount = 0.0
+                        rip_used = 0.0
+                        limitations.append(_zero_share_note(node.label))
+                    ev_full = ev if abs(scale_full - 1.0) < 1e-12 else ev * scale_full
+                    ev_line = ev_full if abs(line_share - 1.0) < 1e-12 else ev_full * line_share
+                    el_model = float(np.sum(ev_full)) / n_trials
+                    el_1x = view_economics_el(
+                        key,
+                        subject.programme_id,
+                        node.node_id,
+                        el_model,
+                        1.0,
+                        active_vendor=subject.active_model_view,
+                    )
+                    if placed > 1e-8:
+                        max_rip_node, rip_per_loss_node = node_rip_cap_terms(
+                            node,
+                            float(_layer_limit_1x(node, subject.limit)),
+                            float(prem_100),
+                        )
+                        rip_used = economics_expected_rip(
+                            rip_used,
+                            el_model,
+                            el_1x,
+                            max_rip=max_rip_node,
+                            rip_rate_per_loss=rip_per_loss_node,
+                            view=key,
+                            is_hedge=subject_hedge,
+                        )
+                    el_line = el_1x * line_share
+                    rip_line_used = rip_used * line_share
                 brok_pct = _node_brokerage_pct(
                     node,
                     is_hedge=subject_hedge,
@@ -1413,7 +1502,7 @@ def build_deal_analytics(
                     ev_line,
                     subject_yelt,
                     premium=prem_line_amount,
-                    rip=rip_used * line_share,
+                    rip=rip_line_used,
                     el=el_line,
                     is_hedge=subject_hedge,
                     brokerage=prem_line_amount * brok_pct,
@@ -1465,15 +1554,35 @@ def build_deal_analytics(
             for layer_id, host in priced_elsewhere.items()
         )
         for entry in entries:
-            full_ev = _full_events(entry, ev_map, n_subject_events)
-            if full_ev is None:
-                limitations.append(_zero_share_note(str(entry.layer_name)))
-                continue
+            is_mixed_entry = (
+                full_ev_map is not None
+                and entry.event_node_id in full_ev_map
+                and len(full_ev_map[entry.event_node_id]) == n_subject_events
+                and any(
+                    n.node_id == entry.layer_id and n.node_type == NodeType.CASCADING_TOWER
+                    for n in subject.graph.nodes
+                )
+            )
+            if is_mixed_entry:
+                full_ev = full_ev_map[entry.event_node_id]
+                line_ev = ev_map[entry.event_node_id]
+                f_rip_v = (full_rip_map or {}).get(entry.event_node_id)
+                raw_rip_1x = float(np.mean(f_rip_v)) if f_rip_v is not None and len(f_rip_v) else 0.0
+                l_rip_v = rip_map.get(entry.event_node_id)
+                raw_rip_line = float(np.mean(l_rip_v)) if l_rip_v is not None and len(l_rip_v) else 0.0
+            else:
+                full_ev = _full_events(entry, ev_map, n_subject_events)
+                if full_ev is None:
+                    limitations.append(_zero_share_note(str(entry.layer_name)))
+                    continue
+                line_share = float(entry.signed_line)
+                line_ev = full_ev if abs(line_share - 1.0) < 1e-12 else full_ev * line_share
+                raw_rip_1x = float(entry.expected_rip_1x)
+                raw_rip_line = raw_rip_1x * line_share
             line_share = float(entry.signed_line)
-            line_ev = full_ev if abs(line_share - 1.0) < 1e-12 else full_ev * line_share
             prem_1x = float(entry.prem_1x)
-            raw_rip_1x = float(entry.expected_rip_1x)
             layer_model = float(np.sum(full_ev)) / n_trials
+            layer_model_line = float(np.sum(line_ev)) / n_trials
             layer_el = (
                 economics_from_candidates(
                     rollup_mix_keys(entry, subject.programme_id),
@@ -1494,7 +1603,24 @@ def build_deal_analytics(
                 view=key,
                 is_hedge=subject_hedge,
             )
-            layer_el_line = layer_el * line_share
+            if is_mixed_entry:
+                layer_el_line = layer_model_line * (layer_el / layer_model) if layer_model > 1e-9 else layer_model_line
+                rip_line_amt = economics_expected_rip(
+                    raw_rip_line,
+                    layer_model_line,
+                    layer_el_line,
+                    max_rip=(
+                        None
+                        if getattr(entry, "max_rip_1x", None) is None
+                        else float(entry.max_rip_1x) * line_share
+                    ),
+                    rip_rate_per_loss=float(getattr(entry, "rip_rate_per_loss", 0.0) or 0.0),
+                    view=key,
+                    is_hedge=subject_hedge,
+                )
+            else:
+                layer_el_line = layer_el * line_share
+                rip_line_amt = rip_1x * line_share
             limit_1x = float(entry.limit_1x or 0.0)
             line_premium = float(entry.premium)
             line_limit = float(entry.limit or 0.0)
@@ -1502,13 +1628,13 @@ def build_deal_analytics(
                 brok_1x = 0.0
                 brok_line = 0.0
                 profit_full = layer_el - prem_1x - rip_1x
-                profit_line = layer_el_line - line_premium - rip_1x * line_share
+                profit_line = layer_el_line - line_premium - rip_line_amt
             else:
                 entry_brok_pct = float(getattr(entry, "brokerage_pct", 0.0) or 0.0)
                 brok_1x = prem_1x * entry_brok_pct
                 brok_line = line_premium * entry_brok_pct
                 profit_full = prem_1x - brok_1x + rip_1x - layer_el
-                profit_line = line_premium - brok_line + rip_1x * line_share - layer_el_line
+                profit_line = line_premium - brok_line + rip_line_amt - layer_el_line
             np.add(curve_full, full_ev, out=curve_full)
             np.add(curve_line, line_ev, out=curve_line)
             prem_full += prem_1x
@@ -1516,7 +1642,7 @@ def build_deal_analytics(
             brok_full += brok_1x
             brok_line_tot += brok_line
             rip_full += rip_1x
-            rip_line += rip_1x * line_share
+            rip_line += rip_line_amt
             el_full += layer_el
             el_line += layer_el_line
             if subject_hedge:
@@ -1628,6 +1754,8 @@ def build_deal_analytics(
     del subject_vecs
 
     prepared_subject = _snapshot_subject(subject)
+    prepared_subject_full = _retarget(subject, lambda _n: 1.0, include_towers=True)
+    need_separate_full_reprice = abs(_snapshot_share(subject) - 1.0) > 1e-8
     eligible_ids: set[str] = set()
     if portfolio_unl_resolver is not None and not is_hedge_direction(subject.direction):
         for prog in book:
@@ -1639,8 +1767,10 @@ def build_deal_analytics(
                 eligible_ids.add(prog.programme_id)
     book_resolver = portfolio_unl_resolver
     with_resolver = None
+    with_resolver_full = None
     _contributions = None
     contrib_cache: dict[str, dict[str, np.ndarray]] = {}
+    contrib_full_cache: dict[str, dict[str, np.ndarray]] = {}
     repriced_any = False
     if eligible_ids and portfolio_unl_resolver is not None:
         base_resolver = portfolio_unl_resolver
@@ -1659,6 +1789,20 @@ def build_deal_analytics(
                     industry_yelt,
                 )
                 contrib_cache[token] = cached
+            return cached
+
+        def _contributions_full(scope):
+            token = scope.cache_token()
+            cached = contrib_full_cache.get(token)
+            if cached is None:
+                cached = programme_scope_contributions(
+                    prepared_subject_full,
+                    scope,
+                    subject_book_yelt,
+                    list(_VIEWS),
+                    industry_yelt,
+                )
+                contrib_full_cache[token] = cached
             return cached
 
         def _without_subject(scope, view):
@@ -1686,8 +1830,29 @@ def build_deal_analytics(
                 }),
             )
 
+        def _with_subject_full(scope, view):
+            if not programme_in_rollup_scope(prepared_subject_full, scope):
+                return base_resolver(scope, view)
+            stripped = scope_excluding_programme(scope, prepared_subject_full.programme_id)
+            base = base_resolver(stripped, view)
+            contrib = _contributions_full(scope).get(view.value)
+            if contrib is None or not _vectors_move({view.value: contrib}):
+                return base
+            return add_to_snapshot(
+                base,
+                yelt,
+                contrib,
+                subject_book_yelt,
+                canonical_hash({
+                    "base": base[1],
+                    "plus_full": prepared_subject_full.programme_id,
+                    "view": view.value,
+                }),
+            )
+
         book_resolver = _without_subject
         with_resolver = _with_subject
+        with_resolver_full = _with_subject_full if need_separate_full_reprice else _with_subject
 
     books: dict[str, dict[str, _Bucket]] = {
         key: {
@@ -1700,6 +1865,10 @@ def build_deal_analytics(
     }
     retro: dict[str, list[_RetroCover]] = {view.value: [] for view in _VIEWS}
     uplifts: dict[str, dict[str, list[_Bucket]]] = {
+        "current": {view.value: [] for view in _VIEWS},
+        "planned": {view.value: [] for view in _VIEWS},
+    }
+    uplifts_full: dict[str, dict[str, list[_Bucket]]] = {
         "current": {view.value: [] for view in _VIEWS},
         "planned": {view.value: [] for view in _VIEWS},
     }
@@ -1773,9 +1942,25 @@ def build_deal_analytics(
             else ("current_gross" if bound else "planned_gross")
         ]
         for entry in entries:
-            _accumulate_entry(bucket, entry, ev_m, event_table(ev_m, prog_yelt), yelt)
+            _accumulate_entry(
+                bucket,
+                entry,
+                ev_m,
+                event_table(ev_m, prog_yelt),
+                yelt,
+                view=key,
+                active_vendor=prog.active_model_view,
+            )
             if sides is not None:
-                _accumulate_entry(sides[key], entry, ev_m, event_table(ev_m, prog_yelt), yelt)
+                _accumulate_entry(
+                    sides[key],
+                    entry,
+                    ev_m,
+                    event_table(ev_m, prog_yelt),
+                    yelt,
+                    view=key,
+                    active_vendor=prog.active_model_view,
+                )
             if open_retro:
                 cover = _retro_cover(entry, prog, all_programmes, yelt, fx=_to_subject_rate(prog))
                 if cover is not None:
@@ -1787,6 +1972,11 @@ def build_deal_analytics(
             pending_sides.pop(p_idx, None)
             if _contributions is not None and _hedge_loss_moves(prog, prepared_subject, _contributions):
                 _, vecs_with = _eval_both(prog, prog_yelt, industry_yelt, with_resolver, need_events=False)
+                vecs_with_full = (
+                    _eval_both(prog, prog_yelt, industry_yelt, with_resolver_full, need_events=False)[1]
+                    if need_separate_full_reprice and with_resolver_full is not None
+                    else vecs_with
+                )
                 slot = "current" if bound else "planned"
                 for v_w in _VIEWS:
                     k_w = v_w.value
@@ -1802,10 +1992,30 @@ def build_deal_analytics(
                     )
                     ev_with = vecs_with["events"][k_w]
                     for entry in entries_with:
-                        _accumulate_entry(fresh, entry, ev_with, event_table(ev_with, prog_yelt), yelt)
+                        _accumulate_entry(fresh, entry, ev_with, event_table(ev_with, prog_yelt), yelt, view=k_w, active_vendor=prog.active_model_view)
                     ev_with.clear()
-                    uplifts[slot][k_w].append(_recovery_delta(fresh, sides[k_w]))
+                    delta_line = _recovery_delta(fresh, sides[k_w])
+                    uplifts[slot][k_w].append(delta_line)
                     fresh.extra_chunks.clear()
+                    if vecs_with_full is vecs_with:
+                        uplifts_full[slot][k_w].append(delta_line)
+                    else:
+                        fresh_full = _empty_bucket(n_events)
+                        entries_with_full = _rollup_for(
+                            prog,
+                            vecs_with_full["annual"][k_w],
+                            vecs_with_full["rip"][k_w],
+                            all_programmes,
+                            claims,
+                            exclude_source=subject.programme_id,
+                            book_fx=book_fx,
+                        )
+                        ev_with_full = vecs_with_full["events"][k_w]
+                        for entry in entries_with_full:
+                            _accumulate_entry(fresh_full, entry, ev_with_full, event_table(ev_with_full, prog_yelt), yelt, view=k_w, active_vendor=prog.active_model_view)
+                        ev_with_full.clear()
+                        uplifts_full[slot][k_w].append(_recovery_delta(fresh_full, sides[k_w]))
+                        fresh_full.extra_chunks.clear()
                     sides[k_w].extra_chunks.clear()
                 repriced_any = True
             else:
@@ -1823,8 +2033,15 @@ def build_deal_analytics(
         covers = retro[key]
         current_uplift = _merge_buckets(uplifts["current"][key])
         planned_uplift = _merge_buckets([*uplifts["current"][key], *uplifts["planned"][key]])
+        current_uplift_full = _merge_buckets(uplifts_full["current"][key])
+        planned_uplift_full = _merge_buckets([*uplifts_full["current"][key], *uplifts_full["planned"][key]])
 
-        def _against(gross_book: _Bucket, net_book: _Bucket, net_uplift: _Bucket | None) -> HorizonMarginal:
+        def _against(
+            gross_book: _Bucket,
+            net_book: _Bucket,
+            net_uplift: _Bucket | None,
+            net_uplift_full: _Bucket | None,
+        ) -> HorizonMarginal:
             base_events = gross_book.events
             base_chunks = gross_book.extra_chunks
             means = [_recovery_mean(base_events, cover, yelt, base_chunks) for cover in covers]
@@ -1904,7 +2121,7 @@ def build_deal_analytics(
                 layers=layer_rows,
                 gross_full=_marginal(gross_book, deal_full[key], yelt),
                 gross_line=_marginal(gross_book, deal_line[key], yelt),
-                net_full=_marginal(net_book, deal_full[key], yelt, _uplift_on_full_basis(net_uplift, subject)),
+                net_full=_marginal(net_book, deal_full[key], yelt, net_uplift_full),
                 net_line=_marginal(net_book, deal_line[key], yelt, net_uplift),
             )
 
@@ -1912,10 +2129,10 @@ def build_deal_analytics(
             programme_full=programme_full[key],
             programme_line=programme_line[key],
             nodes=nodes_by_view[key],
-            current=_against(current_gross, current_net, current_uplift),
-            planned=_against(planned_gross, planned_net, planned_uplift),
+            current=_against(current_gross, current_net, current_uplift, current_uplift_full),
+            planned=_against(planned_gross, planned_net, planned_uplift, planned_uplift_full),
         )
-        del current_net, planned_gross, planned_net, current_uplift, planned_uplift
+        del current_net, planned_gross, planned_net, current_uplift, planned_uplift, current_uplift_full, planned_uplift_full
 
     if repriced_any:
         limitations.append(

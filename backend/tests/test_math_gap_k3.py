@@ -79,10 +79,10 @@ def fallback_sim(ev, rate, mean, sdi, sdc, cap, day, rp, trials, *, cat_seed=7, 
 
 
 def occurrence_totals(trial, event, day, loss):
-    """Brute force: total and row count of each (trial, event, day)."""
-    totals: dict[tuple[int, int, int], list[float]] = {}
-    for t, e, d, x in zip(trial.tolist(), event.tolist(), day.tolist(), loss.tolist()):
-        slot = totals.setdefault((t, e, d), [0.0, 0])
+    """Brute force: total and row count of each (trial, event_id) occurrence (Rule 2)."""
+    totals: dict[tuple[int, int], list[float]] = {}
+    for t, e, x in zip(trial.tolist(), event.tolist(), loss.tolist()):
+        slot = totals.setdefault((t, e), [0.0, 0])
         slot[0] += x
         slot[1] += 1
     tot = np.array([v[0] for v in totals.values()])
@@ -391,25 +391,21 @@ def test_repeat_hits_are_separate_occurrences_through_layer_filter_and_oep(label
         [e[0] for e in events], [e[1] for e in events], [20.0] * n, [5.0] * n, [5.0] * n, [50.0] * n,
         [e[2] for e in events], [0] * n, trials,
     )
-    # One row per simulated hit, and no two hits share (trial, event, day).
+    # One row per simulated hit, and every hit has a unique (trial, event_id) via bit-62 repeat tagging (Rule 2).
     assert len(ls) == len(o_tr)
-    keys = set(zip(tr.tolist(), ev.tolist(), dy.tolist()))
-    assert len(keys) == len(ls), f"{label}: repeat hits must not share a day"
+    keys = set(zip(tr.tolist(), ev.tolist()))
+    assert len(keys) == len(ls), f"{label}: repeat hits must have distinct (trial, event_id)"
     # The number of hits per trial is Poisson, so repeats are common here.
     lam = sum(e[1] for e in events)
     hits = np.bincount(tr, minlength=trials + 1)[1:]
     assert hits.mean() == pytest.approx(lam, rel=0.03)
     for eid, rate, cat_day in events:
-        mask = ev == eid
+        # True catalogue day is preserved across all repeat hits; repeats get bit-62 tagged synthetic event IDs.
+        mask = dy == cat_day
         per_trial = np.bincount(tr[mask], minlength=trials + 1)[1:]
         share_repeat = float(np.mean(per_trial >= 2))
         assert share_repeat == pytest.approx(1.0 - math.exp(-rate) * (1.0 + rate), rel=0.08, abs=0.002)
-        # First hit on the catalogue day, each repeat one day later.
-        t_e, d_e = tr[mask], dy[mask]
-        first = np.ones(len(t_e), dtype=bool)
-        first[1:] = t_e[1:] != t_e[:-1]
-        pos = np.arange(len(t_e)) - np.maximum.accumulate(np.where(first, np.arange(len(t_e)), 0))
-        assert np.array_equal(d_e, cat_day + pos)
+        assert np.all(dy[mask] == cat_day)
     assert ls.max() <= 50.0, "no occurrence is larger than the exposure"
 
     rps = [10.0, 100.0, 250.0, 1000.0]
@@ -443,19 +439,23 @@ def test_repeat_hits_of_a_split_event_keep_their_rows_together():
     assert len(ls) == 3 * len(o_tr)
     tot, cnt = occurrence_totals(tr, ev, dy, ls)
     assert len(tot) == len(o_tr) and np.all(cnt == 3)
-    # Catalogue day 365: repeats walk back to 364, 363, ...
-    assert set(dy.tolist()) <= set(range(355, 366)) and 364 in set(dy.tolist())
-    assert sorted(zip(o_tr.tolist(), o_dy.tolist())) == sorted(set(zip(tr.tolist(), dy.tolist())))
+    # Catalogue day 365 is preserved for all hits; repeats are separated by bit-62 event IDs.
+    assert set(dy.tolist()) == {365}
+    base_pairs = sorted(
+        (t, e & ((1 << 46) - 1) if (e & (1 << 62)) else e)
+        for t, e in set(zip(tr.tolist(), ev.tolist()))
+    )
+    assert sorted(zip(o_tr.tolist(), o_ev.tolist())) == base_pairs
     # The layer sees the occurrence total (35 on average), never two hits added together.
     occ_xl = {"occ_limit": 30.0, "occ_attachment": 40.0, "occ_franchise": 0.0, "reinstatements": None,
               "rip_rate": 0.0, "deposit_premium": 0.0, "placed_share": 1.0}
     _ev, ann, _mx, _rip = rle.eval_occ_xl_yelt(tr, ls, trials, json.dumps(occ_xl), ev, dy)
-    keys = list(zip(tr.tolist(), ev.tolist(), dy.tolist()))
+    keys = list(zip(tr.tolist(), ev.tolist()))
     want = np.zeros(trials)
-    seen: dict[tuple[int, int, int], float] = {}
+    seen: dict[tuple[int, int], float] = {}
     for key, x in zip(keys, ls.tolist()):
         seen[key] = seen.get(key, 0.0) + x
-    for (t, _e, _d), total in seen.items():
+    for (t, _e), total in seen.items():
         want[t - 1] += min(max(total - 40.0, 0.0), 30.0)
     assert np.allclose(ann, want, rtol=0.0, atol=1e-9)
     assert want.sum() > 50.0
@@ -463,15 +463,15 @@ def test_repeat_hits_of_a_split_event_keep_their_rows_together():
 
 def test_repeat_days_at_year_end_and_too_many_hits():
     for sim in (kernel_sim, fallback_sim):
-        (tr, _ev, dy, _rp, ls), _occ, _aal = sim([5], [3.0], [10.0], [0.0], [0.0], [0.0], [366], [0], 300)
-        assert len(set(zip(tr.tolist(), dy.tolist()))) == len(ls)
+        (tr, ev, dy, _rp, ls), _occ, _aal = sim([5], [3.0], [10.0], [0.0], [0.0], [0.0], [366], [0], 300)
+        assert len(set(zip(tr.tolist(), ev.tolist()))) == len(ls)
+        assert set(dy.tolist()) == {366}
         per_trial = np.bincount(tr, minlength=301)[1:]
         assert per_trial.max() >= 5
-        for t in np.flatnonzero(per_trial >= 2)[:20] + 1:
-            assert sorted(dy[tr == t].tolist(), reverse=True) == [366 - j for j in range(per_trial[t - 1])]
-        # 900 hits a year cannot each have their own day of the year.
-        with pytest.raises(ValueError, match="more than 365 times"):
-            sim([5], [900.0], [10.0], [0.0], [0.0], [0.0], [200], [0], 20)
+        # High-frequency repeats (>365 hits/yr) no longer fail on a 365-day ceiling thanks to bit-62 repeat IDs.
+        (tr_hi, ev_hi, dy_hi, _rp_hi, ls_hi), _occ_hi, _aal_hi = sim([5], [400.0], [10.0], [0.0], [0.0], [0.0], [200], [0], 20)
+        assert len(set(zip(tr_hi.tolist(), ev_hi.tolist()))) == len(ls_hi)
+        assert set(dy_hi.tolist()) == {200}
 
 
 def test_one_event_cannot_carry_two_rates_or_two_days():
@@ -548,9 +548,10 @@ def test_area_rows_are_reconciled_to_all_one_occurrence_at_a_time():
             losses=_f(loss), content_hash=sid, region_peril_keys=["US-TX-EQ"],
         )
 
-    # Trial 1: event 9 on day 200 (areas 6 + 4, ALL 20) and again on day 201 (areas 3 + 1, ALL 2).
-    area = table([1, 1, 1, 1, 2], [9, 9, 9, 9, 9], [200, 200, 201, 201, 200], [6.0, 4.0, 3.0, 1.0, 5.0], "area")
-    whole = table([1, 1, 2], [9, 9, 9], [200, 201, 200], [20.0, 2.0, 5.0], "all")
+    # Trial 1: event 9 (areas 6 + 4, ALL 20) and repeat hit of event 9 (areas 3 + 1, ALL 2).
+    rep9 = es._repeat_event_id(9, 1)
+    area = table([1, 1, 1, 1, 2], [9, 9, rep9, rep9, 9], [200, 200, 200, 200, 200], [6.0, 4.0, 3.0, 1.0, 5.0], "area")
+    whole = table([1, 1, 2], [9, rep9, 9], [200, 200, 200], [20.0, 2.0, 5.0], "all")
     out = es.reconcile_area_yelt_to_portfolio_all(area, whole)
     assert np.allclose(out.losses, [12.0, 8.0, 1.5, 0.5, 5.0])
 
@@ -839,12 +840,14 @@ def test_upload_twice_and_reordered_gives_the_same_stored_table_and_keeps_the_se
     assert "EventID 5000 (US-FL-WS)" in note
     assert f"{stated - 0.5 * 20.0:,.4f}" in note and f"{stated:,.4f}" in note
     assert float(t1.losses.sum()) / t1.num_trials == pytest.approx(stated - 10.0, rel=0.03)
-    # Repeat hits in the stored table are separate occurrences.
-    assert len(set(zip(t1.trial_ids.tolist(), t1.event_ids.tolist(), t1.day_of_year.tolist(), t1.rp_ids.tolist()))) == len(t1.losses)
-    mask = t1.event_ids == 5000
+    # Repeat hits in the stored table are separate occurrences via bit-62 event IDs, preserving day 250.
+    assert len(set(zip(t1.trial_ids.tolist(), t1.event_ids.tolist(), t1.rp_ids.tolist()))) == len(t1.losses)
+    base_ev = np.where((t1.event_ids & np.uint64(1 << 62)) != 0, t1.event_ids & np.uint64((1 << 46) - 1), t1.event_ids)
+    mask = base_ev == 5000
     hits = np.bincount(t1.trial_ids[mask], minlength=t1.num_trials + 1)[1:]
     assert float(np.mean(hits >= 2)) == pytest.approx(1.0 - math.exp(-0.5) * 1.5, rel=0.05)
-    assert {250, 251} <= set(t1.day_of_year[mask].tolist())
+    assert set(t1.day_of_year[mask].tolist()) == {250}
+    assert len(set(t1.event_ids[mask].tolist())) >= 2
 
 
 def test_csv_upload_is_the_same_table_twice_and_in_any_row_order():
@@ -919,7 +922,8 @@ def test_every_product_call_says_how_repeat_hits_are_dated():
     old, _ = simulate_elt_to_yelt(**kw, repeat_days=REPEAT_CATALOGUE_DAY)
     new, _ = simulate_elt_to_yelt(**kw, repeat_days=REPEAT_OWN_DAY)
     assert set(old.day_of_year.tolist()) == {200}
-    assert np.array_equal(old.trial_ids, new.trial_ids) and len(set(new.day_of_year.tolist())) > 2
+    assert set(new.day_of_year.tolist()) == {200}
+    assert np.array_equal(old.trial_ids, new.trial_ids) and len(set(new.event_ids.tolist())) > 2
     with pytest.raises(ValueError, match="repeat_days"):
         simulate_elt_to_yelt(**kw, repeat_days="whatever")
 

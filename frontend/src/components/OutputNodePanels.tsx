@@ -216,6 +216,14 @@ function PricingOutputLinkSelectors({
             histBurnWeight: number;
             paretoWeight: number;
             unadjustedWeight?: number;
+            primaryVendor?: string | null;
+            extraModels?: Array<{
+              vendor?: string;
+              unadjustedEl100M?: number | null;
+              catModelEl100M?: number | null;
+              unadjustedWeight?: number;
+              catModelWeight?: number;
+            }>;
           }>
         >(`/api/programmes/${encodeURIComponent(contractId)}/peril-el-fits`);
         return Array.isArray(res) ? res : [];
@@ -250,12 +258,20 @@ function PricingOutputLinkSelectors({
     mutationFn: (weightsMap: Record<string, { unadj: number; cat: number; burn: number; pareto: number }>) => {
       const payload = layerPerilFits.map((f) => {
         const w = weightsMap[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
+        const primarySum = w.unadj + w.cat + w.burn + w.pareto;
+        // Preserve secondary vendor weights when primary weights leave room, or zero them if user
+        // explicitly set primary weights to 100% (e.g. clicking "100% Cat -> Save") so total never
+        // exceeds 100% (`C-10.1`).
+        const extras = (f.extraModels ?? []).map((em) =>
+          primarySum >= 100 ? { ...em, unadjustedWeight: 0, catModelWeight: 0 } : em,
+        );
         return {
           ...f,
           unadjustedWeight: w.unadj / 100,
           catModelWeight: w.cat / 100,
           histBurnWeight: w.burn / 100,
           paretoWeight: w.pareto / 100,
+          extraModels: extras,
         };
       });
       return fetchJson(`/api/programmes/${encodeURIComponent(contractId)}/peril-el-fits`, {
@@ -275,35 +291,75 @@ function PricingOutputLinkSelectors({
   });
 
   const sourcePresent = (weight: number, value: number | null | undefined) => weight <= 0 || value != null;
+  const extraPctSum = (f: (typeof layerPerilFits)[number]) =>
+    (f.extraModels ?? []).reduce(
+      (acc, em) => acc + Math.round(((em.unadjustedWeight ?? 0) + (em.catModelWeight ?? 0)) * 100),
+      0,
+    );
   const perilBlend = (f: (typeof layerPerilFits)[number], w: { unadj: number; cat: number; burn: number; pareto: number }) => {
-    const total = w.unadj + w.cat + w.burn + w.pareto;
+    const primarySum = w.unadj + w.cat + w.burn + w.pareto;
+    const extras = primarySum >= 100 ? [] : (f.extraModels ?? []);
+    const extraTotal = extras.reduce(
+      (acc, em) => acc + Math.round(((em.unadjustedWeight ?? 0) + (em.catModelWeight ?? 0)) * 100),
+      0,
+    );
+    const total = primarySum + extraTotal;
+    const extrasKnown = extras.every(
+      (em) =>
+        sourcePresent(em.unadjustedWeight ?? 0, em.unadjustedEl100M) &&
+        sourcePresent(em.catModelWeight ?? 0, em.catModelEl100M),
+    );
     const known =
       sourcePresent(w.unadj, f.unadjustedEl100M) &&
       sourcePresent(w.cat, f.catModelEl100M) &&
       sourcePresent(w.burn, f.histBurnEl100M) &&
       sourcePresent(w.pareto, f.paretoEl100M) &&
-      (w.unadj + w.burn + w.pareto === 0 || f.catModelEl100M != null);
+      extrasKnown &&
+      (w.unadj + w.burn + w.pareto === 0 || f.catModelEl100M != null || extraTotal > 0);
     if (total !== 100 || !known) return null;
+    const extraContrib = extras.reduce(
+      (acc, em) =>
+        acc +
+        (em.unadjustedWeight ?? 0) * (em.unadjustedEl100M ?? 0) +
+        (em.catModelWeight ?? 0) * (em.catModelEl100M ?? 0),
+      0,
+    );
     return (
       (w.unadj * (f.unadjustedEl100M ?? 0) +
         w.cat * (f.catModelEl100M ?? 0) +
         w.burn * (f.histBurnEl100M ?? 0) +
         w.pareto * (f.paretoEl100M ?? 0)) /
-      100
+        100 +
+      extraContrib
     );
   };
-  const totalBlended100 = layerPerilFits.reduce((sum, f) => {
+  // Exclude parent perils when ready hyphenated region-peril overrides exist so EL is never double-counted (`C-10.1`).
+  const readyRpParents = new Set(
+    layerPerilFits
+      .filter((f) => {
+        if (!f.peril.includes('-')) return false;
+        const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
+        return perilBlend(f, w) != null;
+      })
+      .map((f) => f.peril.split('-').pop()!.toUpperCase()),
+  );
+  const countedFits = layerPerilFits.filter(
+    (f) => f.peril.includes('-') || !readyRpParents.has(f.peril.toUpperCase()),
+  );
+  const totalBlended100 = countedFits.reduce((sum, f) => {
     const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
     const blended = perilBlend(f, w);
     return blended == null ? sum : sum + blended;
   }, 0);
-  const blendRowsReady = layerPerilFits.every((f) => {
+  const blendRowsReady = countedFits.every((f) => {
     const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
     return perilBlend(f, w) != null;
   });
-  const blendWeightsShort = layerPerilFits.some((f) => {
+  const blendWeightsShort = countedFits.some((f) => {
     const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
-    return w.unadj + w.cat + w.burn + w.pareto !== 100;
+    const primarySum = w.unadj + w.cat + w.burn + w.pareto;
+    const total = primarySum >= 100 ? primarySum : primarySum + extraPctSum(f);
+    return total !== 100;
   });
   const blendedLr = blendRowsReady && premium100 && premium100 > 1e-6 ? totalBlended100 / premium100 : null;
 
@@ -392,7 +448,7 @@ function PricingOutputLinkSelectors({
             <>
               {layerPerilFits.map((f) => {
                 const w = perilWeights[f.peril] ?? { unadj: 0, cat: 100, burn: 0, pareto: 0 };
-                const total = w.unadj + w.cat + w.burn + w.pareto;
+                const total = w.unadj + w.cat + w.burn + w.pareto + extraPctSum(f);
                 const pEl = perilBlend(f, w);
                 const ready = pEl != null;
                 return (

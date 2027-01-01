@@ -1326,9 +1326,19 @@ export function PortfolioOptimizer({
     );
   }, [data, resultIsStale, candidates]);
 
-  const capitalUtilPct = totalCapital > 0 ? (currentDeployedCapitalM / totalCapital) * 100 : 0;
-  const capitalHeadroomM = totalCapital - currentDeployedCapitalM;
-  const currentCapitalExceeded = currentDeployedCapitalM > totalCapital + 1e-6;
+  const isUsdBook = !currency || currency.toUpperCase() === 'USD';
+  const fundCapitalInBookM =
+    isUsdBook
+      ? totalCapital
+      : data && !resultIsStale && typeof data.fundCapitalM === 'number'
+        ? data.fundCapitalM
+        : null;
+  const capitalUtilPct =
+    fundCapitalInBookM != null && fundCapitalInBookM > 0
+      ? (currentDeployedCapitalM / fundCapitalInBookM) * 100
+      : 0;
+  const capitalHeadroomM = fundCapitalInBookM != null ? fundCapitalInBookM - currentDeployedCapitalM : 0;
+  const currentCapitalExceeded = fundCapitalInBookM != null && currentDeployedCapitalM > fundCapitalInBookM + 1e-6;
 
   // Merge listed page layers (plus retro hedge candidate) with full-portfolio initialLayers (same statuses), preserving 0%-line deals via limit1xM/premium1xM
   const conflictUniverseLayers = useMemo<OptimizerLayerCatalogItem[]>(() => {
@@ -1409,7 +1419,7 @@ export function PortfolioOptimizer({
         layers: conflictUniverseLayers,
         bounds: boundsForConflicts,
         maxSingleCedentLimitM: activeSingleCedentCapM,
-        fundCapitalM: totalCapital,
+        fundCapitalM: fundCapitalInBookM ?? Number.POSITIVE_INFINITY,
         minLineSizeShare: minLine,
         serverConflicts: serverConflictsMatchCurrent ? (data?.conflicts ?? []) : [],
         universeMaxLayerLimit1xM: candidates?.universeMaxLayerLimit1xM,
@@ -1425,7 +1435,7 @@ export function PortfolioOptimizer({
       conflictUniverseLayers,
       boundsForConflicts,
       activeSingleCedentCapM,
-      totalCapital,
+      fundCapitalInBookM,
       minLine,
       serverConflictsMatchCurrent,
       data?.conflicts,
@@ -1719,7 +1729,7 @@ export function PortfolioOptimizer({
                     </select>
                   </label>
                   <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    Fund Capital ({unitM})
+                    Fund Capital ($M)
                     <input
                       type="number"
                       min={1}
@@ -1729,8 +1739,7 @@ export function PortfolioOptimizer({
                     />
                     {mark !== '$' && (
                       <span className="objective-definition" data-testid="fund-capital-currency-note">
-                        Read here in {currency}, this book’s currency. The Portfolio and Planning pages read the same
-                        number in $M.
+                        Entered in USD ($M), matching Portfolio and Planning, and converted to {currency} at the active FX rate.
                       </span>
                     )}
                   </label>
@@ -1845,7 +1854,7 @@ export function PortfolioOptimizer({
                 {currentCapitalExceeded && (
                   <div className="warning-banner" role="alert" style={{ marginTop: 10, marginBottom: 0 }} data-testid="optimizer-capital-warning">
                     <strong>Current Deployed Capital exceeds Fund Capital:</strong> Initial book deploys{' '}
-                    <b>{fmtMoneyM(currentDeployedCapitalM, 2)}</b> against <b>{fmtMoneyM(totalCapital, 2)}</b> Fund
+                    <b>{fmtMoneyM(currentDeployedCapitalM, 2)}</b> against <b>{fmtMoneyM(fundCapitalInBookM ?? totalCapital, 2)}</b> Fund
                     Capital ({fmtPct(capitalUtilPct, 1)} utilization; over by{' '}
                     <b>{fmtMoneyM(Math.abs(capitalHeadroomM), 2)}</b>). The optimizer will scale down lines to stay
                     within Fund Capital unless layer min/locked bounds prevent it.

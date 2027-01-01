@@ -62,7 +62,7 @@ export interface ContractLayer {
   ripRate: number | null;
   writtenLine: number;
   estimatedSignedLine?: number | null;
-  signedLine: number;
+  signedLine: number | null;
   ourLimit: number | null;
   ourPremium: number;
   /** The line this row is at: signed, else estimated, else written. */
@@ -329,7 +329,7 @@ export function ContractLayersEditor({
   });
   const programmeQ = useQuery({
     queryKey: ['programmes', programmeId, 'version'],
-    queryFn: () => fetchJson<ShareDeal & { version?: number }>(`/api/programmes/${programmeId}`),
+    queryFn: () => fetchJson<ShareDeal & { version?: number; brokeragePct?: number }>(`/api/programmes/${programmeId}`),
   });
   const programmeVersion = programmeQ.data?.version;
 
@@ -401,15 +401,25 @@ export function ContractLayersEditor({
   const shareNode = (layer: ContractLayer): ShareNode => {
     // A row shows the contract line for a layer with no line of its own. Keep that layer without one.
     const saved = programmeQ.data?.graph?.nodes?.find((node) => node.nodeId === layer.nodeId);
-    const own = (f: 'writtenLine' | 'signedLine', savedLine: number | null) =>
-      saved && savedLine == null && draft[layer.nodeId]?.[f] === undefined ? null : typedLine(layer, f) ?? 0;
+    const savedParams = saved?.params ?? {};
+    const params: Record<string, unknown> = {
+      estimatedSignedLine: typedLine(layer, 'estimatedSignedLine'),
+    };
+    const signedDrafted = draft[layer.nodeId]?.signedLine !== undefined;
+    if (signedDrafted) {
+      params.placedShare = typedLine(layer, 'signedLine');
+    } else if (!(saved && placedShare(saved) == null && !('placedShare' in savedParams))) {
+      params.placedShare = saved && placedShare(saved) == null ? null : typedLine(layer, 'signedLine');
+    }
+    const writtenDrafted = draft[layer.nodeId]?.writtenLine !== undefined;
+    if (writtenDrafted) {
+      params.writtenLine = typedLine(layer, 'writtenLine') ?? 0;
+    } else if (!(saved && writtenShare(saved) == null)) {
+      params.writtenLine = typedLine(layer, 'writtenLine') ?? 0;
+    }
     return {
-      nodeType: 'OCC_XL',
-      params: {
-        placedShare: own('signedLine', placedShare(saved ?? null)),
-        estimatedSignedLine: typedLine(layer, 'estimatedSignedLine'),
-        writtenLine: own('writtenLine', writtenShare(saved ?? null)),
-      },
+      nodeType: layer.nodeType || 'OCC_XL',
+      params,
     };
   };
   const counted = layers.filter(inDealTotal);
@@ -422,6 +432,7 @@ export function ContractLayersEditor({
         : dealSignedLine,
     estimatedSignedLine: dealEstimatedLine,
     contractSignedLine: programmeQ.data?.contractSignedLine,
+    contractSignedLineSet: programmeQ.data?.contractSignedLineSet,
     contractWrittenLine: programmeQ.data?.contractWrittenLine,
     graph: { nodes: layers.map(shareNode) },
   };
@@ -440,7 +451,9 @@ export function ContractLayersEditor({
       const v = num(f, base == null ? null : base * 100);
       return v == null ? null : v / 100;
     };
-    const brokerage = pct('brokeragePct', layer.brokeragePct) ?? 0;
+    const brokerage =
+      pct('brokeragePct', layer.brokeragePct) ??
+      (programmeQ.data?.contractBrokeragePct ?? programmeQ.data?.brokeragePct ?? 0);
     const rarcPct = num('rarcPct', layer.rarcPct);
     const written = typedLine(layer, 'writtenLine');
     const signed = typedLine(layer, 'signedLine');
@@ -455,7 +468,7 @@ export function ContractLayersEditor({
     };
     const terms = liveParams[layer.nodeType] ? nodeTerms(layer.nodeType, liveParams[layer.nodeType]) ?? layer.terms : layer.terms;
     const rol = limit ? premium / limit : null;
-    const savedLine = layer.ourShare ?? layer.signedLine;
+    const savedLine = layer.ourShare ?? layer.signedLine ?? 0;
     const line = lineTyped || layer.ourShare == null ? layerShare(typedDeal, shareNode(layer)).share : layer.ourShare;
     const ourPremium = line != null ? premium * line : null;
     const lossRatioInput: LayerLossRatioInput = {
@@ -526,12 +539,15 @@ export function ContractLayersEditor({
       }
     }
     const l = live(layer);
-    for (const [name, v] of [
-      ['Written line', l.written],
-      ['Signed line', l.signed],
+    for (const [name, v, required] of [
+      ['Written line', l.written, true],
+      ['Signed line', l.signed, usesSignedLineOnly(dealStatus)],
     ] as const) {
-      if (v == null) problems.push(`${layer.label}: ${name} is required`);
-      else if (v < 0 || v > 1) problems.push(`${layer.label}: ${name} must be between 0% and 100%`);
+      if (v == null) {
+        if (required) problems.push(`${layer.label}: ${name} is required`);
+      } else if (v < 0 || v > 1) {
+        problems.push(`${layer.label}: ${name} must be between 0% and 100%`);
+      }
     }
     if (l.brokerage < 0 || l.brokerage > 0.9) problems.push(`${layer.label}: brokerage must be between 0% and 90%`);
     if (l.rol != null && (l.rol < 0 || l.rol > 5)) problems.push(`${layer.label}: ROL must be between 0% and 500%`);
@@ -661,11 +677,14 @@ export function ContractLayersEditor({
     const reinst = parseNum(newLayer.reinstatements);
     if (newLayer.layerType === 'OCC_XL' && (reinst == null || reinst < 0)) newLayerProblems.push('reinstatements must be 0 or more');
     const b = parseNum(newLayer.brokeragePct);
-    if (b == null || b < 0 || b > 90) newLayerProblems.push('brokerage must be 0–90%');
+    if (b != null && (b < 0 || b > 90)) newLayerProblems.push('brokerage must be 0–90%');
     if (est != null && (est < 0 || est > 100)) newLayerProblems.push('estimated signed line must be 0–100%');
     if (nr != null && (nr < -100 || nr > 500)) newLayerProblems.push('Rate change must be between -100% and 500%');
-    for (const [label, v] of [['written', w], ['signed', sg]] as const) {
-      if (v == null || v < 0 || v > 100) newLayerProblems.push(`${label} line must be 0–100%`);
+    if (w == null || w < 0 || w > 100) newLayerProblems.push('written line must be 0–100%');
+    if (sg == null) {
+      if (usesSignedLineOnly(dealStatus)) newLayerProblems.push('signed line must be 0–100%');
+    } else if (sg < 0 || sg > 100) {
+      newLayerProblems.push('signed line must be 0–100%');
     }
   }
 
@@ -682,10 +701,10 @@ export function ContractLayersEditor({
           attachment: parseNum(nl.attachment),
           depositPremium: parseNum(nl.depositPremium) ?? 0,
           reinstatements: nl.layerType === 'OCC_XL' ? parseNum(nl.reinstatements) : undefined,
-          brokeragePct: (parseNum(nl.brokeragePct) ?? 0) / 100,
+          brokeragePct: parseNum(nl.brokeragePct) == null ? undefined : (parseNum(nl.brokeragePct) ?? 0) / 100,
           writtenLine: (parseNum(nl.writtenLine) ?? 0) / 100,
           estimatedSignedLine: parseNum(nl.estimatedSignedLine) == null ? undefined : (parseNum(nl.estimatedSignedLine) ?? 0) / 100,
-          signedLine: (parseNum(nl.signedLine) ?? 0) / 100,
+          signedLine: parseNum(nl.signedLine) == null ? null : (parseNum(nl.signedLine) ?? 0) / 100,
           rarcPct: parsedRarc ?? undefined,
         }),
       });
@@ -1223,14 +1242,41 @@ export function ContractLayersEditor({
                       );
                     case 'lr': {
                       const b = blendByLayer.get(layer.nodeId);
-                      const hasBlend = b != null && (b.histBurnWeight > 1e-4 || b.paretoWeight > 1e-4);
+                      const extraModels = (b as { extraModels?: Array<{ catModelWeight?: number; catModelElM?: number | null; catModelEl100M?: number | null; unadjustedWeight?: number; unadjustedElM?: number | null; unadjustedEl100M?: number | null }> } | undefined)?.extraModels ?? [];
+                      const unadjW = (b as { unadjustedWeight?: number } | undefined)?.unadjustedWeight ?? 0;
+                      const unadjEl = (b as { unadjustedElM?: number | null; unadjustedEl100M?: number | null } | undefined)?.unadjustedElM ?? (b as { unadjustedEl100M?: number | null } | undefined)?.unadjustedEl100M ?? 0;
+                      const hasExtraW = extraModels.some((em) => (em.catModelWeight ?? 0) > 1e-4 || (em.unadjustedWeight ?? 0) > 1e-4);
+                      const hasBlend =
+                        b != null && (b.histBurnWeight > 1e-4 || b.paretoWeight > 1e-4 || unadjW > 1e-4 || hasExtraW);
                       let blendedLr: number | null = null;
                       if (hasBlend && l.premium > 1e-6 && !layer.noLossData && l.expectedLoss != null) {
-                        const blendedEl =
-                          b.catModelWeight * (l.expectedLoss ?? 0) +
+                        const savedLine = layer.ourShare ?? layer.signedLine ?? 0;
+                        const activeLine =
+                          lineTyped || layer.ourShare == null
+                            ? layerShare(typedDeal, shareNode(layer)).share
+                            : layer.ourShare;
+                        const el100 =
+                          activeLine != null && activeLine > 1e-6
+                            ? l.expectedLoss / activeLine
+                            : l.expectedLoss;
+                        const rip100 =
+                          layer.expectedRip != null && savedLine > 1e-6
+                            ? layer.expectedRip / savedLine
+                            : (layer.expectedRip ?? 0);
+                        const extraEl100 = extraModels.reduce(
+                          (sum, em) =>
+                            sum +
+                            (em.catModelWeight ?? 0) * (em.catModelEl100M ?? em.catModelElM ?? 0) +
+                            (em.unadjustedWeight ?? 0) * (em.unadjustedEl100M ?? em.unadjustedElM ?? 0),
+                          0,
+                        );
+                        const blendedEl100 =
+                          unadjW * (unadjEl ?? 0) +
+                          b.catModelWeight * el100 +
                           b.histBurnWeight * (b.histBurnElM ?? 0) +
-                          b.paretoWeight * (b.paretoElM ?? 0);
-                        blendedLr = blendedEl / (l.premium + (layer.expectedRip ?? 0));
+                          b.paretoWeight * (b.paretoElM ?? 0) +
+                          extraEl100;
+                        blendedLr = blendedEl100 / (l.premium + rip100);
                       }
                       return (
                         <td
@@ -1411,9 +1457,9 @@ export function ContractLayersEditor({
                     ? null
                     : layerShare(typedDeal, {
                         params: {
-                          placedShare: (sg ?? 0) / 100,
+                          placedShare: sg == null ? null : sg / 100,
                           estimatedSignedLine: est == null ? null : est / 100,
-                          writtenLine: (writ ?? 0) / 100,
+                          writtenLine: writ == null ? null : writ / 100,
                         },
                       }).share;
                 const newOurLimit = lim != null && line != null ? lim * line : null;

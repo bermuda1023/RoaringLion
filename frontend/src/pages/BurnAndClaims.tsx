@@ -990,6 +990,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     onSettled: () => {
       qc.invalidateQueries({ queryKey: ['claims', programme.programmeId] });
       qc.invalidateQueries({ queryKey: ['contractDossier', programme.programmeId] });
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
     },
   });
 
@@ -1013,6 +1015,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       setClaimLoss('');
       qc.invalidateQueries({ queryKey: ['claims', programme.programmeId] });
       qc.invalidateQueries({ queryKey: ['contractDossier', programme.programmeId] });
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
     },
   });
 
@@ -1506,6 +1510,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
     qc.setQueryData(['claims', programme.programmeId], next);
     qc.invalidateQueries({ queryKey: ['claims', programme.programmeId] });
     qc.invalidateQueries({ queryKey: ['contractDossier', programme.programmeId] });
+    qc.invalidateQueries({ queryKey: ['contracts'] });
+    qc.invalidateQueries({ queryKey: ['portfolio'] });
   };
 
   const saveClaimMut = useMutation({
@@ -1603,6 +1609,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         overrideLosses: args.nextOverrides,
       });
       qc.invalidateQueries({ queryKey: ['claims', programme.programmeId] });
+      qc.invalidateQueries({ queryKey: ['contractDossier', programme.programmeId] });
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
     },
   });
 

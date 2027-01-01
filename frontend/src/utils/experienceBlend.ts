@@ -30,6 +30,7 @@ export interface BlendLayerInput {
   layerId: string;
   code: string;
   label: string;
+  nodeType?: string;
   attachment: number;
   limit: number;
   reinstatements: number | null;
@@ -225,7 +226,13 @@ export function perilElsFor(
           ? (cat.byPeril?.[code] ?? 0)
           : (cat.byPeril?.[code] ?? null);
   const model = models.find((item) => item.peril.toUpperCase() === code) ?? null;
-  if (!model) {
+  const nonXlLayer =
+    layer.nodeType === 'ILW_OPTION' ||
+    layer.nodeType === 'QUOTA_SHARE' ||
+    layer.nodeType === 'AGG_QUOTA_SHARE' ||
+    layer.nodeType === 'SURPLUS_SHARE' ||
+    layer.limit <= 0;
+  if (!model || nonXlLayer) {
     return { unadj, adj, burn: null, pareto: null, paretoModel: null };
   }
   const live = evalPerilModelOnLayer(model, layer.attachment, layer.limit, layer.reinstatements);
@@ -308,6 +315,60 @@ export function collectRegionPerilsByPeril(
   return out;
 }
 
+function splitRowWeightsFromSaved(
+  row: SavedLayerPerilFit,
+  curPv: string,
+): { primary: ElWeights; extras: Record<string, { unadj: number; adj: number }> } {
+  const savedPv = (row.primaryVendor || '').trim().toUpperCase();
+  const isSwapped = Boolean(curPv && savedPv && curPv !== savedPv && (row.extraModels?.length ?? 0) > 0);
+  const swappedIn = isSwapped
+    ? row.extraModels?.find((em) => String(em.vendor || '').trim().toUpperCase() === curPv)
+    : undefined;
+
+  const extraEntries: Array<{ vid: string; unadjFrac: number; adjFrac: number }> = [];
+  for (const em of row.extraModels ?? []) {
+    const vid = String(em.vendor || '').trim().toUpperCase();
+    if (!vid || (curPv && vid === curPv)) continue;
+    extraEntries.push({
+      vid,
+      unadjFrac: em.unadjustedWeight ?? 0,
+      adjFrac: em.catModelWeight ?? 0,
+    });
+  }
+  if (isSwapped && savedPv) {
+    extraEntries.push({
+      vid: savedPv,
+      unadjFrac: row.unadjustedWeight ?? 0,
+      adjFrac: row.catModelWeight ?? 1,
+    });
+  }
+
+  const allFractions: number[] = [
+    isSwapped ? (swappedIn?.unadjustedWeight ?? 0) : (row.unadjustedWeight ?? 0),
+    isSwapped ? (swappedIn?.catModelWeight ?? 0) : (row.catModelWeight ?? 1),
+    row.histBurnWeight ?? 0,
+    row.paretoWeight ?? 0,
+  ];
+  for (const e of extraEntries) {
+    allFractions.push(e.unadjFrac, e.adjFrac);
+  }
+  const pcts = percentsFromFractions(allFractions);
+  const primary: ElWeights = {
+    unadj: pcts[0] ?? 0,
+    adj: pcts[1] ?? 0,
+    burn: pcts[2] ?? 0,
+    pareto: pcts[3] ?? 0,
+  };
+  const extras: Record<string, { unadj: number; adj: number }> = {};
+  extraEntries.forEach((e, idx) => {
+    extras[e.vid] = {
+      unadj: pcts[4 + idx * 2] ?? 0,
+      adj: pcts[4 + idx * 2 + 1] ?? 0,
+    };
+  });
+  return { primary, extras };
+}
+
 export function weightsFromSaved(
   layers: BlendLayerInput[],
   perils: string[],
@@ -330,25 +391,7 @@ export function weightsFromSaved(
           : { ...DEFAULT_EL_WEIGHTS };
         continue;
       }
-      const savedPv = (row.primaryVendor || '').trim().toUpperCase();
-      if (curPv && savedPv && curPv !== savedPv && (row.extraModels?.length ?? 0) > 0) {
-        const swappedIn = row.extraModels?.find((em) => String(em.vendor || '').trim().toUpperCase() === curPv);
-        const [unadj, adj, burn, pareto] = percentsFromFractions([
-          swappedIn?.unadjustedWeight ?? 0,
-          swappedIn?.catModelWeight ?? 0,
-          row.histBurnWeight ?? 0,
-          row.paretoWeight ?? 0,
-        ]);
-        next[weightKey(layer.layerId, peril)] = { unadj, adj, burn, pareto };
-      } else {
-        const [unadj, adj, burn, pareto] = percentsFromFractions([
-          row.unadjustedWeight ?? 0,
-          row.catModelWeight ?? 1,
-          row.histBurnWeight ?? 0,
-          row.paretoWeight ?? 0,
-        ]);
-        next[weightKey(layer.layerId, peril)] = { unadj, adj, burn, pareto };
-      }
+      next[weightKey(layer.layerId, peril)] = splitRowWeightsFromSaved(row, curPv).primary;
     }
   }
   return next;
@@ -379,23 +422,8 @@ export function extraWeightsFromSaved(
         }
         continue;
       }
-      const savedPv = (row.primaryVendor || '').trim().toUpperCase();
-      const map: Record<string, { unadj: number; adj: number }> = {};
-      for (const em of row.extraModels ?? []) {
-        const vid = String(em.vendor || '').trim().toUpperCase();
-        if (!vid || (curPv && vid === curPv)) continue;
-        map[vid] = {
-          unadj: Math.round((em.unadjustedWeight ?? 0) * 100),
-          adj: Math.round((em.catModelWeight ?? 0) * 100),
-        };
-      }
-      if (curPv && savedPv && curPv !== savedPv && (row.extraModels?.length ?? 0) > 0) {
-        map[savedPv] = {
-          unadj: Math.round((row.unadjustedWeight ?? 0) * 100),
-          adj: Math.round((row.catModelWeight ?? 1) * 100),
-        };
-      }
-      if (Object.keys(map).length > 0) out[key] = map;
+      const { extras } = splitRowWeightsFromSaved(row, curPv);
+      if (Object.keys(extras).length > 0) out[key] = extras;
     }
   }
   return out;

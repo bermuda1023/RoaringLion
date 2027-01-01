@@ -360,8 +360,9 @@ interface HoverInfo {
 }
 
 function formatTivShort(tivM: number, currency: string): string {
-  const num = tivM >= 1000 ? fmtMoneyB(tivM / 1000, 2) : fmtMoneyM(tivM, 1);
-  return currency === 'USD' ? num : `${currency} ${num.replace(/^\$/, '')}`;
+  return Math.abs(tivM) >= 1000
+    ? fmtMoneyB(tivM / 1000, 2, { currency })
+    : fmtMoneyM(tivM, 1, { currency });
 }
 
 function formatSignedTivShort(deltaM: number, currency: string): string {

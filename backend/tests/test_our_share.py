@@ -53,12 +53,12 @@ def test_bound_layers_sum_placed_shares_and_keep_a_real_zero():
 def test_quoted_deal_uses_estimated_signed_line_for_limit_and_premium():
     deal = _deal(
         "QUOTED",
-        signed=0.0,
+        signed=None,
         estimated=0.1,
         written=0.4,
         limit=50,
         premium=8,
-        nodes=[_node("OCC_XL", occLimit=50, depositPremium=8, placedShare=0.0)],
+        nodes=[_node("OCC_XL", occLimit=50, depositPremium=8, placedShare=None)],
     )
     total = programme_our_amount(deal)
     assert total.basis == "ESTIMATED_SIGNED"
@@ -84,7 +84,7 @@ def test_quoted_deal_with_a_signed_line_and_no_estimate_uses_that_signed_line():
 def test_quoted_deal_without_a_signed_or_estimated_line_uses_the_written_line():
     deal = _deal(
         "QUOTED",
-        signed=0.0,
+        signed=None,
         estimated=None,
         written=0.4,
         nodes=[_node("OCC_XL", occLimit=25, depositPremium=2)],

@@ -144,8 +144,7 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
   const diffMoney = moneyIn(diffMut.data?.currency).fmtMoneyM;
   const backtest = btFor === btKey && !btMut.isPending ? btMut.data : null;
   // The stress run states every amount in the book's currency and says which one.
-  const stressCcy: string = reverseMut.data?.currency ?? 'USD';
-  const stressSign = stressCcy === 'USD' ? '$' : `${stressCcy} `;
+  const stressMoney = moneyIn(reverseMut.data?.currency).fmtMoneyM;
 
   return (
     <>
@@ -480,8 +479,8 @@ export function AllocationAndBranches({ totalCapital = 450 }: { totalCapital?: n
                 <strong>{reverseMut.data.scenario.name}</strong>
               </div>
               <div style={{ marginTop: 6, color: 'var(--accent-soft)' }}>
-                Required {stressRp} Ground-Up Loss: <strong>{stressSign}{reverseMut.data.requiredGroundUpM.toFixed(2)}m</strong> (×
-                {reverseMut.data.requiredMultiplier}) → Fund Loss {stressSign}{reverseMut.data.resultingPortfolioLossM.toFixed(2)}m →
+                Required {stressRp} Ground-Up Loss: <strong>{stressMoney(reverseMut.data.requiredGroundUpM, 2)}</strong> (×
+                {reverseMut.data.requiredMultiplier}) → Fund Loss {stressMoney(reverseMut.data.resultingPortfolioLossM, 2)} →
                 ROC <strong>{reverseMut.data.resultingRocPct}%</strong>
               </div>
             </div>

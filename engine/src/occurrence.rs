@@ -1,11 +1,13 @@
 //! Occurrence grouping, built once per loss table.
 //!
-//! An occurrence is the set of loss-table rows that share `(trial_id, event_id, day_of_year)`.
-//! Rows of one occurrence can sit in different region-perils. Occurrence terms, filters,
-//! triggers and OEP act on the occurrence total, never on a single row.
+//! An occurrence is the set of loss-table rows that share `(trial_id, event_id)`.
+//! Rows of one occurrence can sit in different region-perils and even span consecutive
+//! days (e.g. a multi-day hurricane hitting Florida on day 240 and North Carolina on
+//! day 242). Occurrence terms, filters, triggers and OEP act on the occurrence total,
+//! never on a single row.
 //!
-//! Inside a trial, occurrences are ordered by day, then by the position of their first row.
-//! When the day column is not given, the key is `(trial_id, event_id)` and the order is the
+//! Inside a trial, occurrences are ordered by their earliest day of year, then by the
+//! position of their first row. When the day column is not given, the order is the
 //! position of the first row.
 //!
 //! `OccGrouping` holds that grouping for one table. Every node, layer and deal that reads the
@@ -67,13 +69,13 @@ pub fn scan_table(
         }
         let mut j = i + 1;
         if look {
-            // Cheap test first: days that strictly grow mean one row per occurrence, in
-            // order. Only a trial that fails it has its event ids read.
+            // Cheap test first: strictly growing event_ids AND non-decreasing days guarantee
+            // one row per occurrence, already in (earliest_day, first_row) order.
             let mut suspect = false;
             match (day_of_year, event_ids) {
-                (Some(d), _) => {
+                (Some(d), Some(ev)) => {
                     while j < n && trial_ids[j] == t {
-                        suspect |= d[j] <= d[j - 1];
+                        suspect |= (d[j] < d[j - 1]) | (ev[j] <= ev[j - 1]);
                         j += 1;
                     }
                 }
@@ -83,7 +85,11 @@ pub fn scan_table(
                         j += 1;
                     }
                 }
-                (None, None) => {}
+                (_, None) => {
+                    while j < n && trial_ids[j] == t {
+                        j += 1;
+                    }
+                }
             }
             if suspect && !trial_is_plain(event_ids.unwrap_or(&[]), day_of_year, i, j) {
                 needs_map = true;
@@ -173,15 +179,15 @@ pub fn check_finite(losses: &[f64]) -> Result<(), String> {
     ))
 }
 
-/// True when rows `s..e` (one trial) are one row per occurrence, already in (day, event id)
-/// order: every row sorts strictly after the row above it.
+/// True when rows `s..e` (one trial) are one row per occurrence, already in
+/// (earliest_day, first_row) order: strictly growing event_ids and non-decreasing days.
 #[inline]
 fn trial_is_plain(event_ids: &[u64], days: Option<&[u16]>, s: usize, e: usize) -> bool {
     let mut bad = false;
     match days {
         Some(d) => {
             for k in (s + 1)..e {
-                bad |= (d[k] < d[k - 1]) | ((d[k] == d[k - 1]) & (event_ids[k] <= event_ids[k - 1]));
+                bad |= (d[k] < d[k - 1]) | (event_ids[k] <= event_ids[k - 1]);
             }
         }
         None => {
@@ -230,26 +236,21 @@ pub fn scatter_rows(sorted_vals: &[f64], perm: &[u32]) -> Vec<f64> {
     out
 }
 
-/// Small open-addressing table used to group the rows of one trial. Reused across trials.
+/// Small open-addressing table used to group the rows of one trial by `event_id`. Reused across trials.
 #[derive(Default)]
 struct TrialKeyTable {
     key_event: Vec<u64>,
-    key_day: Vec<u16>,
     slot_group: Vec<u32>,
     group_day: Vec<u16>,
     sort_keys: Vec<u64>,
     rank: Vec<u32>,
     local: Vec<u32>,
-    day_keys: Vec<u32>,
 }
 
-/// Longest run of rows on one day that `group_trial_by_day` matches pair by pair.
-const DAY_RUN_PAIRWISE_MAX: usize = 24;
-
 impl TrialKeyTable {
-    /// Group rows `s..e` of one trial whose rows are not in day order.
-    /// Returns the number of occurrences, or 0 when the trial turns out to be plain
-    /// (one row per occurrence, already in order).
+    /// Group rows `s..e` of one trial on `event_id` with a small hash table and write
+    /// each row's occurrence rank ordered by `(earliest_day, first_row)`. Returns the
+    /// number of occurrences, or 0 when the trial turns out to be plain.
     fn group_trial(
         &mut self,
         event_ids: &[u64],
@@ -258,72 +259,10 @@ impl TrialKeyTable {
         e: usize,
         row_occ: &mut [u32],
     ) -> u32 {
-        if let Some(d) = days {
-            if let Some(n) = self.group_trial_by_day(&event_ids[s..e], &d[s..e], row_occ) {
-                return n;
-            }
-        }
         self.group_trial_hashed(event_ids, days, s, e, row_occ)
     }
 
-    /// Sort the rows of one trial by (day, row), then match event ids inside each day.
-    /// Occurrence ranks come out in day order, then first-row order, with no hashing.
-    /// Returns `None` (nothing decided) for a very long trial or a day with many rows; the
-    /// hashed version handles those.
-    fn group_trial_by_day(&mut self, ev: &[u64], d: &[u16], row_occ: &mut [u32]) -> Option<u32> {
-        let k = ev.len();
-        if k > (u16::MAX as usize) {
-            return None;
-        }
-        self.day_keys.clear();
-        self.day_keys
-            .extend(d.iter().enumerate().map(|(j, &day)| ((day as u32) << 16) | (j as u32)));
-        self.day_keys.sort_unstable();
-        let keys = &self.day_keys[..];
-        let mut occ = 0u32;
-        let mut i = 0usize;
-        while i < k {
-            let day = keys[i] >> 16;
-            let mut j = i + 1;
-            while j < k && (keys[j] >> 16) == day {
-                j += 1;
-            }
-            if j - i == 1 {
-                row_occ[(keys[i] & 0xFFFF) as usize] = occ;
-                occ += 1;
-            } else {
-                if j - i > DAY_RUN_PAIRWISE_MAX {
-                    return None;
-                }
-                // Rows i..j share the day and are in row order. A row joins the occurrence of
-                // an earlier row with the same event id, or starts the next occurrence.
-                for a in i..j {
-                    let ra = (keys[a] & 0xFFFF) as usize;
-                    let ea = ev[ra];
-                    let mut found = u32::MAX;
-                    for &kb in &keys[i..a] {
-                        let rb = (kb & 0xFFFF) as usize;
-                        if ev[rb] == ea {
-                            found = row_occ[rb];
-                            break;
-                        }
-                    }
-                    if found == u32::MAX {
-                        row_occ[ra] = occ;
-                        occ += 1;
-                    } else {
-                        row_occ[ra] = found;
-                    }
-                }
-            }
-            i = j;
-        }
-        let identity =
-            occ as usize == k && row_occ[..k].iter().enumerate().all(|(j, &r)| r as usize == j);
-        Some(if identity { 0 } else { occ })
-    }
-
-    /// Group rows `s..e` of one trial on `(event_id, day)` with a small hash table and write
+    /// Group rows `s..e` of one trial on `event_id` with a small hash table and write
     /// each row's occurrence rank. Works for any trial. Returns the number of occurrences, or 0
     /// when the trial turns out to be plain.
     fn group_trial_hashed(
@@ -340,28 +279,28 @@ impl TrialKeyTable {
         if self.slot_group.len() < cap {
             self.slot_group.resize(cap, u32::MAX);
             self.key_event.resize(cap, 0);
-            self.key_day.resize(cap, 0);
         }
         self.slot_group[..cap].fill(u32::MAX);
         self.group_day.clear();
         self.local.clear();
-        // Group ids are handed out in first-row order.
+        // Group ids are handed out in first-row order; each occurrence keeps its earliest day.
         for i in s..e {
             let eid = event_ids[i];
             let day = days.map(|d| d[i]).unwrap_or(0);
-            let mut h = ((eid ^ ((day as u64) << 47)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift)
-                as usize;
+            let mut h = (eid.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize;
             let g = loop {
                 let cur = self.slot_group[h];
                 if cur == u32::MAX {
                     let g = self.group_day.len() as u32;
                     self.slot_group[h] = g;
                     self.key_event[h] = eid;
-                    self.key_day[h] = day;
                     self.group_day.push(day);
                     break g;
                 }
-                if self.key_event[h] == eid && self.key_day[h] == day {
+                if self.key_event[h] == eid {
+                    if day < self.group_day[cur as usize] {
+                        self.group_day[cur as usize] = day;
+                    }
                     break cur;
                 }
                 h = (h + 1) & (cap - 1);
@@ -369,7 +308,7 @@ impl TrialKeyTable {
             self.local.push(g);
         }
         let n_groups = self.group_day.len();
-        // Order of occurrences: day first, then first row. Group id grows with the first row.
+        // Order of occurrences: earliest day first, then first row. Group id grows with the first row.
         self.sort_keys.clear();
         self.sort_keys.extend(
             self.group_day
@@ -581,19 +520,10 @@ fn rank_trial_rows(
     match days {
         Some(d) => {
             let d = &d[s..e];
-            // Days that strictly grow: one row per occurrence, in order. Event ids not read.
-            let mut suspect = false;
             for k in 1..len {
-                suspect |= d[k] <= d[k - 1];
-            }
-            if !suspect {
-                return 0;
-            }
-            for k in 1..len {
-                let day_eq = d[k] == d[k - 1];
-                let same = day_eq & (ev[k] == ev[k - 1]);
+                let same = ev[k] == ev[k - 1];
                 split |= same;
-                out_of_order |= (d[k] < d[k - 1]) | (day_eq & (ev[k] < ev[k - 1]));
+                out_of_order |= (d[k] < d[k - 1]) | (ev[k] < ev[k - 1]);
                 occ += (!same) as u32;
                 rows[k] = occ;
             }
@@ -1185,6 +1115,40 @@ pub fn loss_size_rows(
     }
 }
 
+/// Filter rows of one mapped trial by each occurrence's inception day (`min_day`).
+/// Never cuts a multi-day occurrence in two.
+#[inline]
+pub fn date_window_rows(
+    vals: &mut [f64],
+    days: &[u16],
+    row_occ: &[u32],
+    nocc: usize,
+    start_day: u16,
+    end_day: u16,
+    scratch: &mut Vec<f64>,
+) {
+    scratch.clear();
+    scratch.resize(nocc, f64::INFINITY);
+    for (&d, &o) in days.iter().zip(row_occ.iter()) {
+        let slot = &mut scratch[o as usize];
+        let df = d as f64;
+        if df < *slot {
+            *slot = df;
+        }
+    }
+    for (v, &o) in vals.iter_mut().zip(row_occ.iter()) {
+        let d = scratch[o as usize] as u16;
+        let ok = if start_day <= end_day {
+            (start_day..=end_day).contains(&d)
+        } else {
+            d >= start_day || d <= end_day
+        };
+        if !ok {
+            *v = 0.0;
+        }
+    }
+}
+
 /// Uplift of one row that is its own occurrence: scale, add the load, floor at zero.
 /// A row with no positive loss stays zero.
 #[inline]
@@ -1294,14 +1258,14 @@ mod tests {
     }
 
     #[test]
-    fn rows_of_one_occurrence_share_trial_event_and_day() {
-        // Trial 1: event 7 on day 10 (two rows), event 7 again on day 200 (one row).
-        // Same event id on two days is two occurrences.
-        let g = build(&[1, 1, 1, 2], &[7, 7, 7, 7], Some(&[10, 10, 200, 10]), 2);
+    fn rows_of_one_occurrence_share_trial_and_event_across_days() {
+        // Trial 1: event 7 spans day 10 (two rows) and day 12 (one row) -> ONE multi-day occurrence.
+        // Distinct event 8 on day 200 is a second occurrence.
+        let g = build(&[1, 1, 1, 1, 2], &[7, 7, 7, 8, 7], Some(&[10, 10, 12, 200, 10]), 2);
         assert!(g.any_mapped);
         assert_eq!(g.trial_nocc, vec![2, 0]);
-        assert_eq!(&g.row_occ[0..3], &[0, 0, 1]);
-        // Without the day column the three rows are one occurrence.
+        assert_eq!(&g.row_occ[0..4], &[0, 0, 0, 1]);
+        // Without the day column the three event-7 rows are also one occurrence.
         let g2 = build(&[1, 1, 1, 2], &[7, 7, 7, 7], None, 2);
         assert_eq!(g2.trial_nocc, vec![1, 0]);
     }
@@ -1355,18 +1319,22 @@ mod tests {
         assert_eq!((n2, r2.to_vec()), (1, vec![0, 0]));
     }
 
-    /// Brute-force rank of each row: occurrences ordered by (day, first row).
+    /// Brute-force rank of each row: occurrences keyed on `event_id`, ordered by (earliest day, first row).
     fn brute_ranks(events: &[u64], days: Option<&[u16]>) -> (usize, Vec<u32>) {
         let day = |i: usize| days.map(|d| d[i]).unwrap_or(0);
         let mut keys: Vec<(u16, usize, u64)> = Vec::new();
         for i in 0..events.len() {
-            if !keys.iter().any(|k| k.2 == events[i] && k.0 == day(i)) {
+            if let Some(pos) = keys.iter().position(|k| k.2 == events[i]) {
+                if day(i) < keys[pos].0 {
+                    keys[pos].0 = day(i);
+                }
+            } else {
                 keys.push((day(i), i, events[i]));
             }
         }
         keys.sort();
         let ranks = (0..events.len())
-            .map(|i| keys.iter().position(|k| k.2 == events[i] && k.0 == day(i)).unwrap() as u32)
+            .map(|i| keys.iter().position(|k| k.2 == events[i]).unwrap() as u32)
             .collect();
         (keys.len(), ranks)
     }
@@ -1475,22 +1443,22 @@ mod tests {
         let mut gs = GroupScratch::default();
         assert_eq!(a.trial_nocc, b.trial_nocc);
         assert_eq!(a.row_occ, b.row_occ);
-        // Brute force: rank occurrences by (day, first row) per trial.
+        // Brute force: rank occurrences by (earliest day, first row) per trial, keyed on event_id.
         for t in 0..num_trials {
             let (s, e) = (a.offsets[t], a.offsets[t + 1]);
             let mut keys: Vec<(u16, usize, u64)> = Vec::new();
             for i in s..e {
-                if !keys.iter().any(|k| k.2 == events[i] && k.0 == days[i]) {
+                if let Some(pos) = keys.iter().position(|k| k.2 == events[i]) {
+                    if days[i] < keys[pos].0 {
+                        keys[pos].0 = days[i];
+                    }
+                } else {
                     keys.push((days[i], i, events[i]));
                 }
             }
             keys.sort();
             let want: Vec<u32> = (s..e)
-                .map(|i| {
-                    keys.iter()
-                        .position(|k| k.2 == events[i] && k.0 == days[i])
-                        .unwrap() as u32
-                })
+                .map(|i| keys.iter().position(|k| k.2 == events[i]).unwrap() as u32)
                 .collect();
             let identity = keys.len() == e - s && want.iter().enumerate().all(|(j, &r)| r as usize == j);
             if identity {

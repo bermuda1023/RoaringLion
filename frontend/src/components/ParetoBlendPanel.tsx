@@ -91,6 +91,7 @@ interface LayerPerilCatElRow {
 
 interface ContractLayerBrief {
   nodeId: string;
+  nodeType?: string;
   layerCode?: string;
   label: string;
   name?: string;
@@ -146,7 +147,7 @@ function ParetoFitChart({
     const curvePts = (fitResult?.returnPeriodCurve ?? []).map((p) => [p.returnPeriod, p.severityM]);
 
     const layerMarkLines = layers
-      .filter((l) => (l.attachment ?? 0) > 0)
+      .filter((l) => l.nodeType !== 'ILW_OPTION' && (l.attachment ?? 0) > 0)
       .slice(0, 4)
       .map((l) => ({
         yAxis: Number(l.attachment),
@@ -440,8 +441,9 @@ function fitParetoLocal(
   };
 
   const layerResults: ParetoLayerResult[] = layers.map((l) => {
-    const a = Math.max(0, l.attachment ?? 0);
-    const lim = Math.max(0, l.limit ?? 0);
+    const isIlw = l.nodeType === 'ILW_OPTION';
+    const a = isIlw ? 0 : Math.max(0, l.attachment ?? 0);
+    const lim = isIlw ? 0 : Math.max(0, l.limit ?? 0);
     const b = tailCap != null ? Math.min(a + lim, tailCap) : a + lim;
     const sev = integrate(a, b);
     const annualCap =
@@ -541,6 +543,7 @@ function fitParetoLocal(
   };
 
   const histBurn100ForLayer = (l: ContractLayerBrief): number => {
+    if (l.nodeType === 'ILW_OPTION') return 0;
     const a = Math.max(0, l.attachment ?? 0);
     const lim = Math.max(0, l.limit ?? 0);
     if (lim <= 1e-9) return 0;
@@ -564,12 +567,12 @@ function fitParetoLocal(
   };
 
   const lowestLayerAtt = useMemo(() => {
-    const atts = layers.map((l) => l.attachment ?? 0).filter((a) => a > 0);
+    const atts = layers.filter((l) => l.nodeType !== 'ILW_OPTION').map((l) => l.attachment ?? 0).filter((a) => a > 0);
     return atts.length > 0 ? Math.min(...atts) : null;
   }, [layers]);
 
   const highestLayerExhaust = useMemo(() => {
-    const ex = layers.map((l) => (l.attachment ?? 0) + (l.limit ?? 0)).filter((v) => v > 0);
+    const ex = layers.filter((l) => l.nodeType !== 'ILW_OPTION').map((l) => (l.attachment ?? 0) + (l.limit ?? 0)).filter((v) => v > 0);
     return ex.length > 0 ? Math.max(...ex) : null;
   }, [layers]);
 
@@ -579,18 +582,20 @@ function fitParetoLocal(
       const parsedCap = tailCapStr.trim() === '' ? null : Number(tailCapStr);
       const thrVal = parsedThr != null && Number.isFinite(parsedThr) && parsedThr > 0 ? parsedThr : null;
       const capVal = parsedCap != null && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : null;
-      const layerInputs = layers.map((l) => ({
-        layerId: l.nodeId,
-        layerCode: l.layerCode ?? '',
-        label: l.name || l.label,
-        attachment: l.attachment ?? 0,
-        limit: l.limit ?? 0,
-        depositPremium: l.depositPremium ?? 0,
-        modeledEl: catEl100ForLayer(l, selectedPeril),
-        histBurnEl: histBurnElByLayer?.[l.nodeId] ?? histBurn100ForLayer(l),
-        reinstatements:
-          l.reinstatements != null && Number.isFinite(l.reinstatements) ? l.reinstatements : null,
-      }));
+      const layerInputs = layers
+        .filter((l) => l.nodeType !== 'ILW_OPTION')
+        .map((l) => ({
+          layerId: l.nodeId,
+          layerCode: l.layerCode ?? '',
+          label: l.name || l.label,
+          attachment: l.attachment ?? 0,
+          limit: l.limit ?? 0,
+          depositPremium: l.depositPremium ?? 0,
+          modeledEl: catEl100ForLayer(l, selectedPeril),
+          histBurnEl: histBurnElByLayer?.[l.nodeId] ?? histBurn100ForLayer(l),
+          reinstatements:
+            l.reinstatements != null && Number.isFinite(l.reinstatements) ? l.reinstatements : null,
+        }));
       try {
         return await postJson<ParetoFitResponse>('/api/burn-cost/fit-pareto', {
           programmeId,
@@ -661,6 +666,8 @@ function fitParetoLocal(
     },
     onSuccess: (saved) => {
       qc.setQueryData(['programmePerilModels', programmeId], saved);
+      qc.invalidateQueries({ queryKey: ['contracts'] });
+      qc.invalidateQueries({ queryKey: ['portfolio'] });
       setSaveMsg(
         `Saved ${selectedPeril} ${fitResult?.modelFamily ?? 'Pareto'} parametrization to Structuring Studio — it will now flow live through your layer attachments & limits (defaulted to 100% Cat Model until blended).`,
       );

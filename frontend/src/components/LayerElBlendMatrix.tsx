@@ -526,7 +526,7 @@ export function LayerElBlendMatrix({
     .join('|');
   const liveElKey = layers
     .map((layer) =>
-      shownPerils
+      allTrackableCodes
         .map((peril) => {
           const els = perilElsFor(layer, peril, models, catRows);
           const rk = weightKey(layer.layerId, peril);
@@ -544,11 +544,11 @@ export function LayerElBlendMatrix({
 
   useEffect(() => {
     if (!savedElKey || (catRows.length === 0 && models.length === 0)) return;
-    const savedWeights = weightsFromSaved(layers, shownPerils, savedFits, primaryVendorId, catRows, activeSecondaryModels);
-    const savedExtraWeights = extraWeightsFromSaved(layers, shownPerils, savedFits, primaryVendorId, catRows, activeSecondaryModels);
+    const savedWeights = weightsFromSaved(layers, allTrackableCodes, savedFits, primaryVendorId, catRows, activeSecondaryModels);
+    const savedExtraWeights = extraWeightsFromSaved(layers, allTrackableCodes, savedFits, primaryVendorId, catRows, activeSecondaryModels);
     const drafts = buildFitPayloads(
       layers,
-      shownPerils,
+      allTrackableCodes,
       savedWeights,
       models,
       catRows,
@@ -557,7 +557,7 @@ export function LayerElBlendMatrix({
         : undefined,
     );
     const moved = (saved: number | null | undefined, live: number | null) =>
-      live != null && Math.abs((saved ?? 0) - live) >= 0.05;
+      live == null ? saved != null : saved == null || Math.abs(saved - live) >= 1e-4;
     const stale = drafts.filter((draft) => {
       const prev = savedFits.find((fit) => fit.layerId === draft.layerId && fit.peril.toUpperCase() === draft.peril);
       if (!prev) return false;
@@ -1129,7 +1129,11 @@ export function LayerElBlendMatrix({
           <span>{layer.label}</span>
         </div>
         <div className="el-mix-structure">
-          {fmtMoneyM(layer.limit, 1)} xs {fmtMoneyM(layer.attachment, 1)}
+          {layer.nodeType === 'ILW_OPTION'
+            ? `${fmtMoneyM(layer.limit, 1)} ILW`
+            : (layer.nodeType === 'QUOTA_SHARE' || layer.nodeType === 'AGG_QUOTA_SHARE') && layer.attachment === 0
+              ? `${fmtMoneyM(layer.limit, 1)} QS`
+              : `${fmtMoneyM(layer.limit, 1)} xs ${fmtMoneyM(layer.attachment, 1)}`}
           {layer.placedShare != null && layer.placedShare < 0.9999 && (
             <> · {Math.round(layer.placedShare * 100)}%</>
           )}

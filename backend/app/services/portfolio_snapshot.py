@@ -21,8 +21,14 @@ from app.engine.pricing_link import (
     book_participation,
     graph_uses_explicit_pricing_links,
 )
-from app.engine.sim_generator import REGION_PERILS, YeltTable
-from app.engine.snapshot_table import PortfolioSnapshot, RowUnion, same_rows
+from app.engine.sim_generator import REGION_PERILS, YeltTable, rp_keys_for
+from app.engine.snapshot_table import (
+    PortfolioSnapshot,
+    RowUnion,
+    build_master_peak_event_lookup,
+    pair_cross_vendor_peak_events,
+    same_rows,
+)
 from app.models.enums import (
     ContractDirection,
     InstrumentType,
@@ -910,14 +916,15 @@ def _accumulate_unl_events(
     prog_yelt: YeltTable,
     house_index: tuple[np.ndarray, np.ndarray] | None = None,
     extra: tuple[RowUnion, list[np.ndarray]] | None = None,
+    master_peaks: dict[tuple[int, int], tuple[int, int]] | None = None,
 ) -> None:
     """Add one programme's event losses onto the master's rows.
 
     A row goes onto the master row with the same trial, event, day and region. A row the
     master does not have is appended to `extra` as a row of its own, so two storms of one
-    year stay two storms. Only a caller that passes no `extra` gets the old fallback, which
-    puts such a row on the first master row of its year: right for the year total, wrong for
-    anything per event. The snapshot itself always passes `extra`.
+    year stay two storms. For cross-vendor copula-mapped tables (`cross_vendor_mapped=True`),
+    Option 3A (`C-07`) pairs each `(trial, rp)` peak event with the master's active peak
+    event so per-occurrence UNL retro (`PORTFOLIO_ROLLUP -> OCC_XL`) aggregates across vendors.
     """
     arr = np.asarray(contrib, dtype=np.float64)
     if arr.ndim != 1 or arr.size == 0:
@@ -940,26 +947,56 @@ def _accumulate_unl_events(
         )
     union = extra[0] if extra is not None else RowUnion(house)
     rp_ids = union.key_ids(prog_yelt, rows)
+    ev_ids_rows = prog_yelt.event_ids[rows]
+    orig_ev_ids = ev_ids_rows
+    days_rows = prog_yelt.day_of_year[rows]
+    trials_rows = prog_yelt.trial_ids[rows]
+    if master_peaks and getattr(prog_yelt, "cross_vendor_mapped", False):
+        ev_ids_rows, days_rows = pair_cross_vendor_peak_events(
+            trials_rows,
+            ev_ids_rows,
+            days_rows,
+            rp_ids,
+            arr[rows],
+            master_peaks,
+        )
     matched = np.zeros(rows.size, dtype=bool)
     if total.size:
         sorted_keys, order = house_index if house_index is not None else _build_house_event_index(house)
-        prog_keys = _row_key_hash(prog_yelt, rp_ids, rows)
+        from types import SimpleNamespace
+
+        prog_view = SimpleNamespace(trial_ids=trials_rows, event_ids=ev_ids_rows, day_of_year=days_rows)
+        prog_keys = _row_key_hash(prog_view, rp_ids, slice(None))
         pos = np.minimum(np.searchsorted(sorted_keys, prog_keys, side="left"), total.size - 1)
         dest = order[pos]
         matched = (
             (sorted_keys[pos] == prog_keys)
-            & (house.trial_ids[dest] == prog_yelt.trial_ids[rows])
-            & (house.event_ids[dest] == prog_yelt.event_ids[rows])
-            & (house.day_of_year[dest] == prog_yelt.day_of_year[rows])
+            & (house.trial_ids[dest] == trials_rows)
+            & (house.event_ids[dest] == ev_ids_rows)
+            & (house.day_of_year[dest] == days_rows)
             & (house.rp_ids[dest] == rp_ids)
         )
         if np.any(matched):
             np.add.at(total, dest[matched], arr[rows[matched]])
-    left = rows[~matched]
-    if left.size == 0:
+    left_mask = ~matched
+    if not np.any(left_mask):
         return
+    left = rows[left_mask]
     if extra is not None:
-        union.add(prog_yelt, left)
+        if ev_ids_rows is orig_ev_ids:
+            union.add(prog_yelt, left)
+        else:
+            from dataclasses import replace as _dc_replace
+
+            patched = _dc_replace(
+                prog_yelt,
+                trial_ids=trials_rows[left_mask],
+                event_ids=ev_ids_rows[left_mask],
+                day_of_year=days_rows[left_mask],
+                rp_ids=rp_ids[left_mask],
+                region_peril_keys=list(union.keys),
+            )
+            union.add(patched, slice(None))
         extra[1].append(arr[left])
         return
     first_row = np.full(int(house.num_trials) + 1, -1, dtype=np.int64)
@@ -1007,7 +1044,8 @@ def compute_unl_portfolio_events(
     extra_values: list[np.ndarray] = []
     sig_parts: list[dict[str, Any]] = []
     ordered_deals = sorted(deals, key=lambda p: p.programme_id)
-    deals_by_id = {d.programme_id: d for d in deals}
+    deals_by_id = dict(all_deals or {})
+    deals_by_id.update({d.programme_id: d for d in deals})
 
     unl_jobs = [
         (
@@ -1018,8 +1056,14 @@ def compute_unl_portfolio_events(
         )
         for prog in ordered_deals
     ]
+    # Register every assumed deal's region-peril keys on the snapshot union even if its
+    # contribution is zero in UNADJUSTED, so downstream custom-key retro filters never 422 (`H-09.2`).
+    for _p, _py, _v, _ind in unl_jobs:
+        if _py is not yelt:
+            union.register_keys(_py)
     if release_tables and yelt_by_sim_id:
         yelt_by_sim_id.clear()
+    deferred_cross_vendor: list[tuple[np.ndarray, YeltTable]] = []
     for job_idx, _ann_m, _rip_m, ev_map, _occ_m in evaluate_programmes_batch_rust(
         unl_jobs,
         need_events=False,
@@ -1031,11 +1075,16 @@ def compute_unl_portfolio_events(
         if contrib is not None and abs(prog_rate - 1.0) > 1e-15:
             contrib = contrib * prog_rate
         if contrib is not None:
-            if prog_yelt is not yelt and house_index is None and total.size > 0 and np.any(contrib):
-                house_index = _build_house_event_index(yelt)
-            _accumulate_unl_events(
-                total, yelt, contrib, prog_yelt, house_index=house_index, extra=(union, extra_values)
-            )
+            if getattr(prog_yelt, "cross_vendor_mapped", False) and np.any(contrib):
+                # Defer cross-vendor peak-event pairing until all master-table deals are accumulated
+                # so Option 3A (`C-07`) is independent of programme_id ordering.
+                deferred_cross_vendor.append((contrib, prog_yelt))
+            else:
+                if prog_yelt is not yelt and house_index is None and total.size > 0 and np.any(contrib):
+                    house_index = _build_house_event_index(yelt)
+                _accumulate_unl_events(
+                    total, yelt, contrib, prog_yelt, house_index=house_index, extra=(union, extra_values)
+                )
         ev_map.clear()
         layer_ids = [n.node_id for n in _layer_nodes(prog)]
         sig_parts.append({
@@ -1055,9 +1104,31 @@ def compute_unl_portfolio_events(
                 else {}
             ),
         })
-        if release_tables:
+        if release_tables and not getattr(prog_yelt, "cross_vendor_mapped", False):
             unl_jobs[job_idx] = None
             del prog_yelt
+
+    if deferred_cross_vendor:
+        if house_index is None and total.size > 0:
+            house_index = _build_house_event_index(yelt)
+        master_peaks = (
+            build_master_peak_event_lookup(yelt.trial_ids, yelt.event_ids, yelt.day_of_year, yelt.rp_ids, total)
+            if total.size > 0 and np.any(total)
+            else {}
+        )
+        for contrib, prog_yelt in deferred_cross_vendor:
+            _accumulate_unl_events(
+                total,
+                yelt,
+                contrib,
+                prog_yelt,
+                house_index=house_index,
+                extra=(union, extra_values),
+                master_peaks=master_peaks,
+            )
+        deferred_cross_vendor.clear()
+        if release_tables:
+            unl_jobs.clear()
 
     snap_hash = canonical_hash({
         "as_of_date": as_of_date or "",
@@ -1067,6 +1138,12 @@ def compute_unl_portfolio_events(
         "deals": sig_parts,
     })
     if not extra_values:
+        if list(union.keys) != list(rp_keys_for(yelt)):
+            table = union.table(
+                np.ascontiguousarray(yelt.losses, dtype=np.float64),
+                canonical_hash({"snapshot_rows": snap_hash, "keys": union.keys}),
+            )
+            return PortfolioSnapshot(total, snap_hash, table)
         return PortfolioSnapshot(total, snap_hash, yelt)
     added = np.concatenate(extra_values)
     extra_values.clear()

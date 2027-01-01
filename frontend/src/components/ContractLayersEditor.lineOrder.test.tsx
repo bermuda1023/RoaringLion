@@ -21,7 +21,7 @@ const layer = (n: number, over: Partial<ContractLayer> = {}): ContractLayer => (
   ripRate: 1,
   writtenLine: 0.5,
   estimatedSignedLine: null,
-  signedLine: 0,
+  signedLine: null,
   ourLimit: 50,
   ourPremium: 5,
   ourShare: 0.5,
@@ -83,28 +83,31 @@ describe('the line in use while typing', () => {
     expect(totalSigned()).toBe('30');
   });
 
-  it('a line typed on one layer leaves an unsigned layer on its written line', async () => {
+  it('a line typed on one layer leaves an unsigned layer on its written line; 0% signs at 0% and blank unsigns', async () => {
     await open([layer(1), layer(2), layer(3, { estimatedSignedLine: 0.3, ourShare: 0.3 })]);
     type('Signed line for Layer 1', '20');
     expect(ourLimits()).toEqual(['$20.0m', '$50.0m', '$30.0m', '$100.0m']);
     type('Signed line for Layer 1', '0');
+    expect(ourLimits()).toEqual(['$0.0m', '$50.0m', '$30.0m', '$80.0m']);
+    type('Signed line for Layer 1', '');
     expect(ourLimits()).toEqual(['$50.0m', '$50.0m', '$30.0m', '$130.0m']);
   });
 
-  it('unsigning the only signed layer leaves every layer on its written line', async () => {
+  it('unsigning the only signed layer (clearing to blank) leaves every layer on its written line', async () => {
     await open([layer(1, { signedLine: 0.2, ourShare: 0.2 }), layer(2)], { signed: 0.1 });
     expect(ourLimits()).toEqual(['$20.0m', '$50.0m', '$70.0m']);
-    type('Signed line for Layer 1', '0');
+    type('Signed line for Layer 1', '');
     expect(ourLimits()).toEqual(['$50.0m', '$50.0m', '$100.0m']);
   });
 
   it('a layer with no line of its own keeps the contract line as typed', async () => {
     const programme = {
       contractSignedLine: 0,
+      contractSignedLineSet: false,
       contractWrittenLine: 0.5,
       graph: {
         nodes: [
-          { nodeId: 'n1', nodeType: 'OCC_XL', params: { placedShare: 0, writtenLine: 0.5 } },
+          { nodeId: 'n1', nodeType: 'OCC_XL', params: { writtenLine: 0.5 } },
           { nodeId: 'n2', nodeType: 'OCC_XL', params: {} },
         ],
       },
@@ -137,8 +140,9 @@ describe('the line in use while typing', () => {
     const limit = boxes.find((box) => box.closest('.layer-cluster'))!;
     fireEvent.change(limit, { target: { value: '40' } });
     fireEvent.change(metric('Writ %'), { target: { value: '50' } });
-    fireEvent.change(metric('Sign %'), { target: { value: '0' } });
     expect(ourLimits()).toEqual(['$50.0m', '$20.0m', '$50.0m']);
+    fireEvent.change(metric('Sign %'), { target: { value: '0' } });
+    expect(ourLimits()).toEqual(['$50.0m', '$0.0m', '$50.0m']);
   });
 
   it('the note names the line in use', async () => {
@@ -166,16 +170,16 @@ describe('the new-deal form', () => {
     fill('ROL (%)', '10');
     expect(ours()).toEqual(['—']);
     fill('Written (%)', '50');
-    fill('Signed (%)', '0');
     expect(ours()).toEqual(['$5.00m']);
+    fill('Signed (%)', '0');
+    expect(ours()).toEqual(['$0.00m']);
     fill('Signed (%)', '20');
     expect(ours()).toEqual(['$2.00m']);
-    // Another layer is signed; this one is not, so its written line counts.
+    // Another layer is signed; this one is unsigned (blank), so its written line counts.
     fireEvent.click(screen.getByRole('button', { name: '+ Add layer' }));
     fill('Limit ($M)', '100', 1);
     fill('ROL (%)', '10', 1);
     fill('Written (%)', '50', 1);
-    fill('Signed (%)', '0', 1);
     expect(ours()).toEqual(['$2.00m', '$5.00m']);
   });
 });

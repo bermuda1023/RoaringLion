@@ -18,7 +18,7 @@ export interface IntakeLayerDraft {
   depositPremium: number;
   rol?: number | null;
   writtenLine: number;
-  signedLine: number;
+  signedLine: number | null;
   estimatedSignedLine?: number | null;
   reinstatements: number;
   confidence: number;

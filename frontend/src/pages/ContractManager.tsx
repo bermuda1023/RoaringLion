@@ -617,8 +617,7 @@ export function ContractManager({
         pctOk(brokerage, 90) &&
         written != null &&
         pctOk(written) &&
-        signed != null &&
-        pctOk(signed) &&
+        (signed == null || pctOk(signed)) &&
         rarcOk(l.rarcPct)
       );
     }) &&
@@ -655,27 +654,15 @@ export function ContractManager({
         attachment: newDealTotals.attachment ?? 0,
         depositPremium: newDealTotals.premium ?? 0,
         rol: newDealTotals.limit ? (newDealTotals.premium ?? 0) / newDealTotals.limit : 0,
-        collateralRequired: isHedge
-          ? 0
-          : Number(
-              newLayers
-                .reduce((sum, l) => {
-                  const lim = numOrNull(l.limit) ?? 0;
-                  const prem = (lim * (numOrNull(l.rolPct) ?? 0)) / 100;
-                  const share = Math.max(0, (numOrNull(l.signedPct) ?? 0) / 100);
-                  return sum + Math.max(0, (lim - prem) * share);
-                }, 0)
-                .toFixed(4),
-            ),
         // Sent only when typed. Otherwise the server takes the average of the layer rates, once.
         ...(newContractRatePct == null ? {} : { contractBrokeragePct: newContractRatePct / 100 }),
         layers: newLayers.map((l) => {
           const limit = numOrNull(l.limit) ?? 0;
           const attachment = numOrNull(l.attachment) ?? 0;
           const rolPct = numOrNull(l.rolPct) ?? 0;
-          const brokeragePct = numOrNull(l.brokeragePct) ?? NEW_DEAL_BROKERAGE_PCT;
+          const brokeragePct = numOrNull(l.brokeragePct) ?? (isHedge ? 0 : NEW_DEAL_BROKERAGE_PCT);
           const writtenPct = numOrNull(l.writtenPct) ?? 0;
-          const signedPct = numOrNull(l.signedPct) ?? 0;
+          const signedPct = numOrNull(l.signedPct);
           return {
             layerCode: l.layerCode.trim() || undefined,
             name: l.name.trim() || undefined,
@@ -686,7 +673,7 @@ export function ContractManager({
             triggerType: isIlw ? newIlwTriggerType : undefined,
             brokeragePct: brokeragePct / 100,
             writtenLine: writtenPct / 100,
-            signedLine: signedPct / 100,
+            signedLine: signedPct == null ? null : signedPct / 100,
             rarcPct: l.rarcPct.trim() === '' ? undefined : Number(l.rarcPct),
           };
         }),
@@ -994,6 +981,15 @@ export function ContractManager({
                   ),
                 );
                 setNewDirection(nextDir);
+                if (nextDir === 'EXTERNAL_RETRO') {
+                  setNewLayers((ls) =>
+                    ls.map((l) => (l.brokeragePct === NEW_DEAL_BROKERAGE_PCT ? { ...l, brokeragePct: 0 } : l)),
+                  );
+                } else {
+                  setNewLayers((ls) =>
+                    ls.map((l) => (l.brokeragePct === 0 ? { ...l, brokeragePct: NEW_DEAL_BROKERAGE_PCT } : l)),
+                  );
+                }
                 if (nextDir === 'EXTERNAL_RETRO' && newDealBasis === 'UNL') {
                   setRegionPeril('ALL');
                 }
@@ -1143,7 +1139,12 @@ export function ContractManager({
                     ? null
                     : layerShare(
                         { status: 'QUOTED' },
-                        { params: { placedShare: (signed ?? 0) / 100, writtenLine: (written ?? 0) / 100 } },
+                        {
+                          params: {
+                            placedShare: signed == null ? null : signed / 100,
+                            writtenLine: written == null ? null : written / 100,
+                          },
+                        },
                       ).share;
                 const ours = prem != null && line != null ? prem * line : null;
                 return (
@@ -1230,7 +1231,18 @@ export function ContractManager({
                 );
               })}
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                <button className="btn btn-ghost" onClick={() => setNewLayers((ls) => [...ls, emptyLayer(ls[ls.length - 1]?.layerType)])}>
+                <button
+                  className="btn btn-ghost"
+                  onClick={() =>
+                    setNewLayers((ls) => [
+                      ...ls,
+                      {
+                        ...emptyLayer(ls[ls.length - 1]?.layerType),
+                        brokeragePct: newDirection === 'EXTERNAL_RETRO' ? 0 : NEW_DEAL_BROKERAGE_PCT,
+                      },
+                    ])
+                  }
+                >
                   + Add layer
                 </button>
                 {newLayerCodesNormalized.some(Boolean) && !newLayerCodesUnique && (

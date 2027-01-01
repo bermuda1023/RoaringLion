@@ -460,6 +460,8 @@ mod py_bindings {
         let (num_layers, num_trials) = (shape[0], shape[1]);
         let m_slice = mat.as_slice()?;
         let w_slice = weights.as_slice()?;
+        check_finite(&w_slice[..num_layers.min(w_slice.len())])
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Invalid layer weight: {e}")))?;
         let out = py.allow_threads(|| {
             compute_portfolio_tvar_weighted_f32(m_slice, num_layers, num_trials, w_slice, &return_periods)
         });

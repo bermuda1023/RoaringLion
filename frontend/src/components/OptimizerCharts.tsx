@@ -592,7 +592,7 @@ export function LayerContributionBarChart({
   unit: '$M' | '%';
   color: string;
 }) {
-  const { mark } = useBookMoney();
+  const { mark, fmtMoneyM } = useBookMoney();
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -610,7 +610,7 @@ export function LayerContributionBarChart({
         formatter: (params: any) => {
           const p = params?.[0];
           if (!p) return '';
-          return `<b>${escapeHtml(p.name)}</b><br/>${unit === '$' + 'M' ? `${mark}${Number(p.value).toFixed(2)}m` : `${Number(p.value).toFixed(1)}%`}`;
+          return `<b>${escapeHtml(p.name)}</b><br/>${unit === '$' + 'M' ? fmtMoneyM(Number(p.value), 2) : `${Number(p.value).toFixed(1)}%`}`;
         },
       },
       grid: { left: 48, right: 14, top: 16, bottom: 56 },

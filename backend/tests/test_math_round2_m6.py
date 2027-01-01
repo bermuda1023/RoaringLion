@@ -47,11 +47,11 @@ PRINTED = 1.5e-4  # figures printed at 4 decimals
 
 def ref_loss(limit: float, attachment: float, premium: float) -> tuple[float, float]:
     """(expected loss, expected RIP) at 100% for an occurrence layer with one reinstatement at 100%."""
-    events: dict[tuple[int, int, int], float] = {}
-    for trial, day, event, _region, loss in ROWS:
-        events[(trial, event, day)] = events.get((trial, event, day), 0.0) + loss
+    events: dict[tuple[int, int], float] = {}
+    for trial, _day, event, _region, loss in ROWS:
+        events[(trial, event)] = events.get((trial, event), 0.0) + loss
     used: dict[int, float] = {}
-    for (trial, _event, _day), loss in events.items():
+    for (trial, _event), loss in events.items():
         used[trial] = used.get(trial, 0.0) + min(max(loss - attachment, 0.0), limit)
     el = sum(min(u, 2 * limit) for u in used.values()) / TRIALS
     rip = sum(premium * min(u, limit) / limit for u in used.values()) / TRIALS

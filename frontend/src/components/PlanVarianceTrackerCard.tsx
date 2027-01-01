@@ -167,7 +167,11 @@ function PlanEpDriftChart({ points, currency }: { points: PlanEpDriftPoint[]; cu
         type: 'value',
         name: `Portfolio AEP Loss (${unitM})`,
         nameTextStyle: { color: chartTheme.text, fontSize: 10 },
-        axisLabel: { color: chartTheme.text, fontSize: 10, formatter: (v: number) => `${mark}${v}M` },
+        axisLabel: {
+          color: chartTheme.text,
+          fontSize: 10,
+          formatter: (v: number) => (v < 0 ? `-${mark}${Math.abs(v)}M` : `${mark}${v}M`),
+        },
         splitLine: { lineStyle: { color: chartTheme.grid } },
       },
       series: [
@@ -402,36 +406,42 @@ export function PlanVarianceTrackerCard({
                 {sortBy([
                   {
                     lbl: 'Gross Written Premium',
+                    kind: 'premium' as const,
                     b: v.currentBound.grossPremiumM,
                     pipe: v.boundPlusPipeline.grossPremiumM,
                     p: v.plannedTarget.grossPremiumM,
                   },
                   {
                     lbl: 'Expected Annual Loss',
+                    kind: 'loss' as const,
                     b: v.currentBound.expectedLossM,
                     pipe: v.boundPlusPipeline.expectedLossM,
                     p: v.plannedTarget.expectedLossM,
                   },
                   {
                     lbl: 'Expected Net Profit',
+                    kind: 'profit' as const,
                     b: v.currentBound.expectedProfitM,
                     pipe: v.boundPlusPipeline.expectedProfitM,
                     p: v.plannedTarget.expectedProfitM,
                   },
                   {
                     lbl: 'Deployed Collateral',
+                    kind: 'neutral' as const,
                     b: v.currentBound.deployedCapitalM,
                     pipe: v.boundPlusPipeline.deployedCapitalM,
                     p: v.plannedTarget.deployedCapitalM,
                   },
                   {
                     lbl: '1-in-100 AEP Loss',
+                    kind: 'loss' as const,
                     b: v.currentBound.aep100M,
                     pipe: v.boundPlusPipeline.aep100M,
                     p: v.plannedTarget.aep100M,
                   },
                   {
                     lbl: '1-in-250 AEP TVaR',
+                    kind: 'loss' as const,
                     b: v.currentBound.tvar250M,
                     pipe: v.boundPlusPipeline.tvar250M,
                     p: v.plannedTarget.tvar250M,
@@ -445,15 +455,20 @@ export function PlanVarianceTrackerCard({
                   return null;
                 }).map((row) => {
                   const diff = row.b - row.p;
+                  const tone =
+                    Math.abs(diff) < 0.05
+                      ? 'var(--text-muted)'
+                      : row.kind === 'neutral'
+                        ? 'var(--text)'
+                        : bridgeTone(row.kind, diff);
                   return (
                     <tr key={row.lbl}>
                       <td><strong>{row.lbl}</strong></td>
                       <td className="num">{fmtMoneyM(row.b, 2, { currency: v.currency })}</td>
                       <td className="num" style={{ color: 'var(--text-muted)' }}>{fmtMoneyM(row.pipe, 2, { currency: v.currency })}</td>
                       <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(row.p, 2, { currency: v.currency })}</td>
-                      <td className="num" style={{ color: Math.abs(diff) < 0.05 ? 'var(--text-muted)' : diff >= 0 ? 'var(--teal)' : 'var(--warning)' }}>
-                        {diff >= 0 ? '+' : ''}
-                        {fmtMoneyM(diff, 2, { currency: v.currency })}
+                      <td className="num" style={{ color: tone }}>
+                        {signedMoney(diff, v.currency)}
                       </td>
                     </tr>
                   );

@@ -24,10 +24,10 @@ describe('programmeOurAmount', () => {
   it('uses the estimated signed line when a quoted deal has one', () => {
     const total = programmeOurAmount({
       status: 'QUOTED',
-      signedLine: 0,
+      signedLine: null,
       estimatedSignedLine: 0.1,
       writtenLine: 0.4,
-      graph: { nodes: [{ nodeType: 'OCC_XL', params: { occLimit: 50, depositPremium: 8, placedShare: 0 } }] },
+      graph: { nodes: [{ nodeType: 'OCC_XL', params: { occLimit: 50, depositPremium: 8, placedShare: null } }] },
     });
     expect(total.basis).toBe('ESTIMATED_SIGNED');
     expect(total.ourLimit).toBe(5);

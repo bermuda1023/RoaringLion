@@ -366,14 +366,15 @@ def unsigned_beside_signed(
 ) -> list[ContractLayerSpec]:
     """New layers with no signed line stated and no estimate, beside a signed layer.
 
-    There a 0 counts as 0 and the written line never stands in (`our_share`), so the written line
-    is filed as the signed one and the layer keeps its money. `signed` says the deal is signed
-    already; `unstated` is how the caller writes "no line stated"."""
-    if not signed and not any(s.signed_line for s in specs):
+    Under Rule 1 (`C-05`), `None` means unsigned/TBD (naturally falling back to estimated ->
+    written on open deals) and explicit `0.0` means 0% signed. Only when adding an unstated
+    (`None`) layer onto an already-signed (`signed=True`) deal do we fill its signed line from
+    written; explicit `0.0` is never overwritten (`H-14.3`)."""
+    if not signed:
         return specs
     return [
         s
-        if s.signed_line not in unstated or s.estimated_signed_line is not None
+        if s.signed_line is not None or s.estimated_signed_line is not None
         else s.model_copy(update={"signed_line": written if s.written_line is None else s.written_line})
         for s in specs
     ]
@@ -383,7 +384,7 @@ def _layer_node(
     spec: ContractLayerSpec,
     node_id: str,
     written: float,
-    signed: float,
+    signed: float | None,
     position: dict,
     *,
     status: ProgrammeStatus | None = None,
@@ -394,14 +395,13 @@ def _layer_node(
     elif spec.signed_line:
         written_line = spec.signed_line
     else:
-        written_line = max(written, signed_line)
+        written_line = max(written, signed_line or 0.0)
     if spec.layer_type == "AGG_XL":
         params: dict = {
             "aggLimit": spec.limit,
             "aggAttachment": spec.attachment,
             "perEventFranchise": 0.0,
             "depositPremium": spec.deposit_premium,
-            "placedShare": signed_line,
         }
         if spec.per_event_cap is not None:
             params["perEventCap"] = spec.per_event_cap
@@ -412,7 +412,6 @@ def _layer_node(
             "trigger": spec.attachment,
             "triggerType": spec.trigger_type.value if spec.trigger_type else IlwTriggerType.BINARY.value,
             "depositPremium": spec.deposit_premium,
-            "placedShare": signed_line,
         }
         if spec.exhaustion is not None:
             params["exhaustion"] = spec.exhaustion
@@ -425,9 +424,10 @@ def _layer_node(
             "reinstatements": spec.reinstatements,
             "ripRate": spec.rip_rate,
             "depositPremium": spec.deposit_premium,
-            "placedShare": signed_line,
         }
         node_type, default_name = NodeType.OCC_XL, "Cat XL"
+    if signed_line is not None:
+        params["placedShare"] = signed_line
     if spec.rol is not None:
         params["depositPremium"] = round(spec.rol * spec.limit, 6)
     params["writtenLine"] = written_line
@@ -840,7 +840,7 @@ def add_layer_to_graph(
     graph: GraphSpec,
     spec: ContractLayerSpec,
     written: float,
-    signed: float,
+    signed: float | None,
     *,
     programme_id: str = "",
 ) -> str:
@@ -1178,6 +1178,7 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         contract_signed_line=(
             profile.contract_signed_line if profile.contract_signed_line is not None else r.signed_line
         ),
+        contract_signed_line_set=profile.contract_signed_line_set,
         fronting_fee_pct=r.fronting_fee_pct,
         collateral_required=r.collateral_required,
         currency=r.currency,
@@ -1258,6 +1259,7 @@ def contract_to_programme_deal(
         # What a layer with no line of its own uses. Never the average over the layers.
         contract_written_line=contract_written_line(c),
         contract_signed_line=contract_signed_line(c),
+        contract_signed_line_set=getattr(c, "contract_signed_line_set", None),
         deposit_premium=c.deposit_premium,
         limit=c.limit,
         rol=c.rol,
@@ -1417,7 +1419,7 @@ def compute_programme_loss_ratio(
 def graph_layers(
     graph: GraphSpec,
     default_written: float,
-    default_signed: float,
+    default_signed: float | None,
     *,
     default_brokerage: float = 0.10,
     programme_id: str | None = None,
@@ -1428,6 +1430,7 @@ def graph_layers(
     estimated_signed_line: float | None = None,
     deal_signed_line: float | None = None,
     is_hedge: bool = False,
+    contract_signed_line_set: bool | None = None,
 ) -> list[ContractLayer]:
     """Financial-terms nodes of a programme graph presented as contract layers (limits at 100%).
     Each layer carries its own price, lines, brokerage and RARC; contract values are defaults.
@@ -1500,12 +1503,14 @@ def graph_layers(
                     foreign_feeders.add(src.node_id)
         foreign_feeders -= own_priced
 
+    eff_default_signed = None if contract_signed_line_set is False else default_signed
     deal_view = SimpleNamespace(
         status=deal_status or ProgrammeStatus.QUOTED,
-        signed_line=default_signed if deal_signed_line is None else deal_signed_line,
+        signed_line=(0.0 if eff_default_signed is None else eff_default_signed) if deal_signed_line is None else deal_signed_line,
         written_line=default_written,
-        contract_signed_line=default_signed,
+        contract_signed_line=eff_default_signed,
         contract_written_line=default_written,
+        contract_signed_line_set=contract_signed_line_set,
         estimated_signed_line=estimated_signed_line,
         programme_id=programme_id or "",
         graph=graph,
@@ -1526,16 +1531,17 @@ def graph_layers(
             attachment = min((a for a in att_vals if a is not None), default=None)
             premium = sum(_opt_float(l.get("depositPremium")) or 0.0 for l in subs)
             sub_signed = _opt_float(subs[0].get("placedShare")) if subs else None
-            signed = default_signed if sub_signed is None else sub_signed
+            signed: float | None = eff_default_signed if sub_signed is None else sub_signed
             if not signed_line_only(deal_view):
-                signed = cascade_participation(node, default_signed)[0]  # the tranches' average, by limit
+                # Pass `programme=deal_view` so mixed-tranche tower share matches `our_share` (`C-04.3`).
+                signed = cascade_participation(node, eff_default_signed or 0.0, programme=deal_view)[0]
             editable = [f for f in editable if f != "depositPremium"]
         else:
             limit = _opt_float(p.get(limit_key)) if limit_key else None
             attachment = _opt_float(p.get(attach_key)) if attach_key else None
             premium = _opt_float(p.get("depositPremium")) or 0.0
             signed_val = _opt_float(p.get("placedShare"))
-            signed = default_signed if signed_val is None else signed_val
+            signed = eff_default_signed if signed_val is None else signed_val
             if limit_key:
                 editable += ["limit", "rol"]
             if attach_key:
@@ -1545,7 +1551,7 @@ def graph_layers(
         raw_written = _opt_float(p.get("writtenLine"))
         if raw_written is None:
             raw_written = _opt_float(p.get("authorizedLine"))
-        written = raw_written if raw_written is not None else max(default_written, signed)
+        written = raw_written if raw_written is not None else max(default_written, signed or 0.0)
         est_signed = _opt_float(p.get("estimatedSignedLine"))
         # Same rule function as every profit screen: own rate, else the contract rate, 0 on a hedge.
         brokerage = _node_brokerage_pct(node, is_hedge=is_hedge, default_brokerage=default_brokerage)
@@ -1560,8 +1566,9 @@ def graph_layers(
             premium = hundred_premium
         amount = layer_our_amount(deal_view, node)
         rol = premium / limit if limit else None
-        our_premium = amount.our_premium if amount.our_premium is not None else premium * signed
-        our_limit = amount.our_limit if amount.our_limit is not None else (round(limit * signed, 6) if limit else None)
+        fallback_s = signed or 0.0
+        our_premium = amount.our_premium if amount.our_premium is not None else premium * fallback_s
+        our_limit = amount.our_limit if amount.our_limit is not None else (round(limit * fallback_s, 6) if limit else None)
         link_info = link_by_layer.get(node.node_id)
         out.append(
             ContractLayer(
@@ -1645,6 +1652,7 @@ def contract_layers(c: ContractFull, *, all_contracts: list[ContractFull] | None
         estimated_signed_line=c.estimated_signed_line,
         deal_signed_line=c.signed_line,
         is_hedge=is_hedge_direction(c.direction),
+        contract_signed_line_set=getattr(c, "contract_signed_line_set", None),
     )
 
 
@@ -1909,6 +1917,7 @@ def apply_layer_updates(
             assert_layer_status_update(programme_id, graph, node, deal_status, u.status)
         for name, val in (
             ("Written line", u.written_line),
+            ("Estimated signed line", u.estimated_signed_line),
             ("Signed line", u.signed_line),
         ):
             if val is not None and not 0.0 <= val <= 1.0:
@@ -1937,8 +1946,11 @@ def apply_layer_updates(
             else:
                 p["labelName"] = u.label.strip()
         if node.node_type == NodeType.CASCADING_TOWER:
-            if u.signed_line is not None:
-                p["layers"] = [{**l, "placedShare": u.signed_line} for l in p.get("layers", []) or []]
+            if "signed_line" in u.model_fields_set:
+                if u.signed_line is None:
+                    p["layers"] = [{**l, "placedShare": None} for l in p.get("layers", []) or []]
+                else:
+                    p["layers"] = [{**l, "placedShare": u.signed_line} for l in p.get("layers", []) or []]
         else:
             if u.limit is not None and limit_key:
                 if u.limit <= 0:
@@ -1958,7 +1970,7 @@ def apply_layer_updates(
                 p["reinstatements"] = u.reinstatements
             if u.rip_rate is not None and node.node_type == NodeType.OCC_XL:
                 p["ripRate"] = u.rip_rate
-            if u.signed_line is not None:
+            if "signed_line" in u.model_fields_set:
                 p["placedShare"] = u.signed_line
         if u.written_line is not None:
             p["writtenLine"] = u.written_line
@@ -1967,10 +1979,12 @@ def apply_layer_updates(
                 p.pop("estimatedSignedLine", None)
             else:
                 p["estimatedSignedLine"] = u.estimated_signed_line
-        # On a hedge only the 0% it already shows gets this far. Storing it would turn the layer's
-        # own rate into 0% if the deal is later changed to assumed.
-        if u.brokerage_pct is not None and not is_hedge:
-            p["brokeragePct"] = u.brokerage_pct
+        # Clearing layer brokerage (`null`) reverts the layer to inherit contract brokerage (`H-13.3`).
+        if "brokerage_pct" in u.model_fields_set and not is_hedge:
+            if u.brokerage_pct is None:
+                p.pop("brokeragePct", None)
+            else:
+                p["brokeragePct"] = u.brokerage_pct
         if "rarc_pct" in u.model_fields_set:
             if u.rarc_pct is None:
                 p.pop("rarcPct", None)
@@ -2086,12 +2100,24 @@ def contract_lines(rec: ContractRecord) -> tuple[float, float]:
     return written, signed
 
 
-def _store_contract_lines(rec: ContractRecord, written: float, signed: float) -> None:
+def _store_contract_lines(
+    rec: ContractRecord,
+    written: float,
+    signed: float,
+    *,
+    signed_set: bool | None = None,
+) -> None:
     prof = ProgrammeProfile(**json.loads(rec.profile_json)) if rec.profile_json else ProgrammeProfile()
-    if prof.contract_written_line == written and prof.contract_signed_line == signed:
+    next_set = prof.contract_signed_line_set if signed_set is None else signed_set
+    if (
+        prof.contract_written_line == written
+        and prof.contract_signed_line == signed
+        and prof.contract_signed_line_set == next_set
+    ):
         return
     prof.contract_written_line = written
     prof.contract_signed_line = signed
+    prof.contract_signed_line_set = next_set
     rec.profile_json = prof.model_dump_json()
 
 
@@ -2227,6 +2253,7 @@ def _active_rollup_layers(
     """Layers that count in the deal totals. `check_loss_data=False` skips the loss-file look-up
     for callers that only need premium and rates."""
     nodes_by_id = {n.node_id: n for n in graph.nodes}
+    prof = _profile_payload(rec.profile_json)
     all_layers = [
         l for l in graph_layers(
             graph,
@@ -2236,6 +2263,7 @@ def _active_rollup_layers(
             deal_status=rec.status,
             sim_set_id=rec.sim_set_id if check_loss_data else None,
             is_hedge=is_hedge_direction(rec.direction),
+            contract_signed_line_set=prof.get("contract_signed_line_set", prof.get("contractSignedLineSet")),
         )
         if l.limit and layer_counts_in_bound_totals(
             rec.status,
@@ -2292,7 +2320,7 @@ def _roll_up_layers(rec: ContractRecord, graph: GraphSpec, *, clear_rarc_if_empt
     rec.deposit_premium = round(sum(l.deposit_premium for l in layers), 6)
     rec.rol = round(rec.deposit_premium / total_limit, 6)
     rec.written_line = by_limit(lambda l: l.written_line)
-    rec.signed_line = by_limit(lambda l: l.signed_line)
+    rec.signed_line = by_limit(lambda l: l.signed_line or 0.0)
     attachments = [l.attachment for l in layers if l.attachment is not None]
     if attachments:
         rec.attachment = min(attachments)
@@ -2524,6 +2552,8 @@ class ContractStore:
     def ensure_seeded(self, default_sim_set_id: str) -> None:
         from app.exposure.stored_exposure import backfill_seeded_demo_flags, seed_demo_book_enabled
 
+        need_post_seed_migrate = False
+        need_post_seed_demo = False
         with get_session() as db:
             existing_ids = {r[0] for r in db.query(ContractRecord.programme_id).all()}
             if existing_ids:
@@ -2537,9 +2567,8 @@ class ContractStore:
                 if existing_ids:
                     _sync_issued_registry(db)
                     db.commit()
-                    self.migrate_layer_bind_status()
-                return
-            if existing_ids:
+                    need_post_seed_migrate = True
+            elif existing_ids:
                 # Top up legacy 6-contract dev databases once without overriding user-modified books.
                 if existing_ids.issubset(_LEGACY_CORE_SEED_IDS) and db.get(DeskPreferenceRecord, "synthetic_book_topup_v1") is None:
                     sim_files = _sim_loss_files(db)
@@ -2591,12 +2620,21 @@ class ContractStore:
                     db.add(DeskPreferenceRecord(pref_key="synthetic_book_topup_v1", value_json="true"))
                     db.commit()
                 _sync_issued_registry(db)
-                self.migrate_layer_bind_status()
+                db.commit()
+                need_post_seed_migrate = True
+                need_post_seed_demo = True
+        if need_post_seed_migrate:
+            # Run nested write sessions only after the outer session is closed (`H-13.4`).
+            self.migrate_layer_bind_status()
+            if need_post_seed_demo:
                 backfill_seeded_demo_flags()
                 from app.exposure.demo_locations import schedule_demo_location_seed
 
                 schedule_demo_location_seed()
-                return
+            return
+        if not seed_demo_book_enabled():
+            return
+        with get_session() as db:
             for idx, prog in enumerate((
                 _build_farmers_programme(default_sim_set_id),
                 _build_pacific_eq_programme(default_sim_set_id),
@@ -3103,13 +3141,20 @@ class ContractStore:
                 if _ntype(n) in layer_type_vals
             }
 
-        def _node_terms_1x(node: dict, fallback_limit: float, lines: SimpleNamespace) -> tuple[float, float, float, str]:
+        def _node_terms_1x(node: dict, fallback_limit: float, lines: SimpleNamespace) -> tuple[float, float, float, float, str]:
+            from app.services.our_share import tower_amounts
+
             ntype = _ntype(node)
             p = node.get("params") or {}
+            node_ns = SimpleNamespace(params=p, node_type=ntype)
             if ntype == NodeType.CASCADING_TOWER.value:
-                subs = p.get("layers") or []
+                subs = [l for l in (p.get("layers") or []) if isinstance(l, dict)]
                 lim1x = sum(_opt_float(l.get("occLimit")) or 0.0 for l in subs) or fallback_limit
                 prem1x = sum(_opt_float(l.get("depositPremium")) or 0.0 for l in subs)
+                tw = tower_amounts(lines, node_ns)
+                if tw is not None:
+                    our_lim, our_prem = float(tw[4]), float(tw[2])
+                    return float(lim1x), float(prem1x), our_lim, our_prem, str(node.get("label") or "")
             else:
                 lim1x = fallback_limit
                 for key in ("occLimit", "aggLimit", "limit", "aggCap"):
@@ -3118,8 +3163,8 @@ class ContractStore:
                         lim1x = v
                         break
                 prem1x = _opt_float(p.get("depositPremium")) or 0.0
-            share = layer_share(lines, SimpleNamespace(params=p, node_type=ntype))[0] or 0.0
-            return float(lim1x), float(prem1x), max(0.0, float(share)), str(node.get("label") or "")
+            share = max(0.0, float(layer_share(lines, node_ns)[0] or 0.0))
+            return float(lim1x), float(prem1x), float(lim1x) * share, float(prem1x) * share, str(node.get("label") or "")
 
         with get_session() as db:
             cols = (
@@ -3133,11 +3178,35 @@ class ContractStore:
                 ContractRecord.status,
                 ContractRecord.limit,
                 ContractRecord.graph_json,
+                ContractRecord.profile_json,
             )
 
-            def _lines(signed: float | None, estimated: float | None, written: float | None, status: str) -> SimpleNamespace:
+            def _lines(
+                signed: float | None,
+                estimated: float | None,
+                written: float | None,
+                status: str,
+                pjson: str | None,
+                gdict: dict,
+            ) -> SimpleNamespace:
+                prof = _profile_payload(pjson)
+                cw = _opt_float(prof.get("contract_written_line"))
+                cs = _opt_float(prof.get("contract_signed_line"))
+                cs_set = prof.get("contract_signed_line_set", prof.get("contractSignedLineSet"))
                 return SimpleNamespace(
-                    signed_line=float(signed or 0.0), estimated_signed_line=estimated, written_line=written, status=status
+                    signed_line=float(signed or 0.0),
+                    estimated_signed_line=estimated,
+                    written_line=written,
+                    contract_written_line=written if cw is None else cw,
+                    contract_signed_line=(None if cs_set is False else (float(signed or 0.0) if cs is None else cs)),
+                    contract_signed_line_set=cs_set,
+                    status=status,
+                    graph=SimpleNamespace(
+                        nodes=[
+                            SimpleNamespace(node_type=_ntype(n), params=n.get("params") or {})
+                            for n in (gdict.get("nodes") or [])
+                        ]
+                    ),
                 )
 
             q = db.query(*cols).filter(ContractRecord.status.in_(status_vals))
@@ -3147,9 +3216,9 @@ class ContractStore:
 
             parsed: dict[str, tuple[str, str, str, SimpleNamespace, float, dict]] = {}
             linked_ids: set[str] = set()
-            for pid, ced, direction, currency, signed, est, written, status, limit, gjson in rows:
+            for pid, ced, direction, currency, signed, est, written, status, limit, gjson, pjson in rows:
                 gdict = json.loads(gjson) if gjson else {}
-                parsed[pid] = (ced, direction, currency, _lines(signed, est, written, status), float(limit or 0.0), gdict)
+                parsed[pid] = (ced, direction, currency, _lines(signed, est, written, status, pjson, gdict), float(limit or 0.0), gdict)
                 for n in gdict.get("nodes") or []:
                     if _ntype(n) == NodeType.PRICING_OUTPUT.value:
                         cid = str((n.get("params") or {}).get("contractId") or "").strip()
@@ -3165,20 +3234,21 @@ class ContractStore:
                     tq = tq.filter(ContractRecord.status.in_(lt_vals))
                 if excluded:
                     tq = tq.filter(ContractRecord.structure.notin_(excluded))
-                for pid, ced, direction, currency, signed, est, written, status, limit, gjson in tq.all():
+                for pid, ced, direction, currency, signed, est, written, status, limit, gjson, pjson in tq.all():
+                    gdict = json.loads(gjson) if gjson else {}
                     target_map[pid] = (
                         ced,
                         direction,
                         currency,
-                        _lines(signed, est, written, status),
+                        _lines(signed, est, written, status, pjson, gdict),
                         float(limit or 0.0),
-                        json.loads(gjson) if gjson else {},
+                        gdict,
                     )
 
         claimed: set[tuple[str, str]] = set()
         legacy_pids: list[str] = []
-        # (ced, label, currency, lim1x, prem1x, share, is_hedge)
-        rolled_layers: list[tuple[str, str, str, float, float, float, bool]] = []
+        # (ced, label, currency, lim1x, prem1x, our_lim, our_prem, is_hedge)
+        rolled_layers: list[tuple[str, str, str, float, float, float, float, bool]] = []
 
         for pid, (_, _, _, _, _, gdict) in parsed.items():
             nodes = gdict.get("nodes") or []
@@ -3203,12 +3273,14 @@ class ContractStore:
                     continue
                 wanted = str(p.get("layerNodeId") or "").strip()
                 t_node = t_layers.get(wanted) or next(iter(t_layers.values()))
+                if not layer_counts_in_bound_totals(t_lines.status, t_node.get("params") or {}):
+                    continue
                 key = (cid, _nid(t_node))
                 if key in claimed:
                     continue
                 claimed.add(key)
-                lim1x, prem1x, share, lbl = _node_terms_1x(t_node, t_lim, t_lines)
-                rolled_layers.append((t_ced, lbl, t_cur, lim1x, prem1x, share, is_hedge_direction(t_dir)))
+                lim1x, prem1x, our_lim, our_prem, lbl = _node_terms_1x(t_node, t_lim, t_lines)
+                rolled_layers.append((t_ced, lbl, t_cur, lim1x, prem1x, our_lim, our_prem, is_hedge_direction(t_dir)))
 
         for pid in legacy_pids:
             ced, direction, cur, lines, lim, gdict = parsed[pid]
@@ -3216,22 +3288,24 @@ class ContractStore:
             for lid, node in _extract_layer_nodes(gdict).items():
                 if (pid, lid) in claimed:
                     continue
-                lim1x, prem1x, share, lbl = _node_terms_1x(node, lim, lines)
-                rolled_layers.append((ced, lbl, cur, lim1x, prem1x, share, h_flag))
+                if not layer_counts_in_bound_totals(lines.status, node.get("params") or {}):
+                    continue
+                lim1x, prem1x, our_lim, our_prem, lbl = _node_terms_1x(node, lim, lines)
+                rolled_layers.append((ced, lbl, cur, lim1x, prem1x, our_lim, our_prem, h_flag))
 
         # Never add two currencies one-for-one: each layer is converted to the book currency first.
         from app.services.currency import book_currency, fx_rate
 
-        target = target_currency or book_currency(cur for _, _, cur, _, _, _, _ in rolled_layers)
+        target = target_currency or book_currency(cur for _, _, cur, _, _, _, _, _ in rolled_layers)
 
         u_deployed = 0.0
         u_max_layer = 0.0
         u_max_layer_label = ""
         u_cedent_totals: dict[str, float] = {}
-        for ced, lbl, cur, lim1x, prem1x, share, h_flag in rolled_layers:
+        for ced, lbl, cur, lim1x, prem1x, our_lim, our_prem, h_flag in rolled_layers:
             rate = fx_rate(cur or target, target)
-            lim1x, prem1x = lim1x * rate, prem1x * rate
-            u_deployed += deployed_capital_m(lim1x * share, prem1x * share, is_hedge=h_flag)
+            lim1x, our_lim, our_prem = lim1x * rate, our_lim * rate, our_prem * rate
+            u_deployed += deployed_capital_m(our_lim, our_prem, is_hedge=h_flag)
             if not h_flag:
                 if lim1x > u_max_layer:
                     u_max_layer = lim1x
@@ -3375,11 +3449,12 @@ class ContractStore:
 
             existing_rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
 
-            # Nobody stated a signed line: on an open deal that is "not signed yet", not 100%.
-            unsigned = "signed_line" not in payload.model_fields_set and not signed_line_only(payload)
+            # Rule 1 (`C-05`): None / omitted signedLine on an open deal means "not signed yet / TBD"
+            # (falls back to estimated -> written); explicit 0.0 means 0% signed. Bound deals default to 1.0.
+            unsigned = payload.signed_line is None and not signed_line_only(payload)
+            default_signed_for_create = 1.0 if (payload.signed_line is None and signed_line_only(payload)) else payload.signed_line
             layer_specs = payload.layers
-            if unsigned and payload.estimated_signed_line is None:
-                layer_specs = unsigned_beside_signed(layer_specs, payload.written_line)
+            profile.contract_signed_line_set = not unsigned
             normalized_payload = payload.model_copy(
                 update={
                     "layers": layer_specs,
@@ -3391,7 +3466,7 @@ class ContractStore:
                     "portfolio_snapshot_date": snapshot_date,
                     "profile": profile,
                     "broker": resolved_broker or payload.broker,
-                    **({"signed_line": 0.0} if unsigned else {}),
+                    "signed_line": default_signed_for_create,
                 }
             )
 
@@ -3448,17 +3523,19 @@ class ContractStore:
                 validate_pricing_links_one_to_one(prog_id, graph, all_existing)
                 validate_layer_brokerage(graph)
             # Contract figures that were not sent are worked out once, from the layers that carry
-            # their own. Only when no layer does is the model default used.
+            # their own. Only when no layer does is the model default used (0% on hedges, `H-13.3`).
             sent = payload.model_fields_set
             if payload.contract_brokerage_pct is not None:
                 contract_rate = payload.contract_brokerage_pct
             elif "brokerage_pct" in sent:
                 contract_rate = payload.brokerage_pct
+            elif is_hedge_direction(direction):
+                contract_rate = 0.0
             else:
                 from_layers = _brokerage_from_layers(graph)
                 contract_rate = payload.brokerage_pct if from_layers is None else from_layers
             line_w = None if "written_line" in sent else _average_over_layers(graph, _written_share, lambda n: layer_hundred(n)[0])
-            line_s = None if "signed_line" in sent else _average_over_layers(graph, _placed_share, lambda n: layer_hundred(n)[0])
+            line_s = None if ("signed_line" in sent and payload.signed_line is not None) else _average_over_layers(graph, _placed_share, lambda n: layer_hundred(n)[0])
             validate_global_layer_ids_unique(prog_id, graph, existing_graph_rows=existing_rows)
             migrate_bound_deal_layers(prog_id, graph, normalized_payload.status)
             if normalized_payload.status in BOUND_DEAL_STATUSES and not any_bound_layer(graph, normalized_payload.status):
@@ -3466,8 +3543,11 @@ class ContractStore:
                     f"Cannot create programme '{prog_id}' as Bound: no layer has a Pricing Output "
                     "that prices that same layer on this deal."
                 )
-            if unsigned and line_s:
-                normalized_payload = normalized_payload.model_copy(update={"signed_line": line_s})
+            stored_signed_col = float(
+                normalized_payload.signed_line
+                if normalized_payload.signed_line is not None
+                else (line_s if line_s is not None else 0.0)
+            )
             collateral = (
                 _deal_collateral(normalized_payload)
                 if "collateral_required" not in payload.model_fields_set
@@ -3478,7 +3558,7 @@ class ContractStore:
                 "direction": direction.value,
                 "structure": structure.value,
                 "limit": normalized_payload.limit,
-                "signed_line": normalized_payload.signed_line,
+                "signed_line": stored_signed_col,
                 "rol": normalized_payload.rol,
                 "graph": graph.content_hash,
                 "uplift": uplift.content_hash,
@@ -3510,7 +3590,7 @@ class ContractStore:
                 portfolio_snapshot_date=snapshot_date,
                 hours_clause=normalized_payload.hours_clause,
                 written_line=normalized_payload.written_line,
-                signed_line=normalized_payload.signed_line,
+                signed_line=stored_signed_col,
                 estimated_signed_line=normalized_payload.estimated_signed_line,
                 limit=normalized_payload.limit,
                 attachment=normalized_payload.attachment,
@@ -3538,7 +3618,8 @@ class ContractStore:
             _store_contract_lines(
                 rec,
                 float(normalized_payload.written_line if line_w is None else line_w),
-                float(normalized_payload.signed_line if line_s is None else line_s),
+                stored_signed_col,
+                signed_set=not unsigned,
             )
             if sim_set_id:
                 sync_view_from_sim_set(rec, db.get(SimSetRecord, sim_set_id), activate=True)
@@ -3689,9 +3770,23 @@ class ContractStore:
                             if params.get("contractId") == programme_id:
                                 params["contractId"] = ""
                                 params["layerId"] = ""
+                                params["layerNodeId"] = ""
                                 changed_g = True
                         if changed_g:
+                            # Bump graph & contract version/hashes so caches invalidate cleanly (`H-13.2`).
+                            g_raw["version"] = int(g_raw.get("version") or 1) + 1
+                            g_raw["contentHash"] = canonical_hash({
+                                "nodes": g_raw.get("nodes") or [],
+                                "edges": g_raw.get("edges") or [],
+                            })
                             other.graph_json = json.dumps(g_raw)
+                            other.version = int(other.version or 1) + 1
+                            other.content_hash = canonical_hash({
+                                "programme_id": other.programme_id,
+                                "graph": g_raw["contentHash"],
+                                "version": other.version,
+                            })
+                            other.updated_at = datetime.now(timezone.utc)
                     except Exception:
                         pass
 
@@ -3824,7 +3919,12 @@ class ContractStore:
                 from app.services.audit_trail import note_layers
 
                 note_layers(db, programme_id, graph_before_lines, line_graph)
-            _store_contract_lines(rec, lines["written_line"], lines["signed_line"])
+            _store_contract_lines(
+                rec,
+                lines["written_line"],
+                lines["signed_line"],
+                signed_set=True if "signed_line" in typed_sent else None,
+            )
             if typed_sent:
                 # The shown averages move with the contract line when a layer uses it.
                 counted = _active_rollup_layers(
@@ -3833,7 +3933,7 @@ class ContractStore:
                 weight = sum(l.limit or 0.0 for l in counted)
                 for name in typed_sent:
                     data[name] = (
-                        round(sum((l.limit or 0.0) * getattr(l, name) for l in counted) / weight, 6)
+                        round(sum((l.limit or 0.0) * (getattr(l, name) or 0.0) for l in counted) / weight, 6)
                         if weight > 0
                         else lines[name]
                     )
@@ -3884,6 +3984,7 @@ class ContractStore:
                     next_prof.rarc_total_pct = prev_prof.rarc_total_pct
                     next_prof.contract_written_line = prev_prof.contract_written_line
                     next_prof.contract_signed_line = prev_prof.contract_signed_line
+                    next_prof.contract_signed_line_set = prev_prof.contract_signed_line_set
                     rec.profile_json = next_prof.model_dump_json()
                     _sync_profile_rarc_from_layers(
                         rec,
@@ -4250,7 +4351,11 @@ class ContractStore:
     ) -> ContractFull | None:
         def edit(graph: GraphSpec, rec: ContractRecord) -> GraphSpec:
             before = {n.node_id for n in graph.nodes}
-            add_layer_to_graph(graph, spec, *contract_lines(rec), programme_id=programme_id)
+            cw, cs = contract_lines(rec)
+            prof = _profile_payload(rec.profile_json)
+            eff_cs = None if prof.get("contract_signed_line_set", prof.get("contractSignedLineSet")) is False else cs
+            eff_spec = spec.model_copy(update={"brokerage_pct": None}) if is_hedge_direction(rec.direction) else spec
+            add_layer_to_graph(graph, eff_spec, cw, eff_cs, programme_id=programme_id)
             for node in graph.nodes:
                 if node.node_id not in before and node.node_type in _LAYER_TYPES:
                     node.params = {**node.params, "status": default_new_layer_status(rec.status).value}
@@ -4963,7 +5068,11 @@ class ContractStore:
                     **(
                         {}
                         if req.signed_line is None
-                        else {"contract_written_line": req.signed_line, "contract_signed_line": req.signed_line}
+                        else {
+                            "contract_written_line": req.signed_line,
+                            "contract_signed_line": req.signed_line,
+                            "contract_signed_line_set": True,
+                        }
                     ),
                     "rarc_total_pct": req.rarc_total_pct if req.rarc_total_pct is not None else src_prof.rarc_total_pct,
                     "rate_change_basis": "power-curve",

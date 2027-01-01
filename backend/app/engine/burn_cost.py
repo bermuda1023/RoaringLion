@@ -551,11 +551,20 @@ def _placed_limit_m(programme: ProgrammeDeal, wired: set[str] | None) -> float:
 
 
 def _priced_statements(programme: ProgrammeDeal, statements: list[Any]) -> list[Any]:
-    """Keep layer statements that a Pricing Output on this programme actually prices."""
+    """Keep layer statements that count in programme totals and are priced by a Pricing Output (`H-11.4`)."""
+    from app.services.layer_bind import layer_counts_in_bound_totals
+
+    nodes_by_id = {n.node_id: n for n in programme.graph.nodes}
     wired = pricing_wired_layer_ids(programme.graph, programme.programme_id)
-    if wired is None:
-        return list(statements)
-    return [stmt for stmt in statements if stmt.layer_id in wired]
+    out: list[Any] = []
+    for stmt in statements:
+        if wired is not None and stmt.layer_id not in wired:
+            continue
+        node = nodes_by_id.get(stmt.layer_id)
+        if node is not None and not layer_counts_in_bound_totals(programme.status, node.params or {}):
+            continue
+        out.append(stmt)
+    return out
 
 
 @dataclass(frozen=True)

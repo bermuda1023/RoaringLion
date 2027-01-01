@@ -186,7 +186,14 @@ def _event_subject(
     trial_total = np.bincount(trials, weights=weights, minlength=int(annual.shape[0]))
     denom = trial_total[trials]
     share = np.divide(weights, denom, out=np.zeros(weights.shape, dtype=np.float64), where=denom > 1e-12)
-    return trials, share * annual[trials]
+    ev_subj = share * annual[trials]
+    # Preserve own-table deal losses in trials where Master has $0 (`H-09.3`): without this,
+    # denom == 0 drops that trial's positive annual loss to $0 in market Cat XL pricing.
+    orphan = np.flatnonzero((annual > 1e-12) & (trial_total <= 1e-12))
+    if orphan.size > 0:
+        trials = np.concatenate([trials, orphan.astype(np.int64)])
+        ev_subj = np.concatenate([ev_subj, annual[orphan].astype(np.float64)])
+    return trials, ev_subj
 
 
 def active_book_event_losses(yelt: YeltTable, items: list[dict[str, Any]] | None) -> np.ndarray:
@@ -1104,12 +1111,23 @@ _MULTI_PERIL_ILW_MENU: tuple[tuple[str, str, float, float, float], ...] = (
 )
 
 
-def build_multi_peril_ilw_items(ind_yelt: YeltTable | None) -> list[dict[str, Any]]:
-    """Multi-peril industry-index ILW candidates (100% exact linear variables on the 100k YELT)."""
+def build_multi_peril_ilw_items(
+    ind_yelt: YeltTable | None,
+    *,
+    currency: str = "USD",
+) -> list[dict[str, Any]]:
+    """Multi-peril industry-index ILW candidates (100% exact linear variables on the 100k YELT).
+
+    Limits are FX-converted from USD into `currency` (`H-10.1`) while industry triggers stay in $B USD.
+    """
     if ind_yelt is None or ind_yelt.num_trials == 0:
         return []
+    from app.services.currency import fx_rate
+
+    lim_fx = fx_rate("USD", (currency or "USD").strip().upper() or "USD")
     out: list[dict[str, Any]] = []
-    for rp_key, label, trigger_bn, limit_m, rol in _MULTI_PERIL_ILW_MENU:
+    for rp_key, label, trigger_bn, limit_usd, rol in _MULTI_PERIL_ILW_MENU:
+        limit_m = round(float(limit_usd) * lim_fx, 4)
         ilw_req = IlwPriceRequest(
             name=label,
             industry_sim_set_id=ind_yelt.sim_set_id,
@@ -1203,10 +1221,16 @@ def build_peril_carved_unl_retro_items(
     weights: np.ndarray,
     yelt: YeltTable,
     req: Any,
+    *,
+    currency: str = "USD",
 ) -> list[dict[str, Any]]:
     """Build peril-carved UNL Cat XL / Agg XL retro candidates (e.g. US Wind-only, US Quake-only)."""
     if mat.size == 0:
         return []
+    from app.services.currency import fx_rate
+
+    lim_fx = fx_rate("USD", (currency or "USD").strip().upper() or "USD")
+    step_ccy = RETRO_QUOTE_STEP_M * lim_fx
     curves = _curve_points(req)
     reinstatements, rip_rate = cat_xl_terms(req)
     out: list[dict[str, Any]] = []
@@ -1214,10 +1238,12 @@ def build_peril_carved_unl_retro_items(
         sub = _peril_bucket_subject(items, mat, weights, prefixes)
         if sub.size == 0:
             continue
-        att_10 = snap_quote_m(loss_at_return_period(sub, 10.0))
-        if att_10 < RETRO_QUOTE_STEP_M:
+        raw_att_10 = loss_at_return_period(sub, 10.0)
+        att_10 = round(round(raw_att_10 / max(step_ccy, 1e-6)) * step_ccy, 4) if abs(lim_fx - 1.0) > 1e-9 else snap_quote_m(raw_att_10)
+        if att_10 < step_ccy:
             continue
-        for lim in (10.0, 25.0, 50.0):
+        for lim_usd in (10.0, 25.0, 50.0):
+            lim = round(lim_usd * lim_fx, 4)
             rec = aggregate_recovery(sub, att_10, lim)
             el = float(np.mean(rec))
             if el <= 1e-6:
@@ -1242,7 +1268,8 @@ def build_peril_carved_unl_retro_items(
                     "direction": "EXTERNAL_RETRO",
                     "status": "PLANNED",
                     "current_share": 0.0,
-                    "limit_1x": float(lim),
+                    # Hedge solver limit is 0.0 so hedges do not add to assumed limit caps (`H-11.3`).
+                    "limit_1x": 0.0,
                     "contract_limit_1x": float(lim),
                     "cover_limit_m": float(lim),
                     "prem_1x": deposit,

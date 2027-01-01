@@ -189,23 +189,26 @@ def compute_gross_net_retro_allocation(
         ann_by_prog[prog.programme_id] = vecs["annual"][req.view.value]
         rip_by_prog[prog.programme_id] = vecs["rip"][req.view.value]
 
+    catalog_by_id = link_catalog_for_programmes(programmes, all_programmes)
     fits_by_programme = None
     if req.view == ViewOfRisk.ADJUSTED:
         from app.engine.experience_blend import load_fit_map
 
-        fits_by_programme = load_fit_map(p.programme_id for p in programmes)
-    catalog_by_id = link_catalog_for_programmes(programmes, all_programmes)
+        fits_by_programme = load_fit_map(set(catalog_by_id.keys()) | {p.programme_id for p in programmes})
     # One currency for the whole allocation: the programmes' own when they share one, else the
     # reporting currency at the plan rate. An unknown currency is refused by name.
     from app.services.currency import (
         book_currency,
         book_fx_manifest_entries,
         book_fx_rates,
+        capital_in_currency,
         convert_rollup_entries,
         shown_currency,
     )
 
     currency = book_currency((p.currency for p in programmes), fallback=shown_currency(yelt.currency))
+    # Fund capital is always entered in reporting currency (USD) and restated in book currency (`H-10.2` / Rule 5).
+    eff_capital = capital_in_currency(float(req.total_capital), currency)
     book_fx_rates(programmes, currency)
     alloc_entries = extract_rollup_layers(
         programmes,
@@ -384,21 +387,21 @@ def compute_gross_net_retro_allocation(
     blend_extra = sum(float(m_item["blend_delta"]) for m_item in layer_meta)
     rip_blend_extra = sum(float(m_item["rip_blend_delta"]) for m_item in layer_meta)
     exp_rip = float(np.mean(port_rip)) + rip_blend_extra
-    coll_yield = req.total_capital * req.collateral_yield_pct
-    amf = req.total_capital * req.amf_pct
+    coll_yield = eff_capital * req.collateral_yield_pct
+    amf = eff_capital * req.amf_pct
 
     gross_profit_trial = gross_prem - brokerage_cash + port_rip + rip_blend_extra + coll_yield - amf - gross_port - blend_extra
     net_pre_perf_trial = gross_prem - brokerage_cash + port_rip + rip_blend_extra - retro_prem + coll_yield - amf - net_port - blend_extra
-    hurdle_dollars = req.total_capital * req.perf_hurdle_pct
+    hurdle_dollars = eff_capital * req.perf_hurdle_pct
     perf_fee_trial = np.maximum(net_pre_perf_trial - hurdle_dollars, 0.0) * req.perf_fee_pct
     net_profit_trial = net_pre_perf_trial - perf_fee_trial
 
     # Trapped collateral drag: only positive net losses trap collateral (ILW cash gains trap $0, never negative).
-    trapped_trial = np.minimum(req.total_capital, np.maximum(net_port, 0.0) * req.holdback_buffer_ratio)
+    trapped_trial = np.minimum(eff_capital, np.maximum(net_port, 0.0) * req.holdback_buffer_ratio)
     exp_trapped = float(np.mean(trapped_trial))
-    net_roc_pct = float(np.mean(net_profit_trial / req.total_capital)) * 100.0
-    net_irr_pct = (float(np.mean(net_profit_trial)) / (req.total_capital + exp_trapped)) * 100.0
-    gross_roc_pct = float(np.mean(gross_profit_trial / req.total_capital)) * 100.0
+    net_roc_pct = float(np.mean(net_profit_trial / eff_capital)) * 100.0
+    net_irr_pct = (float(np.mean(net_profit_trial)) / (eff_capital + exp_trapped)) * 100.0
+    gross_roc_pct = float(np.mean(gross_profit_trial / eff_capital)) * 100.0
     expected_net_profit = float(np.mean(net_profit_trial))
     expected_perf_fee = float(np.mean(perf_fee_trial))
     build_lines: list[ProfitBuildUpLine] = []
@@ -412,10 +415,11 @@ def compute_gross_net_retro_allocation(
                 label=label,
                 amount_m=round(amount, 4),
                 rate_pct=None if rate is None else round(rate * 100.0, 4),
-                capital_m=None if rate is None else round(req.total_capital, 4),
+                capital_m=None if rate is None else round(eff_capital, 4),
             )
         )
 
+    cap_mark = "$" if book_currency == "USD" else f"{book_currency} "
     _add_line("grossPremium", "Gross premium", gross_prem)
     _add_line("brokerage", "Brokerage", -brokerage_cash)
     _add_line("rip", "Reinstatement premium", exp_rip)
@@ -423,36 +427,38 @@ def compute_gross_net_retro_allocation(
     _add_line("retroRecovery", "Expected retro recovery", exp_retro_rec)
     _add_line(
         "collateralYield",
-        f"Gross collateral yield on ${req.total_capital:.4g}m capital",
+        f"Gross collateral yield on {cap_mark}{eff_capital:.4g}m capital",
         coll_yield,
         req.collateral_yield_pct,
     )
     _add_line(
         "managementFee",
-        f"Management fee on ${req.total_capital:.4g}m capital",
+        f"Management fee on {cap_mark}{eff_capital:.4g}m capital",
         -amf,
         req.amf_pct,
     )
-    _add_line("expectedLoss", "Expected net loss", -float(np.mean(net_port)) - blend_extra)
+    # Use gross loss alongside `+retroRecovery` so `sum(lines) == expected_net_profit` without
+    # double-counting retro recoveries (`H-11.2`).
+    _add_line("expectedLoss", "Expected gross loss", -float(np.mean(gross_port)) - blend_extra)
     if req.perf_fee_pct:
         _add_line(
             "performanceFee",
             (
                 f"Performance fee {req.perf_fee_pct * 100:.4g}% above "
-                f"{req.perf_hurdle_pct * 100:.4g}% hurdle on ${req.total_capital:.4g}m capital"
+                f"{req.perf_hurdle_pct * 100:.4g}% hurdle on {cap_mark}{eff_capital:.4g}m capital"
             ),
             -expected_perf_fee,
             req.perf_fee_pct,
         )
     profit_build_up = ProfitBuildUp(
         label="Retro profit after fees and retro cost",
-        capital_m=round(req.total_capital, 4),
+        capital_m=round(eff_capital, 4),
         expected_profit_m=round(expected_net_profit, 4),
         lines=build_lines,
     )
 
     waterfall = FundWaterfallSummary(
-        total_capital=round(req.total_capital, 4),
+        total_capital=round(eff_capital, 4),
         gross_premium=round(gross_prem, 4),
         expected_rip=round(exp_rip, 4),
         retro_premium=round(retro_prem, 4),

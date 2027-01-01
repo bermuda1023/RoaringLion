@@ -416,8 +416,31 @@ def _project_existing_deal(
     base_our_prem = 0.0
     proj_our_prem = 0.0
 
+    from app.services.layer_bind import layer_counts_in_bound_totals
+
+    # Skip canvas layers that only feed another programme's Pricing Output (`H-12.4`).
+    foreign_feeders: set[str] = set()
+    own_priced: set[str] = set()
+    nodes_by_id = {n.node_id: n for n in projected.graph.nodes}
+    for px in projected.graph.nodes:
+        if px.node_type != NodeType.PRICING_OUTPUT:
+            continue
+        cid = str(px.params.get("contractId") or "").strip()
+        lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
+        if cid == base_deal.programme_id and lid:
+            own_priced.add(lid)
+        elif cid and cid != base_deal.programme_id:
+            for e in projected.graph.edges:
+                if e.target == px.node_id and e.source in nodes_by_id and nodes_by_id[e.source].node_type in _LAYER_TYPES:
+                    foreign_feeders.add(e.source)
+    foreign_feeders -= own_priced
+
     for idx, node in enumerate(projected.graph.nodes):
         if node.node_type not in _LAYER_TYPES:
+            continue
+        if node.node_id in foreign_feeders:
+            continue
+        if not layer_counts_in_bound_totals(base_deal.status, node.params or {}):
             continue
         lim_key, att_key = _layer_param_keys(node.node_type)
         p = dict(node.params)
@@ -1329,8 +1352,30 @@ def build_variance_layers(deal: ProgrammeDeal | None, planned: ProjectedDealRow 
         )
 
     if deal is not None:
+        from app.services.layer_bind import layer_counts_in_bound_totals
+
+        nodes_by_id = {n.node_id: n for n in deal.graph.nodes}
+        foreign_feeders: set[str] = set()
+        own_priced: set[str] = set()
+        for px in deal.graph.nodes:
+            if px.node_type != NodeType.PRICING_OUTPUT:
+                continue
+            cid = str(px.params.get("contractId") or "").strip()
+            lid = str(px.params.get("layerNodeId") or px.params.get("layerId") or "").strip()
+            if cid == deal.programme_id and lid:
+                own_priced.add(lid)
+            elif cid and cid != deal.programme_id:
+                for e in deal.graph.edges:
+                    if e.target == px.node_id and e.source in nodes_by_id and nodes_by_id[e.source].node_type in _LAYER_TYPES:
+                        foreign_feeders.add(e.source)
+        foreign_feeders -= own_priced
+
         for node in deal.graph.nodes:
             if node.node_type not in _LAYER_TYPES:
+                continue
+            if node.node_id in foreign_feeders:
+                continue
+            if not layer_counts_in_bound_totals(deal.status, node.params or {}):
                 continue
             seen.add(node.node_id)
             ours = layer_our_amount(deal, node)

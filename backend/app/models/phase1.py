@@ -117,6 +117,8 @@ class ProgrammeProfile(CamelModel):
     # to the contract's written and signed line. Set by the server; a profile edit cannot change them.
     contract_written_line: float | None = None
     contract_signed_line: float | None = None
+    # Explicit flag distinguishing an unsigned/TBD open deal (`False`) from an explicit 0% signed line (`True`).
+    contract_signed_line_set: bool | None = None
 
 
 class ContractNoteCreate(CamelModel):
@@ -148,7 +150,7 @@ class RenewProgrammeRequest(CamelModel):
     limit: float | None = None
     attachment: float | None = None
     rol: float | None = None
-    signed_line: float | None = None
+    signed_line: float | None = Field(default=None, ge=0, le=1)
     rarc_total_pct: float | None = None
 
     @field_validator("inception_date")
@@ -183,7 +185,7 @@ class ContractLayer(CamelModel):
     rip_rate: float | None = None
     written_line: float
     estimated_signed_line: float | None = None
-    signed_line: float
+    signed_line: float | None = None
     our_limit: float | None = None
     our_premium: float = 0.0
     # The line every figure of this row is at: signed, else estimated, else written.
@@ -229,9 +231,9 @@ class ContractLayerUpdate(CamelModel):
     reinstatements: float | None = None
     rip_rate: float | None = None
     rol: float | None = None
-    written_line: float | None = None
-    estimated_signed_line: float | None = None
-    signed_line: float | None = None
+    written_line: float | None = Field(default=None, ge=0, le=1)
+    estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
+    signed_line: float | None = Field(default=None, ge=0, le=1)
     brokerage_pct: float | None = None
     rarc_pct: float | None = None
 
@@ -368,9 +370,10 @@ class ContractCreate(CamelModel):
     expiry_date: str | None = "2027-12-31"
     portfolio_snapshot_date: str | None = None
     hours_clause: int = 72
-    written_line: float = 1.0
-    # When it is not sent, an open deal is stored at 0 ("not signed yet") and a signed one at this.
-    signed_line: float = 1.0
+    written_line: float = Field(default=1.0, ge=0, le=1)
+    # Rule 1 (`C-05`): None = not signed yet (TBD, falls back to estimated -> written on open deals);
+    # explicit 0.0 = 0% signed. Bound deals default to 1.0 when omitted.
+    signed_line: float | None = Field(default=None, ge=0, le=1)
     estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
     limit: float = 25.0
     attachment: float = 50.0
@@ -537,6 +540,7 @@ class ContractFull(CamelModel):
     # `signed_line` are the averages over the layers. None only on objects built by hand.
     contract_written_line: float | None = None
     contract_signed_line: float | None = None
+    contract_signed_line_set: bool | None = None
     fronting_fee_pct: float = 0.02
     collateral_required: float = 0.0
     currency: str = "USD"

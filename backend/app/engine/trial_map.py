@@ -31,6 +31,7 @@ it for tables that are already at book length, which it returns as they are.
 from __future__ import annotations
 
 import hashlib
+import math
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Callable, Sequence
@@ -134,22 +135,16 @@ def _event_connected_rp_groups(
             else:
                 parent[ra] = rb
 
-    if _occurrence_sorted(trial_ids, event_ids, day_of_year):
-        t_s, e_s, r_s, d_s = trial_ids, event_ids, rp_ids, day_of_year
+    if _occurrence_sorted(trial_ids, event_ids, None):
+        t_s, e_s, r_s = trial_ids, event_ids, rp_ids
     else:
-        if day_of_year is None:
-            order = np.lexsort((event_ids, trial_ids))
-            d_s = None
-        else:
-            order = np.lexsort((event_ids, day_of_year, trial_ids))
-            d_s = day_of_year[order]
+        order = np.lexsort((event_ids, trial_ids))
         t_s = trial_ids[order]
         e_s = event_ids[order]
         r_s = rp_ids[order]
 
+    # Rule 2: occurrences group strictly on (trial_id, event_id), so a multi-day event links its regions.
     cross = (t_s[1:] == t_s[:-1]) & (e_s[1:] == e_s[:-1]) & (r_s[1:] != r_s[:-1])
-    if d_s is not None:
-        cross &= d_s[1:] == d_s[:-1]
     cross_pos = np.flatnonzero(cross)
     if cross_pos.size > 0:
         uniq = np.asarray(unique_rp_ids, dtype=np.int64)
@@ -1035,15 +1030,20 @@ class _MasterTarget:
         return float(np.sqrt(max(float(self.coefs[1]), 1e-12)))
 
 
+import threading
+
 _MASTER_TARGET_CACHE: OrderedDict[tuple, _MasterTarget] = OrderedDict()
+_MASTER_TARGET_LOCK = threading.Lock()
 
 
 def master_target(master: YeltTable, book_trials: int, master_keys: Sequence[str]) -> _MasterTarget:
     """The master's annual loss over some of its keys, with its normal scores. Cached per master content."""
     cache_key = (str(master.sim_set_id), str(master.content_hash), int(master.losses.size), tuple(master_keys))
-    hit = _MASTER_TARGET_CACHE.get(cache_key)
-    if hit is not None:
-        return hit
+    with _MASTER_TARGET_LOCK:
+        hit = _MASTER_TARGET_CACHE.get(cache_key)
+        if hit is not None:
+            _MASTER_TARGET_CACHE.move_to_end(cache_key)
+            return hit
     _keys, index = _master_key_view(master, book_trials)
     wanted = np.zeros(int(master.rp_ids.max()) + 1, dtype=bool)
     wanted[[index[k] for k in master_keys if k in index]] = True
@@ -1053,9 +1053,11 @@ def master_target(master: YeltTable, book_trials: int, master_keys: Sequence[str
     )[:book_trials]
     score, coefs = _tie_scores(annual)
     hit = _MasterTarget(annual, score.astype(np.float32), coefs)
-    _MASTER_TARGET_CACHE[cache_key] = hit
-    while len(_MASTER_TARGET_CACHE) > 24:
-        _MASTER_TARGET_CACHE.popitem(last=False)
+    with _MASTER_TARGET_LOCK:
+        _MASTER_TARGET_CACHE[cache_key] = hit
+        _MASTER_TARGET_CACHE.move_to_end(cache_key)
+        while len(_MASTER_TARGET_CACHE) > 24:
+            _MASTER_TARGET_CACHE.popitem(last=False)
     return hit
 
 
@@ -1356,30 +1358,74 @@ def _rhos_that_can_hold(
     weight /= weight.max()
 
     def cost(rho: np.ndarray, factor: np.ndarray, wall: float) -> float:
-        return float(np.sum(weight * (rho - want) ** 2) - 2.0 * wall * np.sum(np.log(np.diag(factor))))
+        # Include box log-barriers on (0, want) so every Newton iterate stays strictly inside
+        # BOTH the PSD cone AND the [0, want] box — preventing post-hoc clip from exiting PSD (`H-07.3`).
+        box = 0.0
+        for i in range(g):
+            if want[i] > 1e-12:
+                lo_gap = float(rho[i])
+                hi_gap = float(want[i] - rho[i])
+                if lo_gap <= 0.0 or hi_gap <= 0.0:
+                    return float("inf")
+                box -= wall * (math.log(lo_gap) + math.log(hi_gap))
+        return float(np.sum(weight * (rho - want) ** 2) - 2.0 * wall * np.sum(np.log(np.diag(factor))) + box)
 
-    rho = np.zeros(g)
+    # Start strictly inside (0, want) and inside the PSD cone.
+    rho = np.where(want > 1e-12, 0.5 * want, 0.0)
     factor = inside(rho)
-    if factor is None:  # cannot happen with true correlations
-        return rho
+    while factor is None and float(np.max(rho)) > 1e-9:
+        rho = 0.5 * rho
+        factor = inside(rho)
+    if factor is None:
+        rho = np.zeros(g)
+        factor = inside(rho)
+        if factor is None:  # cannot happen with true correlations
+            return rho
+    active = want > 1e-12
     for wall in 10.0 ** -np.arange(1.0, 7.0):
         for _ in range(30):
             left = np.linalg.inv(spread - np.outer(rho, rho) * t_corr)
             pull = t_corr * rho
             across = pull @ left
-            slope = 2.0 * weight * (rho - want) + 2.0 * wall * (left * t_corr) @ rho
-            bend = 2.0 * np.diag(weight) + 2.0 * wall * (across * across.T + left * (across @ pull.T) + left * t_corr)
+            box_grad = np.zeros(g, dtype=np.float64)
+            box_hess = np.zeros(g, dtype=np.float64)
+            for i in range(g):
+                if active[i]:
+                    lo_gap = max(float(rho[i]), 1e-15)
+                    hi_gap = max(float(want[i] - rho[i]), 1e-15)
+                    box_grad[i] = wall * (1.0 / hi_gap - 1.0 / lo_gap)
+                    box_hess[i] = wall * (1.0 / (hi_gap * hi_gap) + 1.0 / (lo_gap * lo_gap))
+            slope = 2.0 * weight * (rho - want) + 2.0 * wall * (left * t_corr) @ rho + box_grad
+            bend = (
+                2.0 * np.diag(weight)
+                + np.diag(box_hess)
+                + 2.0 * wall * (across * across.T + left * (across @ pull.T) + left * t_corr)
+            )
             step = -np.linalg.solve(bend, slope)
+            step = np.where(active, step, 0.0)
             now, size = cost(rho, factor, wall), 1.0
             while size > 1e-9:
-                factor_new = inside(rho + size * step)
-                if factor_new is not None and cost(rho + size * step, factor_new, wall) <= now:
-                    rho, factor = rho + size * step, factor_new
-                    break
+                cand = rho + size * step
+                if np.all(~active | ((cand > 0.0) & (cand < want))):
+                    factor_new = inside(cand)
+                    if factor_new is not None and cost(cand, factor_new, wall) <= now:
+                        rho, factor = cand, factor_new
+                        break
                 size *= 0.5
             if size <= 1e-9 or float(np.max(np.abs(size * step))) < 1e-5:
                 break
-    return np.clip(rho, 0.0, want) / scale
+    clipped = np.clip(rho, 0.0, want)
+    if inside(clipped) is None:
+        # Safety guarantee: if rounding near the boundary exited the PSD cone, shrink toward 0.
+        lo_a, hi_a = 0.0, 1.0
+        for _ in range(32):
+            mid_a = 0.5 * (lo_a + hi_a)
+            if inside(mid_a * clipped) is not None:
+                lo_a = mid_a
+            else:
+                hi_a = mid_a
+        clipped = lo_a * clipped
+    return clipped / scale
 
 
 def _joint_year_match(
@@ -1873,7 +1919,15 @@ def region_scaling(
     return factor, drift
 
 
-def _apply_year_map(native: YeltTable, year_map: BookYearMap, *, out_id: str, out_name: str, master_hash: str) -> YeltTable:
+def _apply_year_map(
+    native: YeltTable,
+    year_map: BookYearMap,
+    *,
+    out_id: str,
+    out_name: str,
+    master_hash: str,
+    cross_vendor_mapped: bool = True,
+) -> YeltTable:
     """Move whole native years of `native` onto book years with the catalogue map."""
     n = int(native.num_trials)
     book_trials = int(year_map.book_trials)
@@ -1975,6 +2029,7 @@ def _apply_year_map(native: YeltTable, year_map: BookYearMap, *, out_id: str, ou
         region_peril_keys=list(native.region_peril_keys) if native.region_peril_keys else None,
         group_losses=emitted_gl if valid_gl else None,
         peril_vendor_map=dict(native_pvm) if isinstance(native_pvm, dict) and native_pvm else None,
+        cross_vendor_mapped=bool(cross_vendor_mapped),
     )
 
 
@@ -2049,6 +2104,7 @@ def map_cross_vendor_to_master(
         out_id=out_id,
         out_name=out_name,
         master_hash=master.content_hash if master is not None else "",
+        cross_vendor_mapped=bool(master is not None and not same_vendor),
     )
 
 
@@ -2103,22 +2159,24 @@ def _event_ids_count_up(table: YeltTable) -> tuple[bool, bool]:
     Both: a plain count 1, 2, 3, ... of the events, which says nothing of the catalogue. Only
     the first: a part of such a count, or a real list of events that each occur once.
     """
-    t, e = table.trial_ids, table.event_ids.astype(np.int64)
+    t = table.trial_ids
+    e = np.ascontiguousarray(table.event_ids, dtype=np.uint64)
     if not _occurrence_sorted(t, e, None):
         order = np.lexsort((e, t))
         t, e = t[order], e[order]
     if np.any(e[1:] < e[:-1]) or np.any((e[1:] == e[:-1]) & (t[1:] != t[:-1])):
         return False, False  # some event id comes back in a later trial: a real event list
     distinct = 1 + int(np.count_nonzero(e[1:] != e[:-1]))
-    return True, distinct >= 0.5 * (int(e[-1]) - int(e[0]) + 1)
+    span = int(e[-1]) - int(e[0]) + 1
+    return True, distinct >= 0.5 * span
 
 
 def _places_inside_year(table: YeltTable, plain_count: bool) -> np.ndarray | None:
     """Each row's place inside its year when the event ids follow a rule, else None (real ids).
 
     A rule is a plain count, or the year written in the id (year, year*1000+k, k*1000000+year).
-    The place is what the id holds besides the year: k. Ids made by the loader for a file
-    without any start at a place set by the file's content, so they are as good as a real list.
+    Handles both single-decimal-shift tables and multi-peril tables where different region-perils
+    use different decimal shifts (`H-07.1`).
     """
     t, e = table.trial_ids.astype(np.int64), table.event_ids.astype(np.uint64)
     # Blocks are numbered up to 2^27. The low ones are left out: a user's own ids may sit there.
@@ -2133,12 +2191,46 @@ def _places_inside_year(table: YeltTable, plain_count: bool) -> np.ndarray | Non
         np.minimum.at(first, t, e)
         return (e - first[t]).astype(np.int64)
     width = np.uint64(10 ** len(str(max(1, int(table.num_trials) - 1))))
-    for digits in range(16):
-        low = np.uint64(10**digits)
-        year = ((e[some] // low) % width).astype(np.int64)
-        gap = (year - t[some]) % int(width)
-        if np.mean(gap == np.median(gap)) >= 0.9:
-            return ((e // low // width) * low + e % low).astype(np.int64)
+
+    def _match_decimal_rule(t_sub: np.ndarray, e_sub: np.ndarray) -> int | None:
+        if np.unique(t_sub).size < 4:
+            return None
+        for digits in range(16):
+            low = np.uint64(10**digits)
+            year = ((e_sub // low) % width).astype(np.int64)
+            gap = (year - t_sub) % int(width)
+            if np.mean(gap == np.median(gap)) >= 0.9:
+                return digits
+        return None
+
+    global_digits = _match_decimal_rule(t[some], e[some])
+    if global_digits is not None:
+        low = np.uint64(10**global_digits)
+        return ((e // low // width) * low + e % low).astype(np.int64)
+
+    # Multi-peril fallback: check each rp_id separately so mixed shifts (e.g. 60% WS year*1000+k,
+    # 40% CS year*10000+k) are still recognized as year-embedded rule IDs (`H-07.1`).
+    rps = table.rp_ids
+    uniq_rps = np.unique(rps)
+    if uniq_rps.size > 1:
+        matched_rows = 0
+        rp_digits: dict[int, int] = {}
+        for rp_val in uniq_rps.tolist():
+            idx = np.flatnonzero(rps == rp_val)
+            if idx.size < 4:
+                continue
+            sub_idx = idx[np.linspace(0, idx.size - 1, num=min(1024, idx.size)).astype(np.int64)]
+            d_hit = _match_decimal_rule(t[sub_idx], e[sub_idx])
+            if d_hit is not None:
+                rp_digits[int(rp_val)] = d_hit
+                matched_rows += int(idx.size)
+        if matched_rows >= 0.9 * e.size:
+            out_place = np.zeros(e.size, dtype=np.int64)
+            for rp_val, d_hit in rp_digits.items():
+                mask = rps == rp_val
+                low = np.uint64(10**d_hit)
+                out_place[mask] = ((e[mask] // low // width) * low + e[mask] % low).astype(np.int64)
+            return out_place
     return None
 
 

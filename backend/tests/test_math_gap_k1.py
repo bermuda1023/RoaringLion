@@ -150,19 +150,19 @@ def test_tables_have_the_shapes_they_claim():
 
 
 def ref_occurrences(tab: Table, *, per_row: bool = False, use_day: bool = True) -> dict[int, list[list[int]]]:
-    """trial id -> row lists of its occurrences, in occurrence order (day, then first row)."""
+    """trial id -> row lists of its occurrences, grouped strictly on (trial, event_id), ordered by (min_day, first_row)."""
     by_trial: dict[int, dict[tuple, list[int]]] = {}
     for i in range(tab.n):
         if per_row:
-            key = ("row", i, 0)
+            key = ("row", i)
         else:
-            key = (int(tab.event[i]), int(tab.day[i]) if use_day else 0, 0)
+            key = (int(tab.event[i]),)
         by_trial.setdefault(int(tab.trial[i]), {}).setdefault(key, []).append(i)
     out: dict[int, list[list[int]]] = {}
     for t, groups in by_trial.items():
         occs = list(groups.items())
         if not per_row:
-            occs.sort(key=lambda kv: (kv[0][1], kv[1][0]))
+            occs.sort(key=lambda kv: (min(int(tab.day[j]) for j in kv[1]) if use_day else 0, kv[1][0]))
         out[t] = [rows for _key, rows in occs]
     return out
 
@@ -461,20 +461,30 @@ def test_leaving_out_event_ids_is_per_row_and_leaving_out_the_day_merges_days(ki
 
 
 def test_repeat_of_one_event_id_on_two_days_is_two_occurrences():
-    # Trial 1: event 7 on day 10 (two rows, 30 + 30) and again on day 200 (two rows, 25 + 25).
+    # Rule 2: rows sharing (trial, event_id) across days aggregate into ONE multi-day occurrence.
     trial = np.array([1, 1, 1, 1], dtype=np.uint32)
     event = np.array([7, 7, 7, 7], dtype=np.uint64)
     day = np.array([10, 10, 200, 200], dtype=np.uint16)
     loss = np.array([30.0, 30.0, 25.0, 25.0])
     p = {"occ_limit": 100.0, "occ_attachment": 40.0, "reinstatements": 5.0, "placed_share": 1.0}
     ev, ann, mx, _ = rle.eval_occ_xl_yelt(trial, loss, 1, json.dumps(p), event, day)
-    # 60 and 50 against 100 xs 40: 20 + 10, not one 110 loss paying 70.
-    assert ann[0] == pytest.approx(30.0)
-    assert mx[0] == pytest.approx(20.0)
-    assert np.allclose(ev, [10.0, 10.0, 5.0, 5.0])
+    # 30+30+25+25 = 110 against 100 xs 40 -> 70 ceded pro-rata across the four rows.
+    assert ann[0] == pytest.approx(70.0)
+    assert mx[0] == pytest.approx(70.0)
+    assert np.allclose(ev, loss * (70.0 / 110.0))
     _aal, multi_pct, rows = rle.oep_aep_and_rps_rust(trial, loss, 1, [1.0], event, day)
-    assert rows[0][1] == pytest.approx(60.0) and rows[0][2] == pytest.approx(110.0)
-    assert multi_pct == pytest.approx(100.0)
+    assert rows[0][1] == pytest.approx(110.0) and rows[0][2] == pytest.approx(110.0)
+    assert multi_pct == pytest.approx(0.0)
+
+    # Distinct event IDs (e.g. bit-62 tagged repeat hit) remain two separate occurrences: 60 and 50 -> 20 + 10 = 30.
+    sep_event = np.array([7, 7, (1 << 62) | 7, (1 << 62) | 7], dtype=np.uint64)
+    ev2, ann2, mx2, _ = rle.eval_occ_xl_yelt(trial, loss, 1, json.dumps(p), sep_event, day)
+    assert ann2[0] == pytest.approx(30.0)
+    assert mx2[0] == pytest.approx(20.0)
+    assert np.allclose(ev2, [10.0, 10.0, 5.0, 5.0])
+    _aal2, multi_pct2, rows2 = rle.oep_aep_and_rps_rust(trial, loss, 1, [1.0], sep_event, day)
+    assert rows2[0][1] == pytest.approx(60.0) and rows2[0][2] == pytest.approx(110.0)
+    assert multi_pct2 == pytest.approx(100.0)
 
 
 def test_occurrence_order_follows_the_day_not_the_row_position():
@@ -544,7 +554,7 @@ def test_oep_aep_use_occurrence_totals(kind):
             totals = [sum(float(tab.loss[i]) for i in g) for g in groups]
             oep[t - 1] = max([0.0] + totals)
             aep[t - 1] = sum(totals)
-            multi += len(groups) >= 2
+            multi += sum(1 for v in totals if v > 0.0) >= 2
         assert aal == pytest.approx(float(tab.loss.sum()) / tab.num_trials, rel=1e-12)
         assert multi_pct == pytest.approx(100.0 * multi / tab.num_trials, rel=1e-12)
         for (rp, got_oep, got_aep), want_rp in zip(rows, rps):
@@ -570,26 +580,22 @@ def test_retro_cat_xl_batch_collapses_rows_to_occurrences_once(kind):
 
 
 def test_portfolio_ep_splits_take_the_day_into_the_occurrence_key():
+    # Rule 2: portfolio_ep_splits groups strictly on (trial, event_id), so multi-day events aggregate once.
     tab = TABLES["repeat"]
     args = (tab.loss, tab.trial, tab.event, tab.rp, tab.num_trials, [2.0, 10.0], RP_KEYS)
     with_day = json.loads(rle.portfolio_ep_splits(*args, None, tab.day))
     no_day = json.loads(rle.portfolio_ep_splits(*args))
 
-    def largest(use_day):
-        return max(
-            sum(float(tab.loss[i]) for i in g)
-            for groups in ref_occurrences(tab, use_day=use_day).values()
-            for g in groups
-        )
-
-    assert with_day["by_peril"][0]["max_occ"] == pytest.approx(largest(True), rel=1e-9)
-    assert no_day["by_peril"][0]["max_occ"] == pytest.approx(largest(False), rel=1e-9)
-    # The repeat event makes the two keys differ somewhere on the curve.
-    _, mx_day = ref_stream_stats(tab, tab.loss, use_day=True)
-    _, mx_no = ref_stream_stats(tab, tab.loss, use_day=False)
-    assert np.any(mx_no > mx_day + 1e-6)
+    largest = max(
+        sum(float(tab.loss[i]) for i in g)
+        for groups in ref_occurrences(tab, use_day=True).values()
+        for g in groups
+    )
+    assert with_day["by_peril"][0]["max_occ"] == pytest.approx(largest, rel=1e-9)
+    assert no_day["by_peril"][0]["max_occ"] == pytest.approx(largest, rel=1e-9)
+    _, mx = ref_stream_stats(tab, tab.loss, use_day=True)
     for pt in with_day["curve"]:
-        assert pt["oep"] == pytest.approx(_ref_rp(mx_day, pt["return_period"]), rel=1e-9)
+        assert pt["oep"] == pytest.approx(_ref_rp(mx, pt["return_period"]), rel=1e-9)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

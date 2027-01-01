@@ -155,38 +155,44 @@ fn apply_rule_scalar(loss: f64, rp_id: i32, r: &UpliftRule, curve: impl Fn(&Upli
             out = mx;
         }
     }
-    out
+    if out < 0.0 {
+        0.0
+    } else {
+        out
+    }
 }
 
 /// Uplift rules on a loss that is its own occurrence.
 ///
-/// Every severity curve of the rule set reads the same size: the loss as it stood when the
-/// first curve rule of the set was reached (whichever region that rule covers). So two curve
-/// rules never compound through the size. `uplift_occurrence_rows` holds the same rule.
+/// Every severity curve covering this row reads the same size: the loss as it stood when the
+/// first curve rule covering this row was reached. Unrelated curve rules for other region-perils
+/// never freeze the size for this row, and two curve rules covering this row never compound
+/// through the size. `uplift_occurrence_rows` holds the same rule.
 #[inline]
 pub fn apply_uplift_scalar(loss: f64, rp_id: i32, rules: &[UpliftRule]) -> f64 {
-    let (flat, curved) = split_at_first_curve(rules);
-    uplift_scalar(loss, rp_id, flat, curved)
+    uplift_scalar_all(loss, rp_id, rules)
 }
 
-/// The rules before the first curve rule, and that one with all rules after it.
-fn split_at_first_curve(rules: &[UpliftRule]) -> (&[UpliftRule], &[UpliftRule]) {
-    rules.split_at(rules.iter().position(|r| !r.curve_points.is_empty()).unwrap_or(rules.len()))
-}
-
-/// `apply_uplift_scalar` with the rules split once for the whole table.
+/// Apply all rules to a single-row occurrence, snapshotting `curve_size` lazily at the first
+/// curve rule that actually covers `rp_id`.
 #[inline(always)]
-fn uplift_scalar(loss: f64, rp_id: i32, flat: &[UpliftRule], curved: &[UpliftRule]) -> f64 {
+fn uplift_scalar_all(loss: f64, rp_id: i32, rules: &[UpliftRule]) -> f64 {
     if loss <= 0.0 {
         return 0.0;
     }
     let mut out = loss;
-    for r in flat {
-        out = apply_rule_scalar(out, rp_id, r, |_| 1.0);
-    }
-    let curve_size = out;
-    for r in curved {
-        out = apply_rule_scalar(out, rp_id, r, |r| interpolate_curve(curve_size, &r.curve_points));
+    let mut curve_size: Option<f64> = None;
+    for r in rules {
+        if r.region_peril_id != -1 && r.region_peril_id != rp_id {
+            continue;
+        }
+        let curve_f = if r.curve_points.is_empty() {
+            1.0
+        } else {
+            let sz = *curve_size.get_or_insert(out);
+            interpolate_curve(sz, &r.curve_points)
+        };
+        out = apply_rule_scalar(out, rp_id, r, |_| curve_f);
     }
     if out < 0.0 {
         0.0
@@ -650,30 +656,65 @@ pub fn eval_agg_xl_parallel(
     eval_agg_xl_parallel_with_events(trial_ids, None, losses, num_trials, params)
 }
 
-/// Deterministic Knuth multiplicative hash keep-check matching `uplift_frequency.py`.
+/// Deterministic 64-bit SplitMix64 hash keep-check matching `uplift_frequency.py`.
+#[inline]
+fn splitmix64_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 #[inline]
 pub fn frequency_keep_event(event_id: u64, factor: f64) -> bool {
     if factor >= 1.0 - 1e-9 {
         return true;
     }
-    let scaled = factor.clamp(0.05, 1.0);
+    let scaled = factor.clamp(0.0, 1.0);
     let threshold = (scaled * 10_000.0).round_ties_even() as u64;
-    let mixed = event_id.wrapping_mul(2_654_435_761u64) & 0xFFFF_FFFFu64;
-    (mixed % 10_000u64) < threshold
+    (splitmix64_u64(event_id) % 10_000u64) < threshold
+}
+
+/// Deterministic 64-bit occurrence keep-check keyed on `(trial_id, event_id)`, used when an
+/// `event_id` repeats across trials (e.g. ELT-simulated YELTs or rule-numbered tables) so each
+/// occurrence thins independently while multi-region rows of the same occurrence stay together.
+#[inline]
+pub fn frequency_keep_occurrence(trial_id: u32, event_id: u64, factor: f64) -> bool {
+    if factor >= 1.0 - 1e-9 {
+        return true;
+    }
+    let scaled = factor.clamp(0.0, 1.0);
+    let threshold = (scaled * 10_000.0).round_ties_even() as u64;
+    let key = event_id ^ (trial_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (splitmix64_u64(key) % 10_000u64) < threshold
+}
+
+/// True when any `event_id` appears in more than one distinct trial (e.g. ELT-simulated YELTs).
+fn has_cross_trial_event_repeats(trial_ids: &[u32], event_ids: &[u64]) -> bool {
+    let mut seen: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    for (&t, &e) in trial_ids.iter().zip(event_ids.iter()) {
+        if let Some(&prev_t) = seen.get(&e) {
+            if prev_t != t {
+                return true;
+            }
+        } else {
+            seen.insert(e, t);
+        }
+    }
+    false
 }
 
 /// Parallel uplift evaluation across all YELT rows.
 pub fn apply_uplifts_parallel(losses: &[f64], rp_ids: &[i32], rules: &[UpliftRule]) -> Vec<f64> {
-    let (flat, curved) = split_at_first_curve(rules);
     losses
         .par_iter()
         .zip(rp_ids.par_iter())
-        .map(|(&l, &rp)| uplift_scalar(l, rp, flat, curved))
+        .map(|(&l, &rp)| uplift_scalar_all(l, rp, rules))
         .collect()
 }
 
 /// Fused parallel uplift + deterministic frequency thinning in a single memory pass.
-/// Bit-for-bit identical to running `apply_uplifts_parallel` followed by `thin_losses_for_rules`.
+/// Thinning runs before uplift so zeroed rows stay zero.
 pub fn apply_uplifts_and_thin_parallel(
     losses: &[f64],
     event_ids: &[u64],
@@ -695,22 +736,17 @@ pub fn apply_uplifts_and_thin_parallel(
         return apply_uplifts_parallel(losses, rp_ids, rules);
     }
     let n = losses.len();
-    let (flat, curved) = split_at_first_curve(rules);
     (0..n)
         .into_par_iter()
         .map(|i| {
             let rp = rp_ids[i];
-            let mut v = uplift_scalar(losses[i], rp, flat, curved);
-            if v != 0.0 {
-                let eid = event_ids[i];
-                for &(rule_rp, factor) in &thinning_rules {
-                    if (rule_rp == -1 || rule_rp == rp) && !frequency_keep_event(eid, factor) {
-                        v = 0.0;
-                        break;
-                    }
+            let eid = event_ids[i];
+            for &(rule_rp, factor) in &thinning_rules {
+                if (rule_rp == -1 || rule_rp == rp) && !frequency_keep_event(eid, factor) {
+                    return 0.0;
                 }
             }
-            v
+            uplift_scalar_all(losses[i], rp, rules)
         })
         .collect()
 }
@@ -762,19 +798,46 @@ fn uplift_occurrence_rows(
     let live = |j: usize| losses[j] > 0.0;
     size.clear();
     size.resize(nocc, 0.0);
-    let mut size_read = false;
+    let mut occ_size_read = vec![false; nocc];
     for r in rules {
-        if !size_read && !r.curve_points.is_empty() {
-            for j in 0..losses.len() {
-                if live(j) {
-                    size[row_occ[j] as usize] += out[j];
-                }
-            }
-            size_read = true;
-        }
         let covers = |j: usize| live(j) && (r.region_peril_id == -1 || r.region_peril_id == rp_ids[j]);
         if !(0..losses.len()).any(&covers) {
             continue;
+        }
+        // Snapshot `size[o]` lazily only for occurrences that this curve rule actually covers,
+        // so unrelated peril curve rules never freeze the size of other occurrences.
+        if !r.curve_points.is_empty() {
+            let mut any_needed = false;
+            for j in 0..losses.len() {
+                if covers(j) && !occ_size_read[row_occ[j] as usize] {
+                    any_needed = true;
+                    break;
+                }
+            }
+            if any_needed {
+                let mut touched = vec![false; nocc];
+                for j in 0..losses.len() {
+                    if covers(j) {
+                        let o = row_occ[j] as usize;
+                        if !occ_size_read[o] {
+                            touched[o] = true;
+                        }
+                    }
+                }
+                for j in 0..losses.len() {
+                    if live(j) {
+                        let o = row_occ[j] as usize;
+                        if touched[o] {
+                            size[o] += out[j];
+                        }
+                    }
+                }
+                for o in 0..nocc {
+                    if touched[o] {
+                        occ_size_read[o] = true;
+                    }
+                }
+            }
         }
         covered.clear();
         covered.resize(nocc, 0.0);
@@ -812,7 +875,7 @@ fn uplift_occurrence_rows(
                 }
             }
             if count[o] == 1.0 {
-                out[j] = target;
+                out[j] = target.max(0.0);
             } else {
                 let change = target - covered[o];
                 let share = if covered_pos[o] > 0.0 {
@@ -820,7 +883,7 @@ fn uplift_occurrence_rows(
                 } else {
                     1.0 / count[o]
                 };
-                out[j] += change * share;
+                out[j] = (out[j] + change * share).max(0.0);
             }
         }
     }
@@ -856,16 +919,6 @@ pub fn apply_uplifts_and_thin_occurrences(
             rp_ids.len()
         ));
     }
-    if !rules.iter().any(rule_reads_size) {
-        // A loss that is not a number stays one here, and the next term refuses it.
-        return Ok(apply_uplifts_and_thin_parallel(losses, event_ids, rp_ids, rules));
-    }
-    // Below, a row with no positive loss becomes zero, which would hide a NaN.
-    check_finite(losses)?;
-    let tab = SortedTable::new(trial_ids, Some(event_ids), day_of_year, num_trials)?;
-    let ls = tab.sorted_rows(losses);
-    let rps = tab.sorted_rows(rp_ids);
-    let evs = tab.sorted_rows(event_ids);
     let thinning_rules: Vec<(i32, f64)> = rules
         .iter()
         .filter_map(|r| {
@@ -877,7 +930,73 @@ pub fn apply_uplifts_and_thin_occurrences(
             }
         })
         .collect();
-    let (flat, curved) = split_at_first_curve(rules);
+    let use_trial_key = !thinning_rules.is_empty() && has_cross_trial_event_repeats(trial_ids, event_ids);
+
+    if !rules.iter().any(rule_reads_size) {
+        if thinning_rules.is_empty() || !use_trial_key {
+            // A loss that is not a number stays one here, and the next term refuses it.
+            return Ok(apply_uplifts_and_thin_parallel(losses, event_ids, rp_ids, rules));
+        }
+        let out: Vec<f64> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let rp = rp_ids[i];
+                let tr = trial_ids[i];
+                let eid = event_ids[i];
+                for &(rule_rp, factor) in &thinning_rules {
+                    if (rule_rp == -1 || rule_rp == rp) && !frequency_keep_occurrence(tr, eid, factor) {
+                        return 0.0;
+                    }
+                }
+                uplift_scalar_all(losses[i], rp, rules)
+            })
+            .collect();
+        return Ok(out);
+    }
+    // Below, a row with no positive loss becomes zero, which would hide a NaN.
+    check_finite(losses)?;
+    let tab = SortedTable::new(trial_ids, Some(event_ids), day_of_year, num_trials)?;
+    let trs = &*tab.trial_ids;
+    let ls_raw = tab.sorted_rows(losses);
+    let rps = tab.sorted_rows(rp_ids);
+    let evs = tab.sorted_rows(event_ids);
+    // Run frequency thinning BEFORE occurrence severity curves so thinned-out region rows
+    // do not inflate the occurrence total seen by surviving regions' curves.
+    let ls_thinned: Option<Vec<f64>> = if !thinning_rules.is_empty() {
+        Some(
+            (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let v = ls_raw[i];
+                    if v <= 0.0 {
+                        return v;
+                    }
+                    let rp = rps[i];
+                    let eid = evs[i];
+                    let tr = trs[i];
+                    for &(rule_rp, factor) in &thinning_rules {
+                        if rule_rp == -1 || rule_rp == rp {
+                            let keep = if use_trial_key {
+                                frequency_keep_occurrence(tr, eid, factor)
+                            } else {
+                                frequency_keep_event(eid, factor)
+                            };
+                            if !keep {
+                                return 0.0;
+                            }
+                        }
+                    }
+                    v
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let ls: &[f64] = match &ls_thinned {
+        Some(v) => v.as_slice(),
+        None => &ls_raw,
+    };
     let out = eval_rows_trials(
         &tab.groups(),
         n,
@@ -885,26 +1004,10 @@ pub fn apply_uplifts_and_thin_occurrences(
         &|s: usize, e: usize, nocc: usize, row_occ: &[u32], dst: &mut [f64], sc: &mut OccScratch| {
             if nocc == 0 {
                 for (k, d) in dst.iter_mut().enumerate() {
-                    *d = uplift_scalar(ls[s + k], rps[s + k], flat, curved);
+                    *d = uplift_scalar_all(ls[s + k], rps[s + k], rules);
                 }
             } else {
                 uplift_occurrence_rows(&ls[s..e], &rps[s..e], row_occ, nocc, rules, dst, sc);
-            }
-            // Frequency thinning, as in `apply_uplifts_and_thin_parallel`.
-            if !thinning_rules.is_empty() {
-                for (k, d) in dst.iter_mut().enumerate() {
-                    if *d != 0.0 {
-                        let rp = rps[s + k];
-                        for &(rule_rp, factor) in &thinning_rules {
-                            if (rule_rp == -1 || rule_rp == rp)
-                                && !frequency_keep_event(evs[s + k], factor)
-                            {
-                                *d = 0.0;
-                                break;
-                            }
-                        }
-                    }
-                }
             }
         },
     );
@@ -1128,22 +1231,44 @@ pub fn eval_event_order_filter_parallel(
 
 /// Single-period Cascading / Drop-Down Tower.
 ///
-/// Each layer keeps its own attachment and occurrence franchise. A layer drops
-/// only by the limit lower layers have already eroded on earlier events in the
-/// trial, so a retained corridor between the layers stays retained until that
-/// underlying limit is actually used up.
+/// Layers are evaluated bottom-up by ascending `occ_attachment` (ties keep input order).
+/// Each layer drops only by the per-occurrence limit shortfall `(occ_limit - avail_this_occ)`
+/// of lower layers on this occurrence, so:
+/// - Retained corridors stay intact whenever lower layers still have reinstated occurrence limit.
+/// - Exhausting multiple reinstatements never over-drops upper layers by more than a lower layer's
+///   single-occurrence thickness.
+/// - A franchise block on a lower layer still advances the cursor to its effective attachment so
+///   upper layers never drop to ground-up $0.
 pub fn eval_cascading_period(
     losses: &[f64],
     layers: &[OccXlParams],
     out_total_ceded: &mut [f64],
 ) -> (f64, f64, f64) {
     let m = layers.len();
+    if m == 0 {
+        out_total_ceded.fill(0.0);
+        return (0.0, 0.0, 0.0);
+    }
+    // Sort tranches bottom-up by attachment (stable on ties) if out of order.
+    let mut order: Vec<usize> = (0..m).collect();
+    if layers.windows(2).any(|w| w[1].occ_attachment.max(0.0) < w[0].occ_attachment.max(0.0)) {
+        order.sort_by(|&a, &b| {
+            layers[a]
+                .occ_attachment
+                .max(0.0)
+                .total_cmp(&layers[b].occ_attachment.max(0.0))
+                .then_with(|| a.cmp(&b))
+        });
+    }
     let mut cum_used = vec![0.0_f64; m];
-    let annual_caps: Vec<f64> = layers
+    let annual_caps: Vec<f64> = order
         .iter()
-        .map(|p| match p.reinstatements {
-            Some(k) => (1.0 + k.max(0.0)) * p.occ_limit,
-            None => f64::INFINITY,
+        .map(|&idx| {
+            let p = &layers[idx];
+            match p.reinstatements {
+                Some(k) => (1.0 + k.max(0.0)) * p.occ_limit.max(0.0),
+                None => f64::INFINITY,
+            }
         })
         .collect();
     let mut total_ceded = 0.0_f64;
@@ -1154,50 +1279,50 @@ pub fn eval_cascading_period(
         let mut ev_ceded = 0.0_f64;
         let mut eroded_below = 0.0_f64;
         let mut cursor = 0.0_f64;
-        for l in 0..m {
-            let p = &layers[l];
-            let rem_before = if annual_caps[l].is_finite() {
-                (annual_caps[l] - cum_used[l]).max(0.0)
+        for pos in 0..m {
+            let p = &layers[order[pos]];
+            let occ_lim = p.occ_limit.max(0.0);
+            let rem_before = if annual_caps[pos].is_finite() {
+                (annual_caps[pos] - cum_used[pos]).max(0.0)
             } else {
                 f64::INFINITY
             };
-            // E_<l> is limit already eroded by layers below this one, before this event.
-            let eroded_here = if annual_caps[l].is_finite() {
-                (annual_caps[l] - rem_before).max(0.0)
-            } else {
-                0.0
-            };
+            let avail_this_occ = occ_lim.min(rem_before);
+            // Only the missing single-occurrence limit thickness of this layer drops upper layers.
+            let shortfall_here = (occ_lim - avail_this_occ).max(0.0);
             let attachment = p.occ_attachment.max(0.0);
-            let a_eff = if l == 0 {
+            let a_eff = if pos == 0 {
                 attachment
             } else {
                 cursor.max((attachment - eroded_below).max(0.0))
             };
             let franchise_blocks = p.occ_franchise > 0.0 && gross < p.occ_franchise;
             if !franchise_blocks {
-                let avail_this_occ = p.occ_limit.max(0.0).min(rem_before);
                 let in_layer = if avail_this_occ > 1e-12 {
                     (gross - a_eff).clamp(0.0, avail_this_occ)
                 } else {
                     0.0
                 };
                 if in_layer > 0.0 {
-                    let prev_cum = cum_used[l];
-                    cum_used[l] += in_layer;
-                    if p.rip_rate > 0.0 && p.occ_limit > 0.0 {
+                    let prev_cum = cum_used[pos];
+                    cum_used[pos] += in_layer;
+                    if p.rip_rate > 0.0 && occ_lim > 0.0 {
                         let r_cap = match p.reinstatements {
-                            Some(k) => k.max(0.0) * p.occ_limit,
+                            Some(k) => k.max(0.0) * occ_lim,
                             None => f64::INFINITY,
                         };
-                        let newly_r = (cum_used[l].min(r_cap) - prev_cum.min(r_cap)).max(0.0);
+                        let newly_r = (cum_used[pos].min(r_cap) - prev_cum.min(r_cap)).max(0.0);
                         total_rip +=
-                            (newly_r / p.occ_limit) * p.rip_rate * p.deposit_premium * p.placed_share;
+                            (newly_r / occ_lim) * p.rip_rate * p.deposit_premium * p.placed_share;
                     }
                     ev_ceded += in_layer * p.placed_share;
                 }
-                cursor = a_eff + in_layer;
+                cursor = cursor.max(a_eff + in_layer);
+            } else {
+                // Even when franchise blocks this layer, upper layers cannot drop below `a_eff`.
+                cursor = cursor.max(a_eff);
             }
-            eroded_below += eroded_here;
+            eroded_below += shortfall_here;
         }
         out_total_ceded[ev_idx] = ev_ceded;
         total_ceded += ev_ceded;
@@ -1608,11 +1733,69 @@ mod tests {
         // A flat rule in front of the curves is part of the size, one behind the first is not.
         let out = run(&[rule(0, &[], 2.0), rule(0, &curve, 1.0), rule(1, &curve, 1.0)], &[60.0, 60.0], &[0, 1]);
         assert!((out[0] - 120.0 * 1.8).abs() < 1e-12 && (out[1] - 60.0 * 1.8).abs() < 1e-12, "{out:?}");
-        // A lone row follows the same rule as the same loss held as two rows.
+        // An unrelated peril curve rule (rp=1) does NOT freeze size for an rp=0 occurrence:
+        // flat ALL 1.5x runs first (120 -> 180), then rp=0 curve reads size=180 (factor 1.8 -> 324).
         let rules = [rule(1, &curve, 1.0), rule(-1, &[], 1.5), rule(0, &curve, 1.0)];
         let lone = run(&rules, &[120.0], &[0]);
         let split = run(&rules, &[70.0, 50.0], &[0, 0]);
-        assert!((lone[0] - 120.0 * 1.5 * 1.2).abs() < 1e-12, "{lone:?}");
+        assert!((lone[0] - 120.0 * 1.5 * 1.8).abs() < 1e-12, "{lone:?}");
         assert!((split[0] + split[1] - lone[0]).abs() < 1e-12, "{split:?}");
+    }
+
+    #[test]
+    fn test_cascading_reinstatement_corridor_and_franchise_cursor_and_order() {
+        // C-03.1: Layer 1 = 50 xs 50 with 1 reinstatement (cap=100); Layer 2 = 50 xs 120 ($20M corridor).
+        // Event 1 ($100M) uses $50M of L1; Event 2 ($105M) still has $50M of L1 reinstated so L2 must NOT drop into corridor.
+        // Event 3 ($105M) sees L1 exhausted (shortfall=$50M) so L2 drops to $70M (keeping $20M corridor) and pays $35M.
+        let l1 = OccXlParams {
+            occ_limit: 50.0,
+            occ_attachment: 50.0,
+            occ_franchise: 0.0,
+            reinstatements: Some(1.0),
+            rip_rate: 0.0,
+            deposit_premium: 0.0,
+            placed_share: 1.0,
+        };
+        let l2 = OccXlParams {
+            occ_limit: 50.0,
+            occ_attachment: 120.0,
+            occ_franchise: 0.0,
+            reinstatements: Some(0.0),
+            rip_rate: 0.0,
+            deposit_premium: 0.0,
+            placed_share: 1.0,
+        };
+        let mut out_asc = vec![0.0; 3];
+        let mut out_desc = vec![0.0; 3];
+        eval_cascading_period(&[100.0, 105.0, 105.0], &[l1.clone(), l2.clone()], &mut out_asc);
+        eval_cascading_period(&[100.0, 105.0, 105.0], &[l2, l1], &mut out_desc);
+        assert!((out_asc[0] - 50.0).abs() < 1e-9);
+        assert!((out_asc[1] - 50.0).abs() < 1e-9, "corridor breached on event 2: {}", out_asc[1]);
+        assert!((out_asc[2] - 35.0).abs() < 1e-9, "drop-down event 3: {}", out_asc[2]);
+        assert_eq!(out_asc, out_desc, "cascading tower must not depend on input tranche order");
+
+        // C-03.2: Franchise block on exhausted Layer 1 (50 xs 50, franchise 50) must NOT drop Layer 2 (50 xs 100) to $0 ground-up.
+        let f1 = OccXlParams {
+            occ_limit: 50.0,
+            occ_attachment: 50.0,
+            occ_franchise: 50.0,
+            reinstatements: Some(0.0),
+            rip_rate: 0.0,
+            deposit_premium: 0.0,
+            placed_share: 1.0,
+        };
+        let f2 = OccXlParams {
+            occ_limit: 50.0,
+            occ_attachment: 100.0,
+            occ_franchise: 0.0,
+            reinstatements: Some(0.0),
+            rip_rate: 0.0,
+            deposit_premium: 0.0,
+            placed_share: 1.0,
+        };
+        let mut out_fr = vec![0.0; 2];
+        eval_cascading_period(&[100.0, 30.0], &[f1, f2], &mut out_fr);
+        assert!((out_fr[0] - 50.0).abs() < 1e-9);
+        assert!(out_fr[1].abs() < 1e-9, "franchise block dropped L2 to ground-up: {}", out_fr[1]);
     }
 }

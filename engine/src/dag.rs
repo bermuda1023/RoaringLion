@@ -22,9 +22,9 @@ use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::occurrence::{
-    check_finite, check_trial_ids, eval_rows_trials, eval_term_trials, gather, loss_size_rows,
-    max_occurrence_by_trial, scatter_rows, scan_table, stable_trial_perm, uplift_additive_rows, uplift_row, NoStage,
-    OccGrouping, OccScratch,
+    check_finite, check_trial_ids, date_window_rows, eval_rows_trials, eval_term_trials, gather,
+    loss_size_rows, max_occurrence_by_trial, scatter_rows, scan_table, stable_trial_perm,
+    uplift_additive_rows, uplift_row, NoStage, OccGrouping, OccScratch,
 };
 use crate::terms::{
     eval_agg_xl_period, eval_cascading_period, eval_event_order_filter_on,
@@ -233,7 +233,7 @@ impl FusedStage<'_> {
     #[inline]
     fn needs_occurrence(&self) -> bool {
         match self {
-            FusedStage::LossSize { .. } => true,
+            FusedStage::DateWindow { .. } | FusedStage::LossSize { .. } => true,
             FusedStage::Uplift { additive_load, .. } => *additive_load != 0.0,
             _ => false,
         }
@@ -344,6 +344,17 @@ fn apply_fused_stages_trial(
             break;
         }
         match &stages[j] {
+            FusedStage::DateWindow { start_day, end_day } => {
+                date_window_rows(
+                    buf,
+                    &day_of_year[s..s + rows.len()],
+                    row_occ,
+                    nocc,
+                    *start_day,
+                    *end_day,
+                    scratch,
+                );
+            }
             FusedStage::LossSize { min_loss, max_loss } => {
                 loss_size_rows(buf, row_occ, nocc, *min_loss, *max_loss, scratch);
             }
@@ -599,13 +610,29 @@ fn eval_ilw_option(
                 0.0
             };
         }
+        // Attribute annual payout pro-rata across positive rows only so no event payout
+        // exceeds the contractual cap when subtractive combination rows are present.
+        let mut pos_sum = vec![0.0_f64; num_trials];
+        let mut row_cnt = vec![0usize; num_trials];
+        for (&t, &v) in trial_ids.iter().zip(subject.iter()) {
+            if t >= 1 && (t as usize) <= num_trials {
+                let ti = (t - 1) as usize;
+                if v > 0.0 {
+                    pos_sum[ti] += v;
+                }
+                row_cnt[ti] += 1;
+            }
+        }
         for i in 0..n {
             let tr = trial_ids[i];
             if tr >= 1 && (tr as usize) <= num_trials {
                 let ti = (tr - 1) as usize;
-                let t_sum = ann_ind[ti];
-                if t_sum > 1e-12 {
-                    ev[i] = ann[ti] * (subject[i] / t_sum.max(1e-12));
+                if ann[ti] > 0.0 {
+                    if pos_sum[ti] > 1e-12 {
+                        ev[i] = ann[ti] * (subject[i].max(0.0) / pos_sum[ti]);
+                    } else if row_cnt[ti] > 0 {
+                        ev[i] = ann[ti] / (row_cnt[ti] as f64);
+                    }
                 }
             }
         }
@@ -687,6 +714,7 @@ fn plan_needs_grouping(plan: &DagPlan) -> bool {
                     | DagNodeOp::CascadingTower { .. }
                     | DagNodeOp::EventOrderFilter { .. }
                     | DagNodeOp::LossSizeFilter { .. }
+                    | DagNodeOp::DateWindowFilter { .. }
                     | DagNodeOp::IlwOption { .. }
             )
             // An additive uplift load is added once per occurrence.
@@ -938,17 +966,32 @@ fn eval_dag_sorted(
     let mut rip_vecs: Vec<Option<Arc<Vec<f64>>>> = vec![None; n_nodes];
     let mut mx_vecs: Vec<Option<Arc<Vec<f64>>>> = vec![None; n_nodes];
 
-    // Identify nodes whose downstream PassThrough consumers need their `ann`, `rip`, or `mx`.
+    // Propagate demand backwards so PassThrough nodes only ask upstream sources for `ann`,
+    // `rip`, or `mx` when they (or a downstream PassThrough) actually keep that output.
+    // Prevents non-layer 1-edge PassThrough graphs (`!plan_needs_grouping`) from demanding `mx`.
     let mut rip_consumers = vec![0usize; n_nodes];
     let mut ann_consumers = vec![0usize; n_nodes];
     let mut mx_consumers = vec![0usize; n_nodes];
-    for node in &plan.nodes {
+    let mut need_ann: Vec<bool> = plan.nodes.iter().map(|n| n.keep_ann).collect();
+    let mut need_rip: Vec<bool> = plan.nodes.iter().map(|n| n.keep_rip).collect();
+    let mut need_mx: Vec<bool> = plan.nodes.iter().map(|n| n.keep_mx).collect();
+    for nid in (0..n_nodes).rev() {
+        let node = &plan.nodes[nid];
         if let DagNodeOp::PassThrough { .. } = node.op {
             for e in &node.edges {
-                rip_consumers[e.source] += 1;
+                if need_rip[nid] {
+                    rip_consumers[e.source] += 1;
+                    need_rip[e.source] = true;
+                }
                 if node.edges.len() == 1 {
-                    ann_consumers[e.source] += 1;
-                    mx_consumers[e.source] += 1;
+                    if need_ann[nid] {
+                        ann_consumers[e.source] += 1;
+                        need_ann[e.source] = true;
+                    }
+                    if need_mx[nid] {
+                        mx_consumers[e.source] += 1;
+                        need_mx[e.source] = true;
+                    }
                 }
             }
         }
@@ -1014,11 +1057,8 @@ fn eval_dag_sorted(
                         }
                     }
                 }
-                for v in &mut comb {
-                    if *v < 0.0 {
-                        *v = 0.0;
-                    }
-                }
+                // Keep signed row contributions intact until `eval_term_trials` sums each
+                // occurrence, so multi-edge and weighted inputs match 1-edge COMBINATION.
                 StreamRef::Owned(Arc::new(comb))
             } else {
                 StreamRef::Borrowed(base_losses)
@@ -1159,7 +1199,16 @@ fn eval_dag_sorted(
                                 }
                             }
                         }
-                        if !is_combination {
+                        let keep_signed = is_combination
+                            || matches!(
+                                node.op,
+                                DagNodeOp::IlwOption { .. }
+                                    | DagNodeOp::LossSizeFilter { .. }
+                                    | DagNodeOp::EventOrderFilter { .. }
+                                    | DagNodeOp::DateWindowFilter { .. }
+                                    | DagNodeOp::Uplift { .. }
+                            );
+                        if !keep_signed {
                             for v in &mut comb {
                                 if *v < 0.0 {
                                     *v = 0.0;
@@ -1272,7 +1321,43 @@ fn eval_dag_sorted(
                     let src_s = combined_ref.as_ref().unwrap().as_slice();
                     let sd = *start_day;
                     let ed = *end_day;
-                    let filtered: Vec<f64> = if sd <= ed {
+                    let filtered: Vec<f64> = if let Some(grp) = grouping {
+                        eval_rows_trials(
+                            grp,
+                            n_rows,
+                            parallel_inner,
+                            &|s: usize,
+                              e: usize,
+                              nocc: usize,
+                              row_occ: &[u32],
+                              dst: &mut [f64],
+                              sc: &mut OccScratch| {
+                                dst.copy_from_slice(&src_s[s..e]);
+                                if nocc == 0 {
+                                    for (v, &d) in dst.iter_mut().zip(day_of_year[s..e].iter()) {
+                                        let ok = if sd <= ed {
+                                            (sd..=ed).contains(&d)
+                                        } else {
+                                            d >= sd || d <= ed
+                                        };
+                                        if !ok {
+                                            *v = 0.0;
+                                        }
+                                    }
+                                } else {
+                                    date_window_rows(
+                                        dst,
+                                        &day_of_year[s..e],
+                                        row_occ,
+                                        nocc,
+                                        sd,
+                                        ed,
+                                        &mut sc.totals,
+                                    );
+                                }
+                            },
+                        )
+                    } else if sd <= ed {
                         src_s
                             .iter()
                             .zip(day_of_year.iter())
@@ -2314,5 +2399,81 @@ mod tests {
             }
             assert!(find(&fused.annual, "occ").iter().any(|&a| a > 0.0));
         }
+    }
+
+    #[test]
+    fn test_non_layer_passthrough_without_keep_mx_does_not_crash() {
+        // C-02 regression: LossSource -> PassThrough with keep_mx=false has !plan_needs_grouping.
+        let plan = DagPlan {
+            nodes: vec![
+                DagNodePlan {
+                    node_id: "src".into(),
+                    edges: vec![],
+                    op: DagNodeOp::LossSource {
+                        zero: false,
+                        allowed_rp_ids: None,
+                        external_idx: None,
+                    },
+                    keep_ann: false,
+                    keep_rip: false,
+                    keep_ev: false,
+                    keep_mx: false,
+                },
+                DagNodePlan {
+                    node_id: "out".into(),
+                    edges: vec![DagEdgePlan {
+                        source: 0,
+                        sign: 1.0,
+                        weight: 1.0,
+                    }],
+                    op: DagNodeOp::PassThrough {
+                        is_combination: false,
+                        empty_is_zero: false,
+                    },
+                    keep_ann: true,
+                    keep_rip: false,
+                    keep_ev: true,
+                    keep_mx: false,
+                },
+            ],
+        };
+        let out = eval_dag_core(&plan, &[1, 2], &[10, 20], &[100, 200], &[0, 0], &[15.0, 25.0], 2, &[], false)
+            .expect("non-layer PassThrough with keep_mx=false must not crash");
+        assert_close(find(&out.annual, "out"), &[15.0, 25.0], "passthrough annual");
+        assert_close(find(&out.events, "out"), &[15.0, 25.0], "passthrough events");
+    }
+
+    #[test]
+    fn test_aggregate_ilw_caps_event_payout_with_negative_rows() {
+        // H-06.1 regression: subject [-50, +150] (sum = 100) into cap=20 must emit [0, 20], never [-10, +30].
+        let plan = DagPlan {
+            nodes: vec![
+                test_node(
+                    "src",
+                    DagNodeOp::LossSource {
+                        zero: false,
+                        allowed_rp_ids: None,
+                        external_idx: None,
+                    },
+                    None,
+                    false,
+                ),
+                test_node(
+                    "ilw",
+                    DagNodeOp::IlwOption {
+                        trigger: 50.0,
+                        exhaustion: 100.0,
+                        cap: 20.0,
+                        trigger_type: "AGGREGATE".into(),
+                    },
+                    Some(0),
+                    true,
+                ),
+            ],
+        };
+        let out = eval_dag_core(&plan, &[1, 1], &[10, 20], &[100, 200], &[0, 0], &[-50.0, 150.0], 1, &[], false).unwrap();
+        assert_close(find(&out.annual, "ilw"), &[20.0], "agg ilw annual");
+        assert_close(find(&out.events, "ilw"), &[0.0, 20.0], "agg ilw events");
+        assert_close(find(&out.occurrence, "ilw"), &[20.0], "agg ilw max_occ <= cap");
     }
 }

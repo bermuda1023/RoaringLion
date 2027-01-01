@@ -38,6 +38,7 @@ import logging
 import math
 import os
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -311,8 +312,16 @@ def _save_occurrences(path: Path, occ: dict[str, np.ndarray]) -> None:
     Call it with `_occ_write_lock(path)` held: a temporary file of this path that is
     found here was then left behind by a process that died, and is removed.
     """
+    # Only clean up abandoned temporary files when we have an OS file lock (POSIX fcntl) or
+    # when the temp file is clearly stale (> 1 hour old) so Windows multi-process writers never
+    # unlink each other's in-flight temp parquet files (`H-03.3`).
+    now_ts = time.time() if "time" in globals() else 0.0
     for left_over in path.parent.glob(f".{glob.escape(path.name)}.*.tmp"):
-        left_over.unlink(missing_ok=True)
+        try:
+            if fcntl is not None or (now_ts > 0.0 and (now_ts - left_over.stat().st_mtime) > 3600.0):
+                left_over.unlink(missing_ok=True)
+        except OSError:
+            pass
     n = int(len(occ["trial_id"]))
     writer = None
     tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -652,74 +661,80 @@ def elt_input_warnings(
     return out, report
 
 
-def _repeat_days(trials_sorted: np.ndarray, day: int, event_id: int, rate: float) -> np.ndarray:
-    """Day of year for each hit of one event (`trials_sorted` ascending).
+def _splitmix64_scalar(x: int) -> int:
+    z = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
 
-    The first hit in a trial keeps the catalogue day. Each repeat in the same trial
-    walks forward one day at a time to day 365, then backward from the day before
-    the catalogue day, so every occurrence has its own (trial, EventID, day).
+
+def _repeat_event_id(eid: int, rep: int) -> int:
+    """Bit-62 tagged synthetic event ID for repeat compound-Poisson hits in one trial (`H-01.2`).
+
+    Matches `engine/src/elt.rs::repeat_event_id`: `rep == 0` keeps `eid`, repeat hits stay
+    positive in signed `i64` and keep the true catalogue `day_of_year` intact.
     """
+    if rep == 0:
+        return eid
+    if eid < (1 << 46) and rep < (1 << 16):
+        return (1 << 62) | (rep << 46) | eid
+    mixed = _splitmix64_scalar(eid ^ ((rep * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF))
+    return (mixed & ((1 << 62) - 1)) | (1 << 62)
+
+
+def _repeat_event_ids(trials_sorted: np.ndarray, event_id: int) -> np.ndarray:
+    """Per-hit event IDs for sorted trials of one event (distinct for repeat hits in a trial)."""
     n = int(len(trials_sorted))
     idx = np.arange(n, dtype=np.int64)
     new_trial = np.ones(n, dtype=bool)
     new_trial[1:] = trials_sorted[1:] != trials_sorted[:-1]
     rep = idx - np.maximum.accumulate(np.where(new_trial, idx, 0))
-    fwd = 365 - day if day < 365 else 0
-    base = min(day, 366)
-    out = np.where(rep <= fwd, day + rep, base - (rep - fwd))
-    if np.any(out < 1):
-        raise ValueError(
-            f"ELT EventID {event_id} (annual rate {rate:g}) lands more than 365 times in one "
-            "simulated year. Each occurrence needs its own day of year, so one event "
-            "can occur at most 365 times a year. Lower the rate or split the event."
-        )
-    return out.astype(np.uint16)
+    out = np.full(n, int(event_id), dtype=np.uint64)
+    repeat_pos = np.flatnonzero(rep > 0)
+    for pos in repeat_pos.tolist():
+        out[pos] = _repeat_event_id(int(event_id), int(rep[pos]))
+    return out
 
 
 def _tie_probabilities(sdi: np.ndarray, sdc: np.ndarray) -> np.ndarray:
     """How often each row of a multi-row event follows the event-wide shock.
 
-    Same rule and same solve as `tie_probabilities` in engine/src/elt.rs: with
-    probabilities `q`, the cross part of the variance of the event total is
-    `(sum q s)^2 - sum (q s)^2` with `s = StdDevI + StdDevC`, and `q` is picked so
-    that the SD of the total is `sqrt(sum StdDevI^2) + sum StdDevC`.
+    Matches `tie_probabilities` in `engine/src/elt.rs`: parameterizes
+    `q_j(t) = w_j + t * (1 - w_j)` with `w_j = StdDevC_j / (StdDevI_j + StdDevC_j)` on
+    `t in [0, 1]` so fully-correlated rows continuously stay at `q = 1.0` without cliffs and
+    mostly-independent rows are never hijacked to `q = 1.0` (`H-02`).
     """
     s = sdi + sdc
-    out = np.zeros(len(s), dtype=np.float64)
+    w = np.where(s > 0.0, np.clip(sdc / np.where(s > 0.0, s, 1.0), 0.0, 1.0), 0.0)
+    out = w.copy()
+    sum_s = float(np.sum(s))
     sum_s2 = float(np.sum(s * s))
-    target_sd = math.sqrt(float(np.sum(sdi * sdi))) + float(np.sum(sdc))
+    sum_c = float(np.sum(sdc))
+    target_sd = math.sqrt(float(np.sum(sdi * sdi))) + sum_c
     want = target_sd * target_sd - sum_s2
-    most = float(np.sum(s)) ** 2 - sum_s2
-    if not most > 0.0 or not want > 1e-12 * sum_s2:
+    most = sum_s * sum_s - sum_s2
+    if not (most > 0.0) or not (sum_c > 0.0):
         return out
     if want >= most * (1.0 - 1e-12):
         out[s > 0.0] = 1.0
         return out
-    has_c = (s > 0.0) & (sdc > 0.0)
-    lnw = np.full(len(s), -np.inf)
-    lnw[has_c] = np.log(np.minimum(sdc[has_c] / s[has_c], 1.0))
 
-    def q_at(x: float) -> np.ndarray:
-        q = np.zeros(len(s), dtype=np.float64)
-        if x <= 1.0:
-            q[has_c & (lnw >= 0.0)] = 1.0
-            part = has_c & (lnw < 0.0)
-            if x > 0.0:
-                q[part] = np.exp(lnw[part] * (1.0 - x) / x)
-        else:
-            q[has_c] = 1.0
-            q[(s > 0.0) & ~has_c] = x - 1.0
-        return q
+    def cross_at(t: float) -> float:
+        q = np.where(s > 0.0, w + t * (1.0 - w), 0.0)
+        qs = q * s
+        return float(np.sum(qs)) ** 2 - float(np.sum(qs * qs))
 
-    lo, hi = 0.0, 2.0
-    for _ in range(48):
+    if cross_at(0.0) >= want:
+        return out
+    lo, hi = 0.0, 1.0
+    for _ in range(52):
         mid = 0.5 * (lo + hi)
-        qs = q_at(mid) * s
-        if float(np.sum(qs)) ** 2 - float(np.sum(qs * qs)) < want:
+        if cross_at(mid) < want:
             lo = mid
         else:
             hi = mid
-    return np.clip(q_at(0.5 * (lo + hi)), 0.0, 1.0)
+    t = 0.5 * (lo + hi)
+    return np.where(s > 0.0, np.clip(w + t * (1.0 - w), 0.0, 1.0), 0.0)
 
 
 def _simulate_elt_python_fallback(
@@ -847,7 +862,7 @@ def _simulate_elt_python_fallback(
                 event_occ = {
                     "trial_id": trials,
                     "event_id": np.full(total, eid, dtype=np.uint64),
-                    "day_of_year": _repeat_days(trials, day, eid, rate),
+                    "day_of_year": np.full(total, day, dtype=np.uint16),
                     "z_corr": rng.normal(size=total),
                 }
                 new_occ_parts.append(event_occ)
@@ -855,6 +870,7 @@ def _simulate_elt_python_fallback(
         total = int(len(event_occ["trial_id"]))
         if total == 0:
             continue
+        out_ev_occ = _repeat_event_ids(event_occ["trial_id"], eid)
 
         # Per-row Beta, and the SD each row will really have.
         k = len(rows)
@@ -922,7 +938,7 @@ def _simulate_elt_python_fallback(
                     z = np.where(follows, event_occ["z_corr"], z_i)
                 sev = np.minimum(cap_used * _beta_ppf(_norm_cdf(z), a, b), cap_used)
             t_parts.append(event_occ["trial_id"])
-            e_parts.append(event_occ["event_id"])
+            e_parts.append(out_ev_occ)
             d_parts.append(event_occ["day_of_year"])
             r_parts.append(np.full(total, int(rp_ids[i]), dtype=np.int32))
             l_parts.append(sev)
@@ -1136,24 +1152,12 @@ def simulate_elt_arrays_to_yelt(
     out_rp_ids = np.ascontiguousarray(yelt_parts[3], dtype=np.int32)
     losses = np.ascontiguousarray(yelt_parts[4], dtype=np.float64)
 
-    if repeat_days == REPEAT_CATALOGUE_DAY:
-        at_catalogue = np.ones(len(losses), dtype=bool)
-        if assigned_days is not None:
-            made_up = np.asarray(assigned_days, dtype=bool)
-            if made_up.shape != ev_arr.shape:
-                raise ValueError("assigned_days must have one value per ELT row.")
-            at_catalogue = np.isin(out_event_ids, ev_arr[made_up])
-        if np.any(at_catalogue):
-            day_of_year = day_of_year.copy()
-            day_of_year[at_catalogue] = elt_days[np.searchsorted(elt_events, out_event_ids[at_catalogue])]
-            order = np.lexsort((losses, out_rp_ids, out_event_ids, day_of_year, trial_ids))
-            trial_ids = np.ascontiguousarray(trial_ids[order])
-            out_event_ids = np.ascontiguousarray(out_event_ids[order])
-            day_of_year = np.ascontiguousarray(day_of_year[order])
-            out_rp_ids = np.ascontiguousarray(out_rp_ids[order])
-            losses = np.ascontiguousarray(losses[order])
-    elif repeat_days != REPEAT_OWN_DAY:
+    if repeat_days not in (REPEAT_OWN_DAY, REPEAT_CATALOGUE_DAY):
         raise ValueError(f"repeat_days must be '{REPEAT_OWN_DAY}' or '{REPEAT_CATALOGUE_DAY}'.")
+    if assigned_days is not None:
+        made_up = np.asarray(assigned_days, dtype=bool)
+        if made_up.shape != ev_arr.shape:
+            raise ValueError("assigned_days must have one value per ELT row.")
 
     existing_occ = None
     gc.collect()
@@ -1307,14 +1311,16 @@ def simulate_elt_to_yelt(
 def reconcile_area_yelt_to_portfolio_all(
     area_yelt: YeltTable,
     all_yelt: YeltTable,
+    *,
+    area_caps: dict[tuple[int, int], float] | None = None,
 ) -> YeltTable:
     """Scale area-level losses so `sum(areas) == portfolio ALL` on every matching occurrence.
 
-    An occurrence is `(trial_id, event_id, day_of_year)`, so two hits of one event in
-    one trial are scaled one by one, each to its own ALL loss.
-
-    Guarantees that breaking a deal into state/area ELTs never introduces portfolio tail
-    variance drift relative to the vendor's portfolio-level `ALL` ELT.
+    An occurrence is `(trial_id, event_id)`, so two repeat hits of one event in one trial
+    (distinguished by bit-62 tagged `repeat_event_id`) are scaled independently without
+    breaking on mixed days (`H-01.3`). When `area_caps` (mapping `(base_event_id, rp_id) ->
+    max_exposure`) is supplied, water-filling ensures no reconciled state loss ever breaches
+    100% of its Exposure TIV (`H-03.1`).
     """
     if len(area_yelt.losses) == 0 or len(all_yelt.losses) == 0:
         return area_yelt
@@ -1334,31 +1340,88 @@ def reconcile_area_yelt_to_portfolio_all(
             dtype=np.float64,
         )
     else:
-        all_totals: dict[tuple[int, int, int], float] = {}
-        for t_id, e_id, d_id, loss in zip(
-            all_yelt.trial_ids.tolist(), all_yelt.event_ids.tolist(),
-            all_yelt.day_of_year.tolist(), all_yelt.losses.tolist(),
+        all_totals: dict[tuple[int, int], float] = {}
+        for t_id, e_id, loss in zip(
+            all_yelt.trial_ids.tolist(), all_yelt.event_ids.tolist(), all_yelt.losses.tolist()
         ):
-            occ = (int(t_id), int(e_id), int(d_id))
+            occ = (int(t_id), int(e_id))
             all_totals[occ] = all_totals.get(occ, 0.0) + float(loss)
 
-        area_totals: dict[tuple[int, int, int], float] = {}
-        for t_id, e_id, d_id, loss in zip(
-            area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist(),
-            area_yelt.day_of_year.tolist(), area_yelt.losses.tolist(),
+        area_totals: dict[tuple[int, int], float] = {}
+        area_counts: dict[tuple[int, int], int] = {}
+        for t_id, e_id, loss in zip(
+            area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist(), area_yelt.losses.tolist()
         ):
-            occ = (int(t_id), int(e_id), int(d_id))
+            occ = (int(t_id), int(e_id))
             area_totals[occ] = area_totals.get(occ, 0.0) + float(loss)
+            area_counts[occ] = area_counts.get(occ, 0) + 1
 
         scaled = np.array(area_yelt.losses, dtype=np.float64, copy=True)
-        for idx, (t_id, e_id, d_id) in enumerate(zip(
-            area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist(), area_yelt.day_of_year.tolist()
-        )):
-            occ = (int(t_id), int(e_id), int(d_id))
+        for idx, (t_id, e_id) in enumerate(zip(area_yelt.trial_ids.tolist(), area_yelt.event_ids.tolist())):
+            occ = (int(t_id), int(e_id))
             target = all_totals.get(occ)
+            if target is None:
+                continue
             denom = area_totals.get(occ, 0.0)
-            if target is not None and denom > 1e-15:
+            if denom > 1e-15:
                 scaled[idx] *= target / denom
+            elif target > 0.0:
+                cnt = area_counts.get(occ, 0)
+                if cnt > 0:
+                    scaled[idx] = target / float(cnt)
+
+    # Water-filling Exposure cap enforcement (`H-03.1`): if scaling pushed any state above
+    # its Exposure cap, clamp that state to its cap and redistribute the excess pro-rata across
+    # uncapped sibling states in the same (trial_id, event_id) occurrence.
+    if area_caps:
+        occ_rows: dict[tuple[int, int], list[int]] = {}
+        t_list = area_yelt.trial_ids.tolist()
+        e_list = area_yelt.event_ids.tolist()
+        r_list = area_yelt.rp_ids.tolist()
+        over_occs: set[tuple[int, int]] = set()
+        for idx in range(len(scaled)):
+            ev_raw = int(e_list[idx])
+            base_ev = ev_raw & ((1 << 46) - 1) if (ev_raw & (1 << 62)) else ev_raw
+            cap = area_caps.get((base_ev, int(r_list[idx])))
+            if cap is not None and cap > 0.0 and scaled[idx] > cap + 1e-12:
+                over_occs.add((int(t_list[idx]), ev_raw))
+        if over_occs:
+            for idx in range(len(scaled)):
+                key = (int(t_list[idx]), int(e_list[idx]))
+                if key in over_occs:
+                    occ_rows.setdefault(key, []).append(idx)
+            for (_t_id, ev_raw), idxs in occ_rows.items():
+                base_ev = ev_raw & ((1 << 46) - 1) if (ev_raw & (1 << 62)) else ev_raw
+                target = float(sum(scaled[i] for i in idxs))
+                caps = [area_caps.get((base_ev, int(r_list[i]))) for i in idxs]
+                vals = [float(scaled[i]) for i in idxs]
+                locked = [False] * len(idxs)
+                for _ in range(len(idxs) + 1):
+                    excess = 0.0
+                    changed = False
+                    for j, (v, c) in enumerate(zip(vals, caps)):
+                        if not locked[j] and c is not None and c > 0.0 and v > c + 1e-12:
+                            excess += v - c
+                            vals[j] = c
+                            locked[j] = True
+                            changed = True
+                    if not changed or excess <= 1e-12:
+                        break
+                    free = [j for j in range(len(idxs)) if not locked[j]]
+                    if not free:
+                        break
+                    free_sum = sum(vals[j] for j in free)
+                    if free_sum > 1e-15:
+                        for j in free:
+                            vals[j] += excess * (vals[j] / free_sum)
+                    else:
+                        share = excess / float(len(free))
+                        for j in free:
+                            vals[j] += share
+                # Final safety clamp against individual caps
+                for j, i in enumerate(idxs):
+                    c = caps[j]
+                    scaled[i] = min(vals[j], c) if (c is not None and c > 0.0) else vals[j]
 
     chash = canonical_hash({
         "sim_set_id": area_yelt.sim_set_id,

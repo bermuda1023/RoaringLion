@@ -186,14 +186,15 @@ describe('fund capital is typed in dollars', () => {
     expect(screen.getByLabelText('Target Pro-Forma Capital ($M)')).toBeTruthy();
   });
 
-  it('says beside the optimizer box that the optimizer reads the number in the book currency', async () => {
+  it('says beside the optimizer box that Fund Capital is entered in USD ($M) and converted to the book currency', async () => {
     const page = { layers: [], statusCounts: [], includedStatuses: [], defaultStatuses: [], programmeIds: [], matchedProgrammes: 0, offset: 0, limit: 25, currency: 'EUR' };
     serve({ '/api/optimizer/baseline': { currency: 'EUR', constraintEvaluations: [] }, '/api/optimizer/layers': [], '/api/optimizer/candidates': page });
     show(<PortfolioOptimizer />);
     fireEvent.click(await screen.findByRole('button', { name: '1. Optimization Config' }));
     const note = await screen.findByTestId('fund-capital-currency-note');
-    expect(note.textContent).toContain('Read here in EUR');
-    expect(screen.getByLabelText(/Fund Capital \(EUR M\)/)).toBeTruthy();
+    expect(note.textContent).toContain('Entered in USD ($M)');
+    expect(note.textContent).toContain('EUR');
+    expect(screen.getByLabelText(/Fund Capital \(\$M\)/)).toBeTruthy();
   });
 });
 
