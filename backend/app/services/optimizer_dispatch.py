@@ -42,6 +42,7 @@ from app.engine.retro_market import RETRO_ENGINE_REV
 from app.engine.sim_generator import YeltTable, generate_synthetic_sim_set
 from app.models.domain import ProgrammeDeal
 from app.models.enums import NodeType, ViewOfRisk
+from app.services.http_worker import WorkerPayloadError
 from app.services.lineage import LineageRegistry
 from app.engine.experience_blend import (
     bind_experience_fits,
@@ -287,7 +288,7 @@ def decode_yelt(spec: dict[str, Any], *, env: Mapping[str, str] | None = None) -
         if not is_industry:
             table = generate_synthetic_sim_set(num_trials=num_trials)
             if table.content_hash != content_hash:
-                raise ValueError(
+                raise WorkerPayloadError(
                     f"Built-in synthetic YELT hash mismatch for {sim_set_id}: "
                     f"expected {content_hash}, got {table.content_hash}"
                 )
@@ -308,7 +309,7 @@ def decode_yelt(spec: dict[str, Any], *, env: Mapping[str, str] | None = None) -
             _remote_cache_put((_BUILTIN_BASE_SIM_ID, num_trials, base_table.content_hash), base_table)
         ind_table = build_aligned_industry_catalog(base_table)
         if ind_table.content_hash != content_hash:
-            raise ValueError(
+            raise WorkerPayloadError(
                 f"Built-in industry YELT hash mismatch for {sim_set_id}: "
                 f"expected {content_hash}, got {ind_table.content_hash}"
             )
@@ -320,7 +321,7 @@ def decode_yelt(spec: dict[str, Any], *, env: Mapping[str, str] | None = None) -
 
         sim_set_id = str(spec.get("sim_set_id") or "").strip()
         if not sim_set_id or not _SAFE_SIM_ID_RE.match(sim_set_id):
-            raise ValueError(f"Invalid shared Parquet sim_set_id: '{sim_set_id}'.")
+            raise WorkerPayloadError(f"Invalid shared Parquet sim_set_id: '{sim_set_id}'.")
         raw_rel = str(spec.get("parquet_rel_path") or "").strip()
         rel_p = Path(raw_rel)
         if (
@@ -331,15 +332,15 @@ def decode_yelt(spec: dict[str, Any], *, env: Mapping[str, str] | None = None) -
             or rel_p.parts[0] != "sim_sets"
             or rel_p.name != f"{sim_set_id}.parquet"
         ):
-            raise ValueError(f"Invalid shared Parquet reference path: '{raw_rel}'.")
+            raise WorkerPayloadError(f"Invalid shared Parquet reference path: '{raw_rel}'.")
         shared_root = worker_shared_data_dir(env).resolve()
         raw_dir = shared_root / "sim_sets"
         raw_target = shared_root / rel_p
         if raw_dir.is_symlink() or raw_target.is_symlink():
-            raise ValueError(f"Symlink shared Parquet reference is not permitted: '{raw_rel}'.")
+            raise WorkerPayloadError(f"Symlink shared Parquet reference is not permitted: '{raw_rel}'.")
         target = raw_target.resolve()
         if not target.is_relative_to(shared_root) or not target.is_file():
-            raise ValueError(
+            raise WorkerPayloadError(
                 f"Shared Parquet file '{raw_rel}' is missing or outside worker shared storage root."
             )
 
@@ -431,7 +432,7 @@ def decode_yelt(spec: dict[str, Any], *, env: Mapping[str, str] | None = None) -
             peril_vendor_map=pvm,
         )
 
-    raise ValueError(f"Unsupported YELT payload kind: {kind!r}")
+    raise WorkerPayloadError(f"Unsupported YELT payload kind: {kind!r}")
 
 
 def _needs_unl_snapshot(programmes: list[ProgrammeDeal]) -> bool:
@@ -620,7 +621,7 @@ def _execute_optimizer_payload_inner(payload: dict[str, Any]) -> dict[str, Any]:
         )
         return _result_envelope(operation, res.model_dump(mode="json"))
 
-    raise ValueError(f"Unknown optimizer operation: {operation!r}")
+    raise WorkerPayloadError(f"Unknown optimizer operation: {operation!r}")
 
 
 def _result_envelope(operation: OptimizerOperation, result: Any) -> dict[str, Any]:

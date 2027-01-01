@@ -20,6 +20,7 @@ from app.models.domain import BreadcrumbStep, ProfitBuildUp, ProfitBuildUpLine, 
 from app.models.enums import ContractDirection, IlwTriggerType, NodeType, ViewOfRisk, is_hedge_direction
 from app.models.phase1 import IlwPriceRequest
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.currency import CurrencyError
 from app.services.loss_files import RegionFilterError
 from app.services.portfolio_snapshot import (
     PortfolioScope,
@@ -182,7 +183,7 @@ def compute_gross_net_retro_allocation(
                 industry_yelt=ind_yelt,
                 portfolio_unl_resolver=resolver,
             )
-        except RegionFilterError as exc:
+        except (RegionFilterError, CurrencyError) as exc:
             tables = ((p, _resolve_prog_yelt(p, yelt, yelt_by_sim_id, ind_yelt)) for p in ordered)
             raise book_filter_error(tables, exc) from exc
         ann_by_prog[prog.programme_id] = vecs["annual"][req.view.value]
