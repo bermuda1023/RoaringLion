@@ -20,6 +20,11 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Cascading tower whose tranches have different own lines | A quoted deal that also has an estimated line | The layer row's loss uses the first tranche's line. Found by reading the code, not tested |
 | `limit`, `attachment`, `depositPremium` or `rol` changed on the contract | Only a direct API call to `PUT /api/contracts/{id}`; no screen sends them | The contract shows the new terms and the layers keep the old ones, so loss and premium do not move. Change the terms on the layers |
 | A layer's own line is lost when the contract line passes through it | Direct API call only: a layer typed at 35%, the contract set to 35% and then to 20% | The layer ends at 20%. A layer at the contract's line follows it, and the platform cannot tell a typed 35% from an inherited one. Set the layer's line again |
+| Structure changed from ILW back to an excess of loss on a deal with one layer | Programs page, Structure / Basis | The layer stays an industry loss layer on the industry table. In one test the loss came out 46% too low. Make the deal again with the right structure |
+| Structure changed to ILW on a deal with several layers | Programs page | The layers keep their own terms but read the industry losses. Losses came out about 85% too low in one test. Do not switch such a deal |
+| Structure changed to ILW on a bound deal with one layer | Programs page | The deal stays bound but its layer goes back to quoted, and its estimated line and rate change are lost |
+| A layer changed on a deal whose saved mix uses a Pareto or burn loss | Layers & Lines | The model part of the mix is updated at once. The Pareto and burn parts are for the old terms until the mix panel in the Studio is opened, because only the screen works them out |
+| A model view sent with a loss table that does not exist | Direct API call only | It is accepted |
 
 ## 2. Can block a page
 
@@ -28,6 +33,8 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | An industry loss cover on its own loss table is saved, and the portfolio pages then refuse to run. The message does not name the deal | Structure set to ILW on a bound deal that has its own table | Use the industry table for that deal |
 | The same, for a pro-rata cover whose exhaustion is below its trigger | Direct API call to promote | Correct the exhaustion |
 | A retro cover on a state the book really holds is refused | The deals in the book have an empty region list | Fill in the region list on those deals |
+| A layer with no reinstatements stops the optimizer and deal analytics for the whole book | A layer saved that way from the Studio or by a direct API call; the add-layer form now asks for it | Enter a count, or mark the layer Unlimited. The message names the layer but not the deal |
+| The "Prior Year Link" choice is refused | Always, on the Programs page | None yet: the page leaves out the version number the server asks for |
 | A region filter that matches no loss stops the book run | The region map or a loss table changed after the filter was saved | The message names the deals. This is on purpose: the other choice is a silent zero |
 | Comparing deals in different currencies is refused | Slice and compare screens | None yet |
 
@@ -51,4 +58,5 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 
 - **Fund capital.** The optimizer and the gross-to-net card read it in the book's currency. Every other page reads it in dollars. The optimizer page says so.
 - **A quoted layer with both a signed and an estimated line.** The signed line is used on the pricing page and the canvas, and the estimated line everywhere else, so one quoted deal shows two expected losses. This is not rare: every layer made on the new deal form stores a signed line, so it happens as soon as an estimated line is typed on the contract list. A test holds it in place.
+- **Two loss ratios for one deal.** The contract page divides the loss by premium plus expected reinstatement premium, as the user manual says. Deal analytics and the Excel tear sheet divide by premium alone. One test deal shows 32.7% and 34.1%. Loss, premium and profit are the same.
 - **Screens that still print `$` for any currency:** the gross-to-net card, revaluation, saved optimizer runs and optimizer conflicts.

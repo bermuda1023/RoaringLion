@@ -191,6 +191,7 @@ function PricingOutputLinkSelectors({
           layerId?: string;
           layerCode?: string;
           label: string;
+          name?: string;
         }>
       >(`/api/contracts/${encodeURIComponent(contractId)}/layers`),
     enabled: Boolean(contractId),
@@ -344,7 +345,7 @@ function PricingOutputLinkSelectors({
             onParams({
               ...node.params,
               layerNodeId: nextLid,
-              linkedLabel: chosen ? `${chosen.layerCode ? `${chosen.layerCode} · ` : ''}${chosen.label}` : '',
+              linkedLabel: chosen ? `${chosen.layerCode ? `${chosen.layerCode} · ` : ''}${chosen.name || chosen.label}` : '',
               unlinked: !contractId,
             });
           }}

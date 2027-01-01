@@ -2569,19 +2569,18 @@ def create_extended_router(
     @router.put("/api/programmes/{programme_id}/peril-el-fits", response_model=list[LayerPerilElFitItem])
     def put_layer_peril_fits(programme_id: str, payload: LayerPerilElFitSaveRequest) -> list[LayerPerilElFitItem]:
         saved = save_layer_peril_fits(programme_id, payload.fits, losses_only=payload.losses_only)
-        if not payload.losses_only:
-            c_saved = contract_store.get_contract(programme_id)
-            if c_saved is not None:
-                from app.engine.experience_blend import refresh_saved_peril_el_snapshots
+        c_saved = contract_store.get_contract(programme_id)
+        if c_saved is not None:
+            from app.engine.experience_blend import refresh_saved_peril_el_snapshots
 
-                refresh_saved_peril_el_snapshots(
-                    c_saved,
-                    sim_store,
-                    base_sim_id=base_sim_id,
-                    ind_sim_id=ind_sim_id,
-                    portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c_saved.programme_id),
-                )
-                return load_layer_peril_fits(programme_id)
+            refresh_saved_peril_el_snapshots(
+                c_saved,
+                sim_store,
+                base_sim_id=base_sim_id,
+                ind_sim_id=ind_sim_id,
+                portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c_saved.programme_id),
+            )
+            return load_layer_peril_fits(programme_id)
         return saved
 
     def _compute_layer_peril_cat_el(

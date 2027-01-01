@@ -2115,6 +2115,14 @@ def _move_layers_with_contract_line(graph: GraphSpec, name: str, old: float, new
     return changed, follows
 
 
+def _assert_reads_back(rec: ContractRecord) -> None:
+    """Refuse a save the contract list could not read back: one such row stops the list for everyone."""
+    try:
+        _record_to_full(rec).model_dump_json()
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Not saved: a value in this deal cannot be stored as text or a number.") from exc
+
+
 def _layers_collateral(rec: ContractRecord, layers: list[ContractLayer]) -> float:
     """Our share of limit less premium, layer by layer. A hedge posts none."""
     if is_hedge_direction(rec.direction):
@@ -3518,6 +3526,8 @@ class ContractStore:
                 from app.services.audit_trail import note_contract_created
 
                 note_contract_created(db, rec, persist=lineage.persist and record_lineage)
+                db.flush()
+                _assert_reads_back(rec)
                 if commit:
                     db.commit()
                 else:
@@ -3899,8 +3909,9 @@ class ContractStore:
                 if not rec.portfolio_snapshot_date:
                     rec.portfolio_snapshot_date = rec.inception_date or f"{rec.treaty_year}-01-01"
 
-            if lines_moved and "collateral_required" not in data:
-                # Layers can now be at different lines: their own figures, not the contract's average.
+            by_layer = has_layers and not any(k in data for k in ("limit", "deposit_premium"))
+            if (lines_moved or (by_layer and any(k in data for k in ("direction", "signed_line")))) and "collateral_required" not in data:
+                # Layers can be at different lines: their own figures, not the contract's average.
                 rec.collateral_required = _layers_collateral(
                     rec,
                     _active_rollup_layers(
@@ -4056,6 +4067,8 @@ class ContractStore:
                     layer_changes=layer_changes,
                     actor_name=audit_name,
                 )
+                db.flush()
+                _assert_reads_back(rec)
                 db.commit()
             except IntegrityError as exc:
                 db.rollback()

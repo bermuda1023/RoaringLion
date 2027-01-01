@@ -601,6 +601,8 @@ export function ContractLayersEditor({
     if (lim == null || lim <= 0) newLayerProblems.push('limit must be greater than 0');
     if (att == null || att < 0) newLayerProblems.push('attachment must be 0 or more');
     if ((parseNum(newLayer.depositPremium) ?? 0) < 0) newLayerProblems.push('premium must be 0 or more');
+    const reinst = parseNum(newLayer.reinstatements);
+    if (newLayer.layerType === 'OCC_XL' && (reinst == null || reinst < 0)) newLayerProblems.push('reinstatements must be 0 or more');
     const b = parseNum(newLayer.brokeragePct);
     if (b == null || b < 0 || b > 90) newLayerProblems.push('brokerage must be 0–90%');
     if (est != null && (est < 0 || est > 100)) newLayerProblems.push('estimated signed line must be 0–100%');

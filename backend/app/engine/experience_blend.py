@@ -761,6 +761,9 @@ def refresh_saved_peril_el_snapshots(
             f_pv = (_norm_vendor(f.primary_vendor) or primary_key).upper()
             # Never substitute another vendor's ELs into `f_pv` when `f_pv` is unticked
             pv_entry = peril_els_by_vendor.get(f_pv)
+            if pv_entry is None and set(peril_els_by_vendor) == {"PRIMARY"}:
+                # The deal names no vendor: it has one loss source, and the screen calls it by a vendor name.
+                pv_entry = peril_els_by_vendor["PRIMARY"]
             if pv_entry is not None:
                 pv_modelled, pv_map = pv_entry
                 if f.layer_id not in pv_map:

@@ -55,6 +55,8 @@ class IlwSpec(CamelModel):
 class ProgrammeProfile(CamelModel):
     """Institutional underwriting programme metadata (unique code, counterparty, team, RARC, coverage, files)."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     # Identification & classification
     unique_code: str = ""
     program_code: str = ""

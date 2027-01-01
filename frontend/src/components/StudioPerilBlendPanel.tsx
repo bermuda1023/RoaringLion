@@ -359,6 +359,7 @@ export function StudioPerilBlendPanel({
     qc.invalidateQueries({ queryKey: ['programmes'] });
     qc.invalidateQueries({ queryKey: ['dagEval'] });
     qc.invalidateQueries({ queryKey: ['deal-analytics', programmeId] });
+    qc.invalidateQueries({ queryKey: ['model-yoy-ep', programmeId] });
     qc.invalidateQueries({ queryKey: ['deal-analytics'] });
     qc.invalidateQueries({ queryKey: ['contractLayers', programmeId] });
     qc.invalidateQueries({ queryKey: ['contractDossier', programmeId] });
@@ -466,7 +467,11 @@ export function StudioPerilBlendPanel({
       for (const queryKey of mixSaveInvalidationKeys(programmeId, kind)) {
         qc.invalidateQueries({ queryKey: [...queryKey] });
       }
-      if (!input.lossesOnly) {
+      if (input.lossesOnly) {
+        // New stored losses move the blended loss of a deal with a saved mix.
+        qc.invalidateQueries({ queryKey: ['deal-analytics', programmeId] });
+        qc.invalidateQueries({ queryKey: ['contracts'] });
+      } else {
         qc.invalidateQueries({ queryKey: ['contractLayers'] });
         qc.invalidateQueries({ queryKey: ['programmes'] });
         qc.invalidateQueries({ queryKey: ['contracts'] });
@@ -660,6 +665,7 @@ export function StudioPerilBlendPanel({
     qc.invalidateQueries({ queryKey: ['programmes'] });
     qc.invalidateQueries({ queryKey: ['dagEval'] });
     qc.invalidateQueries({ queryKey: ['deal-analytics', programmeId] });
+    qc.invalidateQueries({ queryKey: ['model-yoy-ep', programmeId] });
     qc.invalidateQueries({ queryKey: ['deal-analytics'] });
     qc.invalidateQueries({ queryKey: ['contractLayers', programmeId] });
     qc.invalidateQueries({ queryKey: ['contractDossier', programmeId] });

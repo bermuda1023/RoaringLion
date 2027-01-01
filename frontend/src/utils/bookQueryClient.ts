@@ -17,7 +17,16 @@ export const RESULTS_OF_THE_BOOK = [
   'optimizer-tail-view',
   'businessPlan',
   'businessPlanVariance',
+  'exposureDetail',
+  'exposurePortfolio',
+  'exposurePortfolioGeo',
+  'portfolioSnapshotInfo',
+  'inwards-retro-points',
+  'retro-market-curves',
 ] as const;
+
+/** Heavy ones: only marked, and fetched when next opened. */
+const FETCHED_WHEN_OPENED = ['deal-analytics', 'model-yoy-ep'];
 
 /** A page that changed the book marks one of these as out of date. */
 const THE_BOOK_CHANGED = ['contracts', 'portfolio'];
@@ -28,8 +37,8 @@ const THE_BOOK_CHANGED = ['contracts', 'portfolio'];
  * everything worked out from the book, so no page has to list it all.
  *
  * Only what is on screen is fetched again. It runs once, after the page's own calls, and joins a
- * fetch those have started, so nothing is asked for twice. Deal Analytics is heavy and the pages
- * that show it choose when to fetch it: it is only marked, and is fetched when it is next opened.
+ * fetch those have started, so nothing is asked for twice. Deal Analytics and the year-on-year
+ * comparison are heavy and the pages that show them choose when to fetch them.
  */
 export class BookQueryClient extends QueryClient {
   private marking = false;
@@ -44,10 +53,14 @@ export class BookQueryClient extends QueryClient {
       this.marking = true;
       queueMicrotask(() => {
         this.marking = false;
-        for (const result of RESULTS_OF_THE_BOOK) {
-          void super.invalidateQueries({ queryKey: [result] }, { cancelRefetch: false });
-        }
-        void super.invalidateQueries({ queryKey: ['deal-analytics'], refetchType: 'none' });
+        // An answer asked for before the save, for a page no longer on screen, must not arrive
+        // after it and count as fresh.
+        const mark = async (result: string, refetchType?: 'none') => {
+          await super.cancelQueries({ queryKey: [result], type: 'inactive' });
+          await super.invalidateQueries({ queryKey: [result], refetchType }, { cancelRefetch: false });
+        };
+        for (const result of RESULTS_OF_THE_BOOK) void mark(result);
+        for (const result of FETCHED_WHEN_OPENED) void mark(result, 'none');
       });
     }
     return done;

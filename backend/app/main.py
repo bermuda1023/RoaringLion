@@ -698,12 +698,14 @@ async def _currency_problem(request: Request, exc: CurrencyError) -> JSONRespons
     )
 
 
+from app.services.layer_terms import MissingLayerTerm
 from app.services.loss_files import RegionFilterError
 
 
+@app.exception_handler(MissingLayerTerm)
 @app.exception_handler(RegionFilterError)
-async def _region_filter_problem(request: Request, exc: RegionFilterError) -> JSONResponse:
-    """A zone/peril filter that keeps nothing is the user's to fix: 422 naming every deal, never a 500."""
+async def _region_filter_problem(request: Request, exc: ValueError) -> JSONResponse:
+    """A zone/peril filter that keeps nothing, or a layer with a term missing, is the user's to fix: 422, never a 500."""
     return JSONResponse(
         status_code=422,
         content={"detail": str(exc)},
@@ -1420,6 +1422,14 @@ def update_contract_layers(programme_id: str, payload: ContractLayersUpdateReque
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Contract not found")
+    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
+
+    refresh_saved_peril_el_snapshots(
+        c,
+        SIM_STORE,
+        base_sim_id=_base_yelt.sim_set_id,
+        ind_sim_id=_ind_yelt.sim_set_id,
+    )
     _sync_memory_aliases()
     return _layers_with_loss_ratio(c)
 
@@ -1443,6 +1453,14 @@ def add_contract_layer(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Contract not found")
+    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
+
+    refresh_saved_peril_el_snapshots(
+        c,
+        SIM_STORE,
+        base_sim_id=_base_yelt.sim_set_id,
+        ind_sim_id=_ind_yelt.sim_set_id,
+    )
     _sync_memory_aliases()
     return _layers_with_loss_ratio(c)
 
@@ -1468,6 +1486,14 @@ def remove_contract_layer(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not c:
         raise HTTPException(status_code=404, detail="Contract not found")
+    from app.engine.experience_blend import refresh_saved_peril_el_snapshots
+
+    refresh_saved_peril_el_snapshots(
+        c,
+        SIM_STORE,
+        base_sim_id=_base_yelt.sim_set_id,
+        ind_sim_id=_ind_yelt.sim_set_id,
+    )
     _sync_memory_aliases()
     return _layers_with_loss_ratio(c)
 
