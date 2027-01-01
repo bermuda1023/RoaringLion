@@ -171,6 +171,8 @@ export interface NodeViewMetrics {
 
 export interface PricingEconomics {
   source: 'LINKED' | 'UPSTREAM';
+  /** Currency of every money figure in this block: the one of the deal that owns the layer. */
+  currency?: string;
   contractId: string;
   contractCode: string;
   contractName: string;

@@ -1124,6 +1124,22 @@ def _zero_share_note(name: str) -> str:
     )
 
 
+def _priced_elsewhere_note(subject: ProgrammeDeal, layer_id: str, host: ProgrammeDeal, *, shown: bool) -> str:
+    """Says where a layer of this deal is priced when another programme's Pricing Output prices it."""
+    node = next((n for n in subject.graph.nodes if n.node_id == layer_id), None)
+    name = node.label if node is not None else layer_id
+    where = f"{name} is also priced by a Pricing Output on {host.programme_name} ({host.programme_id})."
+    if shown:
+        return (
+            f"{where} The figures here use this deal's own graph and loss table. The book rollup and the "
+            "optimizer use the loss modelled on that programme, so they can differ."
+        )
+    return (
+        f"{where} It is not priced on this deal's own graph, so its loss, premium and profit are not in the "
+        "figures here. Open that programme to see them."
+    )
+
+
 def _snapshot_subject(subject: ProgrammeDeal) -> ProgrammeDeal:
     """The share in-place retro would cover. Bound layers already carry the signed line."""
     if _status(subject) in _BOUND:
@@ -1266,7 +1282,17 @@ def build_deal_analytics(
     # A currency nobody stated is a guess the reader must see, as on the pricing page.
     limitations.extend(_fx_manifest_entries(subject, subject_yelt)[2])
     subject_hedge = is_hedge_direction(subject.direction)
-    claims = _pricing_claims(_analytics_link_programmes(subject, list(all_programmes.values()) or [subject, *book]))
+    link_programmes = _analytics_link_programmes(subject, list(all_programmes.values()) or [subject, *book])
+    claims = _pricing_claims(link_programmes)
+    # A layer of this deal that another programme's Pricing Output prices is still this deal's
+    # layer. It is priced here on the deal's own graph, as the dossier, the layer list and the
+    # slice do, and it is left out of the book lines so it is not counted twice.
+    priced_elsewhere = {
+        layer_id: next(p for p in link_programmes if p.programme_id == owner)
+        for (target, layer_id), owner in claims.items()
+        if target == subject.programme_id and owner != subject.programme_id
+    }
+    claims.update({(subject.programme_id, layer_id): subject.programme_id for layer_id in priced_elsewhere})
 
     # The book lines use the deal's book view. It differs from the deal's own table when that
     # table has another number of years or another vendor's catalogue.
@@ -1429,6 +1455,11 @@ def build_deal_analytics(
             claims,
             exclude_source=None,
             book_fx=book_fx,
+        )
+        own_priced = {str(entry.layer_id) for entry in entries if entry.programme_id == subject.programme_id}
+        limitations.extend(
+            _priced_elsewhere_note(subject, layer_id, host, shown=layer_id in own_priced)
+            for layer_id, host in priced_elsewhere.items()
         )
         for entry in entries:
             full_ev = _full_events(entry, ev_map, n_subject_events)

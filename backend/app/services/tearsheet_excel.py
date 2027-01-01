@@ -26,9 +26,10 @@ from app.engine.pricing_link import _node_brokerage_pct
 from app.models.deal_analytics import DealAnalyticsResponse
 from app.models.domain import DagEvalResponse, GraphNodeSpec, ProgrammeDeal
 from app.models.enums import NodeType
+from app.services.currency import fx_rate
 from app.services.layer_bind import layer_counts_in_bound_totals, layer_status
 from app.services.model_yoy_ep import ModelYoyEpResponse, ModelYoyEpSlice, ModelYoyVendorComparison
-from app.services.our_share import layer_share
+from app.services.our_share import _placed_share, layer_share
 from app.services.spreadsheet_safety import excel_text_cell
 
 _LAYER_NODE_TYPES = {
@@ -220,6 +221,33 @@ def _effective_layer_share(
         return max(0.0, raw) if raw >= 0 else 0.0
     share, _, _ = layer_share(programme, node)
     return float(share) if share is not None else 0.0
+
+
+def _metrics_at_row_line(programme: ProgrammeDeal, node: GraphNodeSpec | None, m: Any) -> Any:
+    """A node's figures at the share its row shows, in the programme's currency.
+
+    A quoted layer with a signed and an estimated line is priced at the signed one and shown at
+    the estimated one, so its loss comes down to that line. A Pricing Output linked to a deal
+    in another currency states its technical price in that currency."""
+    if node is not None and node.node_type in _LAYER_NODE_TYPES:
+        share, basis, _ = layer_share(programme, node)
+        own = _placed_share(node)
+        if basis != "ESTIMATED_SIGNED" or own is None or own <= 1e-12:
+            return m
+        k = float(share or 0.0) / own
+        return m.model_copy(
+            update={
+                "el": m.el * k,
+                "sd": m.sd * k,
+                "expected_rip": m.expected_rip * k,
+                "ep_points": [pt.model_copy(update={"var": pt.var * k, "tvar": pt.tvar * k}) for pt in m.ep_points],
+            }
+        )
+    px = m.pricing
+    if px is not None and px.technical_price is not None and px.currency and px.currency != programme.currency:
+        rate = fx_rate(px.currency, programme.currency)
+        return m.model_copy(update={"pricing": px.model_copy(update={"technical_price": px.technical_price * rate})})
+    return m
 
 
 def _limit_100_for_node(node: GraphNodeSpec | None) -> float:
@@ -684,7 +712,9 @@ def build_programme_tearsheet_excel(
 
     def _write_layer_row(row_idx: int, a: Any, *, is_layer: bool, counts_in_prog: bool, status_text: str, rollup_note: str, zebra: bool) -> None:
         gnode = graph_nodes_by_id.get(a.node_id)
+        a = _metrics_at_row_line(programme, gnode, a)
         u = unadj_map.get(a.node_id)
+        u = _metrics_at_row_line(programme, gnode, u) if u else None
         u_el = float(u.el) if u else 0.0
         a_el = float(a.el)
         tvar250 = next((float(pt.tvar) for pt in a.ep_points if abs(pt.return_period - 250.0) < 1e-6), 0.0)

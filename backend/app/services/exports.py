@@ -564,7 +564,12 @@ def _programme_tearsheet_html(
     esc = html.escape
     missing_loss = _programme_nodes_missing_loss(programme)
     from app.services.layer_bind import layer_counts_in_bound_totals, layer_status as _layer_status
-    from app.services.tearsheet_excel import _LAYER_NODE_TYPES, _effective_layer_share, _foreign_pricing_feeders
+    from app.services.tearsheet_excel import (
+        _LAYER_NODE_TYPES,
+        _effective_layer_share,
+        _foreign_pricing_feeders,
+        _metrics_at_row_line,
+    )
 
     graph_nodes_by_id = {n.node_id: n for n in programme.graph.nodes}
     foreign_feeders = _foreign_pricing_feeders(programme)
@@ -576,6 +581,8 @@ def _programme_tearsheet_html(
         missing = a.node_id in missing_loss
         is_layer = a.node_type in _LAYER_NODE_TYPES
         gnode = graph_nodes_by_id.get(a.node_id)
+        a = _metrics_at_row_line(programme, gnode, a)
+        u = _metrics_at_row_line(programme, gnode, u) if u else None
         params = (gnode.params if gnode is not None else {}) or {}
         foreign_cid = foreign_feeders.get(a.node_id)
         counts_in_prog = is_layer and not foreign_cid and layer_counts_in_bound_totals(programme.status, params)
