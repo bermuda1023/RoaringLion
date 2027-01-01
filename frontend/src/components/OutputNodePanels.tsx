@@ -166,6 +166,7 @@ function PricingOutputLinkSelectors({
   allProgrammes,
   onParams,
   modeledEl,
+  modeledElCurrency,
   premium100,
   currency,
 }: {
@@ -175,6 +176,7 @@ function PricingOutputLinkSelectors({
   allProgrammes: readonly ProgrammeDeal[];
   onParams: (params: Params) => void;
   modeledEl?: number;
+  modeledElCurrency?: string;
   premium100?: number;
   currency?: string;
 }) {
@@ -380,7 +382,7 @@ function PricingOutputLinkSelectors({
           </div>
           {layerPerilFits.length === 0 ? (
             <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-              100% Cat Model ({modeledEl != null ? fmtMoneyM(modeledEl, 2) : '—'}). Fit and save one or more perils in Burn &amp; Claims to blend Cat Model, Burn, and Pareto on a 100% basis.
+              100% Cat Model ({modeledEl != null ? fmtMoneyM(modeledEl, 2, { currency: modeledElCurrency }) : '—'}). Fit and save one or more perils in Burn &amp; Claims to blend Cat Model, Burn, and Pareto on a 100% basis.
             </div>
           ) : (
             <>
@@ -504,7 +506,8 @@ export function PricingOutputPanel({
   allProgrammes?: readonly ProgrammeDeal[];
   onParams?: (params: Params) => void;
 }) {
-  const { fmtMoneyM } = moneyIn(adjusted?.currency ?? unadjusted?.currency);
+  const modelCurrency = adjusted?.currency ?? unadjusted?.currency;
+  const { fmtMoneyM } = moneyIn(modelCurrency);
   const contractId = typeof node.params.contractId === 'string' ? node.params.contractId : '';
   const layerNodeId = typeof node.params.layerNodeId === 'string' ? node.params.layerNodeId : '';
   const feeder = graph.edges
@@ -513,6 +516,9 @@ export function PricingOutputPanel({
     .find((item): item is GraphNodeSpec => Boolean(item));
   const isHedge = Boolean(adjusted?.pricing?.isHedge ?? unadjusted?.pricing?.isHedge);
   const pricing = adjusted?.pricing ?? unadjusted?.pricing;
+  // The layer's money is in the currency of the deal that owns it, not of the deal that models it.
+  const layerCurrency = pricing?.currency || modelCurrency;
+  const { fmtMoneyM: fmtLayerM } = moneyIn(layerCurrency);
   const linkedProgramme = allProgrammes?.find((item) => item.programmeId === contractId);
   const lossUnknown = linkedProgramme
     ? canvasLossIsUnknown(graph, node.nodeId, node.nodeType, linkedProgramme.simSetId)
@@ -553,8 +559,9 @@ export function PricingOutputPanel({
           allProgrammes={allProgrammes}
           onParams={onParams}
           modeledEl={adjusted?.el ?? unadjusted?.el}
+          modeledElCurrency={modelCurrency}
           premium100={pricing?.premium}
-          currency={adjusted?.currency ?? unadjusted?.currency}
+          currency={layerCurrency}
         />
       ) : (
         <>
@@ -576,12 +583,12 @@ export function PricingOutputPanel({
 
       {pricing && (
         <div className="econ-grid" style={{ marginTop: 2 }}>
-          <Kv k="100% Prem" v={fmtMoneyM(pricing.premium, 2)} />
+          <Kv k="100% Prem" v={fmtLayerM(pricing.premium, 2)} />
           <Kv k="Written" v={fmtPct((pricing.writtenLine ?? 0) * 100, 1)} />
           <Kv k="Signed" v={fmtPct((pricing.signedLine ?? 0) * 100, 1)} />
           <Kv k="Brokerage" v={fmtPct((pricing.brokeragePct ?? 0) * 100, 1)} />
-          <Kv k="Our Prem" v={fmtMoneyM(pricing.ourPremium, 2)} />
-          <Kv k="Exp Profit" v={fmtMoneyM(pricing.expectedProfit, 2)} tone={pricing.expectedProfit >= 0 ? 'pos' : 'neg'} />
+          <Kv k="Our Prem" v={fmtLayerM(pricing.ourPremium, 2)} />
+          <Kv k="Exp Profit" v={fmtLayerM(pricing.expectedProfit, 2)} tone={pricing.expectedProfit >= 0 ? 'pos' : 'neg'} />
         </div>
       )}
 

@@ -25,6 +25,7 @@ from app.services.our_share import (
     contract_written_line,
     layer_hundred,
     layer_our_amount,
+    layer_share,
     programme_our_amount,
 )
 from app.models.domain import (
@@ -1344,22 +1345,27 @@ def enrich_layers_with_loss_ratio(
             continue
         p = pricing_by_layer.get(l.node_id)
         if p is not None:
-            l.expected_loss = round(float(p.expected_loss), 6)
-            l.expected_rip = round(float(p.expected_rip), 6)
-            l.expected_profit = round(float(p.expected_profit), 6)
+            l.expected_loss = round(float(p.expected_loss) * l.loss_scale, 6)
+            l.expected_rip = round(float(p.expected_rip) * l.loss_scale, 6)
+            l.expected_profit = round(float(p.expected_profit) * l.loss_scale, 6)
             l.loss_ratio = p.loss_ratio
             l.technical_price = getattr(p, "technical_price", None)
             l.rate_adequacy_pct = getattr(p, "rate_adequacy_pct", None)
             l.technical_assumptions = getattr(p, "technical_assumptions", None)
             l.technical_components = getattr(p, "technical_components", None)
+            if l.loss_scale != 1.0:
+                if l.technical_price is not None:
+                    l.technical_price = round(l.technical_price * l.loss_scale, 6)
+                if l.technical_components:
+                    l.technical_components = {k: round(v * l.loss_scale, 6) for k, v in l.technical_components.items()}
             l.technical_assumptions_unset = bool(getattr(p, "technical_assumptions_unset", False))
             l.technical_price_note = getattr(p, "technical_price_note", None)
             l.margin_pct = getattr(p, "margin_pct", None)
             continue
         m = node_by_id.get(l.node_id)
         if m is not None:
-            l.expected_loss = round(float(m.el), 6)
-            l.expected_rip = round(float(m.expected_rip), 6)
+            l.expected_loss = round(float(m.el) * l.loss_scale, 6)
+            l.expected_rip = round(float(m.expected_rip) * l.loss_scale, 6)
             if m.elr is not None:
                 l.loss_ratio = m.elr
             elif l.our_premium > 0:
@@ -1533,6 +1539,12 @@ def graph_layers(
         if node.node_type != NodeType.CASCADING_TOWER and hundred_premium is not None:
             premium = hundred_premium
         amount = layer_our_amount(deal_view, node)
+        # A quoted layer with a signed and an estimated line is priced at the signed one and
+        # shown here at the estimated one: its loss has to come down to the line of the row.
+        own_line = _placed_share(node)
+        loss_scale = 1.0
+        if amount.basis == "ESTIMATED_SIGNED" and own_line is not None and own_line > 1e-12:
+            loss_scale = float(layer_share(deal_view, node)[0]) / own_line
         rol = premium / limit if limit else None
         our_premium = amount.our_premium if amount.our_premium is not None else premium * signed
         our_limit = amount.our_limit if amount.our_limit is not None else (round(limit * signed, 6) if limit else None)
@@ -1556,6 +1568,7 @@ def graph_layers(
                 signed_line=signed,
                 our_limit=round(our_limit, 6) if our_limit is not None else None,
                 our_premium=round(our_premium, 6),
+                loss_scale=loss_scale,
                 brokerage_pct=brokerage,
                 our_net_premium=round(our_premium * (1 - brokerage), 6),
                 rarc_pct=rarc_pct,

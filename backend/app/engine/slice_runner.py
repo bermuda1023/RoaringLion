@@ -36,6 +36,7 @@ from app.engine.pricing_link import (
     extract_rollup_layers,
     link_catalog_for_programmes,
     graph_uses_explicit_pricing_links,
+    link_loss_rate,
 )
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, rp_keys_for
 from app.engine.snapshot_table import align_snapshot_inputs, event_table, with_event_table
@@ -1200,6 +1201,18 @@ def _priced_placed_share(node: Any, params: dict | None = None, programme: Any =
     return priced_placed_share(node)
 
 
+def _applied_shares(node: Any, programme: Any) -> list[float] | None:
+    """Every share the kernel puts on this layer: part of the node cache key.
+
+    The share can come from the contract (signed, estimated or written line, status), so the
+    node's own params do not say what its losses were priced at. A tower has one per tranche."""
+    if node.node_type not in LAYER_NODE_TYPES:
+        return None
+    if node.node_type == NodeType.CASCADING_TOWER:
+        return [_priced_placed_share(node, params=l, programme=programme) for l in node.params.get("layers") or []]
+    return [_priced_placed_share(node, programme=programme)]
+
+
 def _priced_reinstatements(node: Any, params: dict | None = None) -> float | None:
     from app.services.layer_terms import reinstatements_or_error
 
@@ -1756,7 +1769,8 @@ def evaluate_programmes_batch_rust(
             portfolio_unl_resolver=portfolio_unl_resolver,
         )
     except (RegionFilterError, CurrencyError) as exc:
-        scope = fault_scope if fault_scope is not None else ((job[0], job[1]) for job in jobs)
+        # A caller may let go of a job once it is priced (None). A priced deal has no fault to name.
+        scope = fault_scope if fault_scope is not None else ((job[0], job[1]) for job in jobs if job is not None)
         raise book_filter_error(scope, exc) from exc
 
 
@@ -2181,6 +2195,9 @@ def evaluate_programme_dag(
                 "upstream": upstream_sig,
                 "type": node.node_type.value,
                 "params": node.params,
+                "shares": _applied_shares(node, programme),
+                # Source pairs a filter picks from. They can come from the saved loss-file list.
+                "pairs": sorted(filter_universe.get(nid) or ()) if node.node_type == NodeType.REGION_PERIL_FILTER else None,
             })
             node_hashes[nid] = node_key
 
@@ -2784,6 +2801,13 @@ def evaluate_programme_dag(
     )
     breadcrumb.extend(fx_steps)
     input_hashes.update(fx_hashes)
+    for nid, link in (pricing_links or {}).items():
+        link_rate = link_loss_rate(link, programme)
+        if link_rate != 1.0:
+            from app.services.currency import FX_PLAN_PROFILE_ID, fx_tag as conversion_tag
+
+            input_hashes[f"fx_link:{nid}"] = conversion_tag(programme.currency, link.currency, link_rate)
+            input_hashes["fx_profile"] = FX_PLAN_PROFILE_ID
     if used_industry_yelt and industry_yelt is not None:
         breadcrumb.append(
             BreadcrumbStep(
