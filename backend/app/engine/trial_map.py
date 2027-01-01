@@ -32,13 +32,14 @@ from __future__ import annotations
 
 import hashlib
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Sequence
 
 import numpy as np
 import roaring_lion_engine as rle
 
 from app.engine.sim_generator import YeltTable, rp_keys_for
+from app.services.currency import fx_rate, is_known_currency
 from app.services.lineage import canonical_hash
 
 BOOK_TRIALS = 100_000
@@ -503,21 +504,23 @@ def map_to_book_view(
 
 # Change this string whenever the mapping rule changes. It is part of the
 # book-view cache signature, so stored views from an older rule are rebuilt.
-BOOK_MAPPER_VERSION = "catalogue-year-map-v3"
+BOOK_MAPPER_VERSION = "catalogue-year-map-v4"
 
 # At most this many link groups get their own tie to the master. Smaller
 # groups beyond the limit are pooled into one.
 MAX_LINK_GROUPS = 5
-# At most this many ties are held by one map: link groups times reference tables. The smallest are pooled.
-MAX_TIES = 12
+# At most this many ties are held by one map. When it is asked to hold more, the smallest are pooled.
+MAX_TIES = 24
 # Share of ranks, at the top of each link group, that gets half of the rank bins in the year match.
 _TAIL_SHARE = 0.05
 # Share of a master year's spread that is always left unexplained when ties compete for it.
 _TIE_SLACK = 0.10
-# A table whose tie on a map is further than this from its setting is used to rank the years too.
+# Added to the diagonal of every spread, so that two tables with the same annual losses do not stop the sums.
+_SPREAD_FLOOR = 1e-3
+# A tie further than this from its setting is used to rank the years too, when there is room.
 TIE_TOLERANCE = 0.05
-# At most this many tables rank the years for one master region. Further tables follow their map.
-MAX_TABLES_PER_REGION = 4
+# At most this many ties rank the years for one master region. Further tables follow their map.
+MAX_RANKS_PER_REGION = 6
 # Link groups below this share of a table's loss do not cause a map to be built again.
 _MINOR_GROUP_SHARE = 0.02
 # Below this the years of a key count as not tied to the master.
@@ -530,6 +533,7 @@ MATCH_REGION_MAPPING = "region-mapping"
 MATCH_COUNTRY_PERIL = "country-peril"
 MATCH_SUFFIX = "suffix"
 MATCH_NONE = "none"
+_GUESSED = (MATCH_COUNTRY_PERIL, MATCH_SUFFIX)
 
 
 def normalise_rp_key(rp_key: str) -> str:
@@ -868,6 +872,10 @@ class TableTie:
     annual: np.ndarray
     loss_share: float
     pooled: bool = False
+    guessed: bool = False  # most of its loss is matched to the master by a guess from the name
+    standing: float = 1.0  # its loss as a part of the largest tie of its table: 1 for the main region
+    amount: float = 0.0  # its loss per year in USD at the plan rate, to compare tables in several currencies
+    scores: tuple[np.ndarray, float] | None = field(default=None, repr=False)  # see `_even_scores`
 
 
 @dataclass
@@ -953,6 +961,12 @@ def table_links(
                 "target_keys": sorted(target_keys),
                 "rho": float(num / den) if den > 0.0 else 0.0,
                 "weight": float(key_loss[group].sum()),
+                "guessed": sum(
+                    float(key_loss[gid]) * (1 if rows[gid]["match"] in _GUESSED else -1)
+                    for gid in group
+                    if rows[gid]["masterKeys"]
+                )
+                > 0.0,
             }
         )
 
@@ -969,10 +983,12 @@ def table_links(
                 "target_keys": sorted({k for sp in rest for k in sp["target_keys"]}),
                 "rho": sum(w * sp["rho"] for w, sp in zip(weights, rest)) / sum(weights),
                 "weight": float(sum(sp["weight"] for sp in rest)),
+                "guessed": sum(sp["weight"] * (1 if sp["guessed"] else -1) for sp in rest) > 0.0,
                 "pooled": True,
             }
         ]
 
+    to_usd = fx_rate(table.currency, "USD") if is_known_currency(table.currency) else 1.0
     # Annual loss per link group, one pass over the rows.
     ordered = linked + free
     col_of_gid = np.empty(n_keys, dtype=np.int64)
@@ -998,6 +1014,9 @@ def table_links(
                 annual=annual[col].copy(),
                 loss_share=(sp["weight"] / total) if total > 0.0 else 0.0,
                 pooled=bool(sp.get("pooled", False)),
+                guessed=bool(sp["guessed"]),
+                standing=min(1.0, sp["weight"] / max(ordered[0]["weight"], 1e-300)),
+                amount=sp["weight"] * to_usd / n,
             )
         )
     out.rows = rows
@@ -1010,11 +1029,16 @@ class _MasterTarget:
     score: np.ndarray
     coefs: np.ndarray
 
+    @property
+    def spread(self) -> float:
+        """Spread of `score`: 1 when all years differ, small when few years have a loss."""
+        return float(np.sqrt(max(float(self.coefs[1]), 1e-12)))
+
 
 _MASTER_TARGET_CACHE: OrderedDict[tuple, _MasterTarget] = OrderedDict()
 
 
-def _master_target(master: YeltTable, book_trials: int, master_keys: Sequence[str]) -> _MasterTarget:
+def master_target(master: YeltTable, book_trials: int, master_keys: Sequence[str]) -> _MasterTarget:
     """The master's annual loss over some of its keys, with its normal scores. Cached per master content."""
     cache_key = (str(master.sim_set_id), str(master.content_hash), int(master.losses.size), tuple(master_keys))
     hit = _MASTER_TARGET_CACHE.get(cache_key)
@@ -1109,39 +1133,162 @@ def achieved_rho(annual: np.ndarray, source_year_for_dest: np.ndarray, target: _
     return _RhoScale(coefs, target.coefs).rho(mean_product)
 
 
-def table_should_rank_years(
-    links: TableLinks, references: Sequence[TableLinks], year_map: BookYearMap, master: YeltTable | None
-) -> bool:
-    """True when a map that is also ranked on this table would bring one of its ties clearly closer.
+# --- which tables rank the years --------------------------------------------------------------
 
-    `references` are the tables the map is ranked on now. A tie counts when fewer than
-    `MAX_TABLES_PER_REGION` of them are tied to the same master region, when the map does not
-    give the rho asked for, and when that rho can be had beside the ties already there. Link
-    groups with very little of the table's loss are not looked at.
+# Where a tie stands in the list: exact matches before name guesses; then the ties that would get
+# less than half of their rho before those that would just miss it; then the larger loss first.
+RankKey = tuple[bool, bool, float, str, int]
+
+
+def _rank_keys(links: TableLinks) -> list[RankKey]:
+    """Two entries per tie of a table. Not listed: a link group with very little of the table's
+    loss, and one with the same loss in every year, which cannot rank anything."""
+    return [
+        (tie.guessed, second, -tie.amount, links.sim_set_id, j)
+        for j, tie in enumerate(links.ties)
+        if tie.loss_share >= _MINOR_GROUP_SHARE and float(np.ptp(tie.annual)) > 0.0
+        for second in (False, True)
+    ]
+
+
+def _even_scores(tie: TableTie) -> tuple[np.ndarray, float]:
+    """Normal score of each native year, equal years alike, scaled to spread 1; and the spread it had.
+
+    The spread is 1 when all years differ and small when few years have a loss.
+    """
+    if tie.scores is None:
+        tie.scores = _unit_spread(*_tie_scores(tie.annual))
+    return tie.scores
+
+
+def _unit_spread(score: np.ndarray, coefs: np.ndarray) -> tuple[np.ndarray, float]:
+    spread = float(np.sqrt(max(float(coefs[1]), 1e-12)))
+    return (score / spread).astype(np.float32), spread
+
+
+def _corr(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Mean products of scores with spread 1, row by row."""
+    return (np.atleast_2d(a) @ np.atleast_2d(b).T).astype(np.float64) / a.shape[-1]
+
+
+class _Ranking:
+    """The ties that rank the years of one map, picked by going down one list.
+
+    A tie is taken when the ties taken before it would not give it its rho already (less than half
+    of it the first time it comes up, see `RankKey`), when it can have a clearly better one beside
+    them, and when there is room: `MAX_RANKS_PER_REGION` ties to one master region, `MAX_TIES` in
+    all. What is taken thus depends on the set of tables only, not on the order they came in, and
+    a tie never takes a place that one further up the list needs.
+    """
+
+    def __init__(self, master: YeltTable, book_trials: int, taken: Sequence[TableTie] = ()) -> None:
+        self.master, self.book_trials, self.taken = master, book_trials, list(taken)
+        self._held: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
+
+    def _target(self, tie: TableTie) -> _MasterTarget:
+        return master_target(self.master, self.book_trials, tie.master_keys)
+
+    def _target_corr(self, a: Sequence[TableTie], b: Sequence[TableTie]) -> np.ndarray:
+        def one(x: TableTie, y: TableTie) -> float:
+            if x.master_keys == y.master_keys:
+                return 1.0
+            p, q = self._target(x), self._target(y)
+            return float(np.dot(p.score, q.score)) / self.book_trials / max(p.spread * q.spread, 1e-12)
+
+        return np.array([[one(x, y) for y in b] for x in a]).reshape(len(a), len(b))
+
+    def _scale(self, ties: Sequence[TableTie]) -> np.ndarray:
+        return np.array([_even_scores(tie)[1] * self._target(tie).spread for tie in ties])
+
+    def _can_have(self, ties: Sequence[TableTie]) -> np.ndarray:
+        x = np.stack([_even_scores(tie)[0] for tie in ties])
+        return _rhos_that_can_hold(
+            _corr(x, x),
+            self._target_corr(ties, ties),
+            np.array([tie.rho for tie in ties]),
+            self._scale(ties),
+            np.array([tie.standing for tie in ties]),
+        )
+
+    def _expected(self, tie: TableTie) -> float:
+        """The rho a tie gets on a map that holds the ties taken so far.
+
+        Ties that stand much lower in their own table do not count: they are the first to be cut.
+        """
+        carry = tuple(i for i, t in enumerate(self.taken) if t.standing >= 0.5 * tie.standing)
+        if not carry:
+            return 0.0
+        ties = [self.taken[i] for i in carry]
+        x = np.stack([_even_scores(t)[0] for t in ties])
+        if carry not in self._held:
+            self._held[carry] = (
+                np.linalg.inv(_corr(x, x) + 0.01 * np.eye(len(x))),
+                self._can_have(ties) * self._scale(ties),
+            )
+        inverse, pulls = self._held[carry]
+        got = _corr(_even_scores(tie)[0], x)[0] @ inverse @ (pulls * self._target_corr(ties, [tie])[:, 0])
+        return float(got) / max(float(self._scale([tie])[0]), 1e-6)
+
+    def wants(self, tie: TableTie, second: bool) -> bool:
+        if len(self.taken) >= MAX_TIES or any(tie is t for t in self.taken):
+            return False
+        if sum(tie.master_keys == t.master_keys for t in self.taken) >= MAX_RANKS_PER_REGION:
+            return False
+        off = abs(self._expected(tie) - tie.rho)
+        if off <= (TIE_TOLERANCE if second else max(TIE_TOLERANCE, 0.5 * tie.rho)):
+            return False
+        return off - abs(float(self._can_have([*self.taken, tie])[-1]) - tie.rho) > TIE_TOLERANCE
+
+    def take(self, tie: TableTie) -> None:
+        self.taken.append(tie)
+        self._held = {}
+
+
+def ties_that_rank(tables: Sequence[TableLinks], master: YeltTable | None, book_trials: int) -> list[RankKey]:
+    """The ties whose annual losses rank the years of a catalogue, out of all ties of its tables."""
+    if master is None:
+        return []
+    ranking, out = _Ranking(master, book_trials), []
+    for key, tie in sorted(((key, links.ties[key[-1]]) for links in tables for key in _rank_keys(links)), key=lambda x: x[0]):
+        if ranking.wants(tie, key[1]):
+            ranking.take(tie)
+            out.append(key)
+    return out
+
+
+def ties_that_must_rank(
+    links: TableLinks, taken: Sequence[tuple[RankKey, TableTie]], master: YeltTable | None, book_trials: int
+) -> list[TableTie]:
+    """The ties of one more table that would join those that rank the years.
+
+    `taken` is what `ties_that_rank` gave for the other tables. A table that adds nothing changes
+    nothing for the others, so the whole list need not be gone through again.
     """
     if master is None:
-        return False
-    there = [tie for ref in references for tie in ref.ties]
-    for j, tie in enumerate(links.ties):
-        if tie.loss_share < _MINOR_GROUP_SHARE:
-            continue
-        keys = set(tie.master_keys)
-        if sum(any(not keys.isdisjoint(t.master_keys) for t in ref.ties) for ref in references) >= MAX_TABLES_PER_REGION:
-            continue
-        target = _master_target(master, year_map.book_trials, tie.master_keys)
-        off = abs(achieved_rho(tie.annual, year_map.source_year_for_dest, target) - tie.rho)
-        if off <= TIE_TOLERANCE:
-            continue
-        can_have = float(_rhos_beside_each_other([*there, *links.ties], master, year_map.book_trials)[len(there) + j])
-        if off - abs(can_have - tie.rho) > TIE_TOLERANCE:
-            return True
-    return False
+        return []
+    out: dict[int, TableTie] = {}
+    for key in sorted(_rank_keys(links)):
+        tie = links.ties[key[-1]]
+        if _Ranking(master, book_trials, [other for k, other in taken if k < key]).wants(tie, key[1]):
+            out[key[-1]] = tie
+    return list(out.values())
+
+
+def only_ties(links: TableLinks, places: Sequence[int]) -> TableLinks:
+    """The same table, with only these of its ties to be held by the map."""
+    return replace(
+        links,
+        ties=[tie for j, tie in enumerate(links.ties) if j in places],
+        untied=[*links.untied, *(tie for j, tie in enumerate(links.ties) if j not in places)],
+    )
 
 
 def _target_ranks(
     ties: Sequence[TableTie], master: YeltTable, book_trials: int, seed_parts: Sequence[str]
-) -> tuple[np.ndarray, list[np.ndarray]]:
+) -> tuple[np.ndarray, list[np.ndarray], np.ndarray]:
     """Which master target each tie has, and the rank of every book year in each of those targets.
+
+    The third result numbers the parts of the master: targets that share a key are one part.
 
     Years with equal loss (most of all those with none) are ranked at random. Targets that share
     a master key use the same random order, so that a region tied to California and one tied to
@@ -1155,94 +1302,95 @@ def _target_ranks(
                 area = [area[i] if a == area[j] else a for a in area]
     ranks = [
         _random_tie_ranks(
-            _master_target(master, book_trials, keys).annual,
+            master_target(master, book_trials, keys).annual,
             _rng_for(*seed_parts, "target", min(k for a, ks in zip(area, targets) if a == area[i] for k in ks)),
         )
         for i, keys in enumerate(targets)
     ]
-    return np.array([targets.index(tuple(tie.master_keys)) for tie in ties]), ranks
-
-
-def _rhos_beside_each_other(ties: Sequence[TableTie], master: YeltTable, book_trials: int) -> np.ndarray:
-    """The rho each of these ties can have on one map, see `_rhos_that_can_hold`."""
-    target_of, target_ranks = _target_ranks(ties, master, book_trials, ("fit",))
-    native_ranks = [_random_tie_ranks(tie.annual, _rng_for("fit", str(i))) for i, tie in enumerate(ties)]
-
-    def correlation(ranks: list[np.ndarray]) -> np.ndarray:
-        z = _norm_ppf((np.arange(ranks[0].size, dtype=np.float64) + 0.5) / ranks[0].size)
-        return np.atleast_2d(np.corrcoef(z[np.stack(ranks)]))
-
-    return _rhos_that_can_hold(
-        correlation(native_ranks),
-        correlation(target_ranks)[np.ix_(target_of, target_of)],
-        np.minimum([tie.rho for tie in ties], 0.999),
-        np.array([tie.loss_share for tie in ties]),
-    )
+    return np.array([targets.index(tuple(tie.master_keys)) for tie in ties]), ranks, np.array(area)
 
 
 def _rhos_that_can_hold(
-    x_corr: np.ndarray, t_corr: np.ndarray, rhos: np.ndarray, shares: np.ndarray
+    x_corr: np.ndarray,
+    t_corr: np.ndarray,
+    rhos: np.ndarray,
+    scale: np.ndarray,
+    standing: np.ndarray,
+    room: np.ndarray | None = None,
 ) -> np.ndarray:
     """The rho each tie can have when all are held at once. Equal to `rhos` when they all fit.
 
     Regions that never share an event cannot all be tied at 0.70 to one master region: a
     master year can follow only so many unrelated series (the squares of their rhos add up to
-    at most 1). When the ties asked for do not fit, those that compete for the same master
-    losses are cut by loss share: the largest keeps its rho, and a smaller one gets what is
-    left, more when it is larger. Ties of like size are cut alike.
+    at most 1). Regions that move together can, and must then have much the same rho. When the
+    ties asked for do not fit, the nearest ones that do are taken, where a miss counts by the
+    square of `standing`, the tie's loss as a part of the largest tie of its table: the main
+    region of every table counts the same, and the small regions pay.
 
-    `x_corr` and `t_corr` are the correlations of the native scores and of the master scores.
-    They fit when what the master does not explain (`x_corr - rho rho' t_corr`) is a real spread.
+    `x_corr` and `t_corr` are the correlations of the native scores and of the master scores,
+    where years with equal loss have equal scores. Years with no loss have no order, so they
+    follow no order of the master, and a tie of `rho` shows up in the scores as `rho * scale`. A
+    region with few loss years thus takes little room. `room` is the part of a tie's spread that
+    the master may explain (default 1, less a little slack). Rhos, so scaled, fit when what the
+    master does not explain, `x_corr - rho rho' t_corr`, is a real spread (positive definite).
+    Those rhos form a convex set. The nearest point in it is found by Newton steps on the distance
+    plus a wall at the edge of the set, which is made ever thinner.
     """
-    slack = min(_TIE_SLACK, 0.5 * (1.0 - float(np.max(rhos)) ** 2))
+    scale = np.maximum(np.asarray(scale, dtype=np.float64), 1e-6)
+    want = np.minimum(np.asarray(rhos, dtype=np.float64), 0.999) * scale
+    g = len(want)
+    if room is None:
+        room = np.full(g, 1.0 - min(_TIE_SLACK, 0.5 * (1.0 - float(np.max(want)) ** 2)))
+    spread = np.sqrt(np.outer(room, room)) * x_corr + _SPREAD_FLOOR * np.eye(g)
 
-    def fits(w: np.ndarray, idx: np.ndarray) -> bool:
-        cell = np.ix_(idx, idx)
-        rest = (1.0 - slack) * x_corr[cell] - np.outer(w[idx], w[idx]) * t_corr[cell]
-        return float(np.linalg.eigvalsh(rest)[0]) >= -1e-9
+    def inside(rho: np.ndarray) -> np.ndarray | None:
+        """Cholesky factor of the spread left over, or None when these rhos do not fit."""
+        try:
+            return np.linalg.cholesky(spread - np.outer(rho, rho) * t_corr)
+        except np.linalg.LinAlgError:
+            return None
 
-    def cut(w: np.ndarray, idx: np.ndarray, size: np.ndarray) -> np.ndarray:
-        if fits(w, idx):
-            return w
-        low, high = 0.0, float(1.0 / size[idx].min())
+    if inside(want) is not None:
+        return want / scale
+    weight = (np.maximum(np.asarray(standing, dtype=np.float64), 1e-3) / scale) ** 2
+    weight /= weight.max()
+
+    def cost(rho: np.ndarray, factor: np.ndarray, wall: float) -> float:
+        return float(np.sum(weight * (rho - want) ** 2) - 2.0 * wall * np.sum(np.log(np.diag(factor))))
+
+    rho = np.zeros(g)
+    factor = inside(rho)
+    if factor is None:  # cannot happen with true correlations
+        return rho
+    for wall in 10.0 ** -np.arange(1.0, 7.0):
         for _ in range(30):
-            level = float(np.sqrt(low * high)) if low > 0.0 else high / 8.0
-            trial = w.copy()
-            trial[idx] = w[idx] * np.minimum(1.0, level * size[idx])
-            if fits(trial, idx):
-                low = level
-            else:
-                high = level
-        out = w.copy()
-        out[idx] = w[idx] * np.minimum(1.0, low * size[idx])
-        return out
-
-    g = len(rhos)
-    out = np.asarray(rhos, dtype=np.float64)
-    left = set(range(g))
-    while left:
-        part, queue = set(), [min(left)]
-        while queue:
-            i = queue.pop()
-            if i not in part:
-                part.add(i)
-                queue.extend(j for j in left if abs(t_corr[i, j]) > 0.1)
-        left -= part
-        idx = np.array(sorted(part))
-        size = np.ones(g)
-        size[idx] = np.maximum(shares[idx], 1e-6) / max(float(shares[idx].max()), 1e-6)
-        out = cut(out, idx, size)
-    return cut(out, np.arange(g), np.ones(g))
+            left = np.linalg.inv(spread - np.outer(rho, rho) * t_corr)
+            pull = t_corr * rho
+            across = pull @ left
+            slope = 2.0 * weight * (rho - want) + 2.0 * wall * (left * t_corr) @ rho
+            bend = 2.0 * np.diag(weight) + 2.0 * wall * (across * across.T + left * (across @ pull.T) + left * t_corr)
+            step = -np.linalg.solve(bend, slope)
+            now, size = cost(rho, factor, wall), 1.0
+            while size > 1e-9:
+                factor_new = inside(rho + size * step)
+                if factor_new is not None and cost(rho + size * step, factor_new, wall) <= now:
+                    rho, factor = rho + size * step, factor_new
+                    break
+                size *= 0.5
+            if size <= 1e-9 or float(np.max(np.abs(size * step))) < 1e-5:
+                break
+    return np.clip(rho, 0.0, want) / scale
 
 
 def _joint_year_match(
     x: np.ndarray,
+    quiet: Sequence[np.ndarray],
     t: np.ndarray,
     target_of: np.ndarray,
     rhos: np.ndarray,
-    x_corr: np.ndarray,
-    t_corr: np.ndarray,
+    together: np.ndarray,
     measure: Callable[[np.ndarray], np.ndarray],
+    ask_again: Callable[[np.ndarray, np.ndarray], np.ndarray | None],
     start: np.ndarray,
     rng: np.random.Generator,
 ) -> np.ndarray:
@@ -1250,36 +1398,58 @@ def _joint_year_match(
 
     `x[j]` is the normal score of each slot (a native year) for tie j, `t[i]` the normal score
     of each book year for master target i, `target_of[j]` the target of tie j, `start` a first
-    placing (slot for each book year). `x_corr` and `t_corr` are the correlations of the scores
-    from tie to tie. `measure(place)` is the rho each tie really has.
+    placing (slot for each book year). `together[j, k]` says how much ties j and k move as one,
+    and `measure(place)` is the rho each tie really has.
 
-    The scores are to follow x = rho * t + e, with e normal and independent of t. Under that
-    rule a placing is more likely by exp(x' K t), with K = cov(e)^-1 * diag(rho). Two book
-    years swap their slots when that makes the placing more likely, and otherwise with the
-    probability that keeps the draw fair (Metropolis rule). Whole years swap, so every slot
-    stays used once. Extra swaps are tried in the top 1% of each target: those years make the
-    tail of the book. The rhos must be ones that can hold (`_rhos_that_can_hold`).
+    For one tie, a Gaussian copula at rho makes a placing more likely by exp(pull * x * t) with
+    pull = rho / (1 - rho^2). For several ties at once the factors multiply. Two book years swap
+    their slots when that makes the placing more likely, and otherwise with the probability
+    that keeps the draw fair (Metropolis rule). Whole years swap, so every slot stays used once.
+    Extra swaps are tried in the top 1% of each target: those years make the tail of the book.
+    The pulls are then corrected by what each tie measures. When more swaps do not help and a tie
+    is still short, `ask_again(rhos, got)` is called once. It gives the rhos to go for instead,
+    or None to stop.
+
+    `quiet[j]` are the slots where tie j has no loss. All that is known of their scores is that
+    they are the lowest ones. Where ties compete, those scores are drawn anew on the way, as the
+    copula has them given where the years are now. A fixed order would have to be followed for
+    no reason, and would take room from the ties of other regions.
     """
     n = int(len(start))
     place = start.astype(np.int64, copy=True)
+    x = x.copy()
 
-    def pulls(aim: np.ndarray, floor: float) -> tuple[list[np.ndarray] | None, float]:
-        """What draws each placed year to each target, and how much spread is left unexplained."""
-        cov = x_corr - np.outer(aim, aim) * t_corr
-        left = float(np.linalg.eigvalsh(cov)[0])
-        if left < floor:
-            return None, left
-        k = np.linalg.inv(cov + 0.01 * float(np.min(np.diag(cov))) * np.eye(len(aim))) * aim
+    def strength(r: np.ndarray) -> np.ndarray:
+        r = np.clip(r, -0.99, 0.999)
+        return r / (1.0 - r * r)
+
+    share_out = np.linalg.inv(together + 0.05 * np.eye(len(rhos)))
+    pull = np.clip(share_out @ strength(rhos), 0.0, strength(rhos))
+    limit = 2.0 * float(np.max(strength(rhos)))
+
+    def pulls() -> list[np.ndarray]:
+        """What draws each placed year to each target."""
         out = []
         for i in range(len(t)):
             by_slot = np.zeros(n, dtype=np.float32)
-            for col, weight in zip(x, k[:, target_of == i].sum(axis=1)):
-                by_slot += np.float32(weight) * col
+            for j in np.flatnonzero(target_of == i):
+                by_slot += np.float32(pull[j]) * x[j]
             out.append(by_slot[place])
-        return out, left
+        return out
 
-    aim = rhos
-    y, left = pulls(aim, -np.inf)
+    low = [np.sort(x[j][slots]) for j, slots in enumerate(quiet)]
+
+    def draw_quiet_years() -> None:
+        at = np.empty(n, dtype=np.int64)
+        at[place] = np.arange(n)
+        for j, slots in enumerate(quiet):
+            if slots.size:
+                score = np.float32(rhos[j]) * t[target_of[j]][at[slots]]
+                score += np.float32(np.sqrt(1.0 - min(rhos[j], 1.0) ** 2)) * rng.standard_normal(slots.size, dtype=np.float32)
+                x[j][slots[np.argsort(score)]] = low[j]
+
+    draw_quiet_years()
+    y = pulls()
     by_target = [np.argsort(col, kind="stable") for col in t]
     top = max(2, n // 100)
     stride = (n - top) // top
@@ -1309,7 +1479,7 @@ def _joint_year_match(
         return blocks[:, 0].ravel(), blocks[:, 1].ravel()
 
     # Stops when the ties are there, or when more swaps no longer bring them closer.
-    last = np.inf
+    last, asked_again = np.inf, False
     at_least = max(60, 10 * len(t) ** 2)
     for sweep in range(1, 120 * max(2, len(t)) + 1):
         for _ in range(3):
@@ -1323,15 +1493,18 @@ def _joint_year_match(
         if sweep % 15 == 0:
             got = measure(place)
             off = float(np.max(np.abs(rhos - got)))
-            if sweep >= at_least and (off < 0.015 or last - off < 0.002):
-                break
+            if sweep >= at_least and (off < 0.01 or last - off < 0.002):
+                fewer = None if asked_again else ask_again(rhos, got)
+                if fewer is None:
+                    break
+                rhos, off, asked_again = fewer, np.inf, True
             last = off
-            # Tables that share events pull on each other's tie, and high rhos settle slowly: ask
-            # for a little less or more where a tie is too strong or too weak.
-            new_aim = np.clip(aim + 0.5 * (rhos - got), 0.0, rhos if sweep < at_least else 0.5 * (1.0 + rhos))
-            new_y, _left = pulls(new_aim, 0.5 * left)
-            if new_y is not None:
-                aim, y = new_aim, new_y
+            # Losses are not quite normal, and tables that share events pull on each other's tie:
+            # pull more where a tie is too weak and less where it is too strong. Ties that move
+            # together share the change.
+            pull = np.clip(pull + 0.8 * share_out @ (strength(rhos) - strength(got)), -limit, limit)
+            draw_quiet_years()
+            y = pulls()
     return place
 
 
@@ -1419,6 +1592,7 @@ def build_book_year_map(
                     rho=round(sum(w * tie.rho for w, tie in zip(weights, rest)) / sum(weights), 4),
                     annual=sum(tie.annual * (w / max(float(tie.annual.sum()), 1e-300)) for w, tie in zip(weights, rest)),
                     loss_share=float(sum(weights)),
+                    standing=max(tie.standing for tie in rest),
                     pooled=True,
                 ),
             )
@@ -1460,46 +1634,82 @@ def build_book_year_map(
         _random_tie_ranks(tie.annual[slots], _rng_for(*seed_parts, "link", sid, ",".join(tie.norm_keys)))
         for sid, tie in ties
     ]
-    target_of, target_cols = _target_ranks([tie for _sid, tie in ties], master, book_trials, seed_parts)
+    target_of, target_cols, area = _target_ranks([tie for _sid, tie in ties], master, book_trials, seed_parts)
+    uses = np.bincount(slots, minlength=n)
+    natives = [_tie_scores(tie.annual, uses) for _sid, tie in ties]
+    targets = [master_target(master, book_trials, tie.master_keys) for _sid, tie in ties]
+    even, spreads = zip(*(_unit_spread(*found) for found in natives))
+    first_of = [int(np.flatnonzero(target_of == i)[0]) for i in range(len(target_cols))]
+    even_t = np.stack([_unit_spread(targets[j].score, targets[j].coefs)[0] for j in first_of])
+    even_x = np.stack(even)
+    x_corr = _corr(even_x * uses / uses.mean(), even_x)
+    t_corr = _corr(even_t, even_t)[np.ix_(target_of, target_of)]
+    scale = np.array(spreads) * np.array([target.spread for target in targets])
+    rhos = wanted = np.array([tie.rho for _sid, tie in ties])
+    # A region that is small in one table can be the main region of another. Ties that move
+    # together are held or lost together, so each stands as high as the one it moves with.
+    standing = np.max(np.array([tie.standing for _sid, tie in ties]) * np.clip(x_corr * t_corr, 0.0, 1.0), axis=1)
     z_of_rank = _norm_ppf((np.arange(book_trials, dtype=np.float64) + 0.5) / book_trials).astype(np.float32)
     x = z_of_rank[np.stack(native_cols)]
     t = z_of_rank[np.stack(target_cols)]
-    x_corr = np.atleast_2d(np.corrcoef(x))
-    rhos = np.array([tie.rho for _sid, tie in ties])
     if len(ties) > 1:
-        t_corr = np.atleast_2d(np.corrcoef(t))[np.ix_(target_of, target_of)]
-        rhos = _rhos_that_can_hold(
-            x_corr, t_corr, np.minimum(rhos, 0.999), np.array([tie.loss_share for _sid, tie in ties])
+        # What can hold if the years without loss cost nothing, and what holds even if they must
+        # follow the master too. The truth is between the two. A main region asks for the first,
+        # a small one for not much more than the second, so that it does not weaken a main one.
+        at_best = _rhos_that_can_hold(x_corr, t_corr, wanted, scale, standing)
+        for_sure = _rhos_that_can_hold(
+            _corr(x, x), _corr(t, t)[np.ix_(target_of, target_of)], wanted, np.ones(len(ties)), standing
         )
-        spread = np.linalg.cholesky(x_corr - np.outer(rhos, rhos) * t_corr + 1e-6 * np.eye(len(ties)))
-    else:
-        spread = np.array([[np.sqrt(max(0.0, 1.0 - float(rhos[0]) ** 2))]])
+        rhos = np.minimum(at_best, for_sure + standing**2 * np.maximum(at_best - for_sure, 0.0))
 
     # A first placing by the largest ties: the first column gets the finest rank bins over all
     # years, each later one is matched inside the bins of the ones before it.
-    noise = spread @ _rng_for(*seed_parts, "noise").standard_normal((len(ties), book_trials))
-    scores = rhos[:, None] * t[target_of] + noise
-    book_cols = [np.argsort(np.argsort(score, kind="stable"), kind="stable") for score in scores[:3]]
+    noise = _rng_for(*seed_parts, "noise").standard_normal((min(3, len(ties)), book_trials))
+    scores = [
+        rhos[j] * t[target_of[j]] + np.sqrt(max(0.0, 1.0 - float(rhos[j]) ** 2)) * noise[j]
+        for j in range(len(noise))
+    ]
+    book_cols = [np.argsort(np.argsort(score, kind="stable"), kind="stable") for score in scores]
     dest_to_slot = np.empty(book_trials, dtype=np.int64)
     dest_to_slot[_nested_order(book_cols)] = _nested_order(native_cols[:3])
     if len(ties) > 1 and book_trials >= 200:
-        uses = np.bincount(slots, minlength=n)
-        scales: list[tuple[np.ndarray, np.ndarray, _RhoScale]] = []
-        for _sid, tie in ties:
-            score, coefs = _tie_scores(tie.annual, uses)
-            target = _master_target(master, book_trials, tie.master_keys)
-            scales.append((score[slots].astype(np.float32), target.score, _RhoScale(coefs, target.coefs)))
+        curves = [_RhoScale(coefs, target.coefs) for (_score, coefs), target in zip(natives, targets)]
+        by_slot = even_x[:, slots]
 
         def _measure(place: np.ndarray) -> np.ndarray:
             return np.array(
                 [
-                    scale.rho(float(np.dot(slot_score[place], target_score)) / book_trials)
-                    for slot_score, target_score, scale in scales
+                    curve.rho(float(np.dot(by_slot[j][place], even_t[target_of[j]])) / book_trials * float(scale[j]))
+                    for j, curve in enumerate(curves)
                 ]
             )
 
+        room = np.ones(len(ties))
+
+        def _ask_again(asked: np.ndarray, got: np.ndarray) -> np.ndarray | None:
+            """Share out the room the years turned out to have, where ties of one part of the master fell short."""
+            fell_short = False
+            for part in np.unique(area):
+                mine = np.flatnonzero(area[target_of] == part)
+                if float(np.max((asked - got)[mine])) > 0.02:
+                    r = np.maximum(got[mine], 0.0) * scale[mine]
+                    own = np.ix_(mine, mine)
+                    used = np.linalg.solve(x_corr[own] + _SPREAD_FLOOR * np.eye(len(mine)), np.outer(r, r) * t_corr[own])
+                    room[mine] = np.minimum(room[mine], max(float(np.max(np.linalg.eigvals(used).real)), 0.01))
+                    fell_short = True
+            if not fell_short:
+                return None
+            fewer = _rhos_that_can_hold(x_corr, t_corr, wanted, scale, standing, np.minimum(room, 1.0 - _TIE_SLACK * (room >= 1.0)))
+            return fewer if float(np.max(np.abs(fewer - asked))) > 0.01 else None
+
+        crowded = [np.count_nonzero(area[target_of] == area[target_of[j]]) > 1 for j in range(len(ties))]
+        quiet = [
+            np.flatnonzero(tie.annual[slots] <= 0.0) if crowd else np.empty(0, dtype=np.int64)
+            for (_sid, tie), crowd in zip(ties, crowded)
+        ]
         dest_to_slot = _joint_year_match(
-            x, t, target_of, rhos, x_corr, t_corr, _measure, dest_to_slot, _rng_for(*seed_parts, "joint")
+            x, quiet, t, target_of, rhos, x_corr * t_corr, _measure, _ask_again, dest_to_slot,
+            _rng_for(*seed_parts, "joint"),
         )
     return _finish(slots[dest_to_slot])
 
@@ -1565,7 +1775,7 @@ def book_view_report(
     by_luck: dict[str, float] = {}  # rho a group can show by luck alone; large when few years have a loss
     if master is not None and master_keys:
         for tie in [*links.ties, *links.untied]:
-            target = _master_target(master, year_map.book_trials, tie.master_keys or _ride_target_keys(tie, master_keys))
+            target = master_target(master, year_map.book_trials, tie.master_keys or _ride_target_keys(tie, master_keys))
             got = round(achieved_rho(tie.annual, year_map.source_year_for_dest, target), 4)
             achieved.update(dict.fromkeys(tie.norm_keys, got))
             loss_years = max(1, int(np.count_nonzero(tie.annual)))
@@ -1607,7 +1817,7 @@ def book_view_report(
             else:
                 notes.append("Matched, but the rho applied is 0. It is not tied to the master book.")
         row["achievedRho"] = got
-        row["matchIsGuess"] = row["match"] in (MATCH_COUNTRY_PERIL, MATCH_SUFFIX)
+        row["matchIsGuess"] = row["match"] in _GUESSED
         row["note"] = " ".join(notes)
         scale, aal_drift = scaling.get(row["key"], (1.0, 0.0))
         row["lossScale"] = round(scale, 8)
@@ -1847,9 +2057,18 @@ def map_cross_vendor_to_master(
 #
 # Labels alone (vendor, catalogue id, trial count) are not proof: uploads get a default
 # catalogue id, and one vendor catalogue can arrive under several ids (one per peril, or a
-# merged table). Tables on one catalogue share occurrences: the same event id in the same
-# native trial on the same day. Each group of tables keeps a sample of its occurrences, so
-# this can be checked without loading the other tables.
+# merged table). The rule, in this order:
+#
+# 1. Same source. A table made in the app from a stored table, or a second load of the same
+#    rows, belongs with its source. The store knows this (`SimSetStore._join_family`).
+# 2. Real event ids. Tables on one catalogue share occurrences: the same event id in the same
+#    native trial on the same day, more often than the same table moved on by a few trials does.
+# 3. Event ids that follow a rule (year*1000+k, 1, 2, 3, ..., the year itself). Any two such
+#    tables agree on (trial, event), so the ids prove nothing. Only the days can, or else the
+#    losses: more agreement than between events with the same place inside other years.
+#
+# Each group of tables keeps a sample of its occurrences, so that 2 and the days of 3 can be
+# checked without loading the other tables.
 # ---------------------------------------------------------------------------
 
 OCCURRENCE_SKETCH_SIZE = 262_144
@@ -1858,112 +2077,86 @@ LOADER_EVENT_BLOCK = 1 << 25
 _U64_MAX = np.uint64(0xFFFFFFFFFFFFFFFF)
 # Trial shifts used to measure how many occurrences two unrelated tables would share by chance.
 _CHANCE_SHIFTS = (1, 7, 101, 1009)
+# Two log losses this close are one figure, rounded on its way through a file.
+_SAME_LOSS = 1e-4
 
 
-def _occurrence_hashes(
-    table: YeltTable, *, with_loss: bool = False, trial_shift: int = 0, roll: int = 0
-) -> np.ndarray:
-    """One hash per row of its (trial, event, day), and of its loss too when `with_loss`.
-
-    `trial_shift` moves every trial on; `roll` gives each row the day (and loss) of another row.
-    """
-    trials, days, losses = table.trial_ids, table.day_of_year, table.losses
-    if roll:
-        days, losses = np.roll(days, roll), np.roll(losses, roll)
-    if trial_shift:
-        n = int(table.num_trials)
-        trials = (trials.astype(np.int64) - 1 + trial_shift) % n + 1
+def _occurrence_hashes(trials: np.ndarray, events: np.ndarray, days: np.ndarray | int) -> np.ndarray:
+    """One hash per row of its (trial, event, day)."""
+    days = np.asarray(days).astype(np.uint64)
     with np.errstate(over="ignore"):
         h = trials.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)
-        h ^= table.event_ids.astype(np.uint64) + np.uint64(0xD1B54A32D192ED03)
-        if with_loss:
-            h ^= np.ascontiguousarray(losses, dtype=np.float64).view(np.uint64) * np.uint64(0xC2B2AE3D27D4EB4F)
+        h ^= events.astype(np.uint64) + np.uint64(0xD1B54A32D192ED03)
         for mult in (0xBF58476D1CE4E5B9, 0x94D049BB133111EB):
             h ^= h >> np.uint64(30)
             h *= np.uint64(mult)
             h ^= h >> np.uint64(27)
-            h += days.astype(np.uint64)
+            h += days
         h *= np.uint64(0x9E3779B97F4A7C15)
         h ^= h >> np.uint64(31)
     return h
 
 
-def _event_ids_number_the_events(table: YeltTable) -> bool:
-    """True when event ids just count the events in trial order: 1, 2, 3, ...
+def _event_ids_count_up(table: YeltTable) -> tuple[bool, bool]:
+    """(event ids only ever grow from trial to trial, and they do so without large gaps).
 
-    A file whose ids are row numbers looks like that whatever catalogue it came from, so two
-    such files agree on (trial, event) for no reason. Only their days can then tell them apart.
+    Both: a plain count 1, 2, 3, ... of the events, which says nothing of the catalogue. Only
+    the first: a part of such a count, or a real list of events that each occur once.
     """
     t, e = table.trial_ids, table.event_ids.astype(np.int64)
     if not _occurrence_sorted(t, e, None):
         order = np.lexsort((e, t))
         t, e = t[order], e[order]
     if np.any(e[1:] < e[:-1]) or np.any((e[1:] == e[:-1]) & (t[1:] != t[:-1])):
-        return False  # some event id comes back in a later trial: a real event list
+        return False, False  # some event id comes back in a later trial: a real event list
     distinct = 1 + int(np.count_nonzero(e[1:] != e[:-1]))
-    return distinct >= 0.5 * (int(e[-1]) - int(e[0]) + 1)
+    return True, distinct >= 0.5 * (int(e[-1]) - int(e[0]) + 1)
 
 
-def _event_ids_follow_a_rule(table: YeltTable) -> bool:
-    """True when the event ids say nothing of the catalogue: a count, or the year written in them.
+def _places_inside_year(table: YeltTable, plain_count: bool) -> np.ndarray | None:
+    """Each row's place inside its year when the event ids follow a rule, else None (real ids).
 
-    With ids like year, year*1000+k or k*1000000+year, tables of any two catalogues agree on
-    (trial, event). Ids made by the loader for a file without any start at a place set by the
-    file's content, so they are as good as a real event list.
+    A rule is a plain count, or the year written in the id (year, year*1000+k, k*1000000+year).
+    The place is what the id holds besides the year: k. Ids made by the loader for a file
+    without any start at a place set by the file's content, so they are as good as a real list.
     """
-    t, e = table.trial_ids, table.event_ids.astype(np.uint64)
+    t, e = table.trial_ids.astype(np.int64), table.event_ids.astype(np.uint64)
     # Blocks are numbered up to 2^27. The low ones are left out: a user's own ids may sit there.
-    if int(e.min()) >= LOADER_EVENT_BLOCK << 20 and int((e % np.uint64(LOADER_EVENT_BLOCK)).max()) <= LOADER_EVENT_BLOCK // 8:
-        return False
-    if _event_ids_number_the_events(table):
-        return True
+    block = np.uint64(LOADER_EVENT_BLOCK)
+    if int(e.min()) >= LOADER_EVENT_BLOCK << 20 and int((e % block).max()) <= LOADER_EVENT_BLOCK // 8:
+        return None
     some = np.linspace(0, e.size - 1, num=min(4096, e.size)).astype(np.int64)
-    width = 10 ** len(str(max(1, int(table.num_trials) - 1)))
+    if np.unique(t[some]).size < 4:
+        return None  # too few years to see a rule
+    if plain_count:
+        first = np.full(int(table.num_trials) + 1, _U64_MAX)
+        np.minimum.at(first, t, e)
+        return (e - first[t]).astype(np.int64)
+    width = np.uint64(10 ** len(str(max(1, int(table.num_trials) - 1))))
     for digits in range(16):
-        year = ((e[some] // np.uint64(10**digits)) % np.uint64(width)).astype(np.int64)
-        gap = (year - t[some].astype(np.int64)) % width
+        low = np.uint64(10**digits)
+        year = ((e[some] // low) % width).astype(np.int64)
+        gap = (year - t[some]) % int(width)
         if np.mean(gap == np.median(gap)) >= 0.9:
-            return True
-    return False
+            return ((e // low // width) * low + e % low).astype(np.int64)
+    return None
 
 
-def _days_tell_little(table: YeltTable) -> bool:
-    """True when two rows picked at random often have the same day: Day = 1 everywhere, or a few dates."""
-    share = np.bincount(table.day_of_year) / max(1, table.day_of_year.size)
-    return bool(np.sum(share * share) >= 0.3)
-
-
-def _days_come_from_event_ids(table: YeltTable) -> bool:
-    """True when the loader filled the days in from the event ids, so that they add no evidence."""
-    from app.engine.elt_simulator import deterministic_non_seasonal_day
-
-    probe = np.linspace(0, table.losses.size - 1, num=min(16, table.losses.size)).astype(np.int64)
-    return all(
-        int(table.day_of_year[i]) == deterministic_non_seasonal_day(table.event_catalog_id, int(table.event_ids[i]))
-        for i in probe.tolist()
-    )
-
-
-def _only_rows_are_proof(table: YeltTable) -> bool:
-    """True when neither event ids nor days can show which catalogue the table came from.
-
-    Two such tables are only known to belong together when they hold the same rows, loss
-    included: the same file loaded twice, or a part of it.
-    """
-    if not _days_tell_little(table) and not _days_come_from_event_ids(table):
-        return False
-    return _event_ids_follow_a_rule(table)
+def _swapped(values: np.ndarray, place: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """The values dealt out again at random between rows with the same place inside their year."""
+    out = np.empty_like(values)
+    out[np.argsort(place, kind="stable")] = values[np.lexsort((rng.random(place.size), place))]
+    return out
 
 
 def occurrence_sketch(table: YeltTable, size: int = OCCURRENCE_SKETCH_SIZE) -> tuple[np.ndarray, bool]:
     """The `size` smallest hashes of the table's distinct occurrences, sorted.
 
     The flag is True when the sketch holds every occurrence of the table (fewer than `size`).
-    The loss is part of the hash when nothing else in the table is proof (`_only_rows_are_proof`).
     """
     if table.losses.size == 0:
         return np.zeros(0, dtype=np.uint64), True
-    return _smallest_hashes(_occurrence_hashes(table, with_loss=_only_rows_are_proof(table)), size)
+    return _smallest_hashes(_occurrence_hashes(table.trial_ids, table.event_ids, table.day_of_year), size)
 
 
 def _distinct(h: np.ndarray) -> np.ndarray:
@@ -2024,23 +2217,97 @@ def sketch_overlap(a: np.ndarray, a_complete: bool, b: np.ndarray, b_complete: b
     return max(common / sa.size, common / sb.size)
 
 
+def _more_than_chance(shared: float, chance: float, part: float, overlap: Callable[[], float]) -> bool:
+    """Proof is at least 20 shared above three times the chance level.
+
+    `part` is the part of the set that the sample holds: 20 is scaled to it, and is at least 8.
+    Very small tables pass with 4 when that is at least half of them (`overlap`).
+    """
+    if shared < 4.0:
+        return False
+    if shared >= max(8.0, 20.0 * part) + 3.0 * chance:
+        return True
+    return shared >= 4.0 + 3.0 * chance and overlap() >= 0.5
+
+
+@dataclass
+class LossSample:
+    """Loss of each (trial, event) of a table, for the smallest hashes of them, and its place in the year."""
+
+    keys: np.ndarray
+    losses: np.ndarray
+    place: np.ndarray
+    complete: bool
+
+
+def same_losses(a: LossSample, b: LossSample) -> bool:
+    """True when two tables hold the same losses on the events they share, or losses with one ratio.
+
+    The same file again, its regions added up, or a share of it. Losses that are equal for many
+    events anyway (all 1, or a limit) do not count: only events whose loss changes when the
+    losses are swapped between years are looked at, and the swapped losses say what chance gives.
+    """
+    cut = min([_U64_MAX, *(s.keys[-1] for s in (a, b) if s.keys.size and not s.complete)])
+    _keys, ia, ib = np.intersect1d(a.keys[a.keys <= cut], b.keys[b.keys <= cut], assume_unique=True, return_indices=True)
+    if ia.size < 4:
+        return False
+    log_a, log_b = np.log(a.losses[ia]), np.log(b.losses)
+    ratio = np.sort(log_a - log_b[ib])
+    found = np.searchsorted(ratio, ratio + _SAME_LOSS, side="right") - np.arange(ratio.size)
+    at = int(np.argmax(found))
+    common = float(ratio[at + int(found[at]) // 2])  # the ratio most of the shared events have
+    swapped = _swapped(log_b, b.place, np.random.default_rng(20_270_101))[ib]
+    changed = np.abs(swapped - log_b[ib]) > _SAME_LOSS
+    shared, chance = (
+        float(np.count_nonzero(changed & (np.abs(log_a - x - common) <= _SAME_LOSS))) for x in (log_b[ib], swapped)
+    )
+    smaller = min(int(np.count_nonzero(s.keys <= cut)) for s in (a, b))
+    return _more_than_chance(shared, chance, float(cut) / 2.0**64, lambda: shared / smaller)
+
+
 class OccurrenceProbe:
-    """Tests one table against stored sketches: do they share more occurrences than chance gives?"""
+    """What one table has to show which catalogue it came from."""
 
     def __init__(self, table: YeltTable) -> None:
         self._table = table
-        self._with_loss = table.losses.size > 0 and _only_rows_are_proof(table)
-        self._hashes: dict[tuple[str, int], np.ndarray] = {}
-        self.sketch, self.complete = (
-            _smallest_hashes(self._hashed(), OCCURRENCE_SKETCH_SIZE)
-            if table.losses.size
-            else (np.zeros(0, dtype=np.uint64), True)
-        )
+        self._place: np.ndarray | None = None
+        self._tests: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self.sketch, self.complete = np.zeros(0, dtype=np.uint64), True
+        self.ids_count_up = False
+        if table.losses.size:
+            self.ids_count_up, plain_count = _event_ids_count_up(table)
+            self._place = _places_inside_year(table, plain_count)
+            self._hashes = _occurrence_hashes(table.trial_ids, table.event_ids, table.day_of_year)
+            self.sketch, self.complete = _smallest_hashes(self._hashes, OCCURRENCE_SKETCH_SIZE)
 
-    def _hashed(self, change: str = "roll", by: int = 0) -> np.ndarray:
-        if (change, by) not in self._hashes:
-            self._hashes[change, by] = _occurrence_hashes(self._table, with_loss=self._with_loss, **{change: by})
-        return self._hashes[change, by]
+    @property
+    def ids_follow_a_rule(self) -> bool:
+        return self._place is not None
+
+    def rows_mark(self) -> str:
+        """A mark that two tables share only when they hold the same rows, in any order."""
+        if not self._table.losses.size:
+            return ""
+        with np.errstate(over="ignore"):
+            h = self._hashes ^ (np.ascontiguousarray(self._table.losses, dtype=np.float64).view(np.uint64) * np.uint64(0xC2B2AE3D27D4EB4F))
+            h ^= h >> np.uint64(29)
+            h *= np.uint64(0xBF58476D1CE4E5B9)
+            h ^= h >> np.uint64(32)
+            return f"rows:{h.size}:{int(h.sum()):x}:{int(np.bitwise_xor.reduce(h)):x}"
+
+    def loss_sample(self) -> LossSample:
+        """The table's loss per (trial, event). Rows without a loss are left out: they prove nothing."""
+        t, losses = self._table, self._table.losses
+        h = _occurrence_hashes(t.trial_ids, t.event_ids, 0)
+        keys, complete = _smallest_hashes(h[losses > 0.0], OCCURRENCE_SKETCH_SIZE)
+        if not keys.size:
+            return LossSample(keys, np.zeros(0), np.zeros(0, dtype=np.int64), True)
+        at = np.minimum(np.searchsorted(keys, h), keys.size - 1)
+        rows = np.flatnonzero((keys[at] == h) & (losses > 0.0))
+        place = np.zeros(keys.size, dtype=np.int64)
+        if self._place is not None:
+            place[at[rows]] = self._place[rows]
+        return LossSample(keys, np.bincount(at[rows], weights=losses[rows], minlength=keys.size), place, complete)
 
     def _shared(self, hashes: np.ndarray, sketch: np.ndarray, complete: bool) -> int:
         seen = hashes if complete else hashes[hashes <= sketch[-1]]
@@ -2049,38 +2316,55 @@ class OccurrenceProbe:
         hit[pos[sketch[pos] == seen]] = True
         return int(np.count_nonzero(hit))
 
+    def _chance_test(self, i: int) -> tuple[np.ndarray, np.ndarray] | None:
+        """Two hash lists: what is looked up, and what says how much of that is chance. None when there are no more."""
+        if i in self._tests:
+            return self._tests[i]
+        t = self._table
+        if self._place is None:
+            shifts = sorted({k % int(t.num_trials) for k in _CHANCE_SHIFTS} - {0})
+            if i >= len(shifts):
+                return None
+            moved = (t.trial_ids.astype(np.int64) - 1 + shifts[i]) % int(t.num_trials) + 1
+            test = (self._hashes, _occurrence_hashes(moved, t.event_ids, t.day_of_year))
+        elif i >= 3:
+            return None
+        else:
+            order = np.argsort(self._hashes)
+            h = self._hashes[order]
+            one = order[np.concatenate(([True], h[1:] != h[:-1]))]  # one row per occurrence
+            days = t.day_of_year[one]
+            other_day = _swapped(days, self._place[one], np.random.default_rng(20_270_101 + i))
+            one, other_day = one[other_day != days], other_day[other_day != days]
+            test = (self._hashes[one], _occurrence_hashes(t.trial_ids[one], t.event_ids[one], other_day))
+        self._tests[i] = test
+        return test
+
     def same_catalogue(self, sketch: np.ndarray, complete: bool) -> bool:
-        """True on proof that the sketch's tables and this one sit on one catalogue.
+        """True when the occurrences prove that the sketch's tables and this one sit on one catalogue.
 
-        The whole table is looked up in the sketch. Two measures say what chance gives, and the
-        larger counts. (1) The same table moved on by a few trials: this breaks every real match
-        and keeps how often each event occurs. (2) The same table with its days swapped between
-        rows: when event ids hold the year or are a plain count, (trial, event) agrees for any
-        two tables, and then the real days agree no more often than swapped ones. (2) is left
-        out when nearly all rows have the same few days, because then it says nothing.
-
-        Proof is at least 20 shared occurrences above three times the chance level. When the
-        sketch is a sample, 20 is scaled to the part it holds, and is at least 8. Very small
-        tables pass with 4 when that is at least half of their occurrences.
+        The whole table is looked up in the sketch. With real event ids, chance is what the same
+        table moved on by a few trials finds: that breaks every real match and keeps how often
+        each event occurs. With ids that follow a rule, chance is what the table finds after its
+        days are swapped between events with the same place inside other years, and only events
+        whose day changed count on both sides. Days that never change prove nothing.
         """
         if self.sketch.size == 0 or sketch.size == 0:
             return False
-        shared = self._shared(self._hashed(), sketch, complete)
-        if shared < 4:
+        plain = self._shared(self._hashes, sketch, complete)
+        if plain < 4:
             return False
-        n, rows = int(self._table.num_trials), int(self._table.losses.size)
-        shifts = sorted({k % n for k in _CHANCE_SHIFTS} - {0})
-        rolls = sorted({rows // 5, rows // 3, rows // 2} - {0})
-        if not self._with_loss and _days_tell_little(self._table):
-            rolls = []
-        if shared >= 1000:  # one measure of each kind is exact enough
-            shifts, rolls = shifts[:1], rolls[:1]
-        chance = 0.0
-        for change, steps in (("trial_shift", shifts), ("roll", rolls)):
-            if steps:
-                found = sum(self._shared(self._hashed(change, k), sketch, complete) for k in steps)
-                chance = max(chance, found / len(steps))
-        enough = 20.0 if complete else max(8.0, 20.0 * float(sketch[-1]) / 2.0**64)
-        if shared >= enough + 3.0 * chance:
-            return True
-        return shared >= 4 + 3.0 * chance and sketch_overlap(self.sketch, self.complete, sketch, complete) >= 0.5
+        found = []
+        while (test := self._chance_test(len(found))) is not None:
+            real, by_chance = test
+            found.append(
+                (plain if real is self._hashes else self._shared(real, sketch, complete), self._shared(by_chance, sketch, complete))
+            )
+            if plain >= 1000:  # one measure is exact enough
+                break
+        shared = float(np.mean([real for real, _ in found])) if found else float(plain)
+        chance = float(max((by_chance for _, by_chance in found), default=0))
+        part = 1.0 if complete else float(sketch[-1]) / 2.0**64
+        return _more_than_chance(
+            shared, chance, part, lambda: sketch_overlap(self.sketch, self.complete, sketch, complete)
+        )

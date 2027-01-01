@@ -2,8 +2,10 @@
 
 What must hold: the main region keeps its tie to the master when small regions compete for it;
 two catalogues whose event ids follow the same numbering are not joined, one catalogue is;
-a file without event ids shares a map with itself; the upload order does not matter on a very
-large table; and a catalogue with many regional deals does not rebuild its map on every upload.
+a file shares a map with itself in every form it can take (reshaped, summed, at a share, one peril
+of it), with few rows a year as with many, whatever its event ids; the upload order does not matter
+on a very large table, nor for which tables rank the years; and a catalogue with many regional deals
+does not rebuild its map on every upload.
 
 The references are plain NumPy written in this file. They do not call the code under test.
 An occurrence is the rows that share (trial_id, event_id, day_of_year).
@@ -296,6 +298,126 @@ def test_file_without_event_ids_shares_its_years_with_itself(book, day):
     assert a.sim_set_id not in _family_of(store, other.sim_set_id)["members"]
 
 
+# --- one catalogue in many forms ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rows", [12, 4])
+@pytest.mark.parametrize("ids", ["rule", "real"])
+def test_few_rows_a_year_on_fixed_days_are_one_catalogue(book, rows, ids):
+    """A monthly or quarterly file. Every row sits on the same day in every year, so days prove nothing."""
+    store, put = book
+    g = np.random.default_rng(700 + rows)
+    t, k = np.repeat(np.arange(1, N + 1), rows), np.tile(np.arange(1, rows + 1), N)
+    d, loss, zeros = k * (360 // rows) - 15, np.exp(g.normal(1, 1.3, t.size)), np.zeros(t.size, int)
+    e = t * 100 + k if ids == "rule" else 10**12 + rows * 10**10 + g.permutation(t.size) * 7
+    a = put(_table(t, e, d, zeros, loss, ["US-FL-WS"]))
+    if ids == "rule":  # only the losses can tell: the same ones at another share
+        b = put(_table(t, e, d, zeros, loss * 0.4, ["US-FL-WS"]))
+        other = put(_table(t, e, d, zeros, np.exp(g.normal(1, 1.3, t.size)), ["US-FL-WS"]))
+    else:  # another cedant
+        b = put(_table(t, e, d, zeros, loss * np.exp(g.normal(0, 0.5, t.size)), ["US-FL-WS"]))
+        other = put(_table(t, e + 10**9 * 8, d, zeros, loss, ["US-FL-WS"]))
+    _assert_combined_kept([a, b], _views(store, [a, b]))
+    _views(store, [other])
+    assert other.sim_set_id not in _family_of(store, a.sim_set_id)["members"]
+
+
+def test_tables_made_from_a_table_keep_its_years(book):
+    """Reshape, regional sum, 35% share and one peril of a file whose ids and days say nothing."""
+    from app.services.lineage import LineageRegistry
+    from app.services.vendor_yelts import TickedRunSpec, ensure_merged_yelt_id
+
+    store, put = book
+    t, e, d, loss = _counted(710, RULES["year-first"])
+    g = np.random.default_rng(711)
+    part, quake = g.random(t.size), g.random(t.size) < 0.4
+    # Wind events hit two states. Quakes have Day = 1, as have all rows.
+    wind = ~quake
+    cols = [np.concatenate(c) for c in (
+        (t[wind], t[wind], t[quake]), (e[wind], e[wind], e[quake]),
+        (np.zeros(wind.sum(), int), np.ones(wind.sum(), int), np.full(quake.sum(), 2)),
+        (loss[wind] * part[wind], loss[wind] * (1 - part[wind]), loss[quake]),
+    )]
+    day = np.ones(cols[0].size, int)
+    whole = put(_table(cols[0], cols[1], day, cols[2], cols[3], MASTER_KEYS))
+
+    def made(table: YeltTable) -> YeltTable:
+        store.register_derived(table, LineageRegistry(persist=False), breadcrumb=[], parameters={}, source_sim_set_id=whole.sim_set_id)
+        return table
+
+    bent = made(_table(cols[0], cols[1], day, cols[2], cols[3] ** 1.1, MASTER_KEYS))
+    summed = made(_table(t[wind], e[wind], np.ones(wind.sum(), int), np.zeros(wind.sum(), int), loss[wind], ["US-FL-WS"]))
+    masked = store.get_yelt(ensure_merged_yelt_id(
+        store, "AIR", [TickedRunSpec(run_key="r", vendor="AIR", sim_set_id=whole.sim_set_id, perils=frozenset({"EQ"}))]
+    ))
+    assert masked.losses.size == quake.sum()
+    share = put(_table(cols[0], cols[1], day, cols[2], cols[3] * 0.35, MASTER_KEYS))  # a file of its own
+    for other in (bent, summed, masked, share):
+        _assert_combined_kept([whole, other], _views(store, [whole, other]))
+
+
+@pytest.mark.parametrize("per_year", [5, 25, 40])
+def test_unrelated_busy_catalogues_with_counted_ids_stay_apart(per_year):
+    """Many events a year give many rows that agree on year, number and day by luck."""
+    tabs = []
+    for seed in (720, 721):
+        t, e, d, loss = _counted(seed + per_year, RULES["year-first"], per_year)
+        d = d[np.lexsort((d, t))]  # events are numbered in the order of the year
+        tabs.append(_table(t, e, d, np.zeros(t.size, int), loss, ["US-FL-WS"]))
+    sketch, complete = tm.occurrence_sketch(tabs[0])
+    probe = tm.OccurrenceProbe(tabs[1])
+    assert probe.ids_follow_a_rule
+    assert not probe.same_catalogue(sketch, complete)
+    assert tm.OccurrenceProbe(tabs[0]).same_catalogue(sketch, complete)
+
+
+def test_which_tables_rank_does_not_depend_on_the_upload_order(book, master):
+    """Four wind deals with a small quake region each, and a California deal: first or last."""
+    store, put = book
+    keys = ["US-FL-WS", "US-GA-WS", "US-CA-EQ", "US-WA-EQ", "US-OR-EQ", "US-NV-EQ", "US-UT-EQ"]
+    g = np.random.default_rng(730)
+    k = g.poisson(0.6 * N)
+    t, d, loss = g.integers(1, N + 1, k), g.integers(150, 330, k), np.exp(g.normal(2, 1.3, k))
+    found = []
+    for turn, california_first in enumerate((True, False)):
+        first = (730 + turn) * 10**10
+        deals = []
+        for j in range(5):
+            r = np.random.default_rng(740 + j)
+            m = int(r.poisson((0.05 if j < 4 else 0.3) * N))
+            own = (r.integers(1, N + 1, m), first + (j + 1) * 10**8 + np.arange(m) * 3, r.integers(1, 366, m), np.exp(r.normal(1.8 if j < 4 else 2.3, 1.3, m)))
+            size = (0.5 if j < 4 else 0.1) * loss * r.uniform(0.5, 1.5, k)
+            deals.append(_table(*[np.concatenate(x) for x in (
+                (t, t, own[0]), (first + np.arange(k) * 7,) * 2 + (own[1],), (d, d, own[2]),
+                (np.zeros(k, int), np.ones(k, int), np.full(m, 3 + j if j < 4 else 2)), (size * 0.7, size * 0.3, own[3]),
+            )], keys, sid=f"sim-n2-rank-{turn}-{j}"))
+        for j in (4, 0, 1, 2, 3) if california_first else range(5):
+            put(deals[j])
+            store.ensure_book_view(deals[j].sim_set_id)
+        store.wait_for_book_view_refresh(60)
+        view = _views(store, [deals[4]])[0]
+        family = _family_of(store, deals[4].sim_set_id)
+        found.append({(key[-2][-1], key[-1]) for key in family["ranking"]})
+        tie = {x["key"]: x["achievedRho"] for x in store.book_view_info(deals[4].sim_set_id)["keys"]}["US-CA-EQ"]
+        # The small quake regions keep some of the room: California ends up to 0.05 short of 0.70.
+        assert tie == pytest.approx(0.7, abs=0.05)
+        quake, mine = _annual(master, "US-CA-EQ"), _annual(deals[4], "US-CA-EQ")
+        alone = [_tied_alone(mine, quake, 0.7, 50 + i) for i in range(4)]
+        assert _spearman(_annual(view, "US-CA-EQ"), quake) == pytest.approx(np.mean([_spearman(x, quake) for x in alone]), abs=0.05)
+        assert _tvar(quake + _annual(view, "US-CA-EQ"), 250) == pytest.approx(np.mean([_tvar(quake + x, 250) for x in alone]), rel=0.05)
+    assert found[0] == found[1]
+
+
+def test_two_copies_of_a_table_rank_the_years_together(master):
+    """Same annual losses twice: no upload may fail on it, at any rho."""
+    a = _independent(750, MASTER_KEYS, (0.5, 0.3, 0.2), (2, 2, 2))
+    b = _table(a.trial_ids, a.event_ids, a.day_of_year, a.rp_ids, a.losses, MASTER_KEYS)
+    for rho in (0.7, 0.97):
+        year_map = tm.build_book_year_map([a, b], master, default_overlap_rho=rho)
+        target = tm.master_target(master, BOOK, ["US-FL-WS"])
+        assert tm.achieved_rho(_annual(a, "US-FL-WS"), year_map.source_year_for_dest, target) == pytest.approx(rho, abs=0.03)
+
+
 # --- #4: very large table, either upload order ----------------------------------------------
 
 
@@ -344,7 +466,12 @@ def test_regional_deals_do_not_rebuild_the_map_on_every_upload(book):
     assert after[-1] == after[5]  # once enough tables rank the years, an upload builds no map
     family = _family_of(store, tabs[0].sim_set_id)
     assert {x.sim_set_id for x in tabs} <= set(family["members"])
-    assert len(family["reference_ids"]) <= tm.MAX_TABLES_PER_REGION
+    per_target: dict[tuple, int] = {}
+    links = {x.sim_set_id: tm.table_links(x, store.get_yelt("sim-n2-master")) for x in tabs}
+    for key in family["ranking"]:
+        target = tuple(links[key[-2]].ties[key[-1]].master_keys)
+        per_target[target] = per_target.get(target, 0) + 1
+    assert max(per_target.values()) <= tm.MAX_RANKS_PER_REGION
     _assert_combined_kept(tabs, _views(store, tabs))
 
 

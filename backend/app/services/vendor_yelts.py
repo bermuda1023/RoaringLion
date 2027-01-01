@@ -527,6 +527,7 @@ def ensure_merged_yelt_id(
     e_parts: list[np.ndarray] = []
     r_parts: list[np.ndarray] = []
     l_parts: list[np.ndarray] = []
+    made_from: list[str] = []
     part_groups: list[tuple[int, list[str], dict[str, np.ndarray] | None]] = []
 
     for r, tbl in loaded:
@@ -551,6 +552,7 @@ def ensure_merged_yelt_id(
         if idx_nz.size == 0:
             continue
 
+        made_from.append(tbl.sim_set_id)
         t_parts.append(np.asarray(tbl.trial_ids[idx_nz], dtype=np.uint32))
         d_parts.append(np.asarray(tbl.day_of_year[idx_nz], dtype=np.uint16))
         e_parts.append(np.asarray(tbl.event_ids[idx_nz], dtype=np.uint64))
@@ -698,6 +700,7 @@ def ensure_merged_yelt_id(
                 SimSetFormat.DERIVED,
                 is_industry=False,
                 vendor=v_tag,
+                made_from=[] if on_book_clock else made_from,
             )
             db.commit()
     except Exception:
