@@ -62,7 +62,7 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   {
     id: 'xs',
     label: 'Limit xs attachment',
-    title: 'Limit and attachment, $ millions at 100%',
+    title: 'Limit and attachment, millions at 100%',
     defaultWidth: 168,
     minWidth: 120,
     maxWidth: 260,
@@ -70,7 +70,7 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   {
     id: 'price',
     label: 'Premium / ROL',
-    title: 'Deposit premium, $ millions at 100%, and rate on line',
+    title: 'Deposit premium, millions at 100%, and rate on line',
     defaultWidth: 128,
     minWidth: 96,
     maxWidth: 220,
@@ -104,7 +104,7 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   {
     id: 'el',
     label: 'EL / adequacy',
-    title: 'Adjusted expected loss, $ millions, and rate adequacy',
+    title: 'Adjusted expected loss, millions, and rate adequacy',
     defaultWidth: 104,
     minWidth: 80,
     maxWidth: 180,

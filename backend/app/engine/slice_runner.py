@@ -777,7 +777,11 @@ def _check_finite_numbers(value: Any, path: str) -> None:
     if isinstance(value, bool):
         return
     if isinstance(value, (int, float)):
-        if not np.isfinite(float(value)):
+        try:
+            finite = bool(np.isfinite(float(value)))
+        except OverflowError:  # a whole number too long for a float
+            finite = False
+        if not finite:
             raise ValueError(f"{path} must be a finite number")
     elif isinstance(value, dict):
         for k, v in value.items():
@@ -3269,6 +3273,7 @@ def evaluate_portfolio_rollup(
                 all_programmes=link_catalog,
                 include_1x=False,
                 consume_maps=True,
+                kernel_maps=True,
             )
             fx_converted.update(convert_rollup_entries(local, ccy_by_pid, portfolio_currency))
             for e in local:
@@ -3443,6 +3448,7 @@ def evaluate_portfolio_rollup(
             all_programmes=link_catalog,
             include_1x=False,
             consume_maps=True,
+            kernel_maps=True,
         )
         fx_converted.update(convert_rollup_entries(deferred_entries, ccy_by_pid, portfolio_currency))
         for e in deferred_entries:

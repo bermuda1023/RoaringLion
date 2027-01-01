@@ -43,7 +43,7 @@ from app.services.contracts import (
     smart_label,
 )
 from app.services.node_labels import node_terms
-from app.services.our_share import layer_our_amount, programme_our_amount
+from app.services.our_share import layer_our_amount, layer_share, programme_our_amount
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.portfolio_snapshot import PortfolioUnlResolver
 
@@ -377,6 +377,7 @@ def _project_existing_deal(
     projected.inception_date = proj_inc.isoformat()
     projected.expiry_date = proj_exp.isoformat()
     projected.signed_line = proj_deal_signed
+    projected.contract_signed_line = proj_deal_signed
     if is_pipeline:
         projected.status = ProgrammeStatus.PLANNED
 
@@ -413,7 +414,11 @@ def _project_existing_deal(
         if b_prem_1x is None:
             b_prem_1x = float(base_deal.deposit_premium)
         b_rol_pct = (b_prem_1x / b_lim_val * 100.0) if b_lim_val > 1e-9 else 0.0
+        # The baseline line follows the one share rule, so the plan starts from the line every
+        # other screen shows for this deal.
         b_share = _opt_float(p.get("placedShare"))
+        if node.node_type != NodeType.CASCADING_TOWER:
+            b_share = layer_share(base_deal, node)[0]
         b_share_val = b_share if b_share is not None else base_signed
         if is_pipeline and b_share_val <= 1e-9 and base_signed > 0:
             b_share_val = base_signed

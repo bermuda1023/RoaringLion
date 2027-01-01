@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CreatableCombobox } from './CreatableCombobox';
 import { getDirectory, upsertBrokerCompany, withCurrentName } from '../settings/directory';
 import { SortableTh } from './SortableTh';
+import { moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   intakeApi,
@@ -115,6 +116,10 @@ export function SubmissionReviewCard({
   lockedProgrammeId?: string | null;
 }) {
   const [extracted, setExtracted] = useState<IntakeExtractedData>(draft.extracted);
+  const { unitM } = moneyIn(extracted.currency);
+  /** A row read from the file in another currency says so; the heading names the draft's currency. */
+  const rowMark = (currency: string | undefined) =>
+    currency && moneyIn(currency).unitM !== unitM ? moneyIn(currency).mark : '';
   const [confirmMode, setConfirmMode] = useState<'CREATE_NEW' | 'ATTACH_EXISTING'>(
     !allowCreateProgramme || draft.targetProgrammeId ? 'ATTACH_EXISTING' : 'CREATE_NEW',
   );
@@ -561,9 +566,9 @@ export function SubmissionReviewCard({
                 <tr>
                   <SortableTh column="code" sort={layerSort} onSort={onLayerSort}>Code</SortableTh>
                   <SortableTh column="type" sort={layerSort} onSort={onLayerSort}>Type</SortableTh>
-                  <SortableTh column="limit" sort={layerSort} onSort={onLayerSort} className="num">Limit ($M)</SortableTh>
-                  <SortableTh column="attachment" sort={layerSort} onSort={onLayerSort} className="num">Attachment ($M)</SortableTh>
-                  <SortableTh column="premium" sort={layerSort} onSort={onLayerSort} className="num">Premium ($M)</SortableTh>
+                  <SortableTh column="limit" sort={layerSort} onSort={onLayerSort} className="num">Limit ({unitM})</SortableTh>
+                  <SortableTh column="attachment" sort={layerSort} onSort={onLayerSort} className="num">Attachment ({unitM})</SortableTh>
+                  <SortableTh column="premium" sort={layerSort} onSort={onLayerSort} className="num">Premium ({unitM})</SortableTh>
                   <SortableTh column="line" sort={layerSort} onSort={onLayerSort} className="num">Line (%)</SortableTh>
                 </tr>
               </thead>
@@ -636,8 +641,8 @@ export function SubmissionReviewCard({
                 <tr>
                   <SortableTh column="year" sort={exposureSort} onSort={onExposureSort}>Year</SortableTh>
                   <SortableTh column="policies" sort={exposureSort} onSort={onExposureSort} className="num">Policies</SortableTh>
-                  <SortableTh column="premium" sort={exposureSort} onSort={onExposureSort} className="num">Premium ($M)</SortableTh>
-                  <SortableTh column="tiv" sort={exposureSort} onSort={onExposureSort} className="num">TIV ($M)</SortableTh>
+                  <SortableTh column="premium" sort={exposureSort} onSort={onExposureSort} className="num">Premium ({unitM})</SortableTh>
+                  <SortableTh column="tiv" sort={exposureSort} onSort={onExposureSort} className="num">TIV ({unitM})</SortableTh>
                   <SortableTh column="score" sort={exposureSort} onSort={onExposureSort} className="num">Score</SortableTh>
                 </tr>
               </thead>
@@ -653,8 +658,8 @@ export function SubmissionReviewCard({
                   <tr key={`${row.year}-${row.sourceFilename}`}>
                     <td>{row.year}</td>
                     <td className="num">{row.policyCount ?? '—'}</td>
-                    <td className="num">{row.premiumM ?? '—'}</td>
-                    <td className="num">{row.tivM ?? '—'}</td>
+                    <td className="num">{row.premiumM == null ? '—' : `${rowMark(row.currency)}${row.premiumM}`}</td>
+                    <td className="num">{row.tivM == null ? '—' : `${rowMark(row.currency)}${row.tivM}`}</td>
                     <td className="num">{row.confidence == null ? '—' : scorePercent(row.confidence)}</td>
                   </tr>
                 ))}
@@ -675,7 +680,7 @@ export function SubmissionReviewCard({
                 <tr>
                   <SortableTh column="year" sort={lossSort} onSort={onLossSort}>Year</SortableTh>
                   <SortableTh column="event" sort={lossSort} onSort={onLossSort}>Event</SortableTh>
-                  <SortableTh column="loss" sort={lossSort} onSort={onLossSort} className="num">Ground-Up Loss ($M)</SortableTh>
+                  <SortableTh column="loss" sort={lossSort} onSort={onLossSort} className="num">Ground-Up Loss ({unitM})</SortableTh>
                   <SortableTh column="peril" sort={lossSort} onSort={onLossSort}>Region / Peril</SortableTh>
                 </tr>
               </thead>
@@ -684,7 +689,7 @@ export function SubmissionReviewCard({
                   <tr key={idx}>
                     <td>{row.year ?? '—'}</td>
                     <td>{row.eventName}</td>
-                    <td className="num">{row.groundUpLossM.toFixed(1)}</td>
+                    <td className="num">{rowMark(row.currency)}{row.groundUpLossM.toFixed(1)}</td>
                     <td>{row.regionPerilKey ?? '—'}</td>
                   </tr>
                 ))}

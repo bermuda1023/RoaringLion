@@ -1,7 +1,8 @@
 import type { ConstraintBaselineReadout } from '../types/contracts';
-import { fmtMoneyM, fmtNum, fmtPct } from './format';
+import { fmtNum, fmtPct, moneyIn } from './format';
 
-export function formatBaselineCurrent(ev: ConstraintBaselineReadout): string {
+export function formatBaselineCurrent(ev: ConstraintBaselineReadout, currency?: string): string {
+  const { fmtMoneyM } = moneyIn(currency);
   switch (ev.unit) {
     case '$M':
       return fmtMoneyM(ev.currentValue, ev.currentValue >= 100 ? 0 : 1);
@@ -16,7 +17,8 @@ export function formatBaselineCurrent(ev: ConstraintBaselineReadout): string {
   }
 }
 
-export function formatBaselineTarget(ev: ConstraintBaselineReadout): string {
+export function formatBaselineTarget(ev: ConstraintBaselineReadout, currency?: string): string {
+  const { fmtMoneyM } = moneyIn(currency);
   switch (ev.unit) {
     case '$M':
       return fmtMoneyM(ev.targetValue, ev.targetValue >= 100 ? 0 : 1);
@@ -32,7 +34,8 @@ export function formatBaselineTarget(ev: ConstraintBaselineReadout): string {
 }
 
 /** Headroom (PASS) or breach delta for display beside a constraint input. */
-export function baselineHeadroomLabel(ev: ConstraintBaselineReadout): string {
+export function baselineHeadroomLabel(ev: ConstraintBaselineReadout, currency?: string): string {
+  const { fmtMoneyM } = moneyIn(currency);
   const abs = Math.abs(ev.delta);
   if (ev.status === 'PASS') {
     if (ev.unit === '$M') return `+${fmtMoneyM(abs, 1)} headroom`;

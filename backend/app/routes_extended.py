@@ -258,6 +258,8 @@ from app.services.claims import (
     ClaimUpdate,
     ClaimsService,
 )
+from app.engine.pricing_link import validate_layer_brokerage
+from app.services.our_share import contract_signed_line, contract_written_line
 from app.services.contracts import (
     ContractStore,
     compute_programme_loss_ratio,
@@ -2035,8 +2037,8 @@ def create_extended_router(
             stored_rarc_pct=displayed_programme_rarc(
                 c.graph,
                 deal_status=c.status,
-                written_line=c.written_line if c.written_line is not None else 1.0,
-                signed_line=c.signed_line if c.signed_line is not None else 0.0,
+                written_line=contract_written_line(c),
+                signed_line=contract_signed_line(c),
                 programme_id=c.programme_id,
             ),
         )
@@ -2338,8 +2340,8 @@ def create_extended_router(
             "displayedRarcPct": displayed_programme_rarc(
                 c.graph,
                 deal_status=c.status,
-                written_line=c.written_line if c.written_line is not None else 1.0,
-                signed_line=c.signed_line if c.signed_line is not None else 0.0,
+                written_line=contract_written_line(c),
+                signed_line=contract_signed_line(c),
                 programme_id=c.programme_id,
             ),
             "pricingLink": {
@@ -2504,8 +2506,8 @@ def create_extended_router(
         stored_rarc = displayed_programme_rarc(
             c.graph,
             deal_status=c.status,
-            written_line=c.written_line if c.written_line is not None else 1.0,
-            signed_line=c.signed_line if c.signed_line is not None else 0.0,
+            written_line=contract_written_line(c),
+            signed_line=contract_signed_line(c),
             programme_id=c.programme_id,
         )
 
@@ -2593,7 +2595,9 @@ def create_extended_router(
             from app.models.domain import GraphSpec as _GraphSpec
 
             try:
-                c = c.model_copy(update={"graph": _GraphSpec.model_validate(draft_graph_raw)})
+                draft = _GraphSpec.model_validate(draft_graph_raw)
+                validate_layer_brokerage(draft, previous=c.graph)
+                c = c.model_copy(update={"graph": draft})
             except Exception as exc:
                 raise HTTPException(status_code=422, detail=f"Invalid draft graph: {exc}") from exc
         req_sid = sim_set_id.strip() if (sim_set_id and sim_set_id.strip()) else None

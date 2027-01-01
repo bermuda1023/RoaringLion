@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import type { EpPack, HorizonMarginal, MarginalCase, NodeEp, RetroCoverRow } from '../types/dealAnalytics';
 import type { PortfolioEpSlice } from '../types/contracts';
-import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
+import { fmtNum, fmtPct, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { buildAppPath } from '../utils/urlRouting';
 import { DealRocProfile } from './DealRocProfile';
@@ -55,9 +55,10 @@ function purchaseVerdict(coverCount: number, accretive: boolean | null): string 
   return accretive ? 'Profit covers this cost' : 'Profit is below this cost';
 }
 
-function premiumPerEl(rate: number | null): string {
+function premiumPerEl(rate: number | null, currency: string): string {
   if (rate == null) return 'No premium on this layer, so the cost is blank.';
-  return `$${fmtNum(rate, 2)} of premium for each $1 of expected loss`;
+  const { mark } = moneyIn(currency);
+  return `${mark}${fmtNum(rate, 2)} of premium for each ${mark}1 of expected loss`;
 }
 
 function RetroLayerLink({
@@ -87,7 +88,8 @@ function RetroLayerLink({
   );
 }
 
-function PurchaseRow({ row, share }: { row: RetroCoverRow; share: ShareBasis }) {
+function PurchaseRow({ row, share, currency }: { row: RetroCoverRow; share: ShareBasis; currency: string }) {
+  const { fmtMoneyM } = moneyIn(currency);
   const href = layerViewHref(row.programmeId);
   const programmeName = row.programmeName.trim();
   const cost = amountAt(share, row.costFull, row.costLine);
@@ -106,7 +108,7 @@ function PurchaseRow({ row, share }: { row: RetroCoverRow; share: ShareBasis }) 
         <div className="retro-buy-label">Extra recovery</div>
         <div className="retro-buy-value">{fmtMoneyM(added, 2)}</div>
       </div>
-      <p className="retro-buy-rate">{premiumPerEl(row.costPerEl)}</p>
+      <p className="retro-buy-rate">{premiumPerEl(row.costPerEl, currency)}</p>
     </>
   );
   if (!href) {
@@ -134,12 +136,15 @@ function UpcomingRetroPurchase({
   book,
   share,
   lineBasisLabel,
+  currency,
 }: {
   programmeId: string;
   book: HorizonMarginal;
   share: ShareBasis;
   lineBasisLabel: string;
+  currency: string;
 }) {
+  const { fmtMoneyM } = moneyIn(currency);
   const [dragSort, setDragSort] = useState<TableSort | null>(null);
   const basis = share === 'full' ? '100% of each layer' : `the line (${lineBasisLabel})`;
   const cost = amountAt(share, book.outwardsCostFull, book.outwardsCostLine);
@@ -179,7 +184,7 @@ function UpcomingRetroPurchase({
           </div>
           <ul className="retro-purchase-list" data-testid="deal-retro-covers">
             {book.covers.map((row) => (
-              <PurchaseRow key={`${row.programmeId}-${row.layerId}`} row={row} share={share} />
+              <PurchaseRow key={`${row.programmeId}-${row.layerId}`} row={row} share={share} currency={currency} />
             ))}
           </ul>
         </>
@@ -304,6 +309,7 @@ export function DealAnalytics({
   const [modelSort, setModelSort] = useState<TableSort | null>(null);
 
   const data = analyticsQ.data;
+  const { fmtMoneyM } = moneyIn(data?.currency);
   useEffect(() => {
     if (!data) return;
     setLineDraft(data.estimatedSignedLine == null ? '' : String(Math.round(data.estimatedSignedLine * 1000) / 10));
@@ -632,6 +638,7 @@ export function DealAnalytics({
             book={shown.book}
             share={share}
             lineBasisLabel={data.lineBasisLabel}
+            currency={data.currency}
           />
           {data.limitations.length > 0 && (
             <ul className="deal-limits">

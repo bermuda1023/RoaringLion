@@ -332,6 +332,11 @@ class ProgrammeDeal(CamelModel):
     # Share (0–1) used for a written deal that is not yet signed. Null until set.
     # Bound positions keep using signed_line. This is not profile.estimated_signed_pct.
     estimated_signed_line: float | None = None
+    # The contract lines as typed: what a layer with no line of its own uses. `written_line` and
+    # `signed_line` above are the limit-weighted averages of the layers. None (an object built by
+    # hand) means those two stand in.
+    contract_written_line: float | None = None
+    contract_signed_line: float | None = None
     deposit_premium: float
     limit: float
     rol: float

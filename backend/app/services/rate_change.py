@@ -16,6 +16,7 @@ from app.models.common import CamelModel
 from app.models.domain import NodeViewMetrics
 from app.models.phase1 import ContractFull, ContractLayer
 from app.services.layer_bind import layer_counts_in_bound_totals
+from app.services.our_share import contract_signed_line, contract_written_line
 
 _VIEWS = ("UNADJUSTED", "ADJUSTED")
 _EL_EPS = 1e-9
@@ -366,8 +367,8 @@ def build_programme_rate_change(
     stored_rarc = displayed_programme_rarc(
         current.graph,
         deal_status=current.status,
-        written_line=current.written_line if current.written_line is not None else 1.0,
-        signed_line=current.signed_line if current.signed_line is not None else 0.0,
+        written_line=contract_written_line(current),
+        signed_line=contract_signed_line(current),
         programme_id=current.programme_id,
     )
     adjusted = views.get("ADJUSTED")

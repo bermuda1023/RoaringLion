@@ -15,7 +15,7 @@ import {
   type PcsEventRecord,
   type YearlyExposureFactor,
 } from '../api/intake';
-import { fmtMoneyM, fmtPct } from '../utils/format';
+import { fmtPct, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export interface BurnAndClaimsProgramme {
@@ -151,6 +151,7 @@ interface BurnEventResult {
 
 /** Why a historical-burn row is left out of the calculation, if it is. */
 function burnRowExclusion(
+  mark: string,
   row: Pick<BurnEventResult, 'year' | 'region' | 'peril' | 'rawGroundUp' | 'trendedGroundUp' | 'structureIncluded'>,
   windowStart: number,
   windowEnd: number,
@@ -172,8 +173,8 @@ function burnRowExclusion(
   const trended = Number(row.trendedGroundUp ?? 0);
   if ((!Number.isFinite(raw) || raw === 0) && (!Number.isFinite(trended) || trended === 0)) {
     return {
-      reason: 'Excluded · $0 loss',
-      title: 'Raw and trended ground-up are both $0, so this event does not contribute to the burn.',
+      reason: `Excluded · ${mark}0 loss`,
+      title: `Raw and trended ground-up are both ${mark}0, so this event does not contribute to the burn.`,
     };
   }
   return null;
@@ -531,6 +532,7 @@ function readableScanError(err: unknown): string {
 }
 
 export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme }) {
+  const { fmtMoneyM, unitM, mark } = moneyIn(programme.currency);
   const qc = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scanRun = useRef(0);
@@ -2286,8 +2288,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                         <SortableTh column="description" sort={extractSort} onSort={onExtractSort}>Description</SortableTh>
                         <SortableTh column="pcs" sort={extractSort} onSort={onExtractSort}>PCS Event Match</SortableTh>
                         <SortableTh column="peril" sort={extractSort} onSort={onExtractSort}>Peril / Cause</SortableTh>
-                        <SortableTh column="reported" sort={extractSort} onSort={onExtractSort} className="num">Reported Loss ($M)</SortableTh>
-                        <SortableTh column="override" sort={extractSort} onSort={onExtractSort} className="num">Override Loss ($M)</SortableTh>
+                        <SortableTh column="reported" sort={extractSort} onSort={onExtractSort} className="num">Reported Loss ({unitM})</SortableTh>
+                        <SortableTh column="override" sort={extractSort} onSort={onExtractSort} className="num">Override Loss ({unitM})</SortableTh>
                         <SortableTh column="source" sort={extractSort} onSort={onExtractSort}>Source</SortableTh>
                         <SortableTh column="actions" sort={extractSort} onSort={onExtractSort} sortable={false} resizable={false} className="col-actions">Actions</SortableTh>
                       </tr>
@@ -2667,8 +2669,8 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 <tr>
                   <SortableTh column="year" sort={exposureSort} onSort={onExposureSort}>Year</SortableTh>
                   <SortableTh column="policies" sort={exposureSort} onSort={onExposureSort} className="num">Policy Count</SortableTh>
-                  <SortableTh column="premium" sort={exposureSort} onSort={onExposureSort} className="num">Premium ($M)</SortableTh>
-                  <SortableTh column="tiv" sort={exposureSort} onSort={onExposureSort} className="num">TIV ($M)</SortableTh>
+                  <SortableTh column="premium" sort={exposureSort} onSort={onExposureSort} className="num">Premium ({unitM})</SortableTh>
+                  <SortableTh column="tiv" sort={exposureSort} onSort={onExposureSort} className="num">TIV ({unitM})</SortableTh>
                   <SortableTh column="custom" sort={exposureSort} onSort={onExposureSort} className="num">Custom Factor</SortableTh>
                   <SortableTh column="derived" sort={exposureSort} onSort={onExposureSort} className="num">Derived Factor</SortableTh>
                   <SortableTh column="source" sort={exposureSort} onSort={onExposureSort}>Source</SortableTh>
@@ -2976,7 +2978,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
               />
             </label>
             <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              Raw GU ($M)
+              Raw GU ({unitM})
               <input
                 type="number"
                 aria-label="As-if raw ground-up"
@@ -2999,7 +3001,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         {unifiedBurnEvents.length > 0 ? (
           <>
           <p className="burn-inclusion-legend" data-testid="burn-inclusion-legend">
-            Muted rows are left out of the burn. The badge says why: outside {startYear}–{endYear}, a $0 loss, or a Region-Peril the structure does not cover.
+            Muted rows are left out of the burn. The badge says why: outside {startYear}–{endYear}, a {mark}0 loss, or a Region-Peril the structure does not cover.
           </p>
           <div className="table-wrap table-scroll" style={{ marginTop: 4 }}>
             <table className="compact-table claim-actions-table" data-testid="burn-event-table">
@@ -3012,13 +3014,13 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                   <SortableTh column="peril" sort={eventSort} onSort={onEventSort}>Peril</SortableTh>
                   <SortableTh column="industry" sort={eventSort} onSort={onEventSort} className="num">Industry ($M)</SortableTh>
                   <SortableTh column="factor" sort={eventSort} onSort={onEventSort} className="num">Exp Factor</SortableTh>
-                  <SortableTh column="raw" sort={eventSort} onSort={onEventSort} className="num">Raw GU ($M)</SortableTh>
+                  <SortableTh column="raw" sort={eventSort} onSort={onEventSort} className="num">Raw GU ({unitM})</SortableTh>
                   {bc?.hasPriorYearBurn === true && (
                     <SortableTh column="prior" sort={eventSort} onSort={onEventSort} className="num">
-                      Last year raw GU ($M)
+                      Last year raw GU ({unitM})
                     </SortableTh>
                   )}
-                  <SortableTh column="trended" sort={eventSort} onSort={onEventSort} className="num">Trended GU ($M)</SortableTh>
+                  <SortableTh column="trended" sort={eventSort} onSort={onEventSort} className="num">Trended GU ({unitM})</SortableTh>
                   <SortableTh column="status" sort={eventSort} onSort={onEventSort}>Status</SortableTh>
                   <SortableTh column="actions" sort={eventSort} onSort={onEventSort} sortable={false} resizable={false} className="col-actions">Actions</SortableTh>
                 </tr>
@@ -3047,7 +3049,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                     case 'trended':
                       return row.trendedGroundUp;
                     case 'status':
-                      return burnRowExclusion(row, startYear, endYear)?.reason ?? '';
+                      return burnRowExclusion(mark, row, startYear, endYear)?.reason ?? '';
                     default:
                       return null;
                   }
@@ -3070,7 +3072,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                     ...(programme.regionPerils ?? []),
                   ].filter((value, choiceIndex, all): value is string => Boolean(value) && all.indexOf(value) === choiceIndex);
                   const actionName = `${row.year} ${row.eventName}`;
-                  const exclusion = burnRowExclusion(row, startYear, endYear);
+                  const exclusion = burnRowExclusion(mark, row, startYear, endYear);
                   const sourceCite = claim
                     ? {
                         documentName: claim.sourceDocument as string | undefined,
@@ -3349,7 +3351,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                       ) : row.industryLossM == null ? (
                         '—'
                       ) : (
-                        fmtMoneyM(Number(row.industryLossM), 2)
+                        moneyIn().fmtMoneyM(Number(row.industryLossM), 2)
                       )}
                     </td>
                     <td className="num mono">{Number(row.exposureFactor ?? 1).toFixed(3)}×</td>
@@ -3567,9 +3569,9 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                       <SortableTh column="year" sort={burnSort} onSort={onBurnSort}>Year</SortableTh>
                       <SortableTh column="events" sort={burnSort} onSort={onBurnSort} className="num">Events</SortableTh>
                       <SortableTh column="factor" sort={burnSort} onSort={onBurnSort} className="num">Exp Factor</SortableTh>
-                      <SortableTh column="raw" sort={burnSort} onSort={onBurnSort} className="num">Raw GU ($M)</SortableTh>
-                      <SortableTh column="trended" sort={burnSort} onSort={onBurnSort} className="num">Trended GU ($M)</SortableTh>
-                      <SortableTh column="ceded" sort={burnSort} onSort={onBurnSort} className="num">Ceded ($M)</SortableTh>
+                      <SortableTh column="raw" sort={burnSort} onSort={onBurnSort} className="num">Raw GU ({unitM})</SortableTh>
+                      <SortableTh column="trended" sort={burnSort} onSort={onBurnSort} className="num">Trended GU ({unitM})</SortableTh>
+                      <SortableTh column="ceded" sort={burnSort} onSort={onBurnSort} className="num">Ceded ({unitM})</SortableTh>
                       <SortableTh column="rate" sort={burnSort} onSort={onBurnSort} className="num">Burn Rate</SortableTh>
                     </tr>
                   </thead>
@@ -3624,6 +3626,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           onRunBurn={() => burnMut.mutate({})}
           burnPending={burnMut.isPending}
           scopeFilterKeys={programme.regionPerils}
+          currency={programme.currency}
         />
       )}
 
@@ -3686,7 +3689,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           <input
             type="number"
             aria-label="Claim ground-up loss"
-            placeholder={`Loss (${!programme.currency || programme.currency === 'USD' ? '$' : `${programme.currency} `}M)`}
+            placeholder={`Loss (${unitM})`}
             value={claimLoss}
             onChange={(e) => setClaimLoss(e.target.value.trim() === '' ? '' : Number(e.target.value))}
             style={{ width: 90 }}
@@ -3710,7 +3713,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                 <SortableTh column="peril" sort={claimSort} onSort={onClaimSort}>Region-Peril</SortableTh>
                 <SortableTh column="version" sort={claimSort} onSort={onClaimSort}>Version</SortableTh>
                 <SortableTh column="status" sort={claimSort} onSort={onClaimSort}>Status</SortableTh>
-                <SortableTh column="loss" sort={claimSort} onSort={onClaimSort} className="num">Ground-Up ($M)</SortableTh>
+                <SortableTh column="loss" sort={claimSort} onSort={onClaimSort} className="num">Ground-Up ({unitM})</SortableTh>
                 <SortableTh column="note" sort={claimSort} onSort={onClaimSort}>Note</SortableTh>
                 <SortableTh column="source" sort={claimSort} onSort={onClaimSort}>Source</SortableTh>
                 <SortableTh column="actions" sort={claimSort} onSort={onClaimSort} sortable={false} resizable={false} className="col-actions">Actions</SortableTh>
@@ -3881,7 +3884,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
                           <>
                             <EditableCell
                               value={String(c.latestGroundUpLoss ?? '')}
-                              display={fmtMoneyM(c.latestGroundUpLoss, 2)}
+                              display={moneyIn(c.currency || programme.currency).fmtMoneyM(c.latestGroundUpLoss, 2)}
                               ariaLabel={`Claim ground-up ${c.claimNo}`}
                               kind="number"
                               step="0.01"

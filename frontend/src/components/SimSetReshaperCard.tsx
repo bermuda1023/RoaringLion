@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { postJson, type SimSetDetail } from '../api/client';
 import { chartTheme } from './chartTheme';
 import { CurveShiftingMethodology } from './CurveShiftingMethodology';
+import { moneyIn } from '../utils/format';
 import { fmtInt, fmtNum } from '../utils/format';
 import { SortableTh } from './SortableTh';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -168,6 +169,7 @@ export function SimSetReshaperCard({ simSets }: { simSets: SimSetDetail[] }) {
   }, [simSets, simSetId]);
 
   const activeSim = simSets.find((s) => s.simSetId === simSetId) ?? null;
+  const simMoney = moneyIn(activeSim?.currency);
 
   const parseTargets = (list: Array<{ rp: string; loss: string }>) =>
     list
@@ -248,7 +250,7 @@ export function SimSetReshaperCard({ simSets }: { simSets: SimSetDetail[] }) {
           >
             {simSets.map((s) => (
               <option key={s.simSetId} value={s.simSetId}>
-                {s.name} ({s.isIndustryCatalog ? 'INDUSTRY $B' : '$M'})
+                {s.name} ({s.isIndustryCatalog ? `INDUSTRY ${moneyIn(s.currency).unitB}` : moneyIn(s.currency).unitM})
               </option>
             ))}
           </select>
@@ -382,7 +384,7 @@ export function SimSetReshaperCard({ simSets }: { simSets: SimSetDetail[] }) {
       {oepTargets.length > 0 && (
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 }}>
           <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 600 }}>
-            OEP Targets ({activeSim?.isIndustryCatalog ? '$B' : '$M'}):
+            OEP Targets ({activeSim?.isIndustryCatalog ? simMoney.unitB : simMoney.unitM}):
           </span>
           {oepTargets.map((t, idx) => (
             <div
@@ -411,7 +413,7 @@ export function SimSetReshaperCard({ simSets }: { simSets: SimSetDetail[] }) {
                 type="number"
                 step="0.5"
                 aria-label={`OEP target ${idx + 1} loss`}
-                placeholder={activeSim?.isIndustryCatalog ? '$B' : '$M'}
+                placeholder={activeSim?.isIndustryCatalog ? simMoney.unitB : simMoney.unitM}
                 value={t.loss}
                 onChange={(e) =>
                   setOepTargets((prev) => prev.map((r, j) => (j === idx ? { ...r, loss: e.target.value } : r)))
@@ -434,7 +436,7 @@ export function SimSetReshaperCard({ simSets }: { simSets: SimSetDetail[] }) {
       {aepTargets.length > 0 && (
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
           <span style={{ fontSize: 11, color: '#1d4ed8', fontWeight: 600 }}>
-            AEP Targets ({activeSim?.isIndustryCatalog ? '$B' : '$M'}):
+            AEP Targets ({activeSim?.isIndustryCatalog ? simMoney.unitB : simMoney.unitM}):
           </span>
           {aepTargets.map((t, idx) => (
             <div
@@ -464,7 +466,7 @@ export function SimSetReshaperCard({ simSets }: { simSets: SimSetDetail[] }) {
                 type="number"
                 step="0.5"
                 aria-label={`AEP target ${idx + 1} loss`}
-                placeholder={activeSim?.isIndustryCatalog ? '$B' : '$M'}
+                placeholder={activeSim?.isIndustryCatalog ? simMoney.unitB : simMoney.unitM}
                 value={t.loss}
                 onChange={(e) =>
                   setAepTargets((prev) => prev.map((r, j) => (j === idx ? { ...r, loss: e.target.value } : r)))

@@ -15,7 +15,7 @@ import type {
   PortfolioRollupResponse,
   ViewOfRisk,
 } from '../types/contracts';
-import { fmtCents, fmtMoneyM, fmtPct, fmtPts } from '../utils/format';
+import { fmtCents, fmtPct, fmtPts, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 export type HedgeDisplayMode = 'with' | 'without' | 'compare';
@@ -313,6 +313,7 @@ export function PortfolioReturnsView({
   }
 
   const { withHedges, withoutHedges, accretion } = data;
+  const { fmtMoneyM, unitM, mark } = moneyIn(withHedges.currency);
   const active: PortfolioRollupResponse = mode === 'without' ? withoutHedges : withHedges;
   const includeHedgesForExport = mode !== 'without';
   const deployedCapitalM = active.deployedCollateral;
@@ -503,7 +504,7 @@ export function PortfolioReturnsView({
                   <option value="UNADJUSTED">Unadjusted view</option>
                 </select>
                 <label style={{ color: 'var(--text-muted)', fontSize: 12 }}>
-                  Fund Capital ($M)
+                  Fund Capital ({unitM})
                   <input
                     type="number"
                     min={1}
@@ -574,8 +575,8 @@ export function PortfolioReturnsView({
                     <b>{fmtMoneyM(accretion.netHedgeCostM, 2)}</b>
                   </div>
                   <div>
-                    <span>Cost / $ TVaR Saved</span>
-                    <b>{fmtCents(accretion.costPerDollarTvarSaved, 1)}</b>
+                    <span>Cost / {mark.trim()} TVaR Saved</span>
+                    <b>{fmtCents(accretion.costPerDollarTvarSaved, 1, withHedges.currency)}</b>
                   </div>
                   <div>
                     <span>Mean ROC Δ</span>
@@ -648,7 +649,7 @@ export function PortfolioReturnsView({
               </div>
             </div>
 
-            <ProfitBuildUp build={active.profitBuildUp} />
+            <ProfitBuildUp build={active.profitBuildUp} currency={active.currency} />
 
             {mode === 'compare' && (
               <section className="hedge-compare" data-testid="hedge-comparison-table" aria-label="With hedges against the long-only book">
@@ -1123,7 +1124,7 @@ export function PortfolioReturnsView({
                       {anyAllocExpanded ? 'Programme / Layer' : 'Programme'}
                     </SortableTh>
                     <SortableTh column="dir" sort={allocSort} onSort={onAllocSort}>Dir</SortableTh>
-                    <SortableTh column="limit" sort={allocSort} onSort={onAllocSort} className="num" title="Limit ($M)">
+                    <SortableTh column="limit" sort={allocSort} onSort={onAllocSort} className="num" title={`Limit (${unitM})`}>
                       Lim
                     </SortableTh>
                     <SortableTh column="prem" sort={allocSort} onSort={onAllocSort} className="num" title="Signed Premium (+ received / − hedge cost)">

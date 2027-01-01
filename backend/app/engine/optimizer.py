@@ -1347,6 +1347,7 @@ def _build_vectors(
                 include_rip_vecs=build_matrix,
                 consume_maps=True,
                 occ_by_prog={p.programme_id: occ_bucket} if occ_bucket is not None else None,
+                kernel_maps=True,
             )
             rollup_entries.extend(local_entries)
 
@@ -1380,6 +1381,7 @@ def _build_vectors(
                 include_rip_vecs=build_matrix,
                 consume_maps=True,
                 occ_by_prog=deferred_occ if need_occ else None,
+                kernel_maps=True,
             )
         )
         deferred_ann.clear()

@@ -205,9 +205,47 @@ def _kernel_share(node: Any, programme: Any = None, default_signed: float = 1.0)
         from app.services.our_share import layer_share
 
         share, basis, _label = layer_share(programme, node)
-        if basis == "ESTIMATED_SIGNED" and share is not None and (explicit is None or explicit <= 1e-12):
+        # A layer with no line of its own was priced at the programme's line, not at 100%.
+        if share is not None and (explicit is None or (basis == "ESTIMATED_SIGNED" and explicit <= 1e-12)):
             return float(share)
     return default_signed if explicit is None else explicit
+
+
+def _blank_line(programme: Any, default: float) -> float:
+    """The line the programme gives a layer or tower tranche that has none of its own."""
+    from types import SimpleNamespace
+
+    from app.services.our_share import layer_share
+
+    share, _basis, _label = layer_share(programme, SimpleNamespace(params={}, node_type="OCC_XL"))
+    return default if share is None else float(share)
+
+
+def _has_no_line(node: Any, programme: Any) -> bool:
+    from app.services.our_share import layer_share
+
+    return _opt_float(node.params.get("placedShare")) is None and layer_share(programme, node)[1] != "ESTIMATED_SIGNED"
+
+
+def book_participation(node: Any, programme: Any) -> tuple[float, float, float, float | None, float | None]:
+    """Our line on one layer, from the one share rule (`our_share.layer_share`).
+
+    Returns `(share, premium_100, premium_placed, limit_100, limit_placed)`; the two limits are
+    None outside a cascading tower. Pricing Output, slice rollup, optimizer, Deal Analytics, the
+    tear sheets and the layer list all take our line from here or from `layer_share` directly.
+    """
+    from app.services.our_share import layer_share
+
+    share, basis, _label = layer_share(programme, node)
+    if node.node_type == NodeType.CASCADING_TOWER:
+        placed = cascade_participation(node, _blank_line(programme, 1.0))
+        if basis != "ESTIMATED_SIGNED" or share is None:
+            return placed
+        line = float(share)
+        return line, placed[1], placed[1] * line, placed[3], placed[3] * line
+    prem_100 = _safe_float(node.params.get("depositPremium"), 0.0)
+    line = float(share) if share is not None else _kernel_share(node, programme)
+    return line, prem_100, prem_100 * line, None, None
 
 
 def _layer_share_and_premium(
@@ -223,7 +261,8 @@ def _layer_share_and_premium(
     """
     p = node.params
     if node.node_type == NodeType.CASCADING_TOWER:
-        share, prem_100, _, _, _ = cascade_participation(node, default_signed)
+        default = default_signed if programme is None else _blank_line(programme, default_signed)
+        share, prem_100, _, _, _ = cascade_participation(node, default)
         return share, prem_100
     return _kernel_share(node, programme, default_signed), _safe_float(p.get("depositPremium"), 0.0)
 
@@ -250,11 +289,33 @@ def _node_brokerage_pct(
         raw = default_brokerage
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     if value != value or value < 0.0:
         return 0.0
     return min(value, MAX_BROKERAGE_PCT)
+
+
+def validate_layer_brokerage(graph: Any, previous: Any = None) -> None:
+    """Refuse a graph sent by a client that carries a layer brokerage no other route would accept.
+
+    The rate must be a number from 0 to `MAX_BROKERAGE_PCT`, or absent. Only routes that take a
+    graph from outside call this. A rate already stored is priced at the bound
+    (`_node_brokerage_pct`), so `previous` lets a save carry an older value it did not change."""
+    before = {n.node_id: (n.params or {}).get("brokeragePct") for n in (previous.nodes if previous is not None else [])}
+    for node in graph.nodes:
+        if node.node_type not in LAYER_NODE_TYPES:
+            continue
+        raw = (node.params or {}).get("brokeragePct")
+        if raw is None or raw == "":
+            continue
+        if node.node_id in before and type(before[node.node_id]) is type(raw) and before[node.node_id] == raw:
+            continue
+        ok = isinstance(raw, (int, float)) and not isinstance(raw, bool) and 0 <= raw <= MAX_BROKERAGE_PCT
+        if not ok:
+            raise ValueError(
+                f"{node.label}: brokerage must be a number between 0% and {MAX_BROKERAGE_PCT:.0%}, or left out"
+            )
 
 
 def _layer_limit_1x(node: Any, fallback_limit: float) -> float:
@@ -619,6 +680,7 @@ def extract_rollup_layers(
     include_rip_vecs: bool = True,
     consume_maps: bool = False,
     occ_by_prog: dict[str, dict[str, np.ndarray]] | None = None,
+    kernel_maps: bool = False,
 ) -> list[RollupLayerEntry]:
     """Select the layers that roll up into portfolio / optimizer / retro allocation.
 
@@ -629,7 +691,18 @@ def extract_rollup_layers(
 
     Legacy graphs without any configured Pricing Output links fall back to rolling up their financial-terms
     nodes (skipping any layer already claimed by a linked Pricing Output on another programme).
+
+    Pass `kernel_maps=True` whenever the loss maps come from the kernel. The kernel prices a layer
+    with no line of its own at the programme's line (`_priced_placed_share`), so that line is
+    divided out before ours goes on. Without the flag such a layer's map is read as 100%.
     """
+
+    def applied_share(node: Any, programme: Any) -> tuple[float, float]:
+        share, premium = _layer_share_and_premium(node, programme=programme)
+        if not kernel_maps and node.node_type != NodeType.CASCADING_TOWER and _has_no_line(node, programme):
+            share = 1.0
+        return share, premium
+
     catalog: dict[str, Any] = dict(all_programmes or {})
     for p in programmes:
         # Prefer the programme instance in `programmes` (preserves branch signed-line overrides).
@@ -673,16 +746,11 @@ def extract_rollup_layers(
                 continue
             claimed_targets.add(target_key)
 
-            if target_layer.node_type == NodeType.CASCADING_TOWER:
-                target_signed, target_prem_1x, target_prem_placed, target_limit_1x, target_lim_placed = cascade_participation(
-                    target_layer, target_prog.signed_line
-                )
-            else:
-                target_signed, target_prem_1x = _layer_share_and_premium(
-                    target_layer, target_prog.signed_line, programme=target_prog
-                )
+            target_signed, target_prem_1x, target_prem_placed, target_limit_1x, target_lim_placed = book_participation(
+                target_layer, target_prog
+            )
+            if target_limit_1x is None or target_lim_placed is None:
                 target_limit_1x = _layer_limit_1x(target_layer, target_prog.limit)
-                target_prem_placed = target_prem_1x * target_signed
                 target_lim_placed = target_limit_1x * target_signed
             _, target_att_1x = _layer_limit_attachment(target_layer)
             target_struct = _layer_structure_type(target_layer)
@@ -709,7 +777,7 @@ def extract_rollup_layers(
                 if len(in_edges) == 1 and layer_inputs:
                     e = layer_inputs[0]
                     # Restate from the exact share `_priced_placed_share(node, programme=prog)` used in the kernel.
-                    share, upstream_premium = _layer_share_and_premium(nodes_by_id[e.source], programme=prog)
+                    share, upstream_premium = applied_share(nodes_by_id[e.source], prog)
                     upstream_share = share * e.sign * e.weight
                 inv_up = (1.0 / upstream_share) if upstream_share > 1e-12 else 0.0
                 rip_on_owner_premium = bool(upstream_premium and upstream_premium > 0)
@@ -834,14 +902,10 @@ def extract_rollup_layers(
                 continue
             if not layer_counts_in_bound_totals(prog.status, node.params):
                 continue
-            if node.node_type == NodeType.CASCADING_TOWER:
-                kernel_share, prem_1x, _, _, _ = cascade_participation(node, prog.signed_line if prog.signed_line is not None else 1.0)
-                book_share, _, prem_placed, lim_1x, lim_placed = cascade_participation(node, prog.signed_line)
-            else:
-                kernel_share, prem_1x = _layer_share_and_premium(node, programme=prog)
-                book_share, _ = _layer_share_and_premium(node, prog.signed_line, programme=prog)
+            kernel_share, _ = applied_share(node, prog)
+            book_share, prem_1x, prem_placed, lim_1x, lim_placed = book_participation(node, prog)
+            if lim_1x is None or lim_placed is None:
                 lim_1x = _layer_limit_1x(node, prog.limit)
-                prem_placed = prem_1x * book_share
                 lim_placed = lim_1x * book_share
             placed = book_share
             _, att_1x = _layer_limit_attachment(node)

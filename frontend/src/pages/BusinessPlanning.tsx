@@ -16,7 +16,7 @@ import type {
   ProjectedDealRow,
 } from '../types/businessPlanning';
 import type { EpSplitDeltaRow, ViewOfRisk } from '../types/contracts';
-import { fmtMoneyM, fmtPct, fmtPts, fmtRatioPct } from '../utils/format';
+import { fmtPct, fmtPts, fmtRatioPct, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 
 const REGION_CHOICES = ['ALL', 'US', 'US-FL', 'US-TX', 'US-CA', 'US-SE', 'US-NE', 'US-MW', 'EU-DE', 'JP'];
@@ -336,6 +336,7 @@ export function BusinessPlanning({
 
   const evalData: BusinessPlanEvaluateResponse | undefined = evalMut.data;
   const comp = evalData?.comparison;
+  const { fmtMoneyM, unitM } = moneyIn(comp?.currency);
   const proforma = comp?.portfolioA;
   const baseline = comp?.portfolioB;
   const delta = comp?.delta;
@@ -606,11 +607,11 @@ export function BusinessPlanning({
             </select>
           </label>
           <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Snapshot Capital ($M)
+            Snapshot Capital ({unitM})
             <input
               type="number"
               min={1}
-              aria-label="Snapshot Capital ($M)"
+              aria-label={`Snapshot Capital (${unitM})`}
               value={spec.baselineCapitalM}
               onChange={(e) =>
                 updateSpec((s) => ({ ...s, baselineCapitalM: Math.max(1, Number(e.target.value) || 1) }))
@@ -619,11 +620,11 @@ export function BusinessPlanning({
             />
           </label>
           <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Target Pro-Forma Capital ($M)
+            Target Pro-Forma Capital ({unitM})
             <input
               type="number"
               min={1}
-              aria-label="Target Pro-Forma Capital ($M)"
+              aria-label={`Target Pro-Forma Capital (${unitM})`}
               value={spec.targetCapitalM}
               onChange={(e) =>
                 updateSpec((s) => ({ ...s, targetCapitalM: Math.max(1, Number(e.target.value) || 1) }))
@@ -749,7 +750,7 @@ export function BusinessPlanning({
               </div>
             </div>
           </div>
-          <ProfitBuildUp build={proforma.profitBuildUp} />
+          <ProfitBuildUp build={proforma.profitBuildUp} currency={comp?.currency} />
         </div>
       )}
 
@@ -1132,7 +1133,7 @@ export function BusinessPlanning({
                       style={{ width: 150 }}
                     />
                     <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {hypStruct === 'ILW' ? 'Trigger ($B)' : 'Xs ($M)'}{' '}
+                      {hypStruct === 'ILW' ? 'Trigger ($B)' : `Xs (${unitM})`}{' '}
                       <input
                         type="number"
                         value={lyr.attachment}
@@ -1145,7 +1146,7 @@ export function BusinessPlanning({
                       />
                     </label>
                     <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      100% Limit ($M){' '}
+                      100% Limit ({unitM}){' '}
                       <input
                         type="number"
                         value={lyr.limit}
@@ -1500,8 +1501,8 @@ export function BusinessPlanning({
                                     <SortableTh column="drop" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} resizable={false}>Drop</SortableTh>
                                     <SortableTh column="layer" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))}>Layer</SortableTh>
                                     <SortableTh column="type" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))}>Type</SortableTh>
-                                    <SortableTh column="attach" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">Attachment ($M)</SortableTh>
-                                    <SortableTh column="limit" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">100% Limit ($M)</SortableTh>
+                                    <SortableTh column="attach" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">Attachment ({unitM})</SortableTh>
+                                    <SortableTh column="limit" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">100% Limit ({unitM})</SortableTh>
                                     <SortableTh column="rol" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">ROL (%)</SortableTh>
                                     <SortableTh column="line" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">Our Line (%)</SortableTh>
                                     <SortableTh column="prem" sort={layerSort} onSort={(c) => setLayerSort((s) => toggleSort(s, c))} className="num">Projected Our Prem</SortableTh>

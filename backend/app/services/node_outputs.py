@@ -22,14 +22,17 @@ from app.services.spreadsheet_safety import csv_safe
 
 
 def _participation_line(contract: ContractFull, layer: ContractLayer) -> float:
-    """The line the price uses. A quote with no placed share uses its estimated line."""
+    """The line the price uses: the same share rule as the layer list and every rollup.
+
+    One difference is kept: a quote that has both a signed and an estimated line on the layer is
+    priced here, as on the canvas, at the signed line."""
     node = next((item for item in contract.graph.nodes if item.node_id == layer.node_id), None)
     if node is None:
         return layer.signed_line
     share, basis, _label = layer_share(contract, node)
-    if basis == "ESTIMATED_SIGNED" and share is not None and layer.signed_line <= 1e-12:
-        return float(share)
-    return layer.signed_line
+    if share is None or (basis == "ESTIMATED_SIGNED" and layer.signed_line > 1e-12):
+        return layer.signed_line
+    return float(share)
 
 
 def _link_from_layer(source: str, contract: ContractFull, layer: ContractLayer, *, rolls_up: bool = False) -> PricingLink:

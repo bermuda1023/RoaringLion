@@ -95,6 +95,8 @@ def deal_stamp(deals: Any) -> list[list[str]]:
             str(getattr(uplift, "content_hash", "") or ""),
             str(getattr(deal, "signed_line", "") or ""),
             str(getattr(deal, "written_line", "") or ""),
+            str(getattr(deal, "contract_signed_line", None)),
+            str(getattr(deal, "contract_written_line", None)),
             str(getattr(deal, "estimated_signed_line", "") if getattr(deal, "estimated_signed_line", None) is not None else ""),
             str(getattr(deal, "direction", "") or ""),
             str(getattr(deal, "is_hedge", "")),

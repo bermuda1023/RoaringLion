@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { fetchJson, postJson, putJson } from '../api/client';
 import type { ProgrammeDeal } from '../types/contracts';
-import { fmtInt, fmtMoneyM, fmtPct } from '../utils/format';
+import { fmtInt, fmtMoneyM, fmtPct, moneyIn } from '../utils/format';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { SortableTh } from './SortableTh';
 
@@ -148,6 +148,7 @@ export function CatModelRecipeWorkbench({
   revaluationDefaultCollapsed?: boolean;
 }) {
   const qc = useQueryClient();
+  const dealCurrency = (id: string) => programmes.find((p) => p.programmeId === id)?.currency;
   const [recipeCollapsed, setRecipeCollapsed] = useState(recipeDefaultCollapsed);
   const [revalCollapsed, setRevalCollapsed] = useState(revaluationDefaultCollapsed);
   const edmsQ = useQuery({
@@ -187,6 +188,7 @@ export function CatModelRecipeWorkbench({
   const activeEdmName =
     draftRuns[0]?.edmDatabaseName ?? edms.find((e) => e.programmeId === selectedProgId)?.dbName ?? '';
   const activeEdm = edms.find((e) => e.dbName === activeEdmName) ?? null;
+  const { fmtMoneyM: fmtTivM } = moneyIn(activeEdm?.currency);
 
   const saveRecipeMut = useMutation({
     mutationFn: () =>
@@ -405,7 +407,7 @@ export function CatModelRecipeWorkbench({
                     Exposure Database: <strong className="mono">{activeEdm.dbName}</strong> ({activeEdm.vendorFormat === 'AIR_CEDE' ? 'Verisk CEDE / Seed' : "Moody's RMS EDM"}) · Valuation {activeEdm.valuationDate}
                   </span>
                   <span>
-                    Total DB TIV: <strong>{fmtMoneyM(activeEdm.totalTivM, 0)}</strong> · Locations: <strong>{fmtInt(activeEdm.totalLocations)}</strong> · Hash <code>#{activeEdm.contentHash.slice(0, 8)}</code>
+                    Total DB TIV: <strong>{fmtTivM(activeEdm.totalTivM, 0)}</strong> · Locations: <strong>{fmtInt(activeEdm.totalLocations)}</strong> · Hash <code>#{activeEdm.contentHash.slice(0, 8)}</code>
                   </span>
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
@@ -422,7 +424,7 @@ export function CatModelRecipeWorkbench({
                     >
                       <div style={{ fontWeight: 650, color: 'var(--text-strong)' }}>{p.name}</div>
                       <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>
-                        TIV <b>{fmtMoneyM(p.tivM, 0)}</b> · {fmtInt(p.locationCount)} locs · Geocoded {p.geocodingPct}%
+                        TIV <b>{fmtTivM(p.tivM, 0)}</b> · {fmtInt(p.locationCount)} locs · Geocoded {p.geocodingPct}%
                       </div>
                     </div>
                   ))}
@@ -547,7 +549,7 @@ export function CatModelRecipeWorkbench({
                                   type="button"
                                   className={on ? 'btn' : 'btn btn-ghost'}
                                   style={{ padding: '2px 7px', fontSize: 10.5 }}
-                                  title={pMeta ? `${pMeta.name} (${fmtMoneyM(pMeta.tivM, 0)})` : `Portfolio ${num}`}
+                                  title={pMeta ? `${pMeta.name} (${fmtTivM(pMeta.tivM, 0)})` : `Portfolio ${num}`}
                                   onClick={() => togglePortfolio(idx, num)}
                                 >
                                   P{num}
@@ -618,7 +620,7 @@ export function CatModelRecipeWorkbench({
                           </div>
                         </td>
                         <td className="num" style={{ fontWeight: 600 }}>
-                          {fmtMoneyM(calcTiv || run.activeTivM, 0)}
+                          {fmtTivM(calcTiv || run.activeTivM, 0)}
                         </td>
                         <td>
                           {draftRuns.length > 1 && (
@@ -883,11 +885,11 @@ export function CatModelRecipeWorkbench({
                         <td className="mono" style={{ fontSize: 10.5 }}>
                           {d.shadowJobId ? <span className="badge">{d.shadowJobId}</span> : '—'}
                         </td>
-                        <td className="num">{fmtMoneyM(d.beforeElM, 2)}</td>
-                        <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(d.afterElM, 2)}</td>
+                        <td className="num">{fmtMoneyM(d.beforeElM, 2, { currency: dealCurrency(d.programmeId) })}</td>
+                        <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(d.afterElM, 2, { currency: dealCurrency(d.programmeId) })}</td>
                         <td className="num" style={{ color: d.deltaElM > 0 ? 'var(--negative)' : 'var(--positive)' }}>
                           {d.deltaElM >= 0 ? '+' : ''}
-                          {fmtMoneyM(d.deltaElM, 2)} ({fmtPct(d.deltaElPct, 1, { signed: true })})
+                          {fmtMoneyM(d.deltaElM, 2, { currency: dealCurrency(d.programmeId) })} ({fmtPct(d.deltaElPct, 1, { signed: true })})
                         </td>
                         <td className="num">
                           {d.beforeLrPct != null && d.afterLrPct != null

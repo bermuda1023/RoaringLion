@@ -7,6 +7,9 @@ once per layer and used for both figures.
   layer's placed share when it is stored, otherwise the programme signed line.
   A planned book has already written its target line into that placed share.
   A stored zero stays zero. A missing share is not replaced with 100%.
+* "The programme line" for a layer with no line of its own is the contract line as
+  typed (``contract_signed_line``, ``contract_written_line``). The average of the
+  layers' lines is never a fallback: it moves each time a layer is edited.
 * Any other status uses the estimated signed line when the layer or the
   programme stores one. Otherwise a positive signed line is used. Otherwise
   the written line (layer ``writtenLine`` or ``authorizedLine``, then the
@@ -129,6 +132,21 @@ def _written_share(node: Any) -> float | None:
     return written
 
 
+def contract_signed_line(deal: Any) -> float | None:
+    """The signed line typed for the contract: what a layer with no line of its own uses.
+
+    ``deal.signed_line`` is the limit-weighted average of the layers, so it is only used
+    for an object that does not carry the typed line."""
+    typed = _opt(getattr(deal, "contract_signed_line", None))
+    return typed if typed is not None else _opt(getattr(deal, "signed_line", None))
+
+
+def contract_written_line(deal: Any) -> float | None:
+    """The written line typed for the contract. Same rule as ``contract_signed_line``."""
+    typed = _opt(getattr(deal, "contract_written_line", None))
+    return typed if typed is not None else _opt(getattr(deal, "written_line", None))
+
+
 def _is_layer_kind(kind: str) -> bool:
     return kind in _LAYER_LIMIT_KEYS or kind in ("SURPLUS_SHARE", "CASCADING_TOWER")
 
@@ -205,13 +223,13 @@ def layer_share(deal: Any, node: Any | None = None) -> tuple[float | None, str, 
     params = _params(node) if node is not None else {}
     placed = _placed_share(node) if node is not None else None
     if placed is None:
-        placed = _opt(getattr(deal, "signed_line", None))
+        placed = contract_signed_line(deal) if node is not None else _opt(getattr(deal, "signed_line", None))
     layer_est = _opt(params.get("estimatedSignedLine")) if node is not None else None
     programme_est = _opt(getattr(deal, "estimated_signed_line", None))
     estimated = layer_est if layer_est is not None else programme_est
     written = _written_share(node) if node is not None else None
     if written is None:
-        written = _opt(getattr(deal, "written_line", None))
+        written = contract_written_line(deal) if node is not None else _opt(getattr(deal, "written_line", None))
 
     if status in _SIGNED_STATUSES:
         label = "Planned line" if status == "PLANNED" else "Signed line"

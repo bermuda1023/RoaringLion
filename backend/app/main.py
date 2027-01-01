@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import uuid
@@ -15,6 +16,8 @@ from typing import Any
 
 import numpy as np
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.db.database import init_engine
@@ -22,6 +25,7 @@ from app.exposure.stored_exposure import purge_synthetic_exposure_databases
 from app.engine.ilw import evaluate_ilw_trial_payouts, price_ilw_with_portfolio_hedge
 from app.engine.snapshot_table import event_table
 from app.services.book_tables import active_master_yelt, book_yelts_for_deals
+from app.engine.pricing_link import validate_layer_brokerage
 from app.engine.slice_runner import (
     evaluate_deterministic_run,
     validate_dag_acyclic,
@@ -703,6 +707,28 @@ async def _region_filter_problem(request: Request, exc: RegionFilterError) -> JS
     return JSONResponse(
         status_code=422,
         content={"detail": str(exc)},
+        headers=_cors_headers_for_origin(request.headers.get("origin")),
+    )
+
+
+def _json_safe(value: Any) -> Any:
+    """The same structure with NaN and infinity written as text, which JSON can carry."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def _request_validation_problem(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """FastAPI's own 422 body. It repeats the input, so a NaN or an oversized number in the
+    request could not be written out and became a 500."""
+    return JSONResponse(
+        status_code=422,
+        content={"detail": _json_safe(jsonable_encoder(exc.errors()))},
         headers=_cors_headers_for_origin(request.headers.get("origin")),
     )
 
@@ -1505,6 +1531,7 @@ def evaluate_programme(
         if isinstance(payload, dict) and isinstance(payload.get("graph"), dict):
             try:
                 draft_graph = GraphSpec.model_validate(payload["graph"])
+                validate_layer_brokerage(draft_graph, previous=c.graph)
                 c_eval = c.model_copy(update={"graph": draft_graph})
             except Exception as exc:
                 raise HTTPException(status_code=422, detail=f"Invalid draft graph: {exc}") from exc

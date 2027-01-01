@@ -75,6 +75,7 @@ export function UpliftTable({
   activeVendor,
   onActiveVendorChange,
   locked,
+  currency,
 }: {
   rows: UpliftDraftRow[];
   onChange: (update: (rows: UpliftDraftRow[]) => UpliftDraftRow[]) => void;
@@ -88,6 +89,8 @@ export function UpliftTable({
   activeVendor?: string;
   onActiveVendorChange?: (vendor: string) => void;
   locked?: boolean;
+  /** Currency of the loss table: the knots of a fitted curve are amounts in it. */
+  currency?: string;
 }) {
   const multiModel = Boolean(modelVendors && modelVendors.length > 1 && onSplitByModelChange);
   const update = (key: string, field: 'growthFactor' | 'itvLoad' | 'leLoad', value: number) => {
@@ -203,7 +206,7 @@ export function UpliftTable({
               {sortedRows.map((row) => {
                 const applied = appliedUpliftFactor(row.growthFactor, row.itvLoad, row.leLoad);
                 const pareto = row.calibrationSource === 'PARETO';
-                const curveNote = paretoCurveSummary(row);
+                const curveNote = paretoCurveSummary(row, currency);
                 return (
                   <tr
                     key={row.regionPerilKey}

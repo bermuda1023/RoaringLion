@@ -3,6 +3,7 @@ import type {
   ConstraintConflict,
   OptimizerLayerCatalogItem,
 } from '../types/contracts';
+import { moneyIn } from './format';
 import type { LayerBoundState } from '../components/OptimizerCandidatesTable';
 
 const EPS = 1e-6;
@@ -139,6 +140,8 @@ export interface DetectConflictsInput {
   universeMaxCedentLimit1xM?: number;
   universeMaxCedentName?: string;
   hasAllUniverseLayers?: boolean;
+  /** Currency of the book, for the amounts in the messages. */
+  currency?: string;
 }
 
 /**
@@ -230,7 +233,9 @@ export function detectOptimizerConflicts({
   universeMaxCedentLimit1xM,
   universeMaxCedentName,
   hasAllUniverseLayers = false,
+  currency,
 }: DetectConflictsInput): ConflictDetectionResult {
+  const { mark } = moneyIn(currency);
   const conflicts: ConstraintConflict[] = [];
   const rowMap: Record<string, RowConflictHighlight> = {};
 
@@ -267,7 +272,7 @@ export function detectOptimizerConflicts({
   if (Number.isFinite(fundCapitalM) && fundCapitalM > 0 && minRequiredCapitalM > fundCapitalM + EPS) {
     const offending = allRows.filter((r) => r.minCapitalM > EPS);
     const excessM = round2(minRequiredCapitalM - fundCapitalM);
-    const message = `Minimum required Deployed Capital from layer min/locked bounds ($${minRequiredCapitalM.toFixed(1)}m) exceeds Fund Capital ($${fundCapitalM.toFixed(1)}m) by $${excessM.toFixed(1)}m. Raise Fund Capital or lower highlighted layer Min % bounds.`;
+    const message = `Minimum required Deployed Capital from layer min/locked bounds (${mark}${minRequiredCapitalM.toFixed(1)}m) exceeds Fund Capital (${mark}${fundCapitalM.toFixed(1)}m) by ${mark}${excessM.toFixed(1)}m. Raise Fund Capital or lower highlighted layer Min % bounds.`;
     conflicts.push({
       kind: 'FUND_CAPITAL_MIN_EXCEEDS_CAP',
       severity: 'ERROR',
@@ -284,7 +289,7 @@ export function detectOptimizerConflicts({
         rowMap,
         r.layer.layerKey,
         'ERROR',
-        `Min cap $${r.minCapitalM.toFixed(1)}m (book > Fund Cap)`,
+        `Min cap ${mark}${r.minCapitalM.toFixed(1)}m (book > Fund Cap)`,
         message,
       );
     }
@@ -320,7 +325,7 @@ export function detectOptimizerConflicts({
       if (cedMinM > cap + EPS) {
         const offending = rows.filter((r) => r.minLimitM > EPS);
         const excessM = round2(cedMinM - cap);
-        const message = `Single Cedent Max ($${cap.toFixed(1)}m) conflicts with ${cedentName}: minimum required limit from layer bounds is $${cedMinM.toFixed(1)}m (+$${excessM.toFixed(1)}m over cap). Reduce Min % / unlock the highlighted layer(s) or raise Single Cedent Max to at least $${cedMinM.toFixed(1)}m.`;
+        const message = `Single Cedent Max (${mark}${cap.toFixed(1)}m) conflicts with ${cedentName}: minimum required limit from layer bounds is ${mark}${cedMinM.toFixed(1)}m (+${mark}${excessM.toFixed(1)}m over cap). Reduce Min % / unlock the highlighted layer(s) or raise Single Cedent Max to at least ${mark}${cedMinM.toFixed(1)}m.`;
         conflicts.push({
           kind: 'SINGLE_CEDENT_MIN_EXCEEDS_CAP',
           severity: 'ERROR',
@@ -335,8 +340,8 @@ export function detectOptimizerConflicts({
         for (const r of offending) {
           const badge =
             offending.length === 1
-              ? `Min $${r.minLimitM.toFixed(1)}m > Cedent Max $${cap.toFixed(1)}m`
-              : `Cedent min $${cedMinM.toFixed(1)}m > Max $${cap.toFixed(1)}m`;
+              ? `Min ${mark}${r.minLimitM.toFixed(1)}m > Cedent Max ${mark}${cap.toFixed(1)}m`
+              : `Cedent min ${mark}${cedMinM.toFixed(1)}m > Max ${mark}${cap.toFixed(1)}m`;
           addRowHighlight(rowMap, r.layer.layerKey, 'ERROR', badge, message);
         }
       } else {
@@ -363,7 +368,7 @@ export function detectOptimizerConflicts({
         .map((r) => `${r.layer.cedentName} · ${r.layer.layerName}`)
         .join(', ');
       const extra = milpBlocked.length > 3 ? ` (+${milpBlocked.length - 3} more)` : '';
-      const message = `MILP Min Line Share (${(minLineSizeShare * 100).toFixed(1)}%) exceeds Single Cedent Max ($${cap.toFixed(1)}m) on ${milpBlocked.length} layer(s): ${names}${extra}, forcing them to 0%.`;
+      const message = `MILP Min Line Share (${(minLineSizeShare * 100).toFixed(1)}%) exceeds Single Cedent Max (${mark}${cap.toFixed(1)}m) on ${milpBlocked.length} layer(s): ${names}${extra}, forcing them to 0%.`;
       conflicts.push({
         kind: 'SINGLE_CEDENT_MILP_BLOCKS_LAYER',
         severity: 'WARNING',
@@ -380,7 +385,7 @@ export function detectOptimizerConflicts({
           rowMap,
           r.layer.layerKey,
           'WARNING',
-          `MILP min $${(minLineSizeShare * r.layer.limit1xM).toFixed(1)}m > Cap $${cap.toFixed(1)}m`,
+          `MILP min ${mark}${(minLineSizeShare * r.layer.limit1xM).toFixed(1)}m > Cap ${mark}${cap.toFixed(1)}m`,
           message,
         );
       }
@@ -391,10 +396,10 @@ export function detectOptimizerConflicts({
       const worst = sortedClipped[0];
       const names = sortedClipped
         .slice(0, 3)
-        .map((r) => `${r.layer.cedentName} · ${r.layer.layerName} (max $${r.maxLimitM.toFixed(1)}m)`)
+        .map((r) => `${r.layer.cedentName} · ${r.layer.layerName} (max ${mark}${r.maxLimitM.toFixed(1)}m)`)
         .join(', ');
       const extra = sortedClipped.length > 3 ? ` (+${sortedClipped.length - 3} more)` : '';
-      const message = `Single Cedent Max ($${cap.toFixed(1)}m) is tighter than configured Max % on ${clipped.length} layer(s): ${names}${extra}. Those layers will be capped below their Max % bound.`;
+      const message = `Single Cedent Max (${mark}${cap.toFixed(1)}m) is tighter than configured Max % on ${clipped.length} layer(s): ${names}${extra}. Those layers will be capped below their Max % bound.`;
       conflicts.push({
         kind: 'SINGLE_CEDENT_CLIPS_LAYER_MAX',
         severity: 'WARNING',
@@ -412,7 +417,7 @@ export function detectOptimizerConflicts({
           rowMap,
           r.layer.layerKey,
           'WARNING',
-          `Max $${r.maxLimitM.toFixed(1)}m capped at ${effMaxPct.toFixed(1)}% ($${cap.toFixed(1)}m)`,
+          `Max ${mark}${r.maxLimitM.toFixed(1)}m capped at ${effMaxPct.toFixed(1)}% (${mark}${cap.toFixed(1)}m)`,
           message,
         );
       }
@@ -449,7 +454,7 @@ export function detectOptimizerConflicts({
         ) {
           offendingRows.push(largestLayer);
         }
-        const message = `Single Cedent Max ($${cap.toFixed(1)}m) is larger than the largest cedent's max exposure (${effectiveLargestCedentName}: $${effectiveLargestCedentMax.toFixed(1)}m) and largest layer's max (${effectiveLargestLayerLabel}: $${effectiveLargestLayerMax.toFixed(1)}m), so this cap will not bind.`;
+        const message = `Single Cedent Max (${mark}${cap.toFixed(1)}m) is larger than the largest cedent's max exposure (${effectiveLargestCedentName}: ${mark}${effectiveLargestCedentMax.toFixed(1)}m) and largest layer's max (${effectiveLargestLayerLabel}: ${mark}${effectiveLargestLayerMax.toFixed(1)}m), so this cap will not bind.`;
         conflicts.push({
           kind: 'SINGLE_CEDENT_CAP_EXCEEDS_LARGEST_MAX',
           severity: 'WARNING',
@@ -466,7 +471,7 @@ export function detectOptimizerConflicts({
             rowMap,
             r.layer.layerKey,
             'WARNING',
-            `Max $${r.maxLimitM.toFixed(1)}m < Cap $${cap.toFixed(1)}m`,
+            `Max ${mark}${r.maxLimitM.toFixed(1)}m < Cap ${mark}${cap.toFixed(1)}m`,
             message,
           );
         }
@@ -487,8 +492,8 @@ export function detectOptimizerConflicts({
           ol.layerKey,
           sc.severity,
           sc.kind === 'SINGLE_CEDENT_MIN_EXCEEDS_CAP'
-            ? `Min $${ol.minLimitM.toFixed(1)}m > Cap $${sc.capLimitM.toFixed(1)}m`
-            : `Conflict ($${sc.capLimitM.toFixed(1)}m cap)`,
+            ? `Min ${mark}${ol.minLimitM.toFixed(1)}m > Cap ${mark}${sc.capLimitM.toFixed(1)}m`
+            : `Conflict (${mark}${sc.capLimitM.toFixed(1)}m cap)`,
           sc.message,
         );
       }

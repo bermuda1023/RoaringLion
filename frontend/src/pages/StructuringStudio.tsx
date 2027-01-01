@@ -36,7 +36,7 @@ import { nodeAccent } from '../utils/nodeAccent';
 import { connectNodes, removeEdge } from '../utils/pricingBind';
 import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, programmeLossFiles, selectionOutsideSource, type FilterRegionTaxonomy, type LossFileRef } from '../utils/filterOptions';
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
-import { fmtMoneyB, fmtMoneyM, fmtNum, fmtRatioPct, NODE_PARAM_META } from '../utils/format';
+import { fmtNum, fmtRatioPct, moneyIn, NODE_PARAM_META } from '../utils/format';
 import { canvasLossIsUnknown } from '../utils/layerRollup';
 import { layersLeftOutOfDealTotal, ourShareTitle, programmeOurAmount } from '../utils/ourShare';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
@@ -104,12 +104,13 @@ function nodeStyle(nodeType: string, selected: boolean): React.CSSProperties {
 }
 
 function DealTotalFigures({ programme }: { programme: ProgrammeDeal }) {
+  const { fmtMoneyM } = moneyIn(programme.currency);
   const ours = programmeOurAmount(programme);
   const leftOut = layersLeftOutOfDealTotal(programme);
   const bound = programme.status === 'BOUND' || programme.status === 'BOUND_FOR_OPS';
   return (
     <div data-testid="studio-deal-totals" style={{ margin: '0 0 10px', fontSize: 12, color: 'var(--text-muted)' }}>
-      <span title={ourShareTitle(ours, 'limit')}>
+      <span title={ourShareTitle(ours, 'limit', programme.currency)}>
         {bound ? 'Bound total' : 'Deal total'} {fmtMoneyM(ours.limit100, 2)} limit
         {' · '}
         {fmtMoneyM(ours.premium100, 2)} premium
@@ -139,6 +140,9 @@ export function StructuringStudio({
   onSelectProgramme: (id: string) => void;
   onOpenExposure?: (id: string) => void;
 }) {
+  const { fmtMoneyM, unitM } = moneyIn(selectedProg.currency);
+  // An industry index stays in its own currency (US dollars), whatever the deal is in.
+  const industryMoneyB = moneyIn().fmtMoneyB;
   const qc = useQueryClient();
   const [draftGraph, setDraftGraph] = useState<GraphSpec>(selectedProg.graph);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -502,6 +506,12 @@ export function StructuringStudio({
   );
 
   const primarySimSetId = studioModelSpecs[0]?.simSetId ?? undefined;
+  // Uplift thresholds and the model curve are amounts in the loss table's currency. A table that
+  // states none is read as the deal's.
+  const lossTableCurrency = (() => {
+    const stated = (simSetsQ.data ?? []).find((s) => s.simSetId === (primarySimSetId ?? selectedProg.simSetId))?.currency;
+    return stated && stated !== 'XXX' ? stated : selectedProg.currency;
+  })();
   const primaryVendor = studioModelSpecs[0]?.label ?? undefined;
   const primaryRunSig = studioModelSpecs[0]?.runSig ?? '';
   const isMultiVendorSelection = hasExplicitLossSource && studioModelSpecs.length > 1;
@@ -1079,7 +1089,7 @@ export function StructuringStudio({
                 {canvasLossIsUnknown(draftGraph, n.nodeId, n.nodeType, selectedProg.simSetId)
                   ? 'Unadj: unknown | Adj: unknown'
                   : n.nodeType === 'INDUSTRY_INDEX_SOURCE'
-                    ? `Unadj: ${fmtMoneyB(u.el)} | Adj: ${fmtMoneyB(a.el)}`
+                    ? `Unadj: ${industryMoneyB(u.el)} | Adj: ${industryMoneyB(a.el)}`
                     : `Unadj: ${fmtMoneyM(u.el)} | Adj: ${fmtMoneyM(a.el)}`}
               </div>
             )}
@@ -2018,6 +2028,7 @@ export function StructuringStudio({
                         Configure Scope…
                       </button>
                       <PortfolioScopeModal
+                        currencyOf={(id) => allProgrammes?.find((p) => p.programmeId === id)?.currency}
                         open={scopeOpen}
                         programmes={snap?.programmes ?? []}
                         plans={plans}
@@ -2065,6 +2076,7 @@ export function StructuringStudio({
                     saved={evaluatesLikeSaved(draftGraph, selectedProg.graph, selectedNode.nodeId, ['view'])}
                     versionKey={`${selectedProg.graph.version}-${selectedProg.upliftSet.version}`}
                     onParams={(params) => updateSelectedNode((n) => withParams(n, params))}
+                    currency={selectedProg.currency}
                   />
                 )}
                 {selectedNode.nodeType === 'PRICING_OUTPUT' && (
@@ -2402,7 +2414,7 @@ export function StructuringStudio({
                         : meta?.unit === '$M'
                           ? fmtMoneyM(numericVal, 2)
                           : meta?.unit === '$B'
-                            ? fmtMoneyB(numericVal, 2)
+                            ? industryMoneyB(numericVal, 2)
                             : meta?.unit === '%'
                               ? fmtRatioPct(numericVal, 1)
                               : meta?.unit === '×'
@@ -2414,7 +2426,7 @@ export function StructuringStudio({
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 6 }}>
                           <span>
                             {meta?.label ?? k}
-                            {meta?.unit ? ` (${meta.unit})` : ''}
+                            {meta?.unit ? ` (${meta.unit === '$M' ? unitM : meta.unit})` : ''}
                           </span>
                           {formattedHint && (
                             <span style={{ fontSize: 10, color: 'var(--accent)', fontVariantNumeric: 'tabular-nums' }}>
@@ -2614,6 +2626,7 @@ export function StructuringStudio({
       </div>
 
       <UpliftTable
+        currency={lossTableCurrency}
         rows={
           splitUpliftByModel && activeModelVendors.length > 1
             ? (upliftRowsByVendor[activeUpliftVendor || activeModelVendors[0]] ?? upliftRows)
@@ -2768,6 +2781,7 @@ export function StructuringStudio({
       </div>
       <StudioPerilBlendPanel
         programme={selectedProg}
+        lossCurrency={lossTableCurrency}
         draftGraph={draftGraph}
         adjById={adjById}
         defaultOpen={false}

@@ -17,8 +17,16 @@ from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_session
 from app.db.models import ContractNoteRecord, ContractRecord, DeskPreferenceRecord, IssuedProgrammeIdRecord, SimSetRecord
-from app.engine.pricing_link import _node_brokerage_pct, deployed_capital_m
-from app.services.our_share import layer_hundred, layer_our_amount, programme_our_amount
+from app.engine.pricing_link import _node_brokerage_pct, deployed_capital_m, validate_layer_brokerage
+from app.services.our_share import (
+    _placed_share,
+    _written_share,
+    contract_signed_line,
+    contract_written_line,
+    layer_hundred,
+    layer_our_amount,
+    programme_our_amount,
+)
 from app.models.domain import (
     MAX_BROKERAGE_PCT,
     GraphEdgeSpec,
@@ -1125,6 +1133,13 @@ def _record_to_full(r: ContractRecord) -> ContractFull:
         # The stored column is the contract rate as typed. The blended figure is display only.
         brokerage_pct=blended_brokerage_pct(r, graph),
         contract_brokerage_pct=r.brokerage_pct,
+        # The stored line columns are averages over the layers; the typed lines sit in the profile.
+        contract_written_line=(
+            profile.contract_written_line if profile.contract_written_line is not None else r.written_line
+        ),
+        contract_signed_line=(
+            profile.contract_signed_line if profile.contract_signed_line is not None else r.signed_line
+        ),
         fronting_fee_pct=r.fronting_fee_pct,
         collateral_required=r.collateral_required,
         currency=r.currency,
@@ -1202,6 +1217,9 @@ def contract_to_programme_deal(
         written_line=c.written_line,
         signed_line=c.signed_line,
         estimated_signed_line=c.estimated_signed_line,
+        # What a layer with no line of its own uses. Never the average over the layers.
+        contract_written_line=contract_written_line(c),
+        contract_signed_line=contract_signed_line(c),
         deposit_premium=c.deposit_premium,
         limit=c.limit,
         rol=c.rol,
@@ -1572,8 +1590,8 @@ def contract_layers(c: ContractFull, *, all_contracts: list[ContractFull] | None
                     link_map[lid] = (px.node_id, px.label, feeder_id, feeder_label)
     return graph_layers(
         c.graph,
-        c.written_line,
-        c.signed_line,
+        contract_written_line(c),
+        contract_signed_line(c),
         default_brokerage=contract_brokerage_rate(c),
         programme_id=c.programme_id,
         pricing_link_map=link_map,
@@ -1834,6 +1852,7 @@ def apply_layer_updates(
     *,
     programme_id: str = "",
     deal_status: ProgrammeStatus | str = ProgrammeStatus.QUOTED,
+    is_hedge: bool = False,
 ) -> GraphSpec:
     ensure_layer_codes(graph, strict=False)
     nodes = {n.node_id: n for n in graph.nodes}
@@ -1851,6 +1870,8 @@ def apply_layer_updates(
                 raise ValueError(f"{node.label}: {name} must be between 0% and 100%")
         if u.brokerage_pct is not None and not 0.0 <= u.brokerage_pct <= MAX_BROKERAGE_PCT:
             raise ValueError(f"{node.label}: brokerage must be between 0% and {MAX_BROKERAGE_PCT:.0%}")
+        if is_hedge and u.brokerage_pct:
+            raise ValueError(f"{node.label}: a hedge pays no brokerage, so a brokerage rate cannot be set on its layers")
         if u.rol is not None and not 0.0 <= u.rol <= 5.0:
             raise ValueError(f"{node.label}: ROL must be between 0% and 500%")
         if u.rarc_pct is not None and not -100.0 <= u.rarc_pct <= 500.0:
@@ -1901,7 +1922,9 @@ def apply_layer_updates(
                 p.pop("estimatedSignedLine", None)
             else:
                 p["estimatedSignedLine"] = u.estimated_signed_line
-        if u.brokerage_pct is not None:
+        # On a hedge only the 0% it already shows gets this far. Storing it would turn the layer's
+        # own rate into 0% if the deal is later changed to assumed.
+        if u.brokerage_pct is not None and not is_hedge:
             p["brokeragePct"] = u.brokerage_pct
         if "rarc_pct" in u.model_fields_set:
             if u.rarc_pct is None:
@@ -1929,6 +1952,102 @@ def contract_brokerage_rate(c: Any) -> float:
         return float(typed or 0.0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _average_over_layers(graph: GraphSpec, value_of, weight_of) -> float | None:
+    """Weighted average of a figure over the layers that carry one of their own. None when none does."""
+    rows: list[tuple[float, float]] = []
+    for node in graph.nodes:
+        if node.node_type not in _LAYER_TYPES:
+            continue
+        value = value_of(node)
+        if value is not None:
+            rows.append((max(0.0, weight_of(node) or 0.0), float(value)))
+    if not rows:
+        return None
+    total = sum(w for w, _ in rows)
+    if total > 0:
+        return round(sum(w * v for w, v in rows) / total, 6)
+    return round(sum(v for _, v in rows) / len(rows), 6)
+
+
+def _brokerage_from_layers(graph: GraphSpec) -> float | None:
+    """Contract rate for a new deal whose rate was not sent: the premium-weighted rate of its layers."""
+    return _average_over_layers(
+        graph, lambda n: _opt_float((n.params or {}).get("brokeragePct")), lambda n: layer_hundred(n)[1]
+    )
+
+
+def _same_figure(a: float, b: float) -> bool:
+    """Equal at the 6 decimals the API prints."""
+    return abs(float(a) - float(b)) <= 5e-7
+
+
+_LINE_FIELDS = {
+    "written_line": {"field": "writtenLine", "typed_field": "contractWrittenLine"},
+    "signed_line": {"field": "signedLine", "typed_field": "contractSignedLine"},
+}
+
+# A value this close to the average shown on screen may just be that average, rounded.
+_NEAR_SHOWN = 0.005
+
+
+def _typed_value_from_shown_field(value: float, *, typed: float, shown: float, field: str, typed_field: str) -> float | None:
+    """Read an update to a field that shows an average of the layers as the typed contract figure.
+
+    Returns the new typed figure, or None when the value is exactly what is already shown (a
+    client saving back what it read), which changes nothing. Refuses a value that could be
+    either: close to the average but not it, while the average is not the typed figure."""
+    if _same_figure(value, typed):
+        return float(value)
+    if _same_figure(value, shown):
+        return None
+    if not _same_figure(shown, typed) and abs(float(value) - shown) < _NEAR_SHOWN:
+        raise ValueError(
+            f"{field} {float(value):.4%} is too close to the average over the layers ({shown:.4%}) to tell whether it "
+            f"is a new contract figure or that average rounded. Send {typed_field} to set the contract figure."
+        )
+    return float(value)
+
+
+def _rate_from_legacy_field(rec: ContractRecord, value: float, *, hedge_after: bool) -> float | None:
+    """`brokeragePct` on an update, read as the typed contract rate. See `_typed_value_from_shown_field`.
+
+    On a hedge the field always shows 0%, so a value sent there says nothing about the contract
+    rate. It is refused unless it is the typed rate itself."""
+    typed = float(rec.brokerage_pct or 0.0)
+    if _same_figure(value, typed):
+        return float(value)
+    if hedge_after or is_hedge_direction(rec.direction):
+        raise ValueError(
+            "brokeragePct on a hedge only shows 0% and cannot set a rate. "
+            "Send contractBrokeragePct to set the contract rate."
+        )
+    shown = blended_brokerage_pct(rec, _graph_from_stored_json(rec.graph_json, rec.programme_id, rec.programme_name))
+    return _typed_value_from_shown_field(
+        value, typed=typed, shown=shown, field="brokeragePct", typed_field="contractBrokeragePct"
+    )
+
+
+def contract_lines(rec: ContractRecord) -> tuple[float, float]:
+    """(written, signed) line typed for the contract. Before the first layer save the columns hold them."""
+    prof = _profile_payload(rec.profile_json)
+    written = _opt_float(prof.get("contract_written_line"))
+    signed = _opt_float(prof.get("contract_signed_line"))
+    if written is None:
+        written = float(rec.written_line) if rec.written_line is not None else 1.0
+    if signed is None:
+        signed = float(rec.signed_line) if rec.signed_line is not None else 0.0
+    return written, signed
+
+
+def _store_contract_lines(rec: ContractRecord, written: float, signed: float) -> None:
+    prof = ProgrammeProfile(**json.loads(rec.profile_json)) if rec.profile_json else ProgrammeProfile()
+    if prof.contract_written_line == written and prof.contract_signed_line == signed:
+        return
+    prof.contract_written_line = written
+    prof.contract_signed_line = signed
+    rec.profile_json = prof.model_dump_json()
 
 
 # Last blended rate per programme, with everything it was worked out from. Reading the book
@@ -1989,8 +2108,7 @@ def _active_rollup_layers(
     all_layers = [
         l for l in graph_layers(
             graph,
-            rec.written_line if rec.written_line is not None else 1.0,
-            rec.signed_line,
+            *contract_lines(rec),
             default_brokerage=rec.brokerage_pct,
             programme_id=rec.programme_id,
             deal_status=rec.status,
@@ -2034,7 +2152,11 @@ def _roll_up_layers(rec: ContractRecord, graph: GraphSpec, *, clear_rarc_if_empt
 
     The contract brokerage rate is NOT rolled up. It is what the user typed and it is the
     fallback for layers with no rate of their own, so a save must never replace it with an
-    average. The blended rate shown on screens is worked out on read by `blended_brokerage_pct`."""
+    average. The blended rate shown on screens is worked out on read by `blended_brokerage_pct`.
+
+    The typed lines are kept the same way: they are the fallback for layers with no line of
+    their own, so they are stored apart (`contract_lines`) before the averages are written to
+    the contract's line columns."""
     layers = _active_rollup_layers(rec, graph)
     total_limit = sum(l.limit or 0.0 for l in layers)
     if total_limit <= 0:
@@ -2043,6 +2165,7 @@ def _roll_up_layers(rec: ContractRecord, graph: GraphSpec, *, clear_rarc_if_empt
     def by_limit(get) -> float:
         return round(sum((l.limit or 0) * get(l) for l in layers) / total_limit, 6)
 
+    _store_contract_lines(rec, *contract_lines(rec))
     rec.limit = round(total_limit, 6)
     rec.deposit_premium = round(sum(l.deposit_premium for l in layers), 6)
     rec.rol = round(rec.deposit_premium / total_limit, 6)
@@ -3170,6 +3293,19 @@ class ContractStore:
                 validate_filters_match_loss_files(graph, _sim_loss_files(db), sim_set_id)
                 ensure_layer_codes(graph, strict=True)
                 validate_pricing_links_one_to_one(prog_id, graph, all_existing)
+                validate_layer_brokerage(graph)
+            # Contract figures that were not sent are worked out once, from the layers that carry
+            # their own. Only when no layer does is the model default used.
+            sent = payload.model_fields_set
+            if payload.contract_brokerage_pct is not None:
+                contract_rate = payload.contract_brokerage_pct
+            elif "brokerage_pct" in sent:
+                contract_rate = payload.brokerage_pct
+            else:
+                from_layers = _brokerage_from_layers(graph)
+                contract_rate = payload.brokerage_pct if from_layers is None else from_layers
+            line_w = None if "written_line" in sent else _average_over_layers(graph, _written_share, lambda n: layer_hundred(n)[0])
+            line_s = None if "signed_line" in sent else _average_over_layers(graph, _placed_share, lambda n: layer_hundred(n)[0])
             validate_global_layer_ids_unique(prog_id, graph, existing_graph_rows=existing_rows)
             migrate_bound_deal_layers(prog_id, graph, normalized_payload.status)
             if normalized_payload.status in BOUND_DEAL_STATUSES and not any_bound_layer(graph, normalized_payload.status):
@@ -3236,7 +3372,7 @@ class ContractStore:
                 attachment=normalized_payload.attachment,
                 deposit_premium=normalized_payload.deposit_premium,
                 rol=normalized_payload.rol,
-                brokerage_pct=normalized_payload.brokerage_pct,
+                brokerage_pct=contract_rate,
                 fronting_fee_pct=normalized_payload.fronting_fee_pct,
                 collateral_required=collateral,
                 currency=normalized_payload.currency,
@@ -3254,6 +3390,11 @@ class ContractStore:
                 profile_json=profile.model_dump_json(),
                 version=1,
                 content_hash=chash,
+            )
+            _store_contract_lines(
+                rec,
+                float(normalized_payload.written_line if line_w is None else line_w),
+                float(normalized_payload.signed_line if line_s is None else line_s),
             )
             if sim_set_id:
                 sync_view_from_sim_set(rec, db.get(SimSetRecord, sim_set_id), activate=True)
@@ -3481,19 +3622,44 @@ class ContractStore:
 
             explicit_stage = data.pop("workflow_stage", None)
             # Contract brokerage rate (the fallback for layers with no rate of their own).
-            # `contract_brokerage_pct` is the explicit name. `brokerage_pct` sets it too, except
-            # when it only repeats the blended display figure this API returned: a client that
-            # reads a contract and saves it back must not swap the typed rate for a derived one.
+            # `contract_brokerage_pct` is the field that sets it. `brokerage_pct` shows a blend on
+            # read, so on write it is taken, left alone or refused, never guessed at.
             typed_rate = data.pop("contract_brokerage_pct", None)
             legacy_rate = data.pop("brokerage_pct", None)
             if typed_rate is None and legacy_rate is not None:
-                shown = blended_brokerage_pct(
-                    rec, _graph_from_stored_json(rec.graph_json, rec.programme_id, rec.programme_name)
+                typed_rate = _rate_from_legacy_field(
+                    rec,
+                    legacy_rate,
+                    hedge_after=is_hedge_direction(data.get("direction") or rec.direction),
                 )
-                if abs(float(legacy_rate) - shown) > 5e-7:
-                    typed_rate = legacy_rate
             if typed_rate is not None:
                 rec.brokerage_pct = float(typed_rate)
+            # Contract lines, the same way: the line fields show averages over the layers.
+            lines = dict(zip(("written_line", "signed_line"), contract_lines(rec)))
+            typed_sent: list[str] = []
+            for name, typed in tuple(lines.items()):
+                explicit = data.pop(f"contract_{name}", None)
+                if explicit is not None:
+                    lines[name] = float(explicit)
+                    typed_sent.append(name)
+                elif data.get(name) is not None and getattr(rec, name) is not None:
+                    new = _typed_value_from_shown_field(
+                        data[name], typed=typed, shown=getattr(rec, name), **_LINE_FIELDS[name]
+                    )
+                    lines[name] = typed if new is None else new
+            _store_contract_lines(rec, lines["written_line"], lines["signed_line"])
+            if typed_sent:
+                # The shown averages move with the contract line when a layer uses it.
+                counted = _active_rollup_layers(
+                    rec, _graph_from_stored_json(rec.graph_json, rec.programme_id, rec.programme_name), check_loss_data=False
+                )
+                weight = sum(l.limit or 0.0 for l in counted)
+                for name in typed_sent:
+                    data[name] = (
+                        round(sum((l.limit or 0.0) * getattr(l, name) for l in counted) / weight, 6)
+                        if weight > 0
+                        else lines[name]
+                    )
             for k, v in data.items():
                 if k == "custom_tags":
                     rec.custom_tags_json = json.dumps(v)
@@ -3539,6 +3705,8 @@ class ContractStore:
                     # Renewal still copies it by cloning the profile, which does not come through this patch.
                     next_prof.program_code = prev_prof.program_code or ""
                     next_prof.rarc_total_pct = prev_prof.rarc_total_pct
+                    next_prof.contract_written_line = prev_prof.contract_written_line
+                    next_prof.contract_signed_line = prev_prof.contract_signed_line
                     rec.profile_json = next_prof.model_dump_json()
                     _sync_profile_rarc_from_layers(
                         rec,
@@ -3654,16 +3822,15 @@ class ContractStore:
                             "depositPremium": float(ln.params.get("depositPremium", rec.deposit_premium) or 0.0),
                             **(
                                 {}
-                                if ln.params.get("placedShare") in (None, "") and rec.signed_line in (None, "")
-                                else {
-                                    "placedShare": float(
-                                        ln.params.get("placedShare")
-                                        if ln.params.get("placedShare") not in (None, "")
-                                        else rec.signed_line
-                                    )
-                                }
+                                if ln.params.get("placedShare") in (None, "")
+                                else {"placedShare": float(ln.params.get("placedShare"))}
                             ),
-                            "writtenLine": float(ln.params.get("writtenLine", rec.written_line) or 1.0),
+                            "writtenLine": float(ln.params.get("writtenLine", contract_lines(rec)[0]) or 1.0),
+                            **(
+                                {}
+                                if ln.params.get("brokeragePct") in (None, "")
+                                else {"brokeragePct": ln.params.get("brokeragePct")}
+                            ),
                         }
                         graph_changed = True
                 if graph_changed:
@@ -3871,6 +4038,7 @@ class ContractStore:
                 updates,
                 programme_id=programme_id,
                 deal_status=rec.status,
+                is_hedge=is_hedge_direction(rec.direction),
             ),
             clear_rarc_if_empty=clear_rarc,
             expected_version=expected_version,
@@ -3887,7 +4055,7 @@ class ContractStore:
     ) -> ContractFull | None:
         def edit(graph: GraphSpec, rec: ContractRecord) -> GraphSpec:
             before = {n.node_id for n in graph.nodes}
-            add_layer_to_graph(graph, spec, rec.written_line, rec.signed_line, programme_id=programme_id)
+            add_layer_to_graph(graph, spec, *contract_lines(rec), programme_id=programme_id)
             for node in graph.nodes:
                 if node.node_id not in before and node.node_type in _LAYER_TYPES:
                     node.params = {**node.params, "status": default_new_layer_status(rec.status).value}
@@ -3908,7 +4076,7 @@ class ContractStore:
         def edit(graph: GraphSpec, rec: ContractRecord) -> GraphSpec:
             before = {n.node_id for n in graph.nodes}
             for spec in specs:
-                add_layer_to_graph(graph, spec, rec.written_line, rec.signed_line, programme_id=programme_id)
+                add_layer_to_graph(graph, spec, *contract_lines(rec), programme_id=programme_id)
             for node in graph.nodes:
                 if node.node_id not in before and node.node_type in _LAYER_TYPES:
                     node.params = {**node.params, "status": default_new_layer_status(rec.status).value}
@@ -4044,6 +4212,7 @@ class ContractStore:
             old_graph = GraphSpec(**json.loads(rec.graph_json))
             preserve_layer_status(old_graph, graph)
             stamp_new_layer_status(old_graph, graph, rec.status)
+            validate_layer_brokerage(graph, previous=old_graph)
             assert_graph_does_not_bind(old_graph, graph)
             assert_bound_layers_stay_priced(programme_id, old_graph, graph, rec.status)
             for node in graph.nodes:
@@ -4561,6 +4730,12 @@ class ContractStore:
                     "prior_year_premium_m": src.deposit_premium,
                     "prior_year_rol_pct": round(src.rol * 100.0, 2),
                     "prior_year_signed_line": src.signed_line,
+                    # A line asked for on the renewal is the new contract line. Otherwise last year's stays.
+                    **(
+                        {}
+                        if req.signed_line is None
+                        else {"contract_written_line": req.signed_line, "contract_signed_line": req.signed_line}
+                    ),
                     "rarc_total_pct": req.rarc_total_pct if req.rarc_total_pct is not None else src_prof.rarc_total_pct,
                     "rate_change_basis": "power-curve",
                     "rate_change_custom_pct": None,
@@ -4804,6 +4979,8 @@ class ContractStore:
                         status=r.status,
                         signed_line=r.signed_line,
                         estimated_signed_line=getattr(r, "estimated_signed_line", None),
+                        contract_written_line=contract_lines(r)[0],
+                        contract_signed_line=contract_lines(r)[1],
                         written_line=r.written_line,
                         limit=r.limit,
                         deposit_premium=r.deposit_premium,
@@ -4850,8 +5027,8 @@ class ContractStore:
                         rarc_total_pct=displayed_programme_rarc(
                             chain_graph,
                             deal_status=r.status,
-                            written_line=r.written_line if r.written_line is not None else 1.0,
-                            signed_line=r.signed_line if r.signed_line is not None else 0.0,
+                            written_line=contract_lines(r)[0],
+                            signed_line=contract_lines(r)[1],
                             programme_id=r.programme_id,
                         ),
                         yoy_limit_delta_m=yoy_lim,

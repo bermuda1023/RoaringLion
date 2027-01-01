@@ -4,7 +4,7 @@ import { sortBy, toggleSort, type SortValue, type TableSort } from '../utils/tab
 
 export const WEIGHT_SAVE_MS = 450;
 import type { FittedPerilModel } from '../utils/paretoMath';
-import { fmtMoneyM } from '../utils/format';
+import { moneyIn } from '../utils/format';
 import {
   EL_SOURCES,
   applySourcePreset,
@@ -41,17 +41,18 @@ export interface BlendModelViewColumn {
 type Layout = 'matrix' | 'layers' | 'perils' | 'regionPerils';
 type DisplayBasis = 'USD_M' | 'LOL_PCT';
 
-function formatElDisplay(valM: number | null, limitM: number, basis: DisplayBasis): string {
+function formatElDisplay(valM: number | null, limitM: number, basis: DisplayBasis, currency?: string): string {
   if (valM == null) return '—';
   if (basis === 'LOL_PCT') {
     if (!(limitM > 0)) return '—';
     return `${((valM / limitM) * 100).toFixed(2)}%`;
   }
-  return fmtMoneyM(valM, 2);
+  return moneyIn(currency).fmtMoneyM(valM, 2);
 }
 
-function elTooltipSuffix(valM: number | null, limitM: number, basis: DisplayBasis): string {
+function elTooltipSuffix(valM: number | null, limitM: number, basis: DisplayBasis, currency?: string): string {
   if (valM == null) return '';
+  const { fmtMoneyM } = moneyIn(currency);
   if (basis === 'LOL_PCT') return ` (${fmtMoneyM(valM, 2)})`;
   if (limitM > 0) return ` (${((valM / limitM) * 100).toFixed(2)}% of ${fmtMoneyM(limitM, 1)} limit)`;
   return '';
@@ -147,6 +148,7 @@ function MixCells({
   onExtraModelWeight,
   onRow,
   onExtraRow,
+  currency,
 }: {
   layer: BlendLayerInput;
   peril: string;
@@ -161,7 +163,9 @@ function MixCells({
   onExtraModelWeight: (modelId: string, kind: 'unadj' | 'adj', value: number) => void;
   onRow: (source: ElSource, pct: 50 | 100) => void;
   onExtraRow: (modelId: string, kind: 'unadj' | 'adj', pct: 50 | 100) => void;
+  currency?: string;
 }) {
+  const { fmtMoneyM } = moneyIn(currency);
   const extraModels = modelViews.slice(1);
   const { els, totalPct, blended: rawBlended, usable: rawReady } = evaluateRowMix(
     layer,
@@ -194,11 +198,11 @@ function MixCells({
               <button
                 type="button"
                 className="el-mix-el"
-                title={`Set this row to 100% ${source.label}${elTooltipSuffix(v, layer.limit, displayBasis)}`}
+                title={`Set this row to 100% ${source.label}${elTooltipSuffix(v, layer.limit, displayBasis, currency)}`}
                 aria-label={`${layer.label} ${peril}: 100% ${source.label}`}
                 onClick={() => onRow(source.id, 100)}
               >
-                {formatElDisplay(v, layer.limit, displayBasis)}
+                {formatElDisplay(v, layer.limit, displayBasis, currency)}
               </button>
               <label className={active ? 'el-mix-weight is-active' : 'el-mix-weight'}>
                 <input
@@ -245,15 +249,15 @@ function MixCells({
                       <button
                         type="button"
                         className="el-mix-el"
-                        title={`Set this row to 100% ${m.label} ${lbl}${elTooltipSuffix(val, layer.limit, displayBasis)}`}
+                        title={`Set this row to 100% ${m.label} ${lbl}${elTooltipSuffix(val, layer.limit, displayBasis, currency)}`}
                         aria-label={`${layer.label} ${peril}: 100% ${m.label} ${lbl}`}
                         onClick={() => onExtraRow(m.id, kind, 100)}
                       >
-                        {formatElDisplay(val, layer.limit, displayBasis)}
+                        {formatElDisplay(val, layer.limit, displayBasis, currency)}
                       </button>
                     ) : (
                       <span className="el-mix-el" style={{ cursor: 'default' }}>
-                        {formatElDisplay(val, layer.limit, displayBasis)}
+                        {formatElDisplay(val, layer.limit, displayBasis, currency)}
                       </span>
                     )}
                     <label className={pctVal > 0 ? 'el-mix-weight is-active' : 'el-mix-weight'}>
@@ -292,11 +296,11 @@ function MixCells({
               <button
                 type="button"
                 className="el-mix-el"
-                title={`Set this row to 100% ${source.label}${elTooltipSuffix(v, layer.limit, displayBasis)}`}
+                title={`Set this row to 100% ${source.label}${elTooltipSuffix(v, layer.limit, displayBasis, currency)}`}
                 aria-label={`${layer.label} ${peril}: 100% ${source.label}`}
                 onClick={() => onRow(source.id, 100)}
               >
-                {formatElDisplay(v, layer.limit, displayBasis)}
+                {formatElDisplay(v, layer.limit, displayBasis, currency)}
               </button>
               <label className={active ? 'el-mix-weight is-active' : 'el-mix-weight'}>
                 <input
@@ -338,8 +342,8 @@ function MixCells({
           {overrideBlendedEl !== undefined ? 'RP' : `${totalPct}%`}
         </span>
       </td>
-      <td className="num" title={blended != null ? `${fmtMoneyM(blended, 2)}${elTooltipSuffix(blended, layer.limit, 'USD_M')}` : undefined}>
-        {formatElDisplay(blended, layer.limit, displayBasis)}
+      <td className="num" title={blended != null ? `${fmtMoneyM(blended, 2)}${elTooltipSuffix(blended, layer.limit, 'USD_M', currency)}` : undefined}>
+        {formatElDisplay(blended, layer.limit, displayBasis, currency)}
       </td>
     </>
   );
@@ -356,6 +360,7 @@ export function LayerElBlendMatrix({
   onPersist,
   onRefreshLosses,
   modelViews,
+  currency,
 }: {
   layers: BlendLayerInput[];
   perils: string[];
@@ -366,8 +371,11 @@ export function LayerElBlendMatrix({
   saveError: string | null;
   onPersist: (fits: BlendFitPayload[]) => void;
   onRefreshLosses?: (fits: BlendFitPayload[]) => void;
+  /** The deal's currency: every amount here is a figure of that deal. */
+  currency?: string;
   modelViews?: BlendModelViewColumn[];
 }) {
+  const { fmtMoneyM, unitM } = moneyIn(currency);
   const effectiveModelViews: BlendModelViewColumn[] = useMemo(
     () =>
       modelViews && modelViews.length > 0
@@ -1128,8 +1136,8 @@ export function LayerElBlendMatrix({
         </div>
         {cat && (
           <div className="el-mix-structure" style={{ marginTop: 1 }}>
-            {formatElDisplay(cat.unadjustedTotal100M ?? null, layer.limit, displayBasis)} U /{' '}
-            {formatElDisplay(cat.totalCatEl100M, layer.limit, displayBasis)} A
+            {formatElDisplay(cat.unadjustedTotal100M ?? null, layer.limit, displayBasis, currency)} U /{' '}
+            {formatElDisplay(cat.totalCatEl100M, layer.limit, displayBasis, currency)} A
           </div>
         )}
       </td>
@@ -1189,6 +1197,7 @@ export function LayerElBlendMatrix({
             </span>
           </td>
           <MixCells
+            currency={currency}
             layer={layer}
             peril={peril}
             weights={w}
@@ -1218,6 +1227,7 @@ export function LayerElBlendMatrix({
               >
                 <td className="el-mix-peril">{rp}</td>
                 <MixCells
+                  currency={currency}
                   layer={layer}
                   peril={rp}
                   weights={cw}
@@ -1260,6 +1270,7 @@ export function LayerElBlendMatrix({
       <tr key={key} className={rowUsable ? undefined : 'el-mix-off'}>
         {renderLayerCell(layer)}
         <MixCells
+          currency={currency}
           layer={layer}
           peril={code}
           weights={w}
@@ -1294,9 +1305,9 @@ export function LayerElBlendMatrix({
               type="button"
               aria-pressed={displayBasis === 'USD_M'}
               onClick={() => setDisplayBasis('USD_M')}
-              title="Show 100% expected loss in dollars ($M)"
+              title={`Show 100% expected loss as an amount (${unitM})`}
             >
-              $M
+              {unitM}
             </button>
             <button
               type="button"

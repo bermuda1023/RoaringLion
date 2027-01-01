@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchJson, postJson } from '../api/client';
 import { chartTheme } from './chartTheme';
 import { escapeHtml } from '../utils/escapeHtml';
-import { fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
+import { fmtNum, fmtPct, moneyIn } from '../utils/format';
 import { SortableTh } from './SortableTh';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
@@ -107,12 +107,15 @@ function ParetoFitChart({
   numYears,
   fitResult,
   layers,
+  currency,
 }: {
   events: ParetoEventInput[];
   numYears: number;
   fitResult: ParetoFitResponse | null;
   layers: ContractLayerBrief[];
+  currency?: string;
 }) {
+  const { fmtMoneyM, unitM, mark } = moneyIn(currency);
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -185,9 +188,9 @@ function ParetoFitChart({
       },
       yAxis: {
         type: 'value',
-        name: 'Ground-Up Loss ($M)',
+        name: `Ground-Up Loss (${unitM})`,
         nameTextStyle: { color: chartTheme.text, fontSize: 10 },
-        axisLabel: { color: chartTheme.text, fontSize: 10, formatter: (v: number) => `$${v}M` },
+        axisLabel: { color: chartTheme.text, fontSize: 10, formatter: (v: number) => `${mark}${v}M` },
         splitLine: { lineStyle: { color: chartTheme.grid } },
       },
       series: [
@@ -232,7 +235,7 @@ function ParetoFitChart({
       window.removeEventListener('resize', onResize);
       chart?.dispose();
     };
-  }, [events, numYears, fitResult, layers]);
+  }, [events, numYears, fitResult, layers, currency]);
 
   return (
     <div
@@ -251,6 +254,7 @@ export function ParetoBlendPanel({
   onRunBurn,
   burnPending = false,
   scopeFilterKeys = [],
+  currency,
 }: {
   programmeId: string;
   events: ParetoEventInput[];
@@ -260,7 +264,9 @@ export function ParetoBlendPanel({
   burnPending?: boolean;
   /** Programme structure Region/Peril keys, e.g. US-TX-WS. Shown on the in-scope hint. */
   scopeFilterKeys?: string[];
+  currency?: string;
 }) {
+  const { fmtMoneyM, unitM } = moneyIn(currency);
   const qc = useQueryClient();
   const [family, setFamily] = useState<CurveFamily>('PARETO');
   const [selectedPeril, setSelectedPeril] = useState<string>('');
@@ -702,7 +708,7 @@ function fitParetoLocal(
             </select>
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
-            Threshold ($M)
+            Threshold ({unitM})
             <input
               type="number"
               step="1"
@@ -713,7 +719,7 @@ function fitParetoLocal(
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--text-muted)' }}>
-            Tail Cap ($M)
+            Tail Cap ({unitM})
             <input
               type="number"
               step="10"
@@ -794,6 +800,7 @@ function fitParetoLocal(
           numYears={numYears}
           fitResult={fitResult}
           layers={layers}
+          currency={currency}
         />
       )}
 

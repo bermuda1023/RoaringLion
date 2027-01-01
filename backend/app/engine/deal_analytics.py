@@ -16,7 +16,6 @@ import json
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
 
 import numpy as np
 import roaring_lion_engine as rle
@@ -30,10 +29,10 @@ from app.engine.experience_blend import (
 )
 from app.engine.pricing_link import (
     LAYER_NODE_TYPES,
-    _kernel_share,
     _layer_limit_1x,
+    _layer_share_and_premium,
     _node_brokerage_pct,
-    cascade_participation,
+    book_participation,
     deployed_capital_m,
     extract_rollup_layers,
     graph_uses_explicit_pricing_links,
@@ -68,6 +67,7 @@ from app.models.domain import EpDeltaPoint, PortfolioEpPoint, ProgrammeDeal
 from app.models.enums import NodeType, ViewOfRisk, is_hedge_direction
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.loss_files import RegionFilterError
+from app.services.our_share import layer_share, programme_our_amount
 from app.services.portfolio_snapshot import (
     is_ilw_programme,
     is_unl_retro_hedge,
@@ -105,8 +105,9 @@ def _status(prog: ProgrammeDeal) -> str:
 def participation_basis(status: str, estimated_signed_line: float | None) -> tuple[str, str]:
     """Which line the deal contributes on.
 
-    Bound positions use the signed line. A written deal that is not yet signed
-    uses the estimated signed line when one is stored, otherwise the written line.
+    Kept for callers that only have a status and an estimate. Nothing in this module
+    prices from it: the line of a real deal comes from `our_share.layer_share`, which
+    also knows a signed line typed on a quote.
     """
     if status in _BOUND:
         return "SIGNED", "Signed line"
@@ -115,47 +116,14 @@ def participation_basis(status: str, estimated_signed_line: float | None) -> tup
     return "WRITTEN", "Written line"
 
 
-def _placed_share(node, fallback: float, programme: Any = None) -> float:
-    if node.node_type == NodeType.CASCADING_TOWER:
-        share, _, _, _, _ = cascade_participation(node, fallback)
-        return share
-    if programme is not None:
-        return _kernel_share(node, programme, fallback)
-    raw = node.params.get("placedShare")
-    if raw in (None, ""):
-        return fallback
-    return float(raw)
-
-
-def _written_share(node, fallback: float) -> float:
-    raw = node.params.get("writtenLine")
-    if raw in (None, ""):
-        return fallback
-    return float(raw)
-
-
-def _premium_1x(node) -> float:
-    if node.node_type == NodeType.CASCADING_TOWER:
-        return sum(float(sub.get("depositPremium") or 0.0) for sub in (node.params.get("layers") or []))
-    return float(node.params.get("depositPremium") or 0.0)
-
-
 def _layer_line_share(node, prog: ProgrammeDeal) -> float:
-    basis, _ = participation_basis(_status(prog), prog.estimated_signed_line)
-    if basis == "SIGNED":
-        return _placed_share(node, prog.signed_line)
-    if basis == "ESTIMATED_SIGNED":
-        return float(prog.estimated_signed_line or 0.0)
-    return _written_share(node, prog.written_line)
+    """Our line on a layer: the one share rule every other screen uses."""
+    return float(book_participation(node, prog)[0])
 
 
 def _programme_line_share(prog: ProgrammeDeal) -> float:
-    basis, _ = participation_basis(_status(prog), prog.estimated_signed_line)
-    if basis == "SIGNED":
-        return float(prog.signed_line)
-    if basis == "ESTIMATED_SIGNED":
-        return float(prog.estimated_signed_line or 0.0)
-    return float(prog.written_line)
+    share, _basis, _label = layer_share(prog, None)
+    return float(share or 0.0)
 
 
 def _set_placed(node, share: float) -> None:
@@ -170,6 +138,8 @@ def _retarget(prog: ProgrammeDeal, share_of) -> ProgrammeDeal:
     clone = prog.model_copy(deep=True)
     for node in clone.graph.nodes:
         if node.node_type in LAYER_NODE_TYPES:
+            if node.node_type == NodeType.CASCADING_TOWER and layer_share(prog, node)[1] != "ESTIMATED_SIGNED":
+                continue  # each tranche already carries, or is given by the kernel, its own line
             _set_placed(node, float(share_of(node)))
     return clone
 
@@ -788,6 +758,7 @@ def _rollup_for(
         include_placed=True,
         include_rip_vecs=False,
         consume_maps=True,
+        kernel_maps=True,
     )
     if book_fx is not None:
         from app.services.currency import convert_rollup_entries
@@ -818,17 +789,6 @@ def _full_events(entry, ev_map: dict[str, np.ndarray], n_events: int) -> np.ndar
     if abs(share - 1.0) < 1e-12:
         return placed
     return placed / share
-
-
-def _entry_line_share(entry, prog: ProgrammeDeal, node) -> float:
-    basis, _ = participation_basis(_status(prog), prog.estimated_signed_line)
-    if basis == "SIGNED":
-        return float(entry.signed_line)
-    if basis == "ESTIMATED_SIGNED":
-        return float(prog.estimated_signed_line or 0.0)
-    if node is not None and any(n.node_id == node.node_id for n in prog.graph.nodes):
-        return _written_share(node, prog.written_line)
-    return float(prog.written_line)
 
 
 @dataclass
@@ -1084,8 +1044,10 @@ def _subject_rows(
     all_t = np.concatenate(trials)
     all_e = np.concatenate(ev_ids)
     all_d = np.concatenate(days) if days is not None else None
-    # One table sorted by (trial, day, event id), the order the loaders write.
-    order = np.lexsort((all_e, all_d, all_t)) if all_d is not None else np.lexsort((all_e, all_t))
+    # Rows are put in trial order only. Inside a trial the kernel finds the occurrences itself
+    # and takes them in day order, so sorting on day and event id as well would only cost time.
+    # The sort merges tables that are each in trial order already, so it stays cheap.
+    order = np.argsort(all_t, kind="stable")
     return (
         np.ascontiguousarray(all_l[order], dtype=np.float64),
         np.ascontiguousarray(all_t[order], dtype=np.uint32),
@@ -1164,20 +1126,14 @@ def _zero_share_note(name: str) -> str:
 
 def _snapshot_subject(subject: ProgrammeDeal) -> ProgrammeDeal:
     """The share in-place retro would cover. Bound layers already carry the signed line."""
-    basis, _ = participation_basis(_status(subject), subject.estimated_signed_line)
-    if basis == "SIGNED":
+    if _status(subject) in _BOUND:
         return subject
     return _retarget(subject, lambda node, p=subject: _layer_line_share(node, p))
 
 
 def _snapshot_share(subject: ProgrammeDeal) -> float:
     """Participation the in-place UNL recovery was priced at. 100% views scale that delta back up."""
-    basis, _ = participation_basis(_status(subject), subject.estimated_signed_line)
-    if basis == "SIGNED":
-        return float(subject.signed_line or 0.0)
-    if basis == "ESTIMATED_SIGNED":
-        return float(subject.estimated_signed_line or 0.0)
-    return float(subject.written_line or 0.0)
+    return _programme_line_share(subject)
 
 
 def _scale_bucket(bucket: _Bucket, scale: float) -> _Bucket:
@@ -1292,7 +1248,8 @@ def build_deal_analytics(
     n_subject_events = len(subject_yelt.losses)
     n_trials = int(subject_yelt.num_trials)
     book_map = book_yelt_by_sim_id if book_yelt_by_sim_id is not None else yelt_by_sim_id
-    basis, basis_label = participation_basis(_status(subject), subject.estimated_signed_line)
+    our_amount = programme_our_amount(subject)
+    basis, basis_label = our_amount.basis, our_amount.basis_label
     limitations = [
         "Curves are read from the existing year-event trials. The location table is not loaded.",
         SOLVER_BASIS_NOTE,
@@ -1310,7 +1267,6 @@ def build_deal_analytics(
     limitations.extend(_fx_manifest_entries(subject, subject_yelt)[2])
     subject_hedge = is_hedge_direction(subject.direction)
     claims = _pricing_claims(_analytics_link_programmes(subject, list(all_programmes.values()) or [subject, *book]))
-    subject_nodes = {node.node_id: node for node in subject.graph.nodes}
 
     # The book lines use the deal's book view. It differs from the deal's own table when that
     # table has another number of years or another vendor's catalogue.
@@ -1368,12 +1324,8 @@ def build_deal_analytics(
             if len(ev) != n_subject_events:
                 continue
             if kind == "LAYER":
-                placed = _placed_share(node, subject.signed_line, programme=subject)
-                line_share = _layer_line_share(node, subject)
-                prem_100 = _premium_1x(node)
-                prem_line_amount = prem_100 * line_share
-                if node.node_type == NodeType.CASCADING_TOWER and basis == "SIGNED":
-                    _, prem_100, prem_line_amount, _, _ = cascade_participation(node, subject.signed_line)
+                placed, _ = _layer_share_and_premium(node, programme=subject)
+                line_share, prem_100, prem_line_amount, _, _ = book_participation(node, subject)
                 if placed > 1e-8:
                     scale_full = 1.0 / placed
                     prem_used = prem_100
@@ -1483,8 +1435,7 @@ def build_deal_analytics(
             if full_ev is None:
                 limitations.append(_zero_share_note(str(entry.layer_name)))
                 continue
-            node = subject_nodes.get(entry.layer_id)
-            line_share = _entry_line_share(entry, subject, node)
+            line_share = float(entry.signed_line)
             line_ev = full_ev if abs(line_share - 1.0) < 1e-12 else full_ev * line_share
             prem_1x = float(entry.prem_1x)
             raw_rip_1x = float(entry.expected_rip_1x)
@@ -1510,12 +1461,8 @@ def build_deal_analytics(
             )
             layer_el_line = layer_el * line_share
             limit_1x = float(entry.limit_1x or 0.0)
-            if basis == "SIGNED":
-                line_premium = float(entry.premium)
-                line_limit = float(entry.limit or 0.0)
-            else:
-                line_premium = prem_1x * line_share
-                line_limit = limit_1x * line_share
+            line_premium = float(entry.premium)
+            line_limit = float(entry.limit or 0.0)
             if subject_hedge:
                 brok_1x = 0.0
                 brok_line = 0.0
@@ -1602,8 +1549,7 @@ def build_deal_analytics(
                 full_ev = _full_events(entry, port_ev_map, len(port_yelt.losses))
                 if full_ev is None:
                     continue
-                node = subject_nodes.get(entry.layer_id)
-                line_share = _entry_line_share(entry, subject, node)
+                line_share = float(entry.signed_line)
                 line_ev = full_ev if abs(line_share - 1.0) < 1e-12 else full_ev * line_share
                 port_curve_full += full_ev
                 port_curve_line += line_ev

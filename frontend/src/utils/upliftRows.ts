@@ -1,6 +1,7 @@
 // House uplift rows, one per region-peril pair on the loss source.
 // The three recorded factors multiply into the severity factor the kernel already applies.
 
+import { currencyMark } from './format';
 import type { CurvePoint, UpliftRule } from '../types/contracts';
 import type { LossFileRef } from './filterOptions';
 
@@ -63,15 +64,15 @@ export function appliedUpliftFactor(growthFactor: number, itvLoad: number, leLoa
   return growthFactor * itvLoad * leLoad;
 }
 
-function formatMillions(value: number): string {
+function formatMillions(value: number, currency: string | undefined): string {
   const abs = Math.abs(value);
   const digits = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
   const text = value.toFixed(digits).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
-  return `$${text}m`;
+  return `${currencyMark(currency)}${text}m`;
 }
 
 /** Knot range and frequency for a Pareto-fitted row. Null for a hand-entered uplift. */
-export function paretoCurveSummary(row: Pick<UpliftDraftRow, 'calibrationSource' | 'curvePoints' | 'frequencyFactor'>): string | null {
+export function paretoCurveSummary(row: Pick<UpliftDraftRow, 'calibrationSource' | 'curvePoints' | 'frequencyFactor'>, currency?: string): string | null {
   if (row.calibrationSource !== 'PARETO') return null;
   const points = [...(row.curvePoints ?? [])]
     .filter((point) => Number.isFinite(point.lossThreshold) && Number.isFinite(point.factor))
@@ -82,7 +83,7 @@ export function paretoCurveSummary(row: Pick<UpliftDraftRow, 'calibrationSource'
     const lo = Math.min(...factors);
     const hi = Math.max(...factors);
     const range = Math.abs(lo - hi) < 0.005 ? `${lo.toFixed(2)}×` : `${lo.toFixed(2)}–${hi.toFixed(2)}×`;
-    const knots = points.map((point) => `${formatMillions(point.lossThreshold)}→${point.factor.toFixed(2)}×`).join(', ');
+    const knots = points.map((point) => `${formatMillions(point.lossThreshold, currency)}→${point.factor.toFixed(2)}×`).join(', ');
     bits.push(`${range} at ${knots}`);
   }
   if (row.frequencyFactor != null && Math.abs(row.frequencyFactor - 1) > 0.01) {

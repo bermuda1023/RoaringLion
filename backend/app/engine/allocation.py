@@ -211,6 +211,7 @@ def compute_gross_net_retro_allocation(
         ann_by_prog,
         rip_by_prog,
         all_programmes=catalog_by_id,
+        kernel_maps=True,
     )
     ccy_by_pid = {pid: p.currency for pid, p in catalog_by_id.items()}
     ccy_by_pid.update({p.programme_id: p.currency for p in programmes})

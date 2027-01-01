@@ -5,7 +5,7 @@ import { api, fetchJson, postJson } from '../api/client';
 import { chartTheme } from './chartTheme';
 import { CurveShiftingMethodology } from './CurveShiftingMethodology';
 import type { GraphSpec, NodeViewMetrics, ProgrammeDeal } from '../types/contracts';
-import { fmtInt, fmtMoneyM, fmtNum, fmtPct } from '../utils/format';
+import { fmtInt, fmtNum, fmtPct, moneyIn } from '../utils/format';
 import { LAYER_NODE_TYPES } from '../utils/nodeLabels';
 import { loadProgrammePerilModels, type FittedPerilModel } from '../utils/paretoMath';
 import { LayerElBlendMatrix, type BlendModelViewColumn } from './LayerElBlendMatrix';
@@ -169,11 +169,14 @@ function SkewEpPreviewChart({
   rows,
   peril,
   seriesMode,
+  currency,
 }: {
   rows: UnifiedEpRow[];
   peril: string;
   seriesMode: 'BOTH' | 'OEP' | 'AEP';
+  currency?: string;
 }) {
+  const { unitM, mark } = moneyIn(currency);
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -295,9 +298,9 @@ function SkewEpPreviewChart({
       },
       yAxis: {
         type: 'value',
-        name: `${peril} Ground-Up Loss ($M)`,
+        name: `${peril} Ground-Up Loss (${unitM})`,
         nameTextStyle: { color: chartTheme.text, fontSize: 10 },
-        axisLabel: { color: chartTheme.text, fontSize: 10, formatter: (v: number) => `$${v}M` },
+        axisLabel: { color: chartTheme.text, fontSize: 10, formatter: (v: number) => `${mark}${v}M` },
         splitLine: { lineStyle: { color: chartTheme.grid } },
       },
       series,
@@ -309,7 +312,7 @@ function SkewEpPreviewChart({
       window.removeEventListener('resize', onResize);
       chart?.dispose();
     };
-  }, [rows, peril, seriesMode]);
+  }, [rows, peril, seriesMode, currency]);
 
   return <div ref={ref} data-testid="skew-ep-preview-chart" style={{ width: '100%', height: 255, marginBottom: 10 }} />;
 }
@@ -328,6 +331,7 @@ export function StudioPerilBlendPanel({
   draftSourceSig,
   graphDirty,
   locked,
+  lossCurrency,
 }: {
   programme: ProgrammeDeal;
   draftGraph: GraphSpec;
@@ -343,7 +347,10 @@ export function StudioPerilBlendPanel({
   draftSourceSig?: string;
   graphDirty?: boolean;
   locked?: boolean;
+  /** Currency of the loss table: the curve, its targets and the uplift knots are amounts in it. */
+  lossCurrency?: string;
 }) {
+  const { fmtMoneyM, unitM } = moneyIn(lossCurrency ?? programme.currency);
   const qc = useQueryClient();
   const programmeId = programme.programmeId;
   const [open, setOpen] = useState(defaultOpen);
@@ -1166,10 +1173,10 @@ export function StudioPerilBlendPanel({
             </label>
           </div>
 
-          {/* Row 2: OEP Return-Period Targets ($M) + AEP Targets ($M) */}
+          {/* Row 2: OEP Return-Period Targets + AEP Targets, in millions */}
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end', marginBottom: 8 }}>
             <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 600, paddingBottom: 6 }}>
-              OEP Targets ($M):
+              OEP Targets ({unitM}):
             </span>
             {EDITABLE_RPS.map((rp) => (
               <label key={rp} style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10.5, color: 'var(--text-muted)' }}>
@@ -1207,7 +1214,7 @@ export function StudioPerilBlendPanel({
 
           {yeltAepTargets.length > 0 && (
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
-              <span style={{ fontSize: 11, color: '#1d4ed8', fontWeight: 600 }}>AEP Targets ($M):</span>
+              <span style={{ fontSize: 11, color: '#1d4ed8', fontWeight: 600 }}>AEP Targets ({unitM}):</span>
               {yeltAepTargets.map((t, idx) => (
                 <div
                   key={idx}
@@ -1236,7 +1243,7 @@ export function StudioPerilBlendPanel({
                     type="number"
                     step="0.5"
                     aria-label={`Deal AEP target ${idx + 1} loss`}
-                    placeholder="$M"
+                    placeholder={unitM}
                     value={t.loss}
                     onChange={(e) =>
                       setYeltAepTargets((prev) => prev.map((r, j) => (j === idx ? { ...r, loss: e.target.value } : r)))
@@ -1345,6 +1352,7 @@ export function StudioPerilBlendPanel({
                 rows={unifiedPreviewRows}
                 peril={effectiveScopeKey}
                 seriesMode={chartSeriesMode}
+                currency={lossCurrency ?? programme.currency}
               />
 
               <div className="table-wrap">
@@ -1403,7 +1411,7 @@ export function StudioPerilBlendPanel({
           }}
         >
           <span className="badge">{activeModel.peril} · {activeModel.modelFamily}</span>
-          <span>u = <b>{fmtMoneyM(activeModel.thresholdM, 1)}</b></span>
+          <span>u = <b>{moneyIn(programme.currency).fmtMoneyM(activeModel.thresholdM, 1)}</b></span>
           <span>λ = <b>{fmtNum(activeModel.annualFrequencyLambda, 3)}/yr</b></span>
           {activeModel.alpha != null && <span>α = <b>{fmtNum(activeModel.alpha, 3)}</b></span>}
           {activeModel.xi != null && <span>ξ = <b>{fmtNum(activeModel.xi, 3)}</b></span>}
@@ -1436,6 +1444,7 @@ export function StudioPerilBlendPanel({
         onPersist={(fits) => saveFitsMut.mutate({ fits })}
         onRefreshLosses={graphDirty ? undefined : (fits) => saveFitsMut.mutate({ fits, lossesOnly: true })}
         modelViews={modelViews}
+        currency={programme.currency}
       />
       </div>
       </>

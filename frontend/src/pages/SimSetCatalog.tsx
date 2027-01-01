@@ -1,3 +1,4 @@
+import { moneyIn } from '../utils/format';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { api } from '../api/client';
@@ -32,7 +33,7 @@ export function SimSetCatalog() {
       case 'name':
         return s.name;
       case 'kind':
-        return s.isIndustryCatalog ? 'INDUSTRY ($B)' : s.sourceFormat;
+        return s.isIndustryCatalog ? `INDUSTRY (${moneyIn(s.currency).unitB})` : s.sourceFormat;
       case 'catalogue':
         return s.eventCatalogId;
       case 'trials':
@@ -134,7 +135,7 @@ export function SimSetCatalog() {
                 <td style={{ fontFamily: 'var(--mono)', color: 'var(--teal)' }}>{s.simSetId}</td>
                 <td style={{ fontWeight: 600 }}>{s.name}</td>
                 <td>
-                  <span className="badge">{s.isIndustryCatalog ? 'INDUSTRY ($B)' : s.sourceFormat}</span>
+                  <span className="badge">{s.isIndustryCatalog ? `INDUSTRY (${moneyIn(s.currency).unitB})` : s.sourceFormat}</span>
                 </td>
                 <td style={{ color: 'var(--text-muted)' }}>{s.eventCatalogId}</td>
                 <td className="num">{s.numTrials.toLocaleString('en-US')}</td>
@@ -142,8 +143,8 @@ export function SimSetCatalog() {
                 <td className="num">
                   {s.expectedAnnualLoss != null
                     ? s.isIndustryCatalog
-                      ? `$${s.expectedAnnualLoss.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}B`
-                      : `$${s.expectedAnnualLoss.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}m`
+                      ? `${moneyIn(s.currency).mark}${s.expectedAnnualLoss.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}B`
+                      : `${moneyIn(s.currency).mark}${s.expectedAnnualLoss.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}m`
                     : '—'}
                 </td>
                 <td className="wrap" style={{ fontSize: 11, color: 'var(--accent-soft)' }}>{s.regionPerils.join(', ')}</td>

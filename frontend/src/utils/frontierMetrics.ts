@@ -1,6 +1,6 @@
 import type { FrontierExplorerPoint, PortfolioMetricsSnapshot } from '../components/OptimizerCharts';
 import type { OptimizerObjective } from '../types/contracts';
-import { fmtMoneyM, fmtNum, fmtPct } from './format';
+import { fmtNum, fmtPct, moneyIn } from './format';
 import { returnOnCollateralPct } from './optimizerObjectives';
 
 export type XAxisKey =
@@ -398,8 +398,14 @@ export function formatRatioDual(ratio: number, isMultiple = false): string {
   return `${fmtPct(ratio * 100, 1)} (${fmtNum(ratio, 3)}×)`;
 }
 
+/** An axis or option label in the book's currency. */
+export function axisLabelIn(label: string, currency?: string): string {
+  return label.replace('$M', moneyIn(currency).unitM);
+}
+
 /** Format a plotted axis value with appropriate units for tooltips. */
-export function formatAxisValue(key: XAxisKey | YAxisKey, plotValue: number): string {
+export function formatAxisValue(key: XAxisKey | YAxisKey, plotValue: number, currency?: string): string {
+  const { fmtMoneyM } = moneyIn(currency);
   if (!Number.isFinite(plotValue)) return '—';
   if (key === 'returnToTvar100' || key === 'returnToTvar250' || key === 'returnToTvar1000') {
     return `${fmtPct(plotValue, 1)} (${fmtNum(plotValue / 100, 3)}×)`;
@@ -410,7 +416,8 @@ export function formatAxisValue(key: XAxisKey | YAxisKey, plotValue: number): st
 }
 
 /** Format compact tick labels on chart axes. */
-export function formatAxisTick(key: XAxisKey | YAxisKey, plotValue: number): string {
+export function formatAxisTick(key: XAxisKey | YAxisKey, plotValue: number, currency?: string): string {
+  const { fmtMoneyM } = moneyIn(currency);
   if (!Number.isFinite(plotValue)) return '';
   if (key === 'returnToTvar100' || key === 'returnToTvar250' || key === 'returnToTvar1000') {
     return `${plotValue.toFixed(1)}%`;
