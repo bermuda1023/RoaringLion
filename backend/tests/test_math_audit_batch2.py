@@ -180,7 +180,7 @@ def _book_row(**overrides) -> dict:
 
 
 def test_engine_revisions():
-    assert SOLVER_ENGINE_REV == 9
+    assert SOLVER_ENGINE_REV == 10
     assert RETRO_ENGINE_REV == 10
 
 
@@ -318,10 +318,10 @@ def test_m06_programmes_use_their_assigned_simulation():
 
 def test_m07_partial_deal_premium_and_limit_use_placed_layers_only():
     deal = _deal(
-        [_source(), _xl("a", 80.0, 40.0, 0.5), _xl("b", 120.0, 60.0, 0.0)],
+        [_source(), _xl("a", 80.0, 40.0, 0.5), _xl("b", 120.0, 30.0, 0.0)],
         [_edge("e1", "a"), _edge("e2", "b")],
         signed_line=0.5,
-        deposit_premium=100.0,
+        deposit_premium=70.0,
         limit=200.0,
     )
     items, _mat = _build_vectors(
@@ -331,8 +331,12 @@ def test_m07_partial_deal_premium_and_limit_use_placed_layers_only():
         _request(granularity="DEAL"),
     )
     assert len(items) == 1
-    assert items[0]["prem_1x"] == pytest.approx(40.0)
-    assert items[0]["limit_1x"] == pytest.approx(80.0)
+    # One line over both layers, by limit: 80 at 50% and 120 at 0%.
+    line = items[0]["current_share"]
+    assert line == pytest.approx(0.2)
+    # Our money is that of the signed layer alone: half of 40 premium and of 80 limit.
+    assert items[0]["prem_1x"] * line == pytest.approx(20.0)
+    assert items[0]["limit_1x"] * line == pytest.approx(40.0)
 
 
 def test_m08_cat_xl_subject_follows_the_active_book_perils():

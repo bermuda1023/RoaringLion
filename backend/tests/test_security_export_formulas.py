@@ -71,7 +71,8 @@ def _programme(names: dict[str, str]) -> NS:
         signed_line=0.5,
         written_line=0.5,
         estimated_signed_line=None,
-        graph=NS(nodes=[layer, source], edges=[]),
+        sim_set_id="sim-sec",
+        graph=NS(nodes=[layer, source], edges=[NS(source="L1", target="S1")]),
         model_views=[
             NS(
                 vendor=names["vendor"],

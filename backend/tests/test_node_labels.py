@@ -75,7 +75,7 @@ def test_cms_layer_edit_relabels_node():
     assert res.status_code == 200, res.text
     pid = res.json()["programmeId"]
     layer = client.get(f"/api/contracts/{pid}/layers").json()[0]
-    assert layer["label"].endswith(layer["terms"])
+    assert layer["label"].endswith(f"{layer['terms']} · not signed")
 
     updated = client.put(
         f"/api/contracts/{pid}/layers",

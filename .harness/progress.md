@@ -71,3 +71,8 @@ Harness installed in observe mode. Features start failing until verify.py proves
 - Did: a deal marked "not signed" now uses its estimated or written line in collateral and renewal history too, a cleared signed line goes back to "not signed", the deal line is weighted by limit over all layers, 0% ones included, and a replay with no layer linked to pricing says so. The reviewer passed it at the second look.
 - Broke: my first version crashed when a signed line was cleared on a layer with a rate change, and used the estimate for collateral on signed layers after a premium edit; the reviewer found both. 60 existing backend tests still fail because they were written for older rules (71 before this change); they wait for the owner's yes.
 - Next: the owner's yes on those tests, then `main`, then F-001.
+
+## 2027-01-01 - F-026: the 60 old tests follow the current rules
+- Did: the owner approved it; 16 test files now expect one storm per (year, event id), the new tie rule, the deal line over all layers and "not signed". Storm tests compare with plain references again instead of stopping early. `docs/CONTRACTS.md` no longer says two days are two storms.
+- Broke: two updated tests were too weak at first (premium of an unsigned layer, reverse stress without premium); the reviewer found both and they now catch those faults.
+- Next: `main` when the owner says so, then F-001. Reverse stress still counts no premium when it is typed only on the contract (`docs/KNOWN_ISSUES.md`).

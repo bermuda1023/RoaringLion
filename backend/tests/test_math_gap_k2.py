@@ -2,7 +2,7 @@
 
 The rule under test
 -------------------
-An occurrence is the set of loss-table rows that share `(trial_id, event_id, day_of_year)`.
+An occurrence is the set of loss-table rows that share `(trial_id, event_id)`, on whatever day.
 Its rows can sit in different region-perils. Inside a trial, occurrences are taken in day
 order, then by the position of their first row.
 
@@ -362,9 +362,17 @@ def _curve(points, loss):
     return 1.0
 
 
-def _keep_event(event_id: int, factor: float) -> bool:
-    threshold = int(round(min(max(factor, 0.05), 1.0) * 10_000))
-    return ((event_id * 2_654_435_761) & 0xFFFFFFFF) % 10_000 < threshold
+_U64 = (1 << 64) - 1
+
+
+def _keep_occurrence(trial: int, event_id: int, factor: float, *, by_trial: bool) -> bool:
+    """Keep or drop by a fixed hash (SplitMix64) of the event id, so a re-run drops the same storms.
+    Where event ids come back in other years the year is part of it, so each year is drawn alone."""
+    x = event_id ^ ((trial * 0x9E3779B97F4A7C15) & _U64) if by_trial else event_id
+    x = (x + 0x9E3779B97F4A7C15) & _U64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _U64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _U64
+    return (x ^ (x >> 31)) % 10_000 < round(min(max(factor, 0.0), 1.0) * 10_000)
 
 
 def ref_uplift_rules(tab: Table, losses, rules):
@@ -374,13 +382,25 @@ def ref_uplift_rules(tab: Table, losses, rules):
     row the rule covers is multiplied by flat factor x curve(size); the additive load is added
     once to the covered total and min/max clamp that covered total; the change is shared across
     the covered rows by positive loss (evenly if there is none). Rows with no positive loss
-    stay zero. Thinning then drops the rows of events the frequency factor removes.
+    stay zero. Thinning comes first: a row the frequency factor removes is not in the size.
     """
     losses = np.asarray(losses, dtype=np.float64)
     out = np.zeros(tab.n)
+    years: dict[int, set[int]] = {}
+    for t, e in zip(tab.trial.tolist(), tab.event.tolist()):
+        years.setdefault(e, set()).add(t)
+    by_trial = any(len(ts) > 1 for ts in years.values())
+
+    def kept(i: int) -> bool:
+        return all(
+            _keep_occurrence(int(tab.trial[i]), int(tab.event[i]), r["freq"], by_trial=by_trial)
+            for r in rules
+            if r.get("freq") is not None and r["freq"] < 1.0 - 1e-9 and r["rp"] in (-1, int(tab.rp[i]))
+        )
+
     for _t, occs in ref_occurrences(tab).items():
         for rows in occs:
-            cur = {i: float(losses[i]) for i in rows if losses[i] > 0.0}
+            cur = {i: float(losses[i]) for i in rows if losses[i] > 0.0 and kept(i)}
             for r in rules:
                 cov = [i for i in cur if r["rp"] == -1 or r["rp"] == int(tab.rp[i])]
                 if not cov:
@@ -407,12 +427,6 @@ def ref_uplift_rules(tab: Table, losses, rules):
                     cur[i] += change * shares[i]
             for i, v in cur.items():
                 out[i] = max(v, 0.0)
-    for i in range(tab.n):
-        for r in rules:
-            f = r.get("freq")
-            if f is not None and f < 1.0 - 1e-9 and (r["rp"] == -1 or r["rp"] == int(tab.rp[i])):
-                if out[i] != 0.0 and not _keep_event(int(tab.event[i]), f):
-                    out[i] = 0.0
     return out
 
 
@@ -786,12 +800,12 @@ def test_date_window_keeps_or_drops_an_occurrence_as_a_whole(kind, window):
             assert all(kept) or not any(kept), f"{kind}: occurrence rows {rows} were cut in two"
 
 
-def test_one_event_id_on_two_days_is_two_occurrences_for_the_date_window():
+def test_one_event_id_on_two_days_is_one_occurrence_for_the_date_window():
     """Event 777 on day 100 (60) and day 101 (60), window 1-100, then 50 xs 40.
 
-    The two days are two occurrences of 60. The first is inside the window and pays 20; the
-    second is outside. Nothing is half kept: an occurrence that is two rows on day 100 stays
-    whole (120, pays 50) and one that is two rows on day 101 is dropped whole (pays 0).
+    The two days are one occurrence of 120, dated by its first day. That day is inside the window,
+    so it stays whole and pays 50, in either row order. One that starts on day 101 is dropped whole
+    (pays 0). Nothing is half kept.
     """
     occ = {"kind": "OccXl", "params": {"occ_limit": 50.0, "occ_attachment": 40.0, "occ_franchise": 0.0,
                                          "reinstatements": None, "rip_rate": 0.0, "deposit_premium": 0.0, "placed_share": 1.0}}
@@ -819,14 +833,15 @@ def test_one_event_id_on_two_days_is_two_occurrences_for_the_date_window():
         return float(dict(ann)["occ"][0]), dict(ev).get("dwf")
 
     for plan_json in (plan, json.dumps(fused)):
-        paid, _ = run([100, 101], plan_json)
-        assert paid == pytest.approx(20.0)
+        for days in ([100, 101], [101, 100]):
+            paid, _ = run(days, plan_json)
+            assert paid == pytest.approx(50.0)
         paid, _ = run([100, 100], plan_json)
         assert paid == pytest.approx(50.0)
         paid, _ = run([101, 101], plan_json)
         assert paid == pytest.approx(0.0)
     _, rows = run([100, 101], plan)
-    assert rows.tolist() == [60.0, 0.0]
+    assert rows.tolist() == [60.0, 60.0]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -926,6 +941,11 @@ RULE_SETS = {
     ],
     "curve_with_thinning": [
         {"rp": -1, "flat": 1.0, "curve": [(25.0, 1.1), (100.0, 1.7)], "add": 0.0, "min": None, "max": None, "freq": 0.6},
+    ],
+    # Only one region is thinned: its dropped rows must not be in the size the curve reads.
+    "curve_with_one_region_thinned": [
+        {"rp": -1, "flat": 1.0, "curve": [(25.0, 1.1), (100.0, 1.7)], "add": 0.0, "min": None, "max": None},
+        {"rp": 0, "flat": 1.0, "curve": [], "add": 0.0, "min": None, "max": None, "freq": 0.5},
     ],
 }
 

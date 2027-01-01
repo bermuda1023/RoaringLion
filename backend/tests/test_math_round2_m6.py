@@ -400,12 +400,12 @@ def test_numbers_json_cannot_carry_give_422(deal, raw):
 
 
 def _ref_recovery(rows: list[tuple[int, int, int, float]], limit: float, attachment: float) -> float:
-    """Mean yearly recovery, one reinstatement, occurrences found by (trial, event, day)."""
-    events: dict[tuple[int, int, int], float] = {}
-    for t, e, d, loss in rows:
-        events[(t, e, d)] = events.get((t, e, d), 0.0) + loss
+    """Mean yearly recovery, one reinstatement, occurrences found by (trial, event)."""
+    events: dict[tuple[int, int], float] = {}
+    for t, e, _d, loss in rows:
+        events[(t, e)] = events.get((t, e), 0.0) + loss
     used: dict[int, float] = {}
-    for (t, _e, _d), loss in events.items():
+    for (t, _e), loss in events.items():
         used[t] = used.get(t, 0.0) + min(max(loss - attachment, 0.0), limit)
     return sum(min(u, 2 * limit) for u in used.values()) / 50
 

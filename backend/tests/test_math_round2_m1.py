@@ -486,6 +486,11 @@ def _same(a: YeltTable, b: YeltTable) -> None:
         assert np.array_equal(getattr(a, name), getattr(b, name)), name
 
 
+def _own_id(event_id: int) -> int:
+    """The id in the file. A repeat hit in one year carries a tag on top of it."""
+    return event_id & ((1 << 46) - 1) if event_id & (1 << 62) else event_id
+
+
 def test_uploads_at_the_same_time_keep_the_stored_file_whole():
     cat = "M1_PARALLEL"
     groups = [list(range(10 * g + 1, 10 * g + 15)) for g in range(12)]  # neighbours share events
@@ -495,10 +500,13 @@ def test_uploads_at_the_same_time_keep_the_stored_file_whole():
         _same(table, _sim(cat, ev))
     stored = es._read_occurrences(es._occ_path(cat, 42, 3_000))
     # Nothing one upload stored was lost to another: every event with a hit is there once.
-    hit = {int(e) for table in got for e in table.event_ids.tolist()}
+    hit = {_own_id(int(e)) for table in got for e in table.event_ids.tolist()}
     assert set(stored["event_id"].tolist()) == hit
-    keys = list(zip(stored["trial_id"].tolist(), stored["event_id"].tolist(), stored["day_of_year"].tolist()))
-    assert len(keys) == len(set(keys))
+    # Each event was stored once, with exactly the hits a fresh upload of it has.
+    es._occ_path(cat, 42, 3_000).unlink()  # so that the upload below draws every hit itself
+    alone = _sim(cat, sorted({e for g in groups for e in g}))
+    keys = sorted(zip(stored["trial_id"].tolist(), stored["event_id"].tolist()))
+    assert keys == sorted(zip(alone.trial_ids.tolist(), (_own_id(e) for e in alone.event_ids.tolist())))
     assert not list(es._occ_dir().glob(".M1_PARALLEL*.tmp"))
 
 
@@ -528,7 +536,7 @@ def test_uploads_from_several_processes_keep_the_stored_file_whole():
     path = es._occ_path("M1_PROCS", 42, 3_000)
     stored = set(es._read_occurrences(path)["event_id"].tolist())
     table = _sim("M1_PROCS", [100 * p + k for p in range(3) for k in range(1, 81)])
-    assert stored == set(table.event_ids.tolist()) and len(stored) > 200
+    assert stored == {_own_id(e) for e in table.event_ids.tolist()} and len(stored) > 200
 
 
 def test_a_broken_stored_file_is_rebuilt_and_changes_nothing():
@@ -572,9 +580,9 @@ def test_catalogue_ids_that_look_alike_do_not_share_a_file_and_long_ids_fit():
 
 
 def _totals_by_hit(table: YeltTable) -> np.ndarray:
-    key = table.trial_ids.astype(np.int64) * 1_000 + table.day_of_year
-    _, inv = np.unique(key, return_inverse=True)
-    return np.bincount(inv, weights=table.losses)
+    key = np.stack([table.trial_ids.astype(np.uint64), table.event_ids.astype(np.uint64)])
+    _, inv = np.unique(key, axis=1, return_inverse=True)
+    return np.bincount(inv.ravel(), weights=table.losses)
 
 
 @pytest.mark.parametrize("sdi, sdc, over", [(6.0, 6.0, 0.19), (10.0, 2.0, 0.30), (2.0, 10.0, 0.06)])

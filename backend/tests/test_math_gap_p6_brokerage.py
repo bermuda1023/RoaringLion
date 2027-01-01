@@ -794,7 +794,7 @@ def test_excel_without_deal_analytics_shows_not_available_instead_of_a_wrong_100
     wb = openpyxl.load_workbook(io.BytesIO(xls.content), data_only=False)
     ws = wb["Executive Summary"]
     cells = {row[0].value: (row[1].value, row[2].value) for row in ws.iter_rows(max_col=3) if isinstance(row[0].value, str)}
-    for label in ("Expected Loss (Adjusted / Mix)", "Expected RIP", "Expected Profit", "Expected Loss Ratio (ELR)", "Loss on Line (LOL)"):
+    for label in ("Expected Loss (Adjusted / Mix)", "Expected RIP", "Expected Profit", "Upfront Loss Ratio", "Total Loss Ratio", "Loss on Line (LOL)"):
         assert cells[label][0] == "n/a", (label, cells[label])
     # Before the fix the 100% profit cell was a formula that gave premium less brokerage (9.3).
     assert not str(cells["Expected Profit"][0]).startswith("=")

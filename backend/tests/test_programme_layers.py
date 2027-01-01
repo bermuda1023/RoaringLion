@@ -54,7 +54,9 @@ def test_create_programme_with_many_layers():
     assert c["limit"] == 105
     assert c["depositPremium"] == 18.5
     assert c["attachment"] == 25
-    assert abs(c["signedLine"] - (25 * 0.5 + 50 * 0.25 + 30 * 1.0) / 105) < 1e-6
+    # The third layer is not signed yet: nothing of it counts as signed.
+    assert abs(c["signedLine"] - (25 * 0.5 + 50 * 0.25) / 105) < 1e-6
+    assert layers[2]["signedLine"] is None
     assert abs(c["writtenLine"] - (25 * 0.6 + 50 * 0.25 + 30 * 1.0) / 105) < 1e-6
 
     nodes = {n["nodeId"]: n for n in c["graph"]["nodes"]}

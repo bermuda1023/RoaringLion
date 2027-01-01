@@ -454,10 +454,10 @@ def test_reverse_stress_and_backtest_add_one_currency(state_sim):
 
 def test_reverse_stress_passes_deals_the_seed_event_does_not_touch(state_sim):
     alabama = deal(
-        [node("src", NodeType.LOSS_SOURCE), node("f", NodeType.REGION_PERIL_FILTER, regionPerils=["US-AL-WS"]), xl("x", 50, 20)],
+        [node("src", NodeType.LOSS_SOURCE), node("f", NodeType.REGION_PERIL_FILTER, regionPerils=["US-AL-WS"]), xl("x", 50, 20, premium=2.0)],
         [("src", "f"), ("f", "x")], pid="AL",
     )
-    plain = deal([node("src", NodeType.LOSS_SOURCE), xl("x", 50.0, 20.0)], [("src", "x")], pid="ALL", sim="sim-none")
+    plain = deal([node("src", NodeType.LOSS_SOURCE), xl("x", 50.0, 20.0, premium=2.0)], [("src", "x")], pid="ALL", sim="sim-none")
 
     def stress(key: str, book):
         return ScenarioForgeService().reverse_stress(
@@ -467,8 +467,10 @@ def test_reverse_stress_passes_deals_the_seed_event_does_not_touch(state_sim):
 
     # At the top of the search (600) each layer that sees the event pays its full 50.
     assert stress("US-FL-WS", [alabama, plain]).resulting_portfolio_loss_m == pytest.approx(50.0)
-    # A state only one deal has modelled is still a valid event for the whole book.
-    assert stress("US-AL-WS", [alabama, plain]).resulting_portfolio_loss_m == pytest.approx(100.0)
+    # A state only one deal has modelled is still a valid event for the whole book. Both layers see it,
+    # and the smallest event whose loss, less the premium of 2 + 2, is 90 of the 100 capital is the answer.
+    both = stress("US-AL-WS", [alabama, plain])
+    assert both.resulting_portfolio_loss_m == pytest.approx(94.0, abs=1e-3) and both.breached_target
     bad = [
         deal([node("src", NodeType.LOSS_SOURCE), node("f", NodeType.REGION_PERIL_FILTER, regionPerils=["US-ZZ-WS"]), xl("x", 1, 0)],
              [("src", "f"), ("f", "x")], pid=pid)

@@ -2,10 +2,10 @@
 
 The rule under test
 -------------------
-An occurrence is the set of loss-table rows that share `(trial_id, event_id, day_of_year)`.
+An occurrence is the set of loss-table rows that share `(trial_id, event_id)`, on whatever day.
 Its rows can sit in different region-perils. Occurrence terms, filters, triggers and OEP act
-on the occurrence total. Inside a trial, occurrences are taken in day order, then by the
-position of their first row. The same event id on two days of one trial is two occurrences.
+on the occurrence total. Inside a trial, occurrences are taken in order of their first day, then
+by the position of their first row. One event id on two days of one trial is one occurrence.
 
 How it is tested
 ----------------
@@ -904,10 +904,20 @@ def test_python_occurrence_index_matches_brute_force(kind):
         )
 
 
-@pytest.mark.parametrize("kind", ["single", "split", "interleaved", "repeat", "negatives", "mostly_empty", "long_trial"])
-def test_a_table_sorted_the_way_loaders_write_it_is_never_sorted_again(kind, monkeypatch):
-    tab = TABLES[kind]
+@pytest.mark.parametrize("kind", ["single", "split", "interleaved", "negatives", "mostly_empty", "long_trial"])
+def test_a_table_sorted_by_trial_and_event_is_never_sorted_again(kind, monkeypatch):
+    """Event ids that grow with the day inside a year: the rows of a storm are then side by side.
+    With ids in any other order one sort is needed, as a storm can have rows on several days."""
+    tab = _make_table(kind)
+    rank: dict[tuple[int, int], int] = {}
+    for key in zip(tab.trial.tolist(), tab.event.tolist()):
+        rank.setdefault(key, len(rank) + 1)
+    tab.event = np.array([rank[k] for k in zip(tab.trial.tolist(), tab.event.tolist())], dtype=np.uint64)
     want = build_occurrence_index(tab.trial, tab.event, tab.day)
+    groups = [rows for _t, occs in sorted(ref_occurrences(tab).items()) for rows in occs]
+    assert want.n_occ == len(groups)
+    if not want.is_plain:
+        assert all(set(want.row_occ[rows].tolist()) == {k} for k, rows in enumerate(groups))
 
     def boom(*_a, **_k):
         raise AssertionError("a sorted loss table must not be sorted again")
@@ -1008,6 +1018,12 @@ def test_reshaper_and_retro_helpers_match_brute_force(kind):
         for w in weights:
             want_t.append(t - 1)
             want_s.append(w / total * year_subject[t - 1] if total > 1e-12 else 0.0)
+    # A year with a subject but no storm in this table keeps it, as one storm.
+    with_loss = {t for t in groups if sum(max(float(tab.loss[i]), 0.0) for rows in groups[t] for i in rows) > 1e-12}
+    for t in range(1, tab.num_trials + 1):
+        if t not in with_loss:
+            want_t.append(t - 1)
+            want_s.append(year_subject[t - 1])
     order_got = np.lexsort((share, trials))
     order_want = np.lexsort((np.asarray(want_s), np.asarray(want_t)))
     assert np.array_equal(np.asarray(trials)[order_got], np.asarray(want_t)[order_want])

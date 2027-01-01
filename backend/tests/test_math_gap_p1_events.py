@@ -264,7 +264,7 @@ def test_retro_cat_xl_is_priced_on_occurrence_totals_not_rows():
     req = RetroHedgeIdeasRequest(include_retro_agg_xl=False)
     reinstatements, _rate = rm.cat_xl_terms(req)
     annual = np.zeros(n)
-    for (trial, _e, _d), loss in occ.items():
+    for (trial, _e), loss in occ.items():
         annual[trial - 1] += loss
 
     ranked = rm.rank_unl_hedge_ideas(
@@ -328,7 +328,7 @@ def test_retro_ideas_net_of_in_force_hedges_stay_per_occurrence():
     n = table.num_trials
     occ = _occurrence_dict(table)
     gross = np.zeros(n)
-    for (trial, _e, _d), loss in occ.items():
+    for (trial, _e), loss in occ.items():
         gross[trial - 1] += loss
     in_force = np.clip(gross - 60.0, 0.0, 40.0)
     # In-force hedges recover on the year, so each occurrence keeps the year's net-to-gross share.

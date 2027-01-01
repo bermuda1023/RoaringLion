@@ -235,7 +235,8 @@ def test_rule2_multiday_occurrence_aggregates_on_trial_and_event_id_and_date_win
             node_id="occ",
             node_type=NodeType.OCC_XL,
             label="Layer",
-            params={"occLimit": 50.0, "occAttachment": 100.0, "depositPremium": 5.0, "placedShare": 1.0},
+            params={"occLimit": 50.0, "occAttachment": 100.0, "depositPremium": 5.0, "placedShare": 1.0,
+                    "reinstatements": 1.0, "ripRate": 1.0},
         ),
         GraphNodeSpec(node_id="out", node_type=NodeType.PRICING_OUTPUT, label="Out", params={}),
     ]

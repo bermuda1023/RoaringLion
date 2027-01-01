@@ -3,8 +3,8 @@
 Every money figure is compared with a plain Python reference in this file. The references
 read only the rows the test typed and never call the code under test.
 
-An occurrence is the set of rows that share (trial, event id, day). The same event id on
-another day is another occurrence.
+An occurrence is the set of rows that share (trial, event id), on whatever day. A repeat hit of an
+event in one year has its own (tagged) event id, so it is another occurrence.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ def layer_el(rows: list[Row], n: int, limit: float, attachment: float, rate: flo
 
 
 def random_rows(n: int, seed: int, keys: list[str], *, first_event: int, repeat: bool = True) -> list[Row]:
-    """Several storms a year, one row per region hit. Some event ids hit again on another day."""
+    """Several storms a year, one row per region hit. Some storms hit again on another day."""
     rng = np.random.default_rng(seed)
     rows: list[Row] = []
     event = first_event
@@ -414,7 +414,7 @@ def _snapshot_reference(master_rows, own_rows) -> dict[tuple[int, int, int, str]
     for rows, limit, attachment in ((master_rows, 60.0, 20.0), (own_rows, 40.0, 30.0)):
         totals = occurrences(rows)
         for trial, event, day, key, loss in rows:
-            total = totals[(trial, event, day)]
+            total = totals[(trial, event)]
             paid = xl(total, limit, attachment) * loss / total if total else 0.0
             want[(trial, event, day, key)] = want.get((trial, event, day, key), 0.0) + paid
     return {k: v for k, v in want.items() if v > 1e-9}
@@ -458,9 +458,9 @@ def test_retro_on_the_snapshot_is_priced_storm_by_storm_whatever_table_it_names(
         sim=hedge_table,
         hedge=True,
     )
-    totals: dict[tuple[int, int, int], float] = {}
-    for (trial, event, day, _key), value in _snapshot_reference(master_rows, own_rows).items():
-        totals[(trial, event, day)] = totals.get((trial, event, day), 0.0) + value
+    totals: dict[tuple[int, int], float] = {}
+    for (trial, event, _day, _key), value in _snapshot_reference(master_rows, own_rows).items():
+        totals[(trial, event)] = totals.get((trial, event), 0.0) + value
     recovery = sum(xl(v, 25.0, 35.0) for v in totals.values()) / 60
     gross = layer_el(master_rows, 60, 60.0, 20.0) + layer_el(own_rows, 60, 40.0, 30.0)
     assert recovery > 0.5
@@ -472,9 +472,9 @@ def test_retro_on_the_snapshot_is_priced_storm_by_storm_whatever_table_it_names(
     by_pid = {r.programme_id: r for r in book.layer_allocations}
     assert by_pid["a"].el == pytest.approx(layer_el(master_rows, 60, 60.0, 20.0), abs=1e-4)
     assert by_pid["b"].el == pytest.approx(layer_el(own_rows, 60, 40.0, 30.0), abs=1e-4)
-    # The largest storm of the book: the net occurrence curve keeps each day apart.
+    # The largest storm of the book: the net occurrence curve takes each storm whole.
     worst_by_year = [0.0] * 60
-    for (trial, _e, _d), value in totals.items():
+    for (trial, _e), value in totals.items():
         worst_by_year[trial - 1] = max(worst_by_year[trial - 1], value - xl(value, 25.0, 35.0))
     point = next(p for p in book.ep_curve if p.return_period == 10)
     assert point.oep_tvar == pytest.approx(float(np.mean(sorted(worst_by_year)[::-1][:6])), abs=1e-3)
@@ -504,9 +504,9 @@ def test_hedge_that_reads_the_book_and_its_own_file_adds_both():
         portfolio_unl_resolver=_book_resolver([a, b], master, tables),
     )
     annual = vecs["annual"][RAW.value]
-    totals: dict[tuple[int, int, int], float] = {}
-    for (trial, event, day, _key), value in _snapshot_reference(master_rows, own_rows).items():
-        totals[(trial, event, day)] = totals.get((trial, event, day), 0.0) + value
+    totals: dict[tuple[int, int], float] = {}
+    for (trial, event, _day, _key), value in _snapshot_reference(master_rows, own_rows).items():
+        totals[(trial, event)] = totals.get((trial, event), 0.0) + value
     assert float(np.mean(annual["retro"])) == pytest.approx(sum(xl(v, 25.0, 35.0) for v in totals.values()) / 60, abs=1e-9)
     assert float(np.mean(annual["plain"])) == pytest.approx(layer_el(own_rows, 60, 20.0, 50.0), abs=1e-9)
 
@@ -528,7 +528,7 @@ def test_programme_whose_table_cannot_be_loaded_says_so_in_the_book():
 
 def _ilw_reference(rows: list[Row], n: int, kind: str, trigger: float, exhaustion: float, cap: float) -> float:
     by_year: dict[int, list[float]] = {}
-    for (trial, _event, _day), value in occurrences(rows).items():
+    for (trial, _event), value in occurrences(rows).items():
         by_year.setdefault(trial, []).append(value)
     paid = 0.0
     for storms in by_year.values():
@@ -718,7 +718,7 @@ def _linked_pair(model_ccy: str, owner_ccy: str):
         status=ProgrammeStatus.QUOTED,
     )
     by_year: dict[int, float] = {}
-    for (trial, _e, _d), value in occurrences(rows).items():
+    for (trial, _e), value in occurrences(rows).items():
         by_year[trial] = by_year.get(trial, 0.0) + xl(value, limit, attachment)
     el = sum(min(v, 3 * limit) for v in by_year.values()) / n
     rip = sum(min(v, 2 * limit) / limit * premium for v in by_year.values()) / n
@@ -789,7 +789,7 @@ def test_largest_storm_basis_and_allocation_are_in_the_book_currency():
     assert largest is not None
     at = next(i for i, x in enumerate(items) if x["programme_id"] == "away")
     worst = [0.0] * n
-    for (trial, _e, _d), value in occurrences(rows).items():
+    for (trial, _e), value in occurrences(rows).items():
         worst[trial - 1] = max(worst[trial - 1], xl(value, 50.0, 30.0))
     np.testing.assert_allclose(largest[at], worst, rtol=1e-6, atol=1e-4)
     assert float(annual[at].mean()) == pytest.approx(el_away, rel=1e-6)
@@ -806,8 +806,8 @@ def test_largest_storm_basis_and_allocation_are_in_the_book_currency():
     assert split.waterfall.expected_gross_loss == pytest.approx(el_home + el_away, abs=1e-3)
 
 
-def test_retro_cover_and_largest_storm_of_an_own_table_deal_keep_the_days_apart():
-    """A USD cover against a GBP deal on its own state table, where one event id hits twice."""
+def test_retro_cover_and_largest_storm_of_an_own_table_deal_join_the_days_of_a_storm():
+    """A USD cover against a GBP deal on its own state table, where one storm can hit on two days."""
     from app.services.model_yoy_ep import _largest_occurrence_total
 
     n = 150
@@ -831,18 +831,18 @@ def test_retro_cover_and_largest_storm_of_an_own_table_deal_keep_the_days_apart(
         want = layer_el(own_rows, n, 30.0, 45.0)
         money = 1.0 if body.currency == "USD" else USD_PER[body.currency]
         assert body.views["UNADJUSTED"].current.covers[0].added_el_full * money == pytest.approx(want, abs=3e-4)
-    merged: dict[tuple[int, int], float] = {}
-    for trial, event, _day, _key, loss in own_rows:
-        merged[(trial, event)] = merged.get((trial, event), 0.0) + loss
     biggest = max(occurrences(own_rows).values())
-    assert max(merged.values()) > biggest + 1.0  # the data can tell the two rules apart
+    by_day: dict[tuple[int, int, int], float] = {}
+    for trial, event, day, _key, loss in own_rows:
+        by_day[(trial, event, day)] = by_day.get((trial, event, day), 0.0) + loss
+    assert biggest > max(by_day.values()) + 1.0  # the data can tell a storm from one of its days
     got = _largest_occurrence_total(own.losses, own.trial_ids, own.event_ids, own.day_of_year)
     assert got == pytest.approx(biggest, abs=1e-4)
 
     # Book occurrence curve of that deal alone.
     book = rollup([wide], house, {"m5-state": own}, target_currency="USD")
     worst = [0.0] * n
-    for (trial, _e, _d), value in occurrences(own_rows).items():
+    for (trial, _e), value in occurrences(own_rows).items():
         worst[trial - 1] = max(worst[trial - 1], value)
     point = next(p for p in book.ep_curve if p.return_period == 10)
     assert point.oep_tvar == pytest.approx(float(np.mean(sorted(worst)[::-1][: n // 10])), rel=1e-4)

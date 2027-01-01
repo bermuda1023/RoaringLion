@@ -1,13 +1,12 @@
 """Occurrence grouping of a loss table, worked out once and reused.
 
-An occurrence is the set of loss-table rows that share `(trial_id, event_id, day_of_year)`.
+An occurrence is the set of loss-table rows that share `(trial_id, event_id)`, on whatever day.
 Rows of one occurrence can sit in different region-perils (a state-level table grouped into
 client regions gives several rows per event). Per-event maths (occurrence terms, filters,
 triggers, OEP, frequency edits) acts on the occurrence total, never on a single row.
 
-Occurrences are numbered in trial order, then by day, then by the position of their first row.
-Without a day column the key is `(trial_id, event_id)` and the order inside a trial is the
-position of the first row.
+Occurrences are numbered in trial order, then by their first day, then by the position of their first row.
+Without a day column the order inside a trial is the position of the first row.
 
 The Rust kernel holds the same rule in `engine/src/occurrence.rs`.
 
@@ -126,10 +125,10 @@ def build_occurrence_index(
     """Group the rows of a loss table into occurrences.
 
     `event_ids=None` means the caller asks for per-row maths on purpose: every row is its own
-    occurrence. `day_of_year=None` groups on `(trial_id, event_id)` only.
+    occurrence. The day only sets the order of the occurrences.
 
-    A table sorted by `(trial, day, event id)` (what the loaders write) is handled in one
-    pass with no sort. Any other row order is sorted once here.
+    A table sorted by `(trial, event id)` whose days do not go back inside a year is handled in
+    one pass with no sort. Any other row order is sorted once here.
     """
     t = np.asarray(trial_ids)
     n = int(t.shape[0])

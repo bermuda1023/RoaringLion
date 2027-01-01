@@ -65,7 +65,7 @@ def test_request_defaults_are_zero_not_the_old_loads():
     assert req.fronting_and_tax_pct == 0
     assert req.operating_expense_pct == 0
     assert req.margin_pct == 0
-    assert SOLVER_ENGINE_REV == 9
+    assert SOLVER_ENGINE_REV == 10
     assert RETRO_ENGINE_REV == 10
 
 

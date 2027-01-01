@@ -155,7 +155,10 @@ def test_fresh_occ_xl_layer_runs_without_deposit_premium_and_returns_el_via_yelt
             },
         )
         assert r_det.status_code == 200, r_det.text
-        assert r_det.json()["totalCeded"] == 30.0
+        # The only layer is not linked to pricing: its own loss shows, and no deal total counts it.
+        (statement,) = r_det.json()["layerStatements"]
+        assert statement["totalCededLoss"] == 30.0
+        assert (r_det.json()["layersInTotal"], r_det.json()["totalCeded"]) == (0, 0.0)
         assert r_det.json()["totalRipDue"] == 0.0
     finally:
         _park_declined(pid)

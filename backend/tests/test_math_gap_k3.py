@@ -6,7 +6,7 @@ Python / NumPy that does not call the code under test:
 1. An event split over several rows: the SD of the event total follows the RMS rule
    sqrt(sum StdDevI^2) + sum StdDevC, each row keeps its own mean, SD and bounds, and
    a single-row event is still the old formula (checked draw by draw).
-2. Two hits of one event in one trial are two occurrences, each on its own day, all
+2. Two hits of one event in one trial are two occurrences, each with its own event id, all
    the way through an occurrence layer, an event-order filter and OEP.
 3. Rows the simulator cannot honour (SD too large for the exposure, exposure below
    the mean) are counted and named for the caller, by the kernel and by the fallback.
@@ -178,11 +178,24 @@ def test_split_event_with_uneven_skewed_rows_and_mixed_sd_splits():
     assert np.array_equal(r.reshape(-1, 6)[0], np.arange(6))
     corr = np.corrcoef(by_occ.T)
     assert corr[2, 3] > 0.995, "two fully correlated rows move together"
-    # The rule adds the pooled independent SD and the correlated SD in a straight line.
-    # In a mixed event that needs more shared movement than the correlated rows alone can
-    # give (here 2,413 of cross variance against 1,728), so the independent-only rows
-    # move a little with the event too. They stay the least tied pair.
-    assert 0.0 < corr[0, 1] < 0.2
+    # The rule adds the pooled independent SD and the correlated SD in a straight line, so every
+    # row moves a little with the event. A row follows with q = w + t (1 - w), w = C / (I + C), and
+    # one t gives the rule's cross variance. Two rows are tied when both follow: q1 x q2.
+    weight, sd = row_sdc / 12.0, np.full(6, 12.0)
+    want = rms_rule_sd(row_sdi, row_sdc) ** 2 - float((sd**2).sum())
+
+    def cross(t):
+        qs = (weight + t * (1.0 - weight)) * sd
+        return float(qs.sum() ** 2 - (qs**2).sum())
+
+    lo, hi = 0.0, 1.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if cross(mid) < want else (lo, mid)
+    follow = weight + lo * (1.0 - weight)
+    for i in range(6):
+        for j in range(i):
+            assert corr[i, j] == pytest.approx(follow[i] * follow[j], abs=0.03), (i, j)
     assert corr[0, 1] < corr[0, 2] < corr[2, 3]
     for j in range(6):
         assert by_occ[:, j].std() == pytest.approx(12.0, rel=0.03)
@@ -530,7 +543,8 @@ def test_a_store_written_before_this_fix_is_rebuilt_not_trusted():
     )
     table, _ = _one_event_table(cat, 1.0, 200, trials=2_000, mean=20.0)
     assert len(table.losses) > 1_500, "the two stored hits were not used as the whole event"
-    assert len(set(zip(table.trial_ids.tolist(), table.day_of_year.tolist()))) == len(table.losses)
+    assert len(set(zip(table.trial_ids.tolist(), table.event_ids.tolist()))) == len(table.losses)
+    assert set(table.day_of_year.tolist()) == {200}
     stored = pq.read_table(path)
     assert {"annual_rate", "catalog_day"} <= set(stored.column_names)
     assert stored.num_rows == len(table.losses)
