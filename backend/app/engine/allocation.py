@@ -14,12 +14,13 @@ import roaring_lion_engine as rle
 from app.engine.ilw import evaluate_ilw_trial_payouts
 from app.engine.pricing_link import extract_rollup_layers, link_catalog_for_programmes
 from app.engine.sim_generator import YeltTable
-from app.engine.slice_runner import _resolve_prog_yelt, evaluate_programme_dag
+from app.engine.slice_runner import _resolve_prog_yelt, book_filter_error, evaluate_programme_dag
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, ProfitBuildUp, ProfitBuildUpLine, ProgrammeDeal, RunManifest
 from app.models.enums import ContractDirection, IlwTriggerType, NodeType, ViewOfRisk, is_hedge_direction
 from app.models.phase1 import IlwPriceRequest
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.loss_files import RegionFilterError
 from app.services.portfolio_snapshot import (
     PortfolioScope,
     apply_scope,
@@ -172,14 +173,18 @@ def compute_gross_net_retro_allocation(
     ]
     for prog in ordered:
         prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, ind_yelt)
-        _, vecs = evaluate_programme_dag(
-            prog,
-            prog_yelt,
-            LineageRegistry(persist=False),
-            views=[req.view],
-            industry_yelt=ind_yelt,
-            portfolio_unl_resolver=resolver,
-        )
+        try:
+            _, vecs = evaluate_programme_dag(
+                prog,
+                prog_yelt,
+                LineageRegistry(persist=False),
+                views=[req.view],
+                industry_yelt=ind_yelt,
+                portfolio_unl_resolver=resolver,
+            )
+        except RegionFilterError as exc:
+            tables = ((p, _resolve_prog_yelt(p, yelt, yelt_by_sim_id, ind_yelt)) for p in ordered)
+            raise book_filter_error(tables, exc) from exc
         ann_by_prog[prog.programme_id] = vecs["annual"][req.view.value]
         rip_by_prog[prog.programme_id] = vecs["rip"][req.view.value]
 

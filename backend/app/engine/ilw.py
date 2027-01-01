@@ -44,6 +44,17 @@ def evaluate_ilw_trial_payouts(ind_yelt: YeltTable, req: IlwPriceRequest) -> tup
                     f"The table has: {', '.join(sorted(key_to_id)[:12])}."
                 )
             allowed_ids.update(us_wind)
+        # A firm-region pair (GULF-WS) also means every state key the active region map puts
+        # in that region, the same as in a region-peril filter.
+        from app.engine.slice_runner import _explicit_filter_keys
+
+        mapped: set[str] = set()
+        for code in sorted(wanted):
+            found = {str(k).strip().upper() for k in _explicit_filter_keys([code], list(yelt_keys))}
+            if found:
+                mapped |= found
+                wanted.discard(code)
+        allowed_ids.update(key_to_id[k] for k in mapped)
         unknown = sorted(k for k in wanted if k not in key_to_id)
         if unknown:
             raise UnknownRegionPerilError(

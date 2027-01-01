@@ -71,6 +71,8 @@ interface ClaimHistoryRow {
   ldf?: number;
   overrideLoss?: number;
   sourceRef?: string;
+  /** Currency of the amounts; the burn converts them. A `claim:` row takes it from the claim itself. */
+  currency?: string;
 }
 
 interface ClaimDraft {
@@ -608,9 +610,11 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
   const defaultRp = programme.regionPerils[0] ?? 'US-FL-WS';
 
   const regionChoicesQ = useQuery({
-    queryKey: ['burnRegionPerils'],
-    queryFn: () => fetchJson<unknown>('/api/burn-cost/region-perils'),
-    staleTime: Infinity,
+    // The house list plus the keys of this programme's own loss table (a state-level upload, say).
+    queryKey: ['burnRegionPerils', programme.programmeId],
+    queryFn: () =>
+      fetchJson<unknown>(`/api/burn-cost/region-perils?programmeId=${encodeURIComponent(programme.programmeId)}`),
+    staleTime: 5 * 60 * 1000,
   });
   const regionPairs = structuringPairs(regionChoicesQ.data);
   const regionOptions = regionsOf(regionPairs);
@@ -646,6 +650,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           ...(ov !== undefined ? { overrideLoss: ov } : {}),
           ldf: 1.0,
           sourceRef: `history:${idx}`,
+          ...(r.currency ? { currency: r.currency } : {}),
         };
       })
       .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -996,6 +1001,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
         occurrenceDatetime: `${(claimDate || '2027-09-05').slice(0, 10)}T12:00:00Z`,
         regionPerilKey: claimRp || defaultRp,
         groundUpLoss: claimLoss,
+        currency: programme.currency || 'USD',
         status: 'CASE_RESERVE',
         note: 'Initial cedent bordereaux advice',
       }),
@@ -1491,6 +1497,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
       regionPerilKey: row.regionPerilKey,
       groundUpLoss: row.overrideLoss ?? row.groundUpLoss,
       ldf: row.ldf,
+      ...(row.currency ? { currency: row.currency } : {}),
     }));
 
   const rememberClaims = (next: any[]) => {
@@ -3679,7 +3686,7 @@ export function BurnAndClaims({ programme }: { programme: BurnAndClaimsProgramme
           <input
             type="number"
             aria-label="Claim ground-up loss"
-            placeholder="Loss ($M)"
+            placeholder={`Loss (${!programme.currency || programme.currency === 'USD' ? '$' : `${programme.currency} `}M)`}
             value={claimLoss}
             onChange={(e) => setClaimLoss(e.target.value.trim() === '' ? '' : Number(e.target.value))}
             style={{ width: 90 }}

@@ -503,20 +503,40 @@ def expand_zone_filters_split(
     bare_only: set[str] = set()
     if not tax.active or not full_zones:
         return full_zones | full_upper, bare_only
+    # The codes come from the same lookup that maps a loss-table key to its region, so a
+    # zone pick (GULF) and the firm-region pair (GULF-WS) always keep the same rows.
+    exact, _labels = build_area_lookup(tax.regions)
+    picked = {_norm_code(r.region_code) for r in tax.regions} & full_upper
+    full_zones |= picked
+    full_upper |= picked
+    # A two-letter area can also be read as a country code (CA is California and Canada).
+    # It is read as a country only when its region does not say which country it is in, or
+    # spans several countries (EU).
+    # A state code (TX in a US region, or the short form of US-TX) matches a whole area only.
+    countries = {
+        _norm_code(a)
+        for r in tax.regions
+        if _norm_code(r.region_code) in picked
+        for a in r.areas
+        if _norm_code(r.country or "") in ("", "EU", _norm_code(a))
+    }
+    for area, (region, _label) in exact.items():
+        if region not in picked:
+            continue
+        if len(area) == 2 and area.isalpha() and area not in picked and area not in countries:
+            bare_only.add(area)
+        else:
+            full_zones.add(area)
+            full_upper.add(area)
     for r in tax.regions:
-        rc = _norm_code(r.region_code)
-        if rc in full_upper:
-            full_zones.add(rc)
-            full_upper.add(rc)
-            for a in r.areas:
-                ac = _norm_code(a)
-                if ac:
-                    full_zones.add(ac)
-                    full_upper.add(ac)
-                    if "-" in ac:
-                        _, suffix = ac.split("-", 1)
-                        if len(suffix) == 2 and suffix.isalpha():
-                            bare_only.add(suffix)
+        if _norm_code(r.region_code) not in picked:
+            continue
+        for a in r.areas:
+            ac = _norm_code(a)
+            if "-" in ac:
+                _, suffix = ac.split("-", 1)
+                if len(suffix) == 2 and suffix.isalpha():
+                    bare_only.add(suffix)
     return full_zones | full_upper, bare_only
 
 

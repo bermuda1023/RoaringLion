@@ -17,8 +17,10 @@ import json
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime
-from collections.abc import Callable, Iterator
+from functools import cached_property
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import numpy as np
@@ -36,7 +38,7 @@ from app.engine.pricing_link import (
     graph_uses_explicit_pricing_links,
 )
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, rp_keys_for
-from app.services.loss_files import filter_pair_universes
+from app.services.loss_files import RegionFilterError, filter_pair_universes, is_all_code
 from app.models.domain import (
     BreadcrumbStep,
     CdfPoint,
@@ -295,6 +297,25 @@ _FX_PASS_THROUGH_TYPES = frozenset({
 _FX_OUTPUT_TYPES = frozenset({NodeType.PRICING_OUTPUT, NodeType.YELT_OUTPUT, NodeType.EP_OUTPUT})
 
 
+@dataclass(slots=True)
+class AsIfList:
+    """What the one-trial table of an as-if (deterministic) run carries besides its losses.
+
+    The table's losses are final: converted to programme currency and with the house view
+    applied. Its `day_of_year` is the time order of the list (the rank of the calendar date),
+    so a list over several years is worked through in real time.
+    """
+
+    calendar_days: np.ndarray  # real calendar day (1-365) of each row, read by date windows
+    index_losses: np.ndarray  # the losses in loss-table currency: they stand in for an industry index
+    deal_keys: Callable[[], set[str]]  # region-peril keys of the deal's own loss table
+
+
+def _as_if(yelt: Any) -> AsIfList | None:
+    """The as-if record of a deterministic run's table, or None for a real loss table."""
+    return getattr(yelt, "as_if", None)
+
+
 def _table_currency(yelt: Any) -> str:
     """Currency label of a loss table. Blank counts as not stated."""
     return str(getattr(yelt, "currency", None) or "").strip().upper() or CURRENCY_NOT_STATED
@@ -405,6 +426,30 @@ def _snapshot_fx_rate(programme: Any) -> float:
     return fx_rate(REPORTING_CURRENCY, deal_ccy)
 
 
+def _check_fx_node_currencies(
+    params: dict[str, Any], name: str, stream_ccy: str | None, deal_ccy: str | None, *, typed: bool
+) -> None:
+    """Refuse an FX node whose currencies disagree with the run it sits in.
+
+    Terms, totals and labels are in the programme's currency, so a node that converts to
+    another one would apply limits to the wrong money. A node that names another
+    from-currency than the stream's would look up the wrong rate; a typed rate needs no lookup.
+    """
+    to_ccy = str(params.get("toCurrency") or "").strip().upper()
+    if to_ccy and deal_ccy and to_ccy != deal_ccy:
+        raise CurrencyError(
+            f"FX node '{name}' converts to {to_ccy}, but the programme is in {deal_ccy}. "
+            f"Set its to-currency to {deal_ccy} or leave it blank."
+        )
+    from_ccy = str(params.get("fromCurrency") or "").strip().upper()
+    stated = stream_ccy and stream_ccy != CURRENCY_NOT_STATED
+    if from_ccy and stated and from_ccy != stream_ccy and not typed:
+        raise CurrencyError(
+            f"FX node '{name}' converts from {from_ccy}, but the losses it is fed are in {stream_ccy}. "
+            f"Set its from-currency to {stream_ccy} or leave it blank."
+        )
+
+
 def _walk_fx_streams(
     graph: Any,
     *,
@@ -498,8 +543,9 @@ def _walk_fx_streams(
             if resolve_rates:
                 params = getattr(node, "params", None) or {}
                 default_from = snapshot_ccy if kinds == frozenset({"SNAPSHOT"}) else table_ccy
-                node_rate = _resolve_fx_node_rate(node, default_from, deal_ccy)
                 typed = any(not _is_blank_param(params.get(key)) for key in ("fxRate", "rate"))
+                _check_fx_node_currencies(params, name(nid), default_from, deal_ccy, typed=typed)
+                node_rate = _resolve_fx_node_rate(node, default_from, deal_ccy)
                 if abs(applied - 1.0) <= 1e-15:
                     multiplier = node_rate
                 elif abs(node_rate - applied) <= 1e-12 * abs(applied):
@@ -536,28 +582,47 @@ def _fx_node_plans(programme: ProgrammeDeal, yelt: YeltTable) -> dict[str, dict[
     """What each FX_CONVERSION node in this programme does. Empty when the graph has none."""
     if not any(n.node_type == NodeType.FX_CONVERSION for n in programme.graph.nodes):
         return {}
+    if _as_if(yelt) is not None:
+        # An as-if list is already in programme currency. Converting it again would be wrong.
+        return {}
     from app.services.currency import REPORTING_CURRENCY
 
     base_rate, _ = _programme_fx_rate(programme, yelt)
     has_snapshot = any(n.node_type == NodeType.PORTFOLIO_ROLLUP for n in programme.graph.nodes)
-    return _walk_fx_streams(
-        programme.graph,
-        base_rate=base_rate,
-        snapshot_rate=_snapshot_fx_rate(programme) if has_snapshot else 1.0,
-        table_ccy=_table_currency(yelt),
-        snapshot_ccy=REPORTING_CURRENCY,
-        deal_ccy=_deal_currency(programme, yelt),
-    )
+    try:
+        return _walk_fx_streams(
+            programme.graph,
+            base_rate=base_rate,
+            snapshot_rate=_snapshot_fx_rate(programme) if has_snapshot else 1.0,
+            table_ccy=_table_currency(yelt),
+            snapshot_ccy=REPORTING_CURRENCY,
+            deal_ccy=_deal_currency(programme, yelt),
+        )
+    except ValueError as exc:
+        # Name the programme, so a book-level run says which deal holds the bad FX node.
+        raise CurrencyError(f"{_deal_name(programme)}: {exc}") from exc
 
 
-def _fx_node_multiplier(programme: ProgrammeDeal, yelt: YeltTable, node: Any) -> float:
+def _deal_name(programme: Any) -> str:
+    """How an error message names a deal: its name and its id."""
+    pid = getattr(programme, "programme_id", "")
+    return f"Programme '{getattr(programme, 'programme_name', '') or pid}' ({pid})"
+
+
+def _fx_node_multiplier(
+    programme: ProgrammeDeal,
+    yelt: YeltTable,
+    node: Any,
+    plans: dict[str, dict[str, Any]] | None = None,
+) -> float:
     """Number an FX_CONVERSION node multiplies its input by.
 
     It is the node's own rate when the input is still in table currency. When the
     input was already converted automatically, the node replaces that rate, so the
-    stream is never converted twice.
+    stream is never converted twice. `plans` is `_fx_node_plans(programme, yelt)`: work it
+    out once per graph and pass it in, because it walks the whole graph.
     """
-    plan = _fx_node_plans(programme, yelt).get(node.node_id)
+    plan = (plans if plans is not None else _fx_node_plans(programme, yelt)).get(node.node_id)
     return float(plan["multiplier"]) if plan else 1.0
 
 
@@ -573,6 +638,8 @@ def _unconverted_deal_view(
     Used when the programme's own table stands in for a missing industry index:
     an index is never converted to programme currency.
     """
+    if _as_if(yelt) is not None:
+        return _as_if(yelt).index_losses
     rate, _ = _programme_fx_rate(programme, yelt)
     if abs(rate - 1.0) <= 1e-12:
         return base_losses
@@ -775,7 +842,8 @@ def _allowed_rp_keys_for_filter(
     if params.get("matchNone") is True and not explicit and not zones and not perils:
         return set()
 
-    if "ALL" in explicit and not zones and not perils:
+    all_pairs = any(is_all_code(k) for k in explicit)
+    if all_pairs and not zones and not perils:
         return None
     if not explicit and not zones and not perils:
         return None
@@ -783,14 +851,14 @@ def _allowed_rp_keys_for_filter(
     all_keys = list(universe) if universe is not None else list(RP_TO_ID.keys())
     matched: set[str] = set()
 
-    if explicit and "ALL" not in explicit:
+    if explicit and not all_pairs:
         # An explicit pair keeps the source keys it names. Case and outer spaces are
         # ignored, and the keys returned are spelled the way the source spells them.
         matched.update(_explicit_filter_keys(explicit, all_keys))
 
     if zones or perils:
         zp_set = set(all_keys)
-        if zones and "ALL" not in zones:
+        if zones and not any(is_all_code(z) for z in zones):
             from app.services.region_taxonomy import expand_zone_filters_split
 
             full_z, bare_area_z = expand_zone_filters_split(zones)
@@ -802,7 +870,7 @@ def _allowed_rp_keys_for_filter(
                 or k.split("-")[0] in full_z
                 or k.split("-")[0].upper() in full_z
             }
-        if perils and "ALL" not in perils:
+        if perils and not any(is_all_code(p) for p in perils):
             p_set = {str(p).strip().upper() for p in perils}
             zp_set = {k for k in zp_set if k.rsplit("-", 1)[-1].strip().upper() in p_set}
         matched.update(zp_set)
@@ -843,6 +911,7 @@ def _filter_allowed_rp_ids(
     universe: set[str] | None,
     table_keys: list[str],
     n_rows: int,
+    as_if: "AsIfList | None" = None,
 ) -> list[int] | None:
     """Row ids (positions in the table's own key list) a region-peril filter keeps.
 
@@ -852,7 +921,18 @@ def _filter_allowed_rp_ids(
     cases still return an empty list: ``matchNone`` (an explicit empty selection), a
     loss source that lists no loss files at all (nothing has been uploaded), and a
     loss table with no rows (there is nothing to price).
+
+    On an as-if list (`as_if` set) the list is short by nature, so a filter on a region the
+    list does not touch keeps nothing and the layer pays zero. Only a filter that names
+    nothing the deal's own loss table or the active region map knows is an error there.
     """
+    if as_if is not None:
+        allowed = _allowed_rp_keys_for_filter(node.params, set(universe or ()) | set(table_keys))
+        if allowed is None:
+            return None
+        keep = {str(key).strip().upper() for key in allowed}
+        _check_as_if_filter(node, as_if.deal_keys())
+        return [idx for idx, key in enumerate(table_keys) if str(key).strip().upper() in keep]
     # With no upstream loss source the table's own keys stand in for the source list.
     pairs = universe if universe is not None else set(table_keys)
     allowed = _allowed_rp_keys_for_filter(node.params, pairs)
@@ -864,21 +944,156 @@ def _filter_allowed_rp_ids(
     ids = sorted({idx for key in allowed for idx in ids_by_upper.get(str(key).strip().upper(), ())})
     if ids or not universe or n_rows <= 0:
         return ids
-    params = node.params
-    named = [
-        str(v).strip()
-        for field in ("regionPerils", "zones", "perils")
-        for v in (params.get(field) or [])
-        if v and str(v).strip() and str(v).strip().upper() != "ALL"
-    ]
+    named = _filter_names(node)
     if not named:
         return ids
+    raise _filter_error(node, named, table_keys)
+
+
+def _filter_names(node: Any) -> list[str]:
+    """Every region-peril, zone and peril code a filter names, leaving out ALL."""
+    return [
+        str(v).strip()
+        for field in ("regionPerils", "zones", "perils")
+        for v in (node.params.get(field) or [])
+        if v and str(v).strip() and not is_all_code(v)
+    ]
+
+
+def _filter_error(node: Any, named: list[str], table_keys: Iterable[str]) -> RegionFilterError:
     label = str(getattr(node, "label", "") or getattr(node, "node_id", "") or "filter")
-    raise ValueError(
+    return RegionFilterError(
         f"Zone/peril filter '{label}' matches nothing on the loss table: {', '.join(named[:8])}. "
         f"The table has: {', '.join(sorted(str(k) for k in table_keys)[:12])}. "
         "Pick a region and peril the loss table holds."
     )
+
+
+def _check_as_if_filter(node: Any, deal_keys: set[str]) -> None:
+    """Raise when a filter names nothing that the deal's loss table or the region map knows.
+
+    A deal with no loss table at all has nothing to check against, so its filter is taken as typed.
+    """
+    named = _filter_names(node)
+    if not named or not deal_keys:
+        return
+    on_deal = _allowed_rp_keys_for_filter(node.params, set(deal_keys))
+    if on_deal is None or on_deal:
+        return
+    from app.services.region_taxonomy import build_area_lookup, load_region_taxonomy, resolve_region_peril
+
+    tax = load_region_taxonomy()
+    if tax.active:
+        lookup = build_area_lookup(tax.regions)
+        pairs = [str(k) for k in (node.params.get("regionPerils") or []) if k and not is_all_code(k)]
+        zones = [str(z) for z in (node.params.get("zones") or []) if z and not is_all_code(z)]
+        if any(resolve_region_peril(k, tax.regions, lookup=lookup).matched_rule for k in pairs):
+            return
+        countries = {str(r.country or "").strip().upper() for r in tax.regions}
+        if any(z.strip().upper() in lookup[0] or z.strip().upper() in countries for z in zones):
+            return
+    raise _filter_error(node, named, deal_keys)
+
+
+def _layers_behind(graph: Any, node_id: str) -> list[str]:
+    """Labels of the first layers each path from this node reaches."""
+    nodes = {n.node_id: n for n in graph.nodes}
+    outgoing: dict[str, list[str]] = {}
+    for edge in graph.edges:
+        outgoing.setdefault(edge.source, []).append(edge.target)
+    found: list[str] = []
+    seen = {node_id}
+    stack = list(reversed(outgoing.get(node_id, [])))
+    while stack:
+        nid = stack.pop()
+        if nid in seen or nid not in nodes:
+            continue
+        seen.add(nid)
+        node = nodes[nid]
+        if node.node_type in LAYER_NODE_TYPES:
+            found.append(str(node.label or nid))
+            continue
+        stack.extend(reversed(outgoing.get(nid, [])))
+    return found
+
+
+def _filter_faults(
+    programme: ProgrammeDeal,
+    yelt: YeltTable,
+    filter_universe: dict[str, set[str] | None] | None = None,
+) -> list[str]:
+    """Every filter of one programme that keeps nothing, each with the deal and the layers it feeds."""
+    universes = (
+        filter_universe
+        if filter_universe is not None
+        else filter_pair_universes(programme.graph, programme.sim_set_id, None)
+    )
+    faults: list[str] = []
+    for node in programme.graph.nodes:
+        if node.node_type != NodeType.REGION_PERIL_FILTER:
+            continue
+        try:
+            _filter_allowed_rp_ids(
+                node, universes.get(node.node_id), rp_keys_for(yelt), len(yelt.losses), _as_if(yelt)
+            )
+        except RegionFilterError as exc:
+            layers = _layers_behind(programme.graph, node.node_id)
+            where = f", layer {', '.join(repr(name) for name in layers)}" if layers else ""
+            faults.append(f"{_deal_name(programme)}{where}: {exc}")
+    return faults
+
+
+def filters_keeping_nothing(
+    graph: Any, sim_set_id: str | None, sim_files: dict[str, list[dict[str, Any]]] | None
+) -> list[str]:
+    """What the run would say of each filter that keeps no key of this loss table, without running it."""
+    universes = filter_pair_universes(graph, sim_set_id, sim_files)
+    faults: list[str] = []
+    for node in graph.nodes:
+        pairs = universes.get(node.node_id)
+        if node.node_type != NodeType.REGION_PERIL_FILTER or not pairs:
+            continue
+        try:
+            _filter_allowed_rp_ids(node, pairs, sorted(pairs), 1)
+        except RegionFilterError as exc:
+            faults.append(str(exc))
+    return faults
+
+
+def _filter_ids_or_every_fault(
+    programme: ProgrammeDeal,
+    yelt: YeltTable,
+    node: Any,
+    filter_universe: dict[str, set[str] | None],
+    table_keys: list[str],
+) -> list[int] | None:
+    """`_filter_allowed_rp_ids`, and when it fails, one error that lists every bad filter of the deal."""
+    try:
+        return _filter_allowed_rp_ids(
+            node, filter_universe.get(node.node_id), table_keys, len(yelt.losses), _as_if(yelt)
+        )
+    except RegionFilterError as exc:
+        raise RegionFilterError(" ".join(_filter_faults(programme, yelt, filter_universe)) or str(exc)) from exc
+
+
+def book_filter_error(
+    deals: Iterable[tuple[ProgrammeDeal, YeltTable]], exc: RegionFilterError
+) -> RegionFilterError:
+    """One error that names every deal and layer of a book-level run whose filter keeps nothing.
+
+    Called only after `exc` stopped the run, so a healthy book pays nothing for it.
+    """
+    seen: set[str] = set()
+    faults: list[str] = []
+    for programme, yelt in deals:
+        if programme.programme_id in seen:
+            continue
+        seen.add(programme.programme_id)
+        faults.extend(_filter_faults(programme, yelt))
+    first = str(exc)
+    if not any(fault in first for fault in faults):
+        faults.insert(0, first)
+    return RegionFilterError(" ".join(faults))
 
 
 def region_peril_reaches_layer(
@@ -888,7 +1103,8 @@ def region_peril_reaches_layer(
 ) -> bool:
     """True when at least one occurrence or aggregate layer still sees this region-peril.
 
-    Matches ``evaluate_deterministic_run``: a direct ``REGION_PERIL_FILTER`` parent
+    Matches ``evaluate_deterministic_run``: the loss's own key counts as one the filter can
+    keep, also when the loss table has no row for it. A direct ``REGION_PERIL_FILTER`` parent
     zeros a loss whose key is outside that filter. A layer with no such filter
     keeps the loss. The event reaches the structure when any layer keeps it.
     """
@@ -909,7 +1125,9 @@ def region_peril_reaches_layer(
             src = nodes_by_id.get(src_id)
             if src is None or src.node_type != NodeType.REGION_PERIL_FILTER:
                 continue
-            allowed = _allowed_rp_keys_for_filter(src.params, filter_universes.get(src.node_id))
+            allowed = _allowed_rp_keys_for_filter(
+                src.params, set(filter_universes.get(src.node_id) or ()) | {str(region_peril_key)}
+            )
             if allowed is not None and str(region_peril_key).strip().upper() not in {
                 str(k).strip().upper() for k in allowed
             }:
@@ -1057,7 +1275,7 @@ def _validate_node_params(node: Any) -> None:
             raise ValueError(f"Node {node.node_id} maxLoss must be >= minLoss")
     elif t == NodeType.REGION_PERIL_FILTER:
         for key in node.params.get("regionPerils", []) or []:
-            if key != "ALL" and key not in RP_TO_ID:
+            if not is_all_code(key) and key not in RP_TO_ID:
                 from app.services.loss_catalogue import require_known_region_peril
                 try:
                     require_known_region_peril(key, row_label=f"Node {node.node_id}")
@@ -1134,6 +1352,15 @@ def _resolve_eval_vendor(programme: ProgrammeDeal, yelt: YeltTable) -> str:
     return "RMS"
 
 
+def _in_date_window(node: Any, days: np.ndarray) -> np.ndarray:
+    """Rows whose calendar day lies in the node's window. A window can run over the year end."""
+    start_day = int(_opt_float(node.params.get("startDay"), 1.0))
+    end_day = int(_opt_float(node.params.get("endDay"), 365.0))
+    if start_day <= end_day:
+        return (days >= start_day) & (days <= end_day)
+    return (days >= start_day) | (days <= end_day)
+
+
 def _compile_rust_dag_plan(
     *,
     programme: ProgrammeDeal,
@@ -1167,6 +1394,7 @@ def _compile_rust_dag_plan(
     external_streams: list[np.ndarray] = []
     plan_nodes: list[dict[str, Any]] = []
     used_industry = False
+    fx_plans = _fx_node_plans(programme, yelt)
 
     def _push_ext(arr: np.ndarray) -> int:
         external_streams.append(np.ascontiguousarray(arr, dtype=np.float64))
@@ -1316,7 +1544,7 @@ def _compile_rust_dag_plan(
                         yelt.losses > 1e-12, np.clip(sub_raw / denom_raw, 0.0, 1.0), 0.0
                     )
                     ext_idx = _push_ext(ratio)
-            allowed_ids = _filter_allowed_rp_ids(node, filter_universe.get(nid), yelt_rp_keys, n_rows)
+            allowed_ids = _filter_ids_or_every_fault(programme, yelt, node, filter_universe, yelt_rp_keys)
             op = {
                 "kind": "RegionPerilFilter",
                 "allowed_rp_ids": allowed_ids,
@@ -1325,11 +1553,21 @@ def _compile_rust_dag_plan(
         elif nt == NodeType.DATE_WINDOW_FILTER:
             if len(yelt.day_of_year) != n_rows:
                 return None
-            op = {
-                "kind": "DateWindowFilter",
-                "start_day": max(0, min(65535, int(_opt_float(node.params.get("startDay"), 1.0)))),
-                "end_day": max(0, min(65535, int(_opt_float(node.params.get("endDay"), 365.0)))),
-            }
+            if _as_if(yelt) is not None:
+                # The kernel's day is the time order of the list here, so the window is tested
+                # on the real calendar day and handed over as a 0/1 share of each row.
+                in_window = _in_date_window(node, _as_if(yelt).calendar_days)
+                op = {
+                    "kind": "RegionPerilFilter",
+                    "allowed_rp_ids": None,
+                    "external_idx": _push_ext(in_window.astype(np.float64)),
+                }
+            else:
+                op = {
+                    "kind": "DateWindowFilter",
+                    "start_day": max(0, min(65535, int(_opt_float(node.params.get("startDay"), 1.0)))),
+                    "end_day": max(0, min(65535, int(_opt_float(node.params.get("endDay"), 365.0)))),
+                }
         elif nt == NodeType.LOSS_SIZE_FILTER:
             op = {
                 "kind": "LossSizeFilter",
@@ -1355,7 +1593,7 @@ def _compile_rust_dag_plan(
         elif nt == NodeType.FX_CONVERSION:
             op = {
                 "kind": "FxConversion",
-                "rate": _fx_node_multiplier(programme, yelt, node),
+                "rate": _fx_node_multiplier(programme, yelt, node, fx_plans),
             }
         elif nt == NodeType.OCC_XL:
             op = {
@@ -1455,6 +1693,42 @@ def _compile_rust_dag_plan(
 
 
 def evaluate_programmes_batch_rust(
+    jobs: list[tuple[ProgrammeDeal, YeltTable, ViewOfRisk, YeltTable | None]],
+    *,
+    need_events: bool = False,
+    need_rollup_events: bool = False,
+    need_occurrence: bool = False,
+    portfolio_unl_resolver: PortfolioUnlResolver | None = None,
+    fault_scope: Iterable[tuple[ProgrammeDeal, YeltTable]] | None = None,
+) -> Iterator[
+    tuple[
+        int,
+        dict[str, np.ndarray],
+        dict[str, np.ndarray],
+        dict[str, np.ndarray],
+        dict[str, np.ndarray],
+    ]
+]:
+    """Stream DAG evaluations of a book (see `_evaluate_programmes_batch`).
+
+    When one deal's region filter keeps nothing, the error names every deal and layer at fault
+    in the whole book, not only the first. `fault_scope` widens that list to deals the caller
+    prices outside this batch.
+    """
+    try:
+        yield from _evaluate_programmes_batch(
+            jobs,
+            need_events=need_events,
+            need_rollup_events=need_rollup_events,
+            need_occurrence=need_occurrence,
+            portfolio_unl_resolver=portfolio_unl_resolver,
+        )
+    except RegionFilterError as exc:
+        scope = fault_scope if fault_scope is not None else ((job[0], job[1]) for job in jobs)
+        raise book_filter_error(scope, exc) from exc
+
+
+def _evaluate_programmes_batch(
     jobs: list[tuple[ProgrammeDeal, YeltTable, ViewOfRisk, YeltTable | None]],
     *,
     need_events: bool = False,
@@ -1808,6 +2082,7 @@ def evaluate_programme_dag(
         node_rip: dict[str, np.ndarray] = {}
         node_hashes: dict[str, str] = {}
         node_metrics: list[NodeViewMetrics] = []
+        fx_plans = _fx_node_plans(programme, yelt)
         resolved_snapshots: dict[str, tuple[np.ndarray, str]] = {}
         remaining_uses = dict(out_counts)
         ev_ids_u64 = np.ascontiguousarray(yelt.event_ids, dtype=np.uint64)
@@ -1849,7 +2124,7 @@ def evaluate_programme_dag(
                 snap_hash = resolved_snapshots[snap_cache_key][1]
                 used_snapshots[scope.manifest_key()] = snap_hash
             fx_node_rate = (
-                _fx_node_multiplier(programme, yelt, node)
+                _fx_node_multiplier(programme, yelt, node, fx_plans)
                 if node.node_type == NodeType.FX_CONVERSION
                 else None
             )
@@ -2034,8 +2309,8 @@ def evaluate_programme_dag(
                             denom_raw = np.where(yelt.losses > 1e-12, yelt.losses, 1.0)
                             ratio = np.where(yelt.losses > 1e-12, np.clip(sub_raw / denom_raw, 0.0, 1.0), 0.0)
                             subj_stream = combined * ratio
-                    allowed_ids = _filter_allowed_rp_ids(
-                        node, filter_universe.get(nid), rp_keys_for(yelt), len(yelt.losses)
+                    allowed_ids = _filter_ids_or_every_fault(
+                        programme, yelt, node, filter_universe, rp_keys_for(yelt)
                     )
                     if allowed_ids is None:
                         ev_out = subj_stream
@@ -2045,12 +2320,9 @@ def evaluate_programme_dag(
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.DATE_WINDOW_FILTER:
                     _require_catalog_alignment(combined, yelt.day_of_year, "date")
-                    start_day = int(_opt_float(node.params.get("startDay"), 1.0))
-                    end_day = int(_opt_float(node.params.get("endDay"), 365.0))
-                    if start_day <= end_day:
-                        mask = (yelt.day_of_year >= start_day) & (yelt.day_of_year <= end_day)
-                    else:
-                        mask = (yelt.day_of_year >= start_day) | (yelt.day_of_year <= end_day)
+                    mask = _in_date_window(
+                        node, _as_if(yelt).calendar_days if _as_if(yelt) is not None else yelt.day_of_year
+                    )
                     ev_out = np.where(mask, combined, 0.0)
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.LOSS_SIZE_FILTER:
@@ -2099,8 +2371,7 @@ def evaluate_programme_dag(
                     )
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.FX_CONVERSION:
-                    rate = _fx_node_multiplier(programme, yelt, node)
-                    ev_out = combined * float(rate)
+                    ev_out = combined * float(fx_node_rate)
                     ann, mx = _ann_and_mx(ev_out)
                 elif node.node_type == NodeType.OCC_XL:
                     p_json = json.dumps({
@@ -2993,10 +3264,15 @@ def evaluate_portfolio_rollup(
         (prog, _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt), view, industry_yelt)
         for prog in long_progs
     ]
+    # Read only when a region filter fails, to name every deal at fault.
+    book_tables = (
+        (prog, _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)) for prog in [*long_progs, *hedge_progs]
+    )
     for job_idx, ann_m, rip_m, ev_m, _occ_m in evaluate_programmes_batch_rust(
         long_jobs,
         need_events=False,
         need_rollup_events=True,
+        fault_scope=book_tables,
     ):
         prog, prog_yelt, _v, _ind = long_jobs[job_idx]
         _collect_prog(prog, ann_m, rip_m, ev_m, prog_yelt)
@@ -3043,17 +3319,20 @@ def evaluate_portfolio_rollup(
 
     for prog in hedge_progs:
         prog_yelt = _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt)
-        dag_resp, vecs = evaluate_programme_dag(
-            prog,
-            prog_yelt,
-            internal_lineage,
-            views=[view],
-            industry_yelt=industry_yelt,
-            portfolio_unl_resolver=_effective_unl_resolver,
-            compute_metrics=False,
-            need_events=False,
-            need_rollup_events=True,
-        )
+        try:
+            dag_resp, vecs = evaluate_programme_dag(
+                prog,
+                prog_yelt,
+                internal_lineage,
+                views=[view],
+                industry_yelt=industry_yelt,
+                portfolio_unl_resolver=_effective_unl_resolver,
+                compute_metrics=False,
+                need_events=False,
+                need_rollup_events=True,
+            )
+        except RegionFilterError as exc:
+            raise book_filter_error(book_tables, exc) from exc
         _collect_prog(prog, vecs["annual"][view.value], vecs["rip"][view.value], vecs["events"][view.value], prog_yelt)
         del vecs
         for k, h in dag_resp.manifest.input_hashes.items():
@@ -4240,6 +4519,88 @@ def programme_own_rp_keys(
     return keys
 
 
+class AsIfDeal:
+    """What an as-if run reads from the store about one programme, each thing at most once.
+
+    Build one and pass it in when the same programme is run many times (reverse stress).
+    """
+
+    def __init__(self, programme: ProgrammeDeal, sim_files: dict[str, list[dict[str, Any]]] | None = None) -> None:
+        self.programme = programme
+        self._sim_files = sim_files
+
+    @cached_property
+    def sim_files(self) -> dict[str, list[dict[str, Any]]] | None:
+        """Loss files by sim set. None when they cannot be read; the run then asks for them itself."""
+        if self._sim_files is not None:
+            return self._sim_files
+        from app.services.loss_files import load_sim_loss_files
+
+        try:
+            return load_sim_loss_files()
+        except Exception:  # noqa: BLE001 - no catalogue to read; the run reports what it needs
+            return None
+
+    @cached_property
+    def own_keys(self) -> set[str]:
+        return programme_own_rp_keys(self.programme, self.sim_files)
+
+    @cached_property
+    def table_currency(self) -> str:
+        """Currency of the programme's loss table: its uplift thresholds are amounts in it.
+
+        A table that does not state its currency is read as the programme's currency, the
+        same as in the stochastic run.
+        """
+        deal_ccy = str(self.programme.currency or "").strip().upper() or "USD"
+        sim_ids = [str(self.programme.sim_set_id or "").strip()]
+        for node in self.programme.graph.nodes:
+            if node.node_type == NodeType.LOSS_SOURCE:
+                picked = node.params.get("selectedSimSetIds")
+                sim_ids.extend(str(sid).strip() for sid in (picked if isinstance(picked, list) else []))
+                sim_ids.append(str(node.params.get("simSetId") or "").strip())
+        try:
+            from app.db.database import get_session
+            from app.db.models import SimSetRecord
+
+            with get_session() as db:
+                found = {
+                    rec.sim_set_id: str(rec.currency or "").strip().upper()
+                    for rec in db.query(SimSetRecord).filter(SimSetRecord.sim_set_id.in_([s for s in sim_ids if s])).all()
+                }
+        except Exception:  # noqa: BLE001 - a worker without the sim-set rows reads the table as the deal's currency
+            found = {}
+        ccy = next((found[sid] for sid in sim_ids if sid in found), "")
+        return ccy if ccy and ccy != CURRENCY_NOT_STATED else deal_ccy
+
+
+def _row_fx_rates(
+    programme: ProgrammeDeal, rows: list[DeterministicLossRow], to_ccy: str, deal_ccy: str
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Rate that turns each loss row into `to_ccy`, and the rates used by currency.
+
+    A row states its own currency. A blank one (or XXX, "not stated") is read as the programme's.
+    """
+    from app.services.currency import fx_rate
+
+    used: dict[str, float] = {}
+    out = np.ones(len(rows), dtype=np.float64)
+    for i, row in enumerate(rows):
+        ccy = str(row.currency or "").strip().upper()
+        if not ccy or ccy == CURRENCY_NOT_STATED:
+            ccy = deal_ccy
+        if ccy not in used:
+            try:
+                used[ccy] = 1.0 if ccy == to_ccy else fx_rate(ccy, to_ccy)
+            except ValueError as exc:
+                raise CurrencyError(
+                    f"{_deal_name(programme)}: loss '{row.event_name or row.loss_id}' is in {ccy}, which cannot "
+                    f"be converted to {to_ccy}: {exc}"
+                ) from exc
+        out[i] = used[ccy]
+    return out, used
+
+
 def _spread_occurrence_steps(
     occ_steps: list[dict[str, Any]],
     row_subject: np.ndarray,
@@ -4276,29 +4637,52 @@ def evaluate_deterministic_run(
     programme: ProgrammeDeal,
     lineage: LineageRegistry,
     sim_files: dict[str, list[dict[str, Any]]] | None = None,
+    *,
+    deal_info: AsIfDeal | None = None,
+    known_keys: set[str] | None = None,
 ) -> DeterministicRunResponse:
     """Push any ordered loss list chronologically through a programme's layer structure via Rust.
 
     Rows with the same event name on the same date are one occurrence: occurrence terms see
     their total, and the statement still shows one line per row.
+
+    Money: each row states its own currency. Everything is converted to the programme's
+    currency at the plan rate before it is added, and every amount that comes back is in it
+    (`currency` on the response). In the adjusted view the uplift runs in the loss table's
+    currency, as in the stochastic run. FX nodes do nothing here: there is nothing left to convert.
+
+    `deal_info` saves the store look-ups when one programme is run many times. `known_keys`
+    are region-peril keys accepted on top of the house list and the programme's own.
     """
     validate_dag_acyclic(programme.graph)
-    chronological = sorted(req.losses, key=lambda r: r.occurrence_datetime)
+    deal = deal_info if deal_info is not None else AsIfDeal(programme, sim_files)
+    chronological = sorted(
+        req.losses, key=lambda r: (_loss_calendar_date(r.occurrence_datetime), r.occurrence_datetime)
+    )
     ordered_losses, occ_numbers = _deterministic_occurrences(chronological)
-    raw_amounts = np.array([r.ground_up_loss for r in ordered_losses], dtype=np.float64)
+    deal_ccy = str(programme.currency or "").strip().upper() or "USD"
+    row_rates, rates_used = _row_fx_rates(programme, ordered_losses, deal_ccy, deal_ccy)
+    raw_amounts = np.array([r.ground_up_loss for r in ordered_losses], dtype=np.float64) * row_rates
     # A key is known when it is a house key or a key of the programme's own loss table.
-    table_keys: list[str] | None = None
-    non_house_keys = sorted({r.region_peril_key for r in ordered_losses if r.region_peril_key not in RP_TO_ID})
-    if non_house_keys:
-        own_keys = programme_own_rp_keys(programme, sim_files)
-        unknown_keys = [k for k in non_house_keys if k not in own_keys]
-        if unknown_keys:
-            raise ValueError(f"Unknown region-peril code(s): {', '.join(unknown_keys[:8])}.")
-        table_keys = list(REGION_PERILS) + non_house_keys
+    # Case is ignored and the table's own spelling is used.
+    row_keys = [str(r.region_peril_key or "").strip() for r in ordered_losses]
+    spelling = {key.upper(): key for key in REGION_PERILS}
+    has_filter = any(n.node_type == NodeType.REGION_PERIL_FILTER for n in programme.graph.nodes)
+    if has_filter or any(key.upper() not in spelling for key in row_keys):
+        # Every key a filter of this programme can name is on the one-trial table, also when the
+        # list does not touch it: the layer then pays zero instead of stopping the run.
+        for key in sorted(deal.own_keys | (known_keys or set())):
+            spelling.setdefault(str(key).strip().upper(), str(key).strip())
+    unknown_keys = sorted({key for key in row_keys if key.upper() not in spelling})
+    if unknown_keys:
+        raise ValueError(f"Unknown region-peril code(s): {', '.join(unknown_keys[:8])}.")
+    table_keys = list(spelling.values())
+    key_index = {key: idx for idx, key in enumerate(table_keys)}
 
     layer_statements: list[DeterministicLayerStatement] = []
     total_ceded_all = 0.0
     total_rip_all = 0.0
+    table_ccy = deal_ccy
     n = len(ordered_losses)
     # The same DAG the stochastic run uses, on this ordered list as a one-trial year.
     # Occurrence and aggregate layers then replay the Rust step trace on that subject
@@ -4306,37 +4690,27 @@ def evaluate_deterministic_run(
     events: dict[str, np.ndarray] = {}
     rip_by_node: dict[str, np.ndarray] = {}
     if n:
+        calendar_days = np.array([_loss_day_of_year(r.occurrence_datetime) for r in ordered_losses], dtype=np.uint16)
+        # The kernel works through a trial in day order. A list can cover several years, so its
+        # "day" is the rank of the calendar date: real time order, with one value per date.
+        dates = [_loss_calendar_date(r.occurrence_datetime) for r in ordered_losses]
+        rank = {date: i + 1 for i, date in enumerate(sorted(set(dates)))}
         mini = YeltTable(
             sim_set_id=programme.sim_set_id,
             name="deterministic",
             event_catalog_id="deterministic",
             num_trials=1,
-            currency=programme.currency,
+            currency=deal_ccy,
             trial_ids=np.ones(n, dtype=np.uint32),
             # Rows of one occurrence share an event id, so the kernel adds them up before
             # an occurrence term attaches.
             event_ids=occ_numbers,
-            day_of_year=np.array([_loss_day_of_year(r.occurrence_datetime) for r in ordered_losses], dtype=np.uint16),
-            rp_ids=np.zeros(n, dtype=np.int32),
+            day_of_year=calendar_days,
+            rp_ids=np.array([key_index[spelling[key.upper()]] for key in row_keys], dtype=np.int32),
             losses=raw_amounts,
             content_hash="deterministic",
             region_peril_keys=table_keys,
         )
-        # The table's own key list decides each row's id (house list when no other key is used).
-        key_index = {key: idx for idx, key in enumerate(rp_keys_for(mini))}
-        mini.rp_ids = np.array([key_index[r.region_peril_key] for r in ordered_losses], dtype=np.int32)
-        _, vecs = evaluate_programme_dag(
-            programme,
-            mini,
-            lineage,
-            views=[req.view],
-            compute_metrics=False,
-            need_events=True,
-            sim_files=sim_files,
-        )
-        view_key = req.view.value
-        events = vecs["events"][view_key]
-        rip_by_node = vecs["rip"][view_key]
         raw_det_v = getattr(programme, "active_model_view", None)
         det_vendor = (raw_det_v.value if hasattr(raw_det_v, "value") else str(raw_det_v or "")).strip().upper() or None
         if not det_vendor:
@@ -4347,7 +4721,44 @@ def evaluate_deterministic_run(
                 det_vendor = "KCC"
             else:
                 det_vendor = "RMS"
-        root = apply_deal_view(mini, programme.uplift_set, req.view, model_vendor=det_vendor)
+        root = raw_amounts
+        index_losses = raw_amounts
+        adjusted = req.view != ViewOfRisk.UNADJUSTED and bool(programme.uplift_set.rules)
+        if adjusted or any(nd.node_type == NodeType.INDUSTRY_INDEX_SOURCE for nd in programme.graph.nodes):
+            # Uplift thresholds and loads are amounts in the loss table's currency, and an index
+            # trigger is tested there too. So: to table currency, uplift, then to programme currency.
+            from app.services.currency import fx_rate
+
+            table_ccy = deal.table_currency
+            if table_ccy != deal_ccy:
+                table_rates, _ = _row_fx_rates(programme, ordered_losses, table_ccy, deal_ccy)
+                index_losses = np.array([r.ground_up_loss for r in ordered_losses], dtype=np.float64) * table_rates
+            if adjusted:
+                mini.losses = index_losses
+                lifted = np.asarray(
+                    apply_deal_view(mini, programme.uplift_set, req.view, model_vendor=det_vendor), dtype=np.float64
+                )
+                back = 1.0 if table_ccy == deal_ccy else fx_rate(table_ccy, deal_ccy)
+                # A row the uplift left alone keeps its one direct conversion, free of rounding.
+                root = np.where(lifted == index_losses, raw_amounts, lifted * back)
+                index_losses = lifted
+        mini.losses = root
+        mini.day_of_year = np.array([rank[date] for date in dates], dtype=np.uint16)
+        mini.as_if = AsIfList(
+            calendar_days=calendar_days, index_losses=index_losses, deal_keys=lambda: deal.own_keys
+        )
+        _, vecs = evaluate_programme_dag(
+            programme,
+            mini,
+            lineage,
+            # The house view is already in the losses, so the DAG must not apply it again.
+            views=[ViewOfRisk.UNADJUSTED],
+            compute_metrics=False,
+            need_events=True,
+            sim_files=deal.sim_files if has_filter else sim_files,
+        )
+        events = vecs["events"][ViewOfRisk.UNADJUSTED.value]
+        rip_by_node = vecs["rip"][ViewOfRisk.UNADJUSTED.value]
 
         def subject_for(node_id: str) -> np.ndarray:
             incoming = [e for e in programme.graph.edges if e.target == node_id]
@@ -4439,6 +4850,7 @@ def evaluate_deterministic_run(
             layer_rip = 0.0
             for i, st in enumerate(raw_steps):
                 row = ordered_losses[i]
+                ground_up = float(raw_amounts[i])  # programme currency, like every other amount
                 layer_ceded += st["ceded_loss"]
                 layer_rip += st["rip_due"]
                 before = st["state_before"]
@@ -4449,7 +4861,7 @@ def evaluate_deterministic_run(
                         event_name=row.event_name,
                         occurrence_datetime=row.occurrence_datetime,
                         region_peril_key=row.region_peril_key,
-                        ground_up_loss=round(row.ground_up_loss, 4),
+                        ground_up_loss=round(ground_up, 4),
                         subject_loss=round(st["subject_loss"], 4),
                         loss_to_layer=round(st["loss_to_layer"], 4),
                         ceded_loss=round(st["ceded_loss"], 4),
@@ -4481,10 +4893,29 @@ def evaluate_deterministic_run(
         BreadcrumbStep(entity_type="PROGRAMME", entity_id=programme.programme_id, label=f"{programme.cedent_name} — {programme.programme_name}"),
         BreadcrumbStep(entity_type="DAG_GRAPH", entity_id=programme.graph.graph_id, label=programme.graph.name, version=f"v{programme.graph.version}", content_hash=programme.graph.content_hash),
     ]
+    input_hashes = {"loss_list": loss_list_hash, "graph": programme.graph.content_hash, "uplift_set": programme.uplift_set.content_hash}
+    # Every conversion that was really done, with its rate and rate table.
+    from app.services.currency import FX_PLAN_PROFILE_ID, fx_tag
+
+    conversions = {ccy: fx_tag(ccy, deal_ccy, rate) for ccy, rate in sorted(rates_used.items()) if ccy != deal_ccy}
+    if conversions or table_ccy != deal_ccy:
+        input_hashes["fx_profile"] = FX_PLAN_PROFILE_ID
+    for ccy, tag in conversions.items():
+        input_hashes[f"fx_conversion:{ccy}"] = tag
+        breadcrumb.append(
+            BreadcrumbStep(entity_type="FX_CONVERSION", entity_id=tag, label=f"Loss rows FX Conversion ({tag}, {FX_PLAN_PROFILE_ID})")
+        )
+    if table_ccy != deal_ccy:
+        input_hashes["uplift_currency"] = f"{table_ccy} (the loss table's currency)"
     manifest = lineage.record_manifest(
         run_type="DETERMINISTIC_RUN",
-        input_hashes={"loss_list": loss_list_hash, "graph": programme.graph.content_hash, "uplift_set": programme.uplift_set.content_hash},
-        parameters={"programme_id": programme.programme_id, "view": req.view.value, "hours_clause": req.hours_clause},
+        input_hashes=input_hashes,
+        parameters={
+            "programme_id": programme.programme_id,
+            "view": req.view.value,
+            "hours_clause": req.hours_clause,
+            "currency": deal_ccy,
+        },
         output_payload={"total_ceded": round(total_ceded_all, 4), "total_rip_due": round(total_rip_all, 4)},
         breadcrumb=breadcrumb,
     )

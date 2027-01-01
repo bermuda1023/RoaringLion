@@ -11,12 +11,64 @@ from pydantic import Field, model_validator
 
 from app.db.database import get_session
 from app.db.models import ScenarioRecord
-from app.engine.slice_runner import evaluate_deterministic_run
+from app.engine.slice_runner import AsIfDeal, evaluate_deterministic_run
+from app.engine.sim_generator import RP_TO_ID
 from app.models.common import CamelModel
 from app.models.domain import BreadcrumbStep, DeterministicLossRow, DeterministicRunRequest, ProgrammeDeal, RunManifest
 from app.models.enums import LossSourceType, ViewOfRisk
 from app.services.branching import BranchOut, apply_branch_overrides
+from app.services.currency import book_currency, book_fx_manifest_entries, book_fx_rates
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.loss_files import RegionFilterError
+
+
+class _BookAsIf:
+    """Runs one loss list through every deal of a book and adds the results in one currency.
+
+    The book currency is the programmes' own when they share one, else the reporting currency
+    at the plan rate (`book_currency`). Loss rows carry the book currency; each deal's run
+    converts them to its own, and its ceded loss is converted back before it is added.
+    """
+
+    def __init__(self, programmes: list[ProgrammeDeal], currency: str) -> None:
+        self.programmes = programmes
+        self.rates = book_fx_rates(programmes, currency)
+        self.deals = {id(p): AsIfDeal(p) for p in programmes}
+        self._known: set[str] | None = None
+
+    def premium(self) -> float:
+        return sum(p.deposit_premium * p.signed_line * self.rates[p.programme_id] for p in self.programmes)
+
+    def _known_keys(self, rows: list[DeterministicLossRow]) -> set[str] | None:
+        """Keys of any deal's loss table. An event in a state only one deal has modelled is valid for the book."""
+        if all(r.region_peril_key in RP_TO_ID for r in rows):
+            return None
+        if self._known is None:
+            self._known = set().union(*(deal.own_keys for deal in self.deals.values())) if self.deals else set()
+        return self._known
+
+    def ceded(self, rows: list[DeterministicLossRow]) -> float:
+        """Total ceded loss of the book for this list, in the book currency."""
+        known = self._known_keys(rows)
+        total = 0.0
+        faults: list[str] = []
+        for p in self.programmes:
+            try:
+                res = evaluate_deterministic_run(
+                    DeterministicRunRequest(programme_id=p.programme_id, view=ViewOfRisk.UNADJUSTED, losses=rows),
+                    p,
+                    LineageRegistry(persist=False),
+                    deal_info=self.deals[id(p)],
+                    known_keys=known,
+                )
+            except RegionFilterError as exc:
+                # Go on, so that one error names every deal at fault.
+                faults.append(str(exc))
+                continue
+            total += res.total_ceded * self.rates[p.programme_id]
+        if faults:
+            raise RegionFilterError(" ".join(faults))
+        return total
 
 
 class BacktestMatrixRequest(CamelModel):
@@ -51,6 +103,8 @@ class BacktestMatrixResponse(CamelModel):
     worst_year_baseline: int
     worst_year_roc_pct: float
     years: list[BacktestYearCell]
+    # Every amount above, and the capital the returns are measured on, is in this currency.
+    currency: str = "USD"
     manifest: RunManifest
 
 
@@ -63,8 +117,12 @@ def run_all_direction_backtest(
     net_yield_pct: float = 0.0,
 ) -> BacktestMatrixResponse:
     branch_progs = apply_branch_overrides(baseline_programmes, branch) if branch else None
-    gross_prem_base = sum(p.deposit_premium * p.signed_line for p in baseline_programmes)
-    gross_prem_br = sum(p.deposit_premium * p.signed_line for p in branch_progs) if branch_progs else 0.0
+    everyone = [*baseline_programmes, *(branch_progs or [])]
+    currency = book_currency(p.currency for p in everyone)
+    base_book = _BookAsIf(baseline_programmes, currency)
+    branch_book = _BookAsIf(branch_progs, currency) if branch_progs is not None else None
+    gross_prem_base = base_book.premium()
+    gross_prem_br = branch_book.premium() if branch_book is not None else 0.0
     yield_m = req.total_capital * float(net_yield_pct)
 
     # A year with no stored programme claims stays empty. Industry PCS names are a
@@ -82,34 +140,19 @@ def run_all_direction_backtest(
                 occurrence_datetime=e["date"],
                 region_peril_key=e["regionPerilKey"],
                 ground_up_loss=round(e["groundUpLoss"] * mult, 4),
+                currency=e.get("currency") or currency,
                 source_type=LossSourceType.HISTORICAL_EVENT,
             )
             for e in evs
         ]
 
-        base_loss = 0.0
-        if det_rows:
-            for p in baseline_programmes:
-                res = evaluate_deterministic_run(
-                    DeterministicRunRequest(programme_id=p.programme_id, view=ViewOfRisk.UNADJUSTED, losses=det_rows),
-                    p,
-                    LineageRegistry(persist=False),
-                )
-                base_loss += res.total_ceded
+        base_loss = base_book.ceded(det_rows) if det_rows else 0.0
         base_roc = ((gross_prem_base + yield_m - base_loss) / req.total_capital) * 100.0
 
         br_loss = None
         br_roc = None
-        if branch_progs is not None:
-            br_loss = 0.0
-            if det_rows:
-                for p in branch_progs:
-                    res = evaluate_deterministic_run(
-                        DeterministicRunRequest(programme_id=p.programme_id, view=ViewOfRisk.UNADJUSTED, losses=det_rows),
-                        p,
-                        LineageRegistry(persist=False),
-                    )
-                    br_loss += res.total_ceded
+        if branch_book is not None:
+            br_loss = branch_book.ceded(det_rows) if det_rows else 0.0
             br_roc = ((gross_prem_br + yield_m - br_loss) / req.total_capital) * 100.0
 
         cells.append(
@@ -129,7 +172,11 @@ def run_all_direction_backtest(
 
     manifest = lineage.record_manifest(
         run_type="BACKTEST_MATRIX",
-        input_hashes={"req": canonical_hash(req.model_dump()), "branch": branch.content_hash if branch else "BASELINE"},
+        input_hashes={
+            "req": canonical_hash(req.model_dump()),
+            "branch": branch.content_hash if branch else "BASELINE",
+            **book_fx_manifest_entries(everyone, currency),
+        },
         parameters=req.model_dump(),
         output_payload={"baseline_avg_roc_pct": round(base_avg, 2), "worst_year": worst.year},
         breadcrumb=[
@@ -145,6 +192,7 @@ def run_all_direction_backtest(
         worst_year_baseline=worst.year,
         worst_year_roc_pct=worst.baseline_roc_pct,
         years=cells,
+        currency=currency,
         manifest=manifest,
     )
 
@@ -184,6 +232,8 @@ class ReverseStressResponse(CamelModel):
     resulting_portfolio_loss_m: float
     resulting_roc_pct: float
     breached_target: bool
+    # Every amount above, the capital and the base ground-up loss are in this currency.
+    currency: str = "USD"
     manifest: RunManifest
 
 
@@ -237,7 +287,9 @@ class ScenarioForgeService:
         net_yield_pct: float = 0.0,
     ) -> ReverseStressResponse:
         """Binary-search the minimum severity multiplier on a synthetic event that pushes fund ROC <= target."""
-        gross_prem = sum(p.deposit_premium * p.signed_line for p in programmes)
+        currency = book_currency(p.currency for p in programmes)
+        book = _BookAsIf(programmes, currency)
+        gross_prem = book.premium()
         yield_m = req.total_capital * float(net_yield_pct)
 
         def eval_mult(mult: float) -> tuple[float, float]:
@@ -247,16 +299,10 @@ class ScenarioForgeService:
                 occurrence_datetime="2027-09-15T12:00:00Z",
                 region_peril_key=req.seed_region_peril,
                 ground_up_loss=round(req.base_ground_up_m * mult, 4),
+                currency=currency,
                 source_type=LossSourceType.SCENARIO_INVENTED,
             )
-            loss = 0.0
-            for p in programmes:
-                res = evaluate_deterministic_run(
-                    DeterministicRunRequest(programme_id=p.programme_id, view=ViewOfRisk.UNADJUSTED, losses=[row]),
-                    p,
-                    LineageRegistry(persist=False),
-                )
-                loss += res.total_ceded
+            loss = book.ceded([row])
             roc = ((gross_prem + yield_m - loss) / req.total_capital) * 100.0
             return loss, roc
 
@@ -283,6 +329,7 @@ class ScenarioForgeService:
                         occurrence_datetime="2027-09-15T12:00:00Z",
                         region_peril_key=req.seed_region_peril,
                         ground_up_loss=round(req.base_ground_up_m * hi, 4),
+                        currency=currency,
                         source_type=LossSourceType.SCENARIO_INVENTED,
                     )
                 ],
@@ -290,7 +337,11 @@ class ScenarioForgeService:
         )
         manifest = lineage.record_manifest(
             run_type="REVERSE_STRESS",
-            input_hashes={"req": canonical_hash(req.model_dump()), "scenario": scn.content_hash},
+            input_hashes={
+                "req": canonical_hash(req.model_dump()),
+                "scenario": scn.content_hash,
+                **book_fx_manifest_entries(programmes, currency),
+            },
             parameters=req.model_dump(),
             output_payload={"required_ground_up_m": round(req.base_ground_up_m * hi, 4), "resulting_roc_pct": round(final_roc, 2)},
             breadcrumb=[
@@ -304,5 +355,6 @@ class ScenarioForgeService:
             resulting_portfolio_loss_m=round(final_loss, 4),
             resulting_roc_pct=round(final_roc, 2),
             breached_target=final_roc <= req.target_roc_pct + 0.05,
+            currency=currency,
             manifest=manifest,
         )

@@ -43,7 +43,7 @@ class SyntheticLossRequest(CamelModel):
             raise ValueError("monthlyShares must contain exactly 12 values")
         # Reject a blank or unusable key here, so the request fails with a clear
         # message before any table is written.
-        self.region_peril_key = require_known_region_peril(self.region_peril_key, row_label="regionPerilKey")
+        self.region_peril_key = require_known_region_peril(self.region_peril_key, row_label="regionPerilKey").upper()
         return self
 
 
@@ -54,7 +54,7 @@ def generate_synthetic_freq_sev(
 ) -> SimSetDetail:
     # The table carries its own key list with the requested key in it. A key that is
     # not in the house list is stored under its own name, never as US-FL-WS.
-    rp_key = require_known_region_peril(req.region_peril_key, row_label="regionPerilKey")
+    rp_key = require_known_region_peril(req.region_peril_key, row_label="regionPerilKey").upper()
     rng = np.random.default_rng(req.seed)
     n = req.num_trials
 
