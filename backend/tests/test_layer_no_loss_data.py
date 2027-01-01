@@ -34,6 +34,7 @@ def _create_blank_loss_deal(name: str) -> dict:
             "limit": 25.0,
             "attachment": 50.0,
             "depositPremium": 4.0,
+            "signedLine": 1.0,
             "regionPerils": ["US-FL-WS"],
             "perils": ["WS"],
         },
