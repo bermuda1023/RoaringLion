@@ -832,7 +832,8 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
     for raw_line in text.splitlines():
         # One space at most between words and no endless numbers, so a broken or hostile slip
         # cannot slow the searches down.
-        raw_line = re.sub(r"\d{16,}", " ", re.sub(r"\s+", " ", raw_line))
+        raw_line = re.sub(r"(\.\d{9})\d+", r"\1", re.sub(r"\s+", " ", raw_line))
+        raw_line = re.sub(r"\d{16,}", " ", raw_line)
         m = line_pat.search(raw_line)
         if not m:
             continue
@@ -854,10 +855,10 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
         )
         if est_m:
             lines_text = lines_text.replace(est_m.group(0), " ")
-        writ_m = re.search(r"written ?(?:line|share)" + pct, lines_text, re.I)
+        writ_m = re.search(r"\bwritten(?: ?line| ?share)?" + pct, lines_text, re.I)
         if writ_m:
             lines_text = lines_text.replace(writ_m.group(0), " ")
-        sign_m = re.search(r"(?:line|share)" + pct, lines_text, re.I)
+        sign_m = re.search(r"(?:\bsigned(?: ?line| ?share)?|line|share)" + pct, lines_text, re.I)
         agg_m = re.search(r"\b(?:agg|aggregate)\b", raw_line, re.I)
 
         rol: float | None = None

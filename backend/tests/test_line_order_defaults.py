@@ -300,6 +300,11 @@ def test_a_renewal_keeps_the_estimated_line():
     ("estimated line 20%", (1.0, 0.2, 0.0)),
     ("expected signed line 20%", (1.0, 0.2, 0.0)),
     ("interest signed line 20%", (0.2, None, 0.2)),
+    ("signed line 33.3333333333%", (0.3333, None, 0.3333)),
+    ("written line 12.5000000000000000%", (0.125, None, 0.0)),
+    ("estimated signed line 33.33333333333333333333%", (1.0, 0.3333, 0.0)),
+    ("signed 12.5%", (0.125, None, 0.125)),
+    ("written 40% signed 12.5%", (0.4, None, 0.125)),
 ])
 def test_each_line_named_in_a_slip_is_read_as_itself(words, want):
     body = _confirmed(
@@ -315,6 +320,6 @@ def test_a_slip_full_of_spaces_or_digits_is_read_quickly(words):
     from time import process_time
 
     start = process_time()
-    for filler in (" ", "9"):
+    for filler in (" ", "9", ".9"):
         _extract_layers_from_text(f"Layer 1: $25M xs $50M premium $5M {words} {filler * 100_000}x")
     assert process_time() - start < 2.0
