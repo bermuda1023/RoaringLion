@@ -3,7 +3,15 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode 
 import { apiUrl, fetchJson } from '../api/client';
 import { SortableTh } from './SortableTh';
 import { fmtNum, fmtPct, fmtRatioPct, moneyIn } from '../utils/format';
-import { layerStatusCountsInDealTotal } from '../utils/ourShare';
+import {
+  layerShare,
+  layerStatusCountsInDealTotal,
+  placedShare,
+  usesSignedLineOnly,
+  writtenShare,
+  type ShareDeal,
+  type ShareNode,
+} from '../utils/ourShare';
 import {
   LAYER_COLUMN_BY_ID,
   SHARE_COLUMN_IDS,
@@ -31,7 +39,6 @@ import {
   type LayerLossRatioInput,
 } from '../utils/layerRollup';
 import { composeLabel, distinctTermsLine, nodeTerms } from '../utils/nodeLabels';
-import { layerShare } from '../utils/ourShare';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   TechnicalPriceNotice,
@@ -322,7 +329,7 @@ export function ContractLayersEditor({
   });
   const programmeQ = useQuery({
     queryKey: ['programmes', programmeId, 'version'],
-    queryFn: () => fetchJson<{ version?: number }>(`/api/programmes/${programmeId}`),
+    queryFn: () => fetchJson<ShareDeal & { version?: number }>(`/api/programmes/${programmeId}`),
   });
   const programmeVersion = programmeQ.data?.version;
 
@@ -370,12 +377,58 @@ export function ContractLayersEditor({
     });
   };
 
-  const live = (layer: ContractLayer) => {
-    const num = (f: Field, fallback: number | null) => {
-      const t = draft[layer.nodeId]?.[f];
-      return t === undefined ? fallback : parseNum(t);
+  const layers = layersQ.data ?? [];
+  const typed = (layer: ContractLayer, f: Field, fallback: number | null) => {
+    const t = draft[layer.nodeId]?.[f];
+    return t === undefined ? fallback : parseNum(t);
+  };
+  const typedLimit = (layer: ContractLayer) =>
+    layer.editable.includes('limit') ? typed(layer, 'limit', layer.limit) : layer.limit;
+  const typedLine = (layer: ContractLayer, f: 'writtenLine' | 'estimatedSignedLine' | 'signedLine') => {
+    const saved = layer[f];
+    const v = typed(layer, f, saved == null ? null : saved * 100);
+    return v == null ? null : v / 100;
+  };
+  // Match backend selective rollup: when explicit Pricing Output links exist, only linked layers roll up.
+  const hasLinkedLayers = layers.some((layer) => Boolean(layer.linkedPricingNodeId));
+  const inDealTotal = (layer: ContractLayer) =>
+    (!hasLinkedLayers || Boolean(layer.linkedPricingNodeId)) && layerStatusCountsInDealTotal(dealStatus, layer.status);
+
+  // The deal as typed. One layer's line can depend on whether another layer is signed.
+  const lineTyped = layers.some((layer) =>
+    (['limit', 'writtenLine', 'estimatedSignedLine', 'signedLine'] as const).some((f) => draft[layer.nodeId]?.[f] !== undefined),
+  );
+  const shareNode = (layer: ContractLayer): ShareNode => {
+    // A row shows the contract line for a layer with no line of its own. Keep that layer without one.
+    const saved = programmeQ.data?.graph?.nodes?.find((node) => node.nodeId === layer.nodeId);
+    const own = (f: 'writtenLine' | 'signedLine', savedLine: number | null) =>
+      saved && savedLine == null && draft[layer.nodeId]?.[f] === undefined ? null : typedLine(layer, f) ?? 0;
+    return {
+      nodeType: 'OCC_XL',
+      params: {
+        placedShare: own('signedLine', placedShare(saved ?? null)),
+        estimatedSignedLine: typedLine(layer, 'estimatedSignedLine'),
+        writtenLine: own('writtenLine', writtenShare(saved ?? null)),
+      },
     };
-    const limit = layer.editable.includes('limit') ? num('limit', layer.limit) : layer.limit;
+  };
+  const counted = layers.filter(inDealTotal);
+  const countedLimit = counted.reduce((sum, layer) => sum + (typedLimit(layer) ?? 0), 0);
+  const typedDeal: ShareDeal = {
+    status: dealStatus,
+    signedLine:
+      lineTyped && countedLimit > 0
+        ? counted.reduce((sum, layer) => sum + (typedLimit(layer) ?? 0) * (typedLine(layer, 'signedLine') ?? 0), 0) / countedLimit
+        : dealSignedLine,
+    estimatedSignedLine: dealEstimatedLine,
+    contractSignedLine: programmeQ.data?.contractSignedLine,
+    contractWrittenLine: programmeQ.data?.contractWrittenLine,
+    graph: { nodes: layers.map(shareNode) },
+  };
+
+  const live = (layer: ContractLayer) => {
+    const num = (f: Field, fallback: number | null) => typed(layer, f, fallback);
+    const limit = typedLimit(layer);
     const rolDraft = draft[layer.nodeId]?.rol;
     const premium =
       rolDraft !== undefined && limit != null
@@ -389,15 +442,9 @@ export function ContractLayersEditor({
     };
     const brokerage = pct('brokeragePct', layer.brokeragePct) ?? 0;
     const rarcPct = num('rarcPct', layer.rarcPct);
-    const writtenPct = num('writtenLine', layer.writtenLine * 100);
-    const signedPct = num('signedLine', layer.signedLine * 100);
-    const estimatedPct = num(
-      'estimatedSignedLine',
-      layer.estimatedSignedLine == null ? null : layer.estimatedSignedLine * 100,
-    );
-    const written = writtenPct == null ? null : writtenPct / 100;
-    const signed = signedPct == null ? null : signedPct / 100;
-    const estimated = estimatedPct == null ? null : estimatedPct / 100;
+    const written = typedLine(layer, 'writtenLine');
+    const signed = typedLine(layer, 'signedLine');
+    const estimated = typedLine(layer, 'estimatedSignedLine');
     const reinst = num('reinstatements', layer.reinstatements);
     const ripPct = num('ripRate', layer.ripRate == null ? null : layer.ripRate * 100);
     const att = num('attachment', layer.attachment);
@@ -409,10 +456,7 @@ export function ContractLayersEditor({
     const terms = liveParams[layer.nodeType] ? nodeTerms(layer.nodeType, liveParams[layer.nodeType]) ?? layer.terms : layer.terms;
     const rol = limit ? premium / limit : null;
     const savedLine = layer.ourShare ?? layer.signedLine;
-    const line = layerShare(
-      { status: dealStatus, signedLine: dealSignedLine, estimatedSignedLine: dealEstimatedLine },
-      { params: { placedShare: signed, estimatedSignedLine: estimated, writtenLine: written } },
-    ).share;
+    const line = lineTyped || layer.ourShare == null ? layerShare(typedDeal, shareNode(layer)).share : layer.ourShare;
     const ourPremium = line != null ? premium * line : null;
     const lossRatioInput: LayerLossRatioInput = {
       savedExpectedLoss: layer.expectedLoss,
@@ -428,6 +472,10 @@ export function ContractLayersEditor({
       layer.expectedLoss != null && savedLine > 0 && line != null
         ? (layer.expectedLoss / savedLine) * line
         : layer.expectedLoss ?? null;
+    const technicalPrice =
+      layer.technicalPrice != null && savedLine > 0 && line != null
+        ? (layer.technicalPrice / savedLine) * line
+        : layer.technicalPrice ?? null;
     return {
       terms,
       limit,
@@ -441,13 +489,13 @@ export function ContractLayersEditor({
       lossRatio,
       lossRatioInput,
       expectedLoss,
+      technicalPrice,
       ourLimit: limit != null && line != null ? limit * line : null,
       ourPremium,
       ourNet: ourPremium != null ? ourPremium * (1 - brokerage) : null,
     };
   };
 
-  const layers = layersQ.data ?? [];
   useLayoutEffect(() => {
     const el = tableWrapRef.current;
     if (!el) return;
@@ -533,12 +581,7 @@ export function ContractLayersEditor({
         return null;
     }
   });
-  // Match backend selective rollup: when explicit Pricing Output links exist, only linked layers roll up.
-  const hasLinkedLayers = liveLayers.some(({ layer }) => Boolean(layer.linkedPricingNodeId));
-  const rollupLayers = (hasLinkedLayers
-    ? liveLayers.filter(({ layer }) => Boolean(layer.linkedPricingNodeId))
-    : liveLayers
-  ).filter(({ layer }) => layerStatusCountsInDealTotal(dealStatus, layer.status));
+  const rollupLayers = liveLayers.filter(({ layer }) => inDealTotal(layer));
   const totals = rollupLayers.reduce(
     (acc, { live: l }) => {
       acc.limit += l.limit ?? 0;
@@ -548,13 +591,14 @@ export function ContractLayersEditor({
       acc.ourNet += l.ourNet ?? 0;
       acc.brokerage += l.premium * l.brokerage;
       acc.written += (l.limit ?? 0) * (l.written ?? 0);
+      acc.signed += (l.limit ?? 0) * (l.signed ?? 0);
       if (l.estimated != null) {
         acc.estimated += (l.limit ?? 0) * l.estimated;
         acc.estimatedBase += l.limit ?? 0;
       }
       return acc;
     },
-    { limit: 0, premium: 0, ourLimit: 0, ourPremium: 0, ourNet: 0, brokerage: 0, written: 0, estimated: 0, estimatedBase: 0 },
+    { limit: 0, premium: 0, ourLimit: 0, ourPremium: 0, ourNet: 0, brokerage: 0, written: 0, signed: 0, estimated: 0, estimatedBase: 0 },
   );
   const totalEstimated =
     totals.estimatedBase > 0 ? fmtNum((totals.estimated / totals.estimatedBase) * 100, 0) : '—';
@@ -721,7 +765,7 @@ export function ContractLayersEditor({
   const hasAnyEl = pricedElLayers.length > 0;
   const totalEl = pricedElLayers.reduce((s, { live }) => s + (live.expectedLoss ?? 0), 0);
   const missingLoss = rollupLayers.some(({ layer }) => layer.noLossData);
-  const totalTechPrice = rollupLayers.reduce((s, { layer }) => s + (layer.technicalPrice ?? 0), 0);
+  const totalTechPrice = rollupLayers.reduce((s, { live }) => s + (live.technicalPrice ?? 0), 0);
   const totalAdequacy =
     totalTechPrice > 1e-6 && totals.ourPremium > 0 ? (totals.ourPremium / totalTechPrice) * 100 : null;
   const technicalUnset = rollupLayers.some((row) => row.layer.technicalPrice != null && row.layer.technicalAssumptionsUnset);
@@ -738,7 +782,7 @@ export function ContractLayersEditor({
             Layer Terms &amp; Lines
           </div>
           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            Limits, attachments and premiums are {unitM} at 100%. Drag column headers to reorder or drag edges to resize. Our limit, gross and net = 100% × signed line ({currency}).
+            Limits, attachments and premiums are {unitM} at 100%. Drag column headers to reorder or drag edges to resize. Our limit, gross and net = 100% × our line: the signed line{usesSignedLineOnly(dealStatus) ? '' : ', else the estimated signed line, else the written line'} ({currency}).
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -1360,9 +1404,21 @@ export function ContractLayersEditor({
                       })
                     : null;
                 const brokerage = parseNum(newLayer.brokeragePct);
-                const net = sg != null && brokerage != null ? ((prem * sg) / 100) * (1 - brokerage / 100) : null;
-                const newOurLimit = lim != null && sg != null ? (lim * sg) / 100 : null;
-                const newOurGross = sg != null ? (prem * sg) / 100 : null;
+                const est = parseNum(newLayer.estimatedSignedLine);
+                const writ = parseNum(newLayer.writtenLine);
+                const line =
+                  sg == null && est == null && writ == null
+                    ? null
+                    : layerShare(typedDeal, {
+                        params: {
+                          placedShare: (sg ?? 0) / 100,
+                          estimatedSignedLine: est == null ? null : est / 100,
+                          writtenLine: (writ ?? 0) / 100,
+                        },
+                      }).share;
+                const newOurLimit = lim != null && line != null ? lim * line : null;
+                const newOurGross = line != null ? prem * line : null;
+                const net = newOurGross != null && brokerage != null ? newOurGross * (1 - brokerage / 100) : null;
                 const newTermsLine = distinctTermsLine(newLayer.name.trim(), terms);
 
                 const renderNewCell = (col: ShownLayerColumn) => {
@@ -1524,7 +1580,7 @@ export function ContractLayersEditor({
                             items={[
                               { key: 'writ', label: 'Writ %', control: <span data-testid="total-writ-line">{totals.limit ? fmtNum((totals.written / totals.limit) * 100, 0) : '—'}</span> },
                               { key: 'est', label: 'Est %', control: <span data-testid="total-est-line">{totalEstimated}</span> },
-                              { key: 'sign', label: 'Sign %', control: <span data-testid="total-sign-line">{totals.limit ? fmtNum((totals.ourLimit / totals.limit) * 100, 0) : '—'}</span> },
+                              { key: 'sign', label: 'Sign %', control: <span data-testid="total-sign-line">{totals.limit ? fmtNum((totals.signed / totals.limit) * 100, 0) : '—'}</span> },
                               { key: 'brok', label: 'Brok %', control: <span data-testid="total-brok-line">{totals.premium ? fmtNum((totals.brokerage / totals.premium) * 100, 0) : '—'}</span> },
                             ]}
                           />

@@ -857,6 +857,8 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
         elif rol is None and prem > 0.0 and limit > 0:
             rol = round(prem / limit, 4)
         share = round(min(1.0, float(line_m.group(1)) / 100.0), 4) if line_m else 1.0
+        # No line, or only a written one, is not a signed line.
+        signed = share if line_m and not line_m.group(0).lower().startswith("written") else 0.0
 
         layers.append(
             IntakeLayerDraft(
@@ -868,7 +870,7 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
                 deposit_premium=round(prem, 4),
                 rol=rol,
                 written_line=share,
-                signed_line=share,
+                signed_line=signed,
                 confidence=0.88 if (prem > 0 or rol is not None) else 0.72,
             )
         )
@@ -2145,7 +2147,8 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
                         name_idx = next((layer_headers[k] for k in ("name", "layer_name", "description") if k in layer_headers), None)
                         prem_idx = next((layer_headers[k] for k in ("premium", "deposit_premium", "premium_m", "deposit") if k in layer_headers), None)
                         rol_idx = next((layer_headers[k] for k in ("rol", "rol_pct", "rate_on_line") if k in layer_headers), None)
-                        line_idx = next((layer_headers[k] for k in ("line", "signed_line", "written_line", "share", "line_pct") if k in layer_headers), None)
+                        sign_idx = next((layer_headers[k] for k in ("line", "signed_line", "share", "line_pct") if k in layer_headers), None)
+                        writ_idx = layer_headers.get("written_line")
                         type_idx = next((layer_headers[k] for k in ("type", "layer_type", "structure") if k in layer_headers), None)
 
                         raw_code = str(vals[code_idx]).strip() if code_idx is not None and code_idx < len(vals) and vals[code_idx] else f"L{idx}"
@@ -2153,9 +2156,12 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
                         name = str(vals[name_idx]).strip() if name_idx is not None and name_idx < len(vals) and vals[name_idx] else f"Layer {idx} ({lim:g}M xs {att:g}M)"
                         prem = _to_millions(vals[prem_idx]) if prem_idx is not None and prem_idx < len(vals) else None
                         rol = _to_fraction(vals[rol_idx], None) if rol_idx is not None and rol_idx < len(vals) else None
-                        line_stated = line_idx is not None and line_idx < len(vals) and vals[line_idx] not in (None, "")
-                        share = _to_fraction(vals[line_idx], 1.0) if line_stated else 1.0
-                        share = min(1.0, max(0.0, share or 1.0))
+                        signed = _to_fraction(vals[sign_idx], None) if sign_idx is not None and sign_idx < len(vals) else None
+                        written = _to_fraction(vals[writ_idx], None) if writ_idx is not None and writ_idx < len(vals) else None
+                        line_stated = signed is not None or written is not None
+                        # A signed line the sheet does not state is 0, "not signed yet".
+                        signed = min(1.0, max(0.0, signed or 0.0))
+                        written = min(1.0, max(0.0, written or signed or 1.0))
                         if not line_stated:
                             name = f"{name} — line not stated"
                         if (prem is None or prem == 0.0) and rol is not None:
@@ -2174,8 +2180,8 @@ def _parse_excel_bytes(raw_bytes: bytes, *, filename: str, hint_subject: str = "
                                 attachment=att,
                                 deposit_premium=prem or 0.0,
                                 rol=rol,
-                                written_line=share,
-                                signed_line=share,
+                                written_line=written,
+                                signed_line=signed,
                                 confidence=0.93 if line_stated else 0.45,
                             )
                         )

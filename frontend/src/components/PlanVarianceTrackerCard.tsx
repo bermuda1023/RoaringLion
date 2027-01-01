@@ -548,7 +548,7 @@ export function PlanVarianceTrackerCard({
                   <SortableTh column="programme" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))}>Programme</SortableTh>
                   <SortableTh column="status" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))}>CMS Status</SortableTh>
                   <SortableTh column="drift" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))}>Drift Status</SortableTh>
-                  <SortableTh column="boundShare" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num" title="Signed line when bound. Estimated signed line otherwise.">Our Share %</SortableTh>
+                  <SortableTh column="boundShare" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num" title="Signed line. A deal that is not bound and has no signed line uses its estimated signed line, else its written line.">Our Share %</SortableTh>
                   <SortableTh column="planShare" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num">Planned Share %</SortableTh>
                   <SortableTh column="boundGwp" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num" title="Our premium on the same share as Our Limit. Outwards hedges are a cost.">Our Premium</SortableTh>
                   <SortableTh column="planGwp" sort={dealSort} onSort={(column) => setDealSort((current) => toggleSort(current, column))} className="num">Planned Premium</SortableTh>

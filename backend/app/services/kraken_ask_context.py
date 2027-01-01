@@ -36,6 +36,7 @@ from app.db.models import (
 )
 from app.exposure.stored_exposure import portfolios_are_synthetic
 from app.models.phase1 import ContractFull
+from app.services.our_share import programme_our_amount
 
 # Six saved underwriting boxes, in dossier order.
 MEMO_FIELDS: tuple[tuple[str, str], ...] = (
@@ -918,6 +919,7 @@ def _renewal_chain(programme: ContractFull, by_id: dict[str, ContractFull]) -> l
 
 
 def _deal_terms(programme: ContractFull) -> dict[str, Any]:
+    in_use = programme_our_amount(programme)
     terms: dict[str, Any] = {
         "broker": programme.broker,
         "underwriter": programme.underwriter,
@@ -932,6 +934,9 @@ def _deal_terms(programme: ContractFull) -> dict[str, Any]:
         "writtenLine": programme.written_line,
         "signedLine": programme.signed_line,
         "estimatedSignedLine": programme.estimated_signed_line,
+        # Our share of the deal. Empty when the layers have different lines.
+        "lineInUse": in_use.share,
+        "lineInUseBasis": in_use.basis_label,
         "currency": (programme.currency or "").upper(),
         "renewalPeriod": programme.renewal_period,
         "treatyYear": programme.treaty_year,

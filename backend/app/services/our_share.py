@@ -13,9 +13,12 @@ once per layer and used for both figures.
 * Any other status uses the signed line when there is one, otherwise the estimated
   signed line, otherwise the written line (layer ``writtenLine`` or
   ``authorizedLine``). For each of the three the layer's own value comes before
-  the programme's. A signed line of zero means "not signed yet". One limit: once another
-  layer of the deal is signed, a layer at zero with no estimate stays at zero. Its
-  written line does not stand in. An estimated line of zero is an estimate of zero.
+  the programme's. A signed line of zero means "not signed yet", also when another
+  layer of the deal is signed. One limit: on such a deal a layer at zero with no estimate
+  and no written line of its own stays at zero; the contract's written line does not
+  stand in. An estimated line of zero is an estimate of zero.
+* A cascading tower on such an open deal has each tranche on its own line. Its share is the
+  average of those lines, weighted by limit; its limit and premium are summed per tranche.
 
 A programme total is the sum of its layers. When the programme has no layer
 limit (or no layer premium), the programme 100% figure is scaled by the same
@@ -24,7 +27,7 @@ rule. Nothing is invented when both the layer and the programme lack the figure.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -241,9 +244,33 @@ def _counts_in_bound_totals(deal: Any, node: Any) -> bool:
     return layer_counts_in_bound_totals(_status(deal), _params(node))
 
 
+def signed_line_only(deal: Any) -> bool:
+    """Bound, planned and closed deals use the signed line only."""
+    return _status(deal) in _SIGNED_STATUSES
+
+
+def tower_amounts(deal: Any, node: Any) -> tuple[float, float, float, float, float] | None:
+    """An open tower with each tranche on its own line: share, premium at 100%, our premium,
+    limit at 100%, our limit. None for any other layer, and for a tower of a bound, planned or
+    closed deal, which stays on its first tranche's signed line."""
+    if _node_type(node) != "CASCADING_TOWER" or signed_line_only(deal):
+        return None
+    subs = _params(node).get("layers")
+    tranches = [t for t in subs if isinstance(t, dict)] if isinstance(subs, list) else []
+    if not tranches or layer_share(deal, tranche_node(node, tranches[0]))[0] is None:
+        return None
+    from app.engine.pricing_link import cascade_participation
+
+    return cascade_participation(node, 0.0, deal)
+
+
 def layer_share(deal: Any, node: Any | None = None) -> tuple[float | None, str, str]:
     """Return (share, basis, label) for one layer, or for the programme when node is None."""
     status = _status(deal)
+    tower = tower_amounts(deal, node)
+    if tower is not None:
+        ruled = [layer_share(deal, tranche_node(node, t))[1:] for t in _params(node)["layers"] if isinstance(t, dict)]
+        return tower[0], ruled[0][0], ruled[0][1] if len(set(ruled)) == 1 else "Our share"
     params = _params(node) if node is not None else {}
     placed = _placed_share(node) if node is not None else None
     if placed is None:
@@ -251,7 +278,7 @@ def layer_share(deal: Any, node: Any | None = None) -> tuple[float | None, str, 
     layer_est = _opt(params.get("estimatedSignedLine")) if node is not None else None
     programme_est = _opt(getattr(deal, "estimated_signed_line", None))
     estimated = layer_est if layer_est is not None else programme_est
-    written = _written_share(node) if node is not None else None
+    own_written = written = _written_share(node) if node is not None else None
     if written is None:
         written = contract_written_line(deal) if node is not None else _opt(getattr(deal, "written_line", None))
 
@@ -262,9 +289,9 @@ def layer_share(deal: Any, node: Any | None = None) -> tuple[float | None, str, 
         return placed, "SIGNED", "Signed line"
     if estimated is not None:
         return estimated, "ESTIMATED_SIGNED", "Estimated signed line"
-    own = _placed_share(node) if node is not None else None
-    if own is not None and (_opt(getattr(deal, "signed_line", None)) or 0.0) > _DUST:
-        return own, "SIGNED", "Signed line"
+    if own_written is None and node is not None and _placed_share(node) is not None:
+        if (_opt(getattr(deal, "signed_line", None)) or 0.0) > _DUST:
+            return placed, "SIGNED", "Signed line"
     if written is not None:
         return written, "WRITTEN", "Written line"
     if placed is not None:
@@ -304,7 +331,12 @@ def _amount(limit_100: float | None, premium_100: float | None, share: float | N
 def layer_our_amount(deal: Any, node: Any) -> ShareAmount:
     limit_100, premium_100 = layer_hundred(node)
     share, basis, label = layer_share(deal, node)
-    return _amount(limit_100, premium_100, share, basis, label)
+    amount = _amount(limit_100, premium_100, share, basis, label)
+    tower = tower_amounts(deal, node)
+    if tower is not None and premium_100 is not None:
+        # The limit-weighted share is not the premium's share when the tranches differ.
+        amount = replace(amount, our_premium=round(tower[2], 6))
+    return amount
 
 
 def programme_our_amount(deal: Any) -> ShareAmount:

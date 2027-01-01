@@ -17,20 +17,23 @@ from app.models.enums import NodeType, is_hedge_direction
 from app.models.phase1 import ContractFull, ContractLayer
 from app.services.contracts import contract_layers
 from app.services.lineage import canonical_hash
-from app.services.our_share import layer_share
+from app.services.our_share import layer_share, tower_amounts
 from app.services.spreadsheet_safety import csv_safe
 
 
-def _participation_line(contract: ContractFull, layer: ContractLayer) -> float:
-    """The line the price uses: the same share rule as the layer list and every rollup."""
+def _participation(contract: ContractFull, layer: ContractLayer) -> tuple[float, float | None]:
+    """The line the price uses: the same share rule as the layer list and every rollup. And our
+    premium when it is not simply premium x line: a tower with its tranches on their own lines."""
     node = next((item for item in contract.graph.nodes if item.node_id == layer.node_id), None)
     if node is None:
-        return layer.signed_line
+        return layer.signed_line, None
     share = layer_share(contract, node)[0]
-    return layer.signed_line if share is None else float(share)
+    tower = tower_amounts(contract, node)
+    return layer.signed_line if share is None else float(share), None if tower is None else tower[2]
 
 
 def _link_from_layer(source: str, contract: ContractFull, layer: ContractLayer, *, rolls_up: bool = False) -> PricingLink:
+    line, our_premium = _participation(contract, layer)
     return PricingLink(
         source=source,
         contract_id=contract.programme_id,
@@ -45,7 +48,8 @@ def _link_from_layer(source: str, contract: ContractFull, layer: ContractLayer, 
         attachment=layer.attachment,
         premium=layer.deposit_premium,
         written_line=layer.written_line,
-        signed_line=_participation_line(contract, layer),
+        signed_line=line,
+        our_premium=our_premium,
         brokerage_pct=layer.brokerage_pct,
         rolls_up=rolls_up,
         currency=contract.currency,

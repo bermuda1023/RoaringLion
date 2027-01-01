@@ -113,7 +113,7 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   {
     id: 'ourLimit',
     label: 'Our Limit',
-    title: 'Our limit: 100% limit times the signed line',
+    title: 'Our limit: 100% limit times our line (signed, else estimated, else written; signed only once bound)',
     defaultWidth: 88,
     minWidth: 72,
     maxWidth: 160,
@@ -122,7 +122,7 @@ export const LAYER_COLUMN_DEFS: readonly LayerColumnDef[] = [
   {
     id: 'ourGross',
     label: 'Our Gross',
-    title: 'Our gross premium: 100% deposit premium times the signed line',
+    title: 'Our gross premium: 100% deposit premium times our line (signed, else estimated, else written; signed only once bound)',
     defaultWidth: 92,
     minWidth: 76,
     maxWidth: 160,

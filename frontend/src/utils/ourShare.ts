@@ -7,9 +7,11 @@
  * and expired deals use the signed line (a planned book's target is already on
  * the placed share). A stored zero stays zero. Other statuses use the signed
  * line when there is one, otherwise the estimated signed line, otherwise the
- * written line. A signed line of zero means "not signed yet". One limit: once
- * another layer of the deal is signed, a layer at zero with no estimate stays at
- * zero.
+ * written line. A signed line of zero means "not signed yet", also when another
+ * layer of the deal is signed. One limit: on such a deal a layer at zero with no
+ * estimate and no written line of its own stays at zero. A tower on such an open
+ * deal has each tranche on its own line. A layer with no line of its own uses the contract line as typed, never the
+ * average of the layers.
  * A missing share is not replaced with 100%.
  */
 
@@ -34,6 +36,9 @@ export interface ShareDeal {
   signedLine?: number | null;
   estimatedSignedLine?: number | null;
   writtenLine?: number | null;
+  /** The contract lines as typed. `signedLine` and `writtenLine` are averages of the layers. */
+  contractSignedLine?: number | null;
+  contractWrittenLine?: number | null;
   limit?: number | null;
   depositPremium?: number | null;
   graph?: { nodes?: ShareNode[] | null; edges?: ShareEdge[] | null } | null;
@@ -113,7 +118,7 @@ function layerHundred(node: ShareNode): { limit100: number | null; premium100: n
   if (kind === 'CASCADING_TOWER') {
     const subs = Array.isArray(params.layers) ? (params.layers as Record<string, unknown>[]) : [];
     if (!subs.length) {
-      return { limit100: opt(params.occLimit ?? params.limit), premium100: opt(params.depositPremium) };
+      return { limit100: opt(params.occLimit || params.limit), premium100: opt(params.depositPremium) };
     }
     return {
       limit100: sumPresent(subs.map((sub) => sub?.occLimit)),
@@ -132,12 +137,15 @@ function layerHundred(node: ShareNode): { limit100: number | null; premium100: n
   } else {
     const key = LAYER_LIMIT_KEYS[kind] ?? 'occLimit';
     limit = opt(params[key]);
+    // The event cap is the 100% limit when no aggregate cap is stored.
+    if (limit == null && (kind === 'QUOTA_SHARE' || kind === 'AGG_QUOTA_SHARE')) limit = opt(params.eventCap);
     if (limit == null && !(kind in LAYER_LIMIT_KEYS)) limit = opt(params.limit);
   }
   return { limit100: limit, premium100: opt(params.depositPremium) };
 }
 
-function placedShare(node: ShareNode | null): number | null {
+/** The layer's own signed line. Null when it has none. */
+export function placedShare(node: ShareNode | null): number | null {
   if (!node) return null;
   const params = paramsOf(node);
   if ((node.nodeType ?? '') === 'CASCADING_TOWER') {
@@ -147,7 +155,8 @@ function placedShare(node: ShareNode | null): number | null {
   return opt(params.placedShare);
 }
 
-function writtenShare(node: ShareNode | null): number | null {
+/** The layer's own written line. Null when it has none. */
+export function writtenShare(node: ShareNode | null): number | null {
   if (!node) return null;
   const params = paramsOf(node);
   return opt(params.writtenLine) ?? opt(params.authorizedLine);
@@ -155,6 +164,38 @@ function writtenShare(node: ShareNode | null): number | null {
 
 function isLayerKind(kind: string): boolean {
   return kind in LAYER_LIMIT_KEYS || kind === 'SURPLUS_SHARE' || kind === 'CASCADING_TOWER';
+}
+
+/** The signed line typed for the contract. The average stands in only when the deal does not carry it. */
+export function contractSignedLine(deal: ShareDeal): number | null {
+  return opt(deal.contractSignedLine) ?? opt(deal.signedLine);
+}
+
+/** The written line typed for the contract. Same rule as `contractSignedLine`. */
+export function contractWrittenLine(deal: ShareDeal): number | null {
+  return opt(deal.contractWrittenLine) ?? opt(deal.writtenLine);
+}
+
+function statesALine(node: ShareNode): boolean {
+  const params = paramsOf(node);
+  const subs = (node.nodeType ?? '') === 'CASCADING_TOWER' && Array.isArray(params.layers) ? params.layers : [];
+  return [params, ...(subs as Record<string, unknown>[])].some((part) => opt(part?.placedShare) != null);
+}
+
+/** The signed line of a layer with none of its own: the contract line as typed. When no layer has
+ * a line and the deal's average is zero, the deal was set to hold nothing, so it stays zero. */
+function unlinedLayerShare(deal: ShareDeal): number | null {
+  const line = contractSignedLine(deal);
+  if (line && opt(deal.signedLine) === 0) {
+    const layers = (deal.graph?.nodes ?? []).filter((node) => isLayerKind(node.nodeType ?? ''));
+    if (!layers.some(statesALine)) return 0;
+  }
+  return line;
+}
+
+/** Bound, planned and closed deals use the signed line only. */
+export function usesSignedLineOnly(status: string | null | undefined): boolean {
+  return SIGNED_STATUSES.has(String(status ?? ''));
 }
 
 function foreignFeederIds(deal: ShareDeal): Set<string> {
@@ -296,20 +337,53 @@ export function layersLeftOutOfDealTotal(deal: ShareDeal): LeftOutLayer[] {
     });
 }
 
+/** An open tower: each tranche on its own line, else those typed on the tower. The share is the
+ * average by limit. Null for any other layer, and on a bound, planned or closed deal. */
+function towerAmounts(
+  deal: ShareDeal,
+  node: ShareNode | null,
+): { share: number; basis: ShareBasis; basisLabel: string; ourPremium: number } | null {
+  const params = paramsOf(node);
+  if (node?.nodeType !== 'CASCADING_TOWER' || usesSignedLineOnly(String(deal.status ?? '')) || !Array.isArray(params.layers)) return null;
+  const shared = Object.fromEntries(
+    ['estimatedSignedLine', 'writtenLine', 'authorizedLine'].filter((key) => key in params).map((key) => [key, params[key]]),
+  );
+  const rows = (params.layers as Record<string, unknown>[]).map((tranche) => {
+    const ruled = layerShare(deal, { nodeType: 'OCC_XL', params: { ...shared, ...tranche } });
+    return { ruled, share: ruled.share ?? opt(tranche.placedShare) ?? 0, limit: opt(tranche.occLimit) ?? 0, premium: opt(tranche.depositPremium) ?? 0 };
+  });
+  if (!rows.length || rows[0].ruled.share == null) return null;
+  const sum = (pick: (row: (typeof rows)[number]) => number) => rows.reduce((total, row) => total + pick(row), 0);
+  const limit = sum((row) => row.limit);
+  const premium = sum((row) => row.premium);
+  const ourPremium = sum((row) => row.premium * row.share);
+  let share = rows[0].share;
+  if (rows.some((row) => Math.abs(row.share - share) > 1e-12)) {
+    if (limit > 1e-12) share = sum((row) => row.limit * row.share) / limit;
+    else if (premium > 1e-12) share = ourPremium / premium;
+    else share = sum((row) => row.share) / rows.length;
+  }
+  const first = rows[0].ruled;
+  const oneRule = rows.every((row) => row.ruled.basis === first.basis && row.ruled.basisLabel === first.basisLabel);
+  return { share, basis: first.basis, basisLabel: oneRule ? first.basisLabel : 'Our share', ourPremium };
+}
+
 export function layerShare(deal: ShareDeal, node: ShareNode | null = null): { share: number | null; basis: ShareBasis; basisLabel: string } {
   const status = String(deal.status ?? '');
+  const tower = towerAmounts(deal, node);
+  if (tower) return tower;
   const params = paramsOf(node);
-  const placed = placedShare(node) ?? opt(deal.signedLine);
+  const placed = placedShare(node) ?? (node ? unlinedLayerShare(deal) : opt(deal.signedLine));
   const estimated = (node ? opt(params.estimatedSignedLine) : null) ?? opt(deal.estimatedSignedLine);
-  const othersSigned = placedShare(node) != null && (opt(deal.signedLine) ?? 0) > DUST;
-  const written = writtenShare(node) ?? opt(deal.writtenLine);
+  const staysAtZero = placedShare(node) != null && writtenShare(node) == null && (opt(deal.signedLine) ?? 0) > DUST;
+  const written = writtenShare(node) ?? (node ? contractWrittenLine(deal) : opt(deal.writtenLine));
 
-  if (SIGNED_STATUSES.has(status)) {
+  if (usesSignedLineOnly(status)) {
     return { share: placed, basis: 'SIGNED', basisLabel: status === 'PLANNED' ? 'Planned line' : 'Signed line' };
   }
   if (placed != null && placed > DUST) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
   if (estimated != null) return { share: estimated, basis: 'ESTIMATED_SIGNED', basisLabel: 'Estimated signed line' };
-  if (placed != null && othersSigned) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
+  if (placed != null && staysAtZero) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
   if (written != null) return { share: written, basis: 'WRITTEN', basisLabel: 'Written line' };
   if (placed != null) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
   return { share: null, basis: 'SIGNED', basisLabel: 'Signed line' };
@@ -340,7 +414,10 @@ function amount(
 
 export function layerOurAmount(deal: ShareDeal, node: ShareNode): ShareAmount {
   const hundred = layerHundred(node);
-  return amount(hundred.limit100, hundred.premium100, layerShare(deal, node));
+  const ours = amount(hundred.limit100, hundred.premium100, layerShare(deal, node));
+  const tower = towerAmounts(deal, node);
+  // The limit-weighted share is not the premium's share when the tranches differ.
+  return tower && hundred.premium100 != null ? { ...ours, ourPremium: round6(tower.ourPremium) } : ours;
 }
 
 export function programmeOurAmount(deal: ShareDeal): ShareAmount {

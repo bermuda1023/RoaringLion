@@ -48,7 +48,7 @@ from app.models.domain import BreadcrumbStep, GraphNodeSpec, ProgrammeDeal, RunM
 from app.models.enums import ContractDirection, IlwTriggerType, NodeType, ProgrammeStatus, ViewOfRisk, is_hedge_direction
 from app.models.phase1 import IlwPriceRequest
 from app.services.lineage import LineageRegistry, canonical_hash
-from app.services.our_share import layer_share
+from app.services.our_share import layer_share, signed_line_only
 from app.engine.constraint_scope import layer_in_scope, scope_is_whole_book, scope_phrase, tail_statistic
 from app.services.loss_files import split_region_peril
 from app.services.portfolio_snapshot import (
@@ -1013,6 +1013,16 @@ def _restate_placed_book(
     return ann, occ
 
 
+def _deal_line_in_use(entries: list[Any]) -> float:
+    """The line of an open deal: the lines in use on its layers, weighted by limit. A layer with no
+    line is left out, as it is from the deal's loss and premium. 0 when no layer has a line."""
+    held = [e for e in entries if e.signed_line > _UNPLACED_SHARE]
+    limit_100 = sum(float(e.limit_1x) for e in held)
+    if limit_100 > 1e-9:
+        return sum(float(e.limit_1x) * float(e.signed_line) for e in held) / limit_100
+    return sum(float(e.signed_line) for e in held) / len(held) if held else 0.0
+
+
 def _is_unplaced(node: GraphNodeSpec, programme_signed_line: float, programme: Any = None) -> bool:
     """True for a layer whose share, as the rollup reads it, is 0%."""
     if node.node_type not in LAYER_NODE_TYPES:
@@ -1533,7 +1543,11 @@ def _build_vectors(
             p_entries = by_prog.pop(p.programme_id)
             ann_total = np.zeros(yelt.num_trials, dtype=np.float64)
             occ_total = np.zeros(yelt.num_trials, dtype=np.float64) if need_occ else None
-            no_line_held = p.signed_line <= _UNPLACED_SHARE or all(
+            # An open deal is restated from its layers, each on the line in use. Any other deal
+            # has only its signed line.
+            open_deal = not signed_line_only(p)
+            deal_line = _deal_line_in_use(p_entries) if open_deal else p.signed_line
+            no_line_held = deal_line <= _UNPLACED_SHARE or all(
                 entry.signed_line <= _UNPLACED_SHARE for entry in p_entries
             )
             if no_line_held:
@@ -1549,11 +1563,11 @@ def _build_vectors(
                 cap_1x = sum(deployed_capital_m(entry.limit_1x, entry.prem_1x, is_hedge=entry.is_hedge) for entry in p_entries)
                 premium_entries = p_entries
             else:
-                scale = 1.0 / max(p.signed_line, 1e-6)
+                scale = 1.0 / max(deal_line, 1e-6)
                 ann_total, placed_occ = _restate_placed_book(
                     p_entries,
                     yelt.num_trials,
-                    p.signed_line,
+                    deal_line,
                     with_occurrence=occ_total is not None,
                 )
                 if placed_occ is not None:
@@ -1563,7 +1577,13 @@ def _build_vectors(
                 # A partly placed deal prices only the layers that were placed.
                 # A fully placed deal keeps the programme deposit and limit, which can
                 # differ from the sum of the layer deposits.
-                if 0 < len(placed) < len(p_entries):
+                if open_deal:
+                    rip_1x = sum(entry.expected_rip for entry in placed) * scale
+                    prem_1x = sum(entry.premium for entry in placed) * scale
+                    lim_1x = sum(entry.limit for entry in placed) * scale
+                    cap_1x = sum(deployed_capital_m(entry.limit, entry.premium, is_hedge=entry.is_hedge) for entry in placed) * scale
+                    premium_entries = placed
+                elif 0 < len(placed) < len(p_entries):
                     rip_1x = sum(entry.expected_rip_1x for entry in placed)
                     prem_1x = sum(entry.prem_1x for entry in placed)
                     lim_1x = sum(entry.limit_1x for entry in placed)
@@ -1599,8 +1619,8 @@ def _build_vectors(
                         - float(entry.expected_rip_1x)
                     )
             else:
-                placed_scale = 1.0 / max(p.signed_line, 1e-6)
-                partly_placed = 0 < len(placed) < len(p_entries)
+                placed_scale = 1.0 / max(deal_line, 1e-6)
+                partly_placed = not open_deal and 0 < len(placed) < len(p_entries)
                 for entry in p_entries:
                     if entry.signed_line <= _UNPLACED_SHARE:
                         continue
@@ -1626,7 +1646,7 @@ def _build_vectors(
             p_is_hedge = bool(getattr(p, "is_hedge", False))
             contract_lim = float(lim_1x)
             eff_lim_1x = 0.0 if p_is_hedge else contract_lim
-            deal_brokerage = 0.0 if p_is_hedge else _brokerage_rate(premium_entries)
+            deal_brokerage = 0.0 if p_is_hedge else _brokerage_rate(premium_entries, on_our_line=open_deal and not no_line_held)
             net_inc_1x, prof_1x = _income_and_profit(prem_1x, rip_1x, el_1x, p_is_hedge, deal_brokerage)
             rol_pct = (prem_1x / eff_lim_1x) * 100.0 if eff_lim_1x > 1e-9 else 0.0
             adequacy_mult = (prem_1x / el_1x) if (not p_is_hedge and el_1x > 1e-9) else None
@@ -1643,7 +1663,7 @@ def _build_vectors(
                 "layer_name": p.programme_name,
                 "direction": p_dir,
                 "status": p.status.value,
-                "current_share": 0.0 if no_line_held else p.signed_line,
+                "current_share": 0.0 if no_line_held else deal_line,
                 "limit_1x": eff_lim_1x,
                 "contract_limit_1x": contract_lim,
                 "prem_1x": prem_1x,
@@ -1669,7 +1689,7 @@ def _build_vectors(
                             rip_acc += src
                             rip_used = True
                 else:
-                    placed_scale = 1.0 / max(p.signed_line, 1e-6)
+                    placed_scale = 1.0 / max(deal_line, 1e-6)
                     for entry in p_entries:
                         if entry.signed_line <= _UNPLACED_SHARE:
                             continue
@@ -1992,13 +2012,13 @@ def _income_and_profit(
     return net_inc, profit
 
 
-def _brokerage_rate(entries: list[Any]) -> float:
+def _brokerage_rate(entries: list[Any], *, on_our_line: bool = False) -> float:
     prem = 0.0
     cash = 0.0
     for entry in entries:
         if getattr(entry, "is_hedge", False):
             continue
-        layer_prem = float(entry.prem_1x)
+        layer_prem = float(entry.premium if on_our_line else entry.prem_1x)
         prem += layer_prem
         cash += layer_prem * float(getattr(entry, "brokerage_pct", 0.0) or 0.0)
     if prem <= 1e-12:

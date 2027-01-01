@@ -22,6 +22,7 @@ from app.models.enums import NodeType, StructureType
 from app.models.phase1 import ContractFull, ContractLayer
 from app.services.contracts import _next_layer_code, _ordinal_name, contract_layers
 from app.services.node_labels import smart_label
+from app.services.our_share import contract_signed_line, layer_share, signed_line_only
 from app.services.pricing_bind import ALREADY_BOUND
 
 # Blank-canvas palette drops use this box (see StructuringStudio `addTemplateNode`).
@@ -400,7 +401,8 @@ def _fallback_layer_template(contract: ContractFull) -> GraphTemplate:
     elif struct_node == "AGG_QUOTA_SHARE":
         params = {
             "layerCode": "L1",
-            "cessionShare": contract.signed_line,
+            # Here the cession carries our line: the one in use, as an unsigned deal is stored at 0.
+            "cessionShare": layer_share(contract)[0],
             "eventCap": contract.limit,
             "aggCap": contract.limit,
             "depositPremium": contract.deposit_premium,
@@ -441,27 +443,33 @@ def _fallback_layer_template(contract: ContractFull) -> GraphTemplate:
     )
 
 
-def _blank_templates() -> list[GraphTemplate]:
+def _blank_templates(contract: ContractFull | None = None) -> list[GraphTemplate]:
+    # A new layer of an open deal starts on the deal's signed line, 0 when it is not signed yet.
+    # Beside a signed layer a 0 with no estimate would count as 0, so there it keeps 100%.
+    line = 1.0
+    if contract is not None and not signed_line_only(contract):
+        alone = not contract.signed_line or contract.estimated_signed_line is not None
+        line = contract_signed_line(contract) or (0.0 if alone else 1.0)
     rows: list[tuple[str, str, str, str, dict[str, Any]]] = [
         ("blank-occ-xl", "Financial Terms", "Occurrence XL", "OCC_XL", {
             "occLimit": "", "occAttachment": "", "occFranchise": 0.0, "reinstatements": 0.0,
-            "ripRate": 0.0, "placedShare": 1.0,
+            "ripRate": 0.0, "placedShare": line,
         }),
         ("blank-agg-xl", "Financial Terms", "Aggregate XL", "AGG_XL", {
             "aggLimit": "", "aggAttachment": "", "perEventFranchise": 0.0, "perEventCap": "",
-            "placedShare": 1.0,
+            "placedShare": line,
         }),
         ("blank-qs", "Financial Terms", "Quota Share", "AGG_QUOTA_SHARE", {
-            "cessionShare": "", "eventCap": "", "aggCap": "", "placedShare": 1.0,
+            "cessionShare": "", "eventCap": "", "aggCap": "", "placedShare": line,
         }),
         ("blank-surplus", "Financial Terms", "Surplus Share", "SURPLUS_SHARE", {
-            "retentionLine": "", "numLines": "", "placedShare": 1.0,
+            "retentionLine": "", "numLines": "", "placedShare": line,
         }),
         ("blank-cascading", "Financial Terms", "Cascading Tower", "CASCADING_TOWER", {
-            "occLimit": "", "placedShare": 1.0, "layers": [],
+            "occLimit": "", "placedShare": line, "layers": [],
         }),
         ("blank-ilw", "Financial Terms", "ILW Option", "ILW_OPTION", {
-            "limit": 25.0, "trigger": 40.0, "triggerType": "BINARY", "placedShare": 1.0,
+            "limit": 25.0, "trigger": 40.0, "triggerType": "BINARY", "placedShare": line,
         }),
         ("blank-src-industry", "Sources", "Industry Loss Run", "INDUSTRY_INDEX_SOURCE", {
             "simSetId": "ind-synth-cat-v1-100k", "sourceKind": "INDUSTRY_LOSS_RUN",
@@ -555,7 +563,7 @@ def build_graph_templates(
                     # so prior-year suggestions carry only the layer structure (no Pricing Output).
                     suggestion.pricing_output = None
                     templates.append(suggestion)
-    templates.extend(_blank_templates())
+    templates.extend(_blank_templates(contract))
     return templates
 
 

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from app.engine.pricing_link import LAYER_NODE_TYPES, pricing_wired_layer_ids
 from app.models.enums import NodeType
 from app.models.phase1 import ContractFull
-from app.services.our_share import layer_hundred, layer_share
+from app.services.our_share import layer_hundred, layer_share, signed_line_only, tranche_node
 
 DEFAULT_SWEEP_DAMAGE_RATIOS: tuple[float, ...] = (
     0.005, 0.01, 0.02, 0.05, 0.10, 0.15, 0.20, 0.30, 0.50, 0.75, 1.00,
@@ -775,8 +775,10 @@ def layers_from_contract(contract: ContractFull) -> list[LayerTerms]:
             for s_idx, sub in enumerate(sub_layers, start=1):
                 limit = _to_float(sub.get("occLimit"), 0.0)
                 attach = _to_float(sub.get("occAttachment"), 0.0)
-                sub_share_raw = sub.get("placedShare")
-                sub_share = share if _blank(sub_share_raw) else max(0.0, min(1.0, _to_float(sub_share_raw, share)))
+                sub_share = layer_share(contract, tranche_node(node, sub))[0]
+                if sub_share is None or (_blank(sub.get("placedShare")) and signed_line_only(contract)):
+                    sub_share = share
+                sub_share = max(0.0, min(1.0, sub_share))
                 known = sub.get("reinstatementsUnlimited") is True or (
                     "reinstatements" in sub and not _blank(sub.get("reinstatements"))
                 )

@@ -16,7 +16,7 @@ import { AuditTrail } from '../components/AuditTrail';
 import { BindLayersDialog } from '../components/BindLayersDialog';
 import { matchesNumberFilter, matchesTextFilter } from '../utils/tableFilter';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
-import { layersLeftOutOfDealTotal, ourShareTitle, previewDealStatusChange, programmeLayerCount, programmeOurAmount } from '../utils/ourShare';
+import { layerShare, layersLeftOutOfDealTotal, ourShareTitle, previewDealStatusChange, programmeLayerCount, programmeOurAmount } from '../utils/ourShare';
 import {
   contactsForBroker,
   getDirectory,
@@ -741,6 +741,7 @@ export function ContractManager({
       qc.invalidateQueries({ queryKey: ['programmes'] });
       qc.invalidateQueries({ queryKey: ['deal-analytics', vars.id] });
       qc.invalidateQueries({ queryKey: ['contractDossier', vars.id] });
+      qc.invalidateQueries({ queryKey: ['contractLayers', vars.id] });
     },
   });
 
@@ -1137,7 +1138,14 @@ export function ContractManager({
                 const signed = numOrNull(l.signedPct);
                 const written = numOrNull(l.writtenPct);
                 const prem = limit != null && rol != null ? (limit * rol) / 100 : null;
-                const ours = prem != null && signed != null ? (prem * signed) / 100 : null;
+                const line =
+                  signed == null && written == null
+                    ? null
+                    : layerShare(
+                        { status: 'QUOTED' },
+                        { params: { placedShare: (signed ?? 0) / 100, writtenLine: (written ?? 0) / 100 } },
+                      ).share;
+                const ours = prem != null && line != null ? prem * line : null;
                 return (
                 <div className="layer-row" key={i}>
                   <label>
@@ -1832,7 +1840,7 @@ export function ContractManager({
             </div>
             <div
               className="kpi"
-              title={noLossData || lossDataIncomplete ? NO_LOSS_FILE_NOTE : 'Adjusted View Expected Annual Loss (AAL) on our signed/placed share across all priced layers.'}
+              title={noLossData || lossDataIncomplete ? NO_LOSS_FILE_NOTE : 'Adjusted View Expected Annual Loss (AAL) on our share, at the line in use, across all priced layers.'}
             >
               <div className="kpi-label">Modelled EL (Adj)</div>
               <div className="kpi-val" data-testid="programme-header-el" style={{ color: totalAdjEl == null ? 'var(--text-muted)' : 'var(--accent)' }}>

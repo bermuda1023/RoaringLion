@@ -127,6 +127,9 @@ export interface ProgrammeDeal {
   graph: GraphSpec;
   writtenLine: number;
   signedLine: number;
+  /** The contract lines as typed: what a layer with no line of its own uses. `writtenLine` and `signedLine` are averages of the layers. */
+  contractWrittenLine?: number | null;
+  contractSignedLine?: number | null;
   /** Share (0–1) for a written deal that is not yet signed. Null until set. */
   estimatedSignedLine?: number | null;
   depositPremium: number;

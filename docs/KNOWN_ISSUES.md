@@ -17,7 +17,7 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Claims typed before this update on a deal not in dollars | They were stored as dollars | Type them again |
 | Aggregate layers in the layer-loss calibration | Always | The fit does not reach its target. The note on screen says so |
 | Reverse stress and backtest | The book holds outwards covers | Cover amounts are added with the same sign as inwards business |
-| Cascading tower whose tranches have different own lines | Any deal | The layer row's premium and limit are at the first tranche's line, while the loss and the price use each tranche's own. Read from the code and checked on one made-up tower |
+| Cascading tower whose tranches have different own lines | Bound, planned or closed deals; an open deal uses each tranche's line for all four | The layer row's premium and limit are at the first tranche's line, while the loss and the price use each tranche's own. Read from the code and checked on one made-up tower |
 | `limit`, `attachment`, `depositPremium` or `rol` changed on the contract | Only a direct API call to `PUT /api/contracts/{id}`; no screen sends them | The contract shows the new terms and the layers keep the old ones, so loss and premium do not move. Change the terms on the layers |
 | A renewal that asks for a new limit, attachment, rate on line or signed line | Only a direct API call to `/renew`; the Renew button sends no terms | The new contract shows the new terms and its layers keep last year's. Change the terms on the layers |
 | A layer's own line is lost when the contract line passes through it | Direct API call only: a layer typed at 35%, the contract set to 35% and then to 20% | The layer ends at 20%. A layer at the contract's line follows it, and the platform cannot tell a typed 35% from an inherited one. Set the layer's line again |
@@ -25,8 +25,16 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Structure changed to ILW on a deal with several layers | Programs page | The layers keep their own terms but read the industry losses. Losses came out about 85% too low in one test. Do not switch such a deal |
 | Structure changed to ILW on a bound deal with one layer | Programs page | The deal stays bound but its layer goes back to quoted, and its estimated line and rate change are lost |
 | A layer changed on a deal whose saved mix uses a Pareto or burn loss | Layers & Lines | The model part of the mix is updated at once. The Pareto and burn parts are for the old terms until the mix panel in the Studio is opened, because only the screen works them out |
+| The small "Blend" loss ratio under a layer's loss ratio is wrong | Layers & Lines, a layer with a saved Pareto or burn weight and a line below 100% | It divides the model loss at our line, and the burn and Pareto loss at 100%, by the premium at 100%. The model part is too small. The loss ratio above it is right. Read from the code |
 | A model view sent with a loss table that does not exist | Direct API call only | It is accepted |
 | A frontier point can buy more retro layers than the cap | The server is very busy. Seen once in a test run with the cap at 2 and 3 layers bought; the same test passed on a quieter machine | The solve probably ran out of its time limit and kept an answer worked out without the cap. Count the layers, or run it again |
+| A layer sent with no line, next to a signed one, is filed as signed at its written line | Direct API call that creates a deal; the new-deal form always sends the lines | An estimate typed on that layer later does not count until its signed line is set to 0 |
+| An unsigned deal set to Planned, Declined, NTU or Expired shows our share as 0 | The deal never had a signed line | Those statuses use the signed line only. Enter the signed line first |
+| Deals and waiting submissions saved before this update with no line stated still say "signed 100%" | Always | An estimate typed on them does not count. Set the signed line to 0 |
+| A rate, attachment or limit change in the business plan does not reach the steps of a tower | Always. Read from the code | The plan row shows the new premium, and the loss is for the old terms |
+| The average rate change of an open deal leaves out estimated lines | A deal with no signed line and an estimate | It weighs the layers by written line |
+| Optimizer run by deal instead of by layer, bound deal with one layer signed at 0% | Direct API call only; the screen runs by layer. Read from the code | Our premium too low for the loss |
+| Collateral stored on a deal does not follow a new estimate | An estimate typed on a deal that is not signed | It is worked out again at the next change of a layer, limit or line |
 
 ## 2. Can block a page
 

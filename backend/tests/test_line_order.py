@@ -54,7 +54,8 @@ def full_loss() -> float:
     [
         (0.2, {}, (0.2, "ESTIMATED_SIGNED")),
         (0.2, {"estimatedSignedLine": 0.15}, (0.15, "ESTIMATED_SIGNED")),
-        (None, {}, (0.0, "SIGNED")),  # another layer is signed: the written line does not stand in
+        (None, {}, (0.5, "WRITTEN")),
+        (None, {"writtenLine": None}, (0.0, "SIGNED")),  # no written line of its own either
     ],
 )
 def test_an_unsigned_layer_of_a_partly_signed_deal(deal_estimate, own, want):

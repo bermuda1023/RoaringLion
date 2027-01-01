@@ -157,6 +157,13 @@ def layer_label(node) -> str:
     return f"{code} ({node.label})" if code else (node.label or node.node_id)
 
 
+def has_signed_line(node) -> bool:
+    """A bound layer is held at its signed line only, so a layer at 0% would bind at nothing."""
+    tranches = node.params.get("layers") if node.node_type == NodeType.CASCADING_TOWER else None
+    lines = [t for t in tranches if isinstance(t, dict)] if isinstance(tranches, list) and tranches else [node.params]
+    return any(float(line.get("placedShare") or 0.0) > 1e-9 for line in lines)
+
+
 def bind_block_reason(
     programme_id: str,
     graph: GraphSpec,
@@ -190,6 +197,8 @@ def bind_block_reason(
             f"{name} cannot be bound: attach a Pricing Output that prices this same layer "
             "on this same deal."
         )
+    if not has_signed_line(node):
+        return f"{name} cannot be bound: its signed line is 0%. Enter the signed line first."
     return None
 
 

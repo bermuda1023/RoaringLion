@@ -369,6 +369,7 @@ class ContractCreate(CamelModel):
     portfolio_snapshot_date: str | None = None
     hours_clause: int = 72
     written_line: float = 1.0
+    # When it is not sent, an open deal is stored at 0 ("not signed yet") and a signed one at this.
     signed_line: float = 1.0
     estimated_signed_line: float | None = Field(default=None, ge=0, le=1)
     limit: float = 25.0

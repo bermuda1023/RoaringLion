@@ -29,7 +29,7 @@ from app.models.enums import NodeType
 from app.services.currency import fx_rate
 from app.services.layer_bind import layer_counts_in_bound_totals, layer_status
 from app.services.model_yoy_ep import ModelYoyEpResponse, ModelYoyEpSlice, ModelYoyVendorComparison
-from app.services.our_share import layer_share
+from app.services.our_share import layer_share, tower_amounts
 from app.services.spreadsheet_safety import excel_text_cell
 
 _LAYER_NODE_TYPES = {
@@ -719,6 +719,9 @@ def build_programme_tearsheet_excel(
             if is_layer
             else None
         )
+        # A tower with its tranches on their own lines: our premium is summed per tranche.
+        tower = tower_amounts(programme, gnode) if is_layer and counts_in_prog else None
+        our_prem = f"=I{row_idx}*G{row_idx}" if tower is None else round(tower[2], 6)
         row_fill = _WARN_FILL if (is_layer and not counts_in_prog) else (_ZEBRA_FILL if zebra else None)
 
         # If a layer is excluded with 0% share, keep its 100% terms visible while showing 0% share & $0 Our Limit/Prem
@@ -731,7 +734,7 @@ def build_programme_tearsheet_excel(
         _set_cell(ws_layers, row_idx, 7, share, num_fmt=_FMT_PCT_1, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 8, f"=E{row_idx}*G{row_idx}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 9, prem_100, num_fmt=_FMT_MONEY_2, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
-        _set_cell(ws_layers, row_idx, 10, f"=I{row_idx}*G{row_idx}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
+        _set_cell(ws_layers, row_idx, 10, our_prem if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 11, brok_pct, num_fmt=_FMT_PCT_1, font=_FONT_INPUT, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 12, f"=J{row_idx}*K{row_idx}" if is_layer else None, num_fmt=_FMT_MONEY_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)
         _set_cell(ws_layers, row_idx, 13, f"=IF(E{row_idx}>0,I{row_idx}/E{row_idx},0)" if is_layer else None, num_fmt=_FMT_PCT_2, font=_FONT_FORMULA, fill=row_fill, align=_ALIGN_RIGHT, border=_BORDER_CELL)

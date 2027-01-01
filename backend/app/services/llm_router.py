@@ -33,7 +33,7 @@ from app.services.as_if_burn import load_as_if_burn_events
 from app.services.business_planning import BusinessPlanStore
 from app.services.cat_model_recipes import get_or_init_programme_recipe
 from app.services.contracts import ContractStore, contract_layers
-from app.services.our_share import layer_share
+from app.services.our_share import programme_our_amount
 from app.services.lineage import LineageRegistry
 from app.services.outbound_urls import OutboundUrlError, check_outbound_url
 from app.services.secret_redaction import looks_masked, mask_secret
@@ -1332,6 +1332,7 @@ def _gather_agent_context(
             layers = contract_layers(c, all_contracts=all_contracts)
             recipe = get_or_init_programme_recipe(c, all_contracts)
             burns = load_as_if_burn_events(c.programme_id)
+            in_use = programme_our_amount(c)
             ctx["programme"] = {
                 "programmeId": c.programme_id,
                 "cedentName": c.cedent_name,
@@ -1343,7 +1344,11 @@ def _gather_agent_context(
                 "depositPremiumM": c.deposit_premium,
                 "rolPct": round((c.rol or 0.0) * 100.0, 2),
                 "signedLinePct": round((c.signed_line or 0.0) * 100.0, 2),
+                "estimatedSignedLinePct": None if c.estimated_signed_line is None else round(c.estimated_signed_line * 100.0, 2),
                 "writtenLinePct": round((c.written_line or 0.0) * 100.0, 2),
+                # Empty when the layers have different lines.
+                "lineInUsePct": None if in_use.share is None else round(in_use.share * 100.0, 2),
+                "lineInUseBasis": in_use.basis_label,
                 "perils": [p.value for p in c.perils],
                 "regionPerils": c.region_perils,
                 "simSetId": c.sim_set_id,
@@ -1357,6 +1362,7 @@ def _gather_agent_context(
                         "limitM": l.limit,
                         "attM": l.attachment,
                         "rolPct": round((l.rol or 0.0) * 100.0, 2),
+                        "lineInUsePct": None if l.our_share is None else round(l.our_share * 100.0, 2),
                     }
                     for l in layers
                 ],
@@ -1393,7 +1399,7 @@ def _gather_agent_context(
             if c.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS) and not is_hedge_direction(c.direction)
         )
         pipe_gwp = sum(
-            float(c.deposit_premium) * float(layer_share(c)[0] or 0.0)
+            float(programme_our_amount(c).our_premium or 0.0)
             for c in all_contracts
             if c.status in (ProgrammeStatus.QUOTED, ProgrammeStatus.FIRM_ORDER) and not is_hedge_direction(c.direction)
         )

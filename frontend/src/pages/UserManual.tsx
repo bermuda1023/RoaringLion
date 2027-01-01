@@ -446,8 +446,8 @@ const MANUAL_SECTIONS: ManualSection[] = [
               <td><code>SUBMISSION</code>, <code>QUOTED</code>, <code>AUTHORIZED</code>, <code>FIRM_ORDER</code></td>
               <td>
                 1st: <strong>Signed Line</strong> (above <code>0%</code>) → 2nd: <strong>Estimated Signed Line</strong> (when
-                set, including <code>0%</code>) → 3rd: <strong>Written Line</strong>. Once another
-                layer of the deal is signed, a layer at <code>0%</code> with no estimate stays at <code>0%</code>.
+                set, including <code>0%</code>) → 3rd: <strong>Written Line</strong>. A layer at a
+                signed <code>0%</code> cannot be bound: enter the signed line first.
               </td>
             </tr>
           </tbody>
@@ -716,7 +716,7 @@ const MANUAL_SECTIONS: ManualSection[] = [
             <strong>Chronological Layer Burn Cost:</strong> Trended occurrences are run chronologically through each
             wired layer—honouring per-event franchises, occurrence limits, annual aggregate attachments/limits, and
             annual reinstatement exhaustions—then divided by the selected historical year span <code>T</code> (never
-            inflated or deflated by our signed share).
+            inflated or deflated by our share).
           </li>
         </ul>
 
@@ -1141,7 +1141,7 @@ const MANUAL_SECTIONS: ManualSection[] = [
           steps:
         </p>
         <ol>
-          <li><strong>+ Assumed Pipeline:</strong> Open inwards submissions/quotes weighted by Estimated Signed Line.</li>
+          <li><strong>+ Assumed Pipeline:</strong> Open inwards submissions/quotes at our line: the Signed Line, else the Estimated Signed Line, else the Written Line.</li>
           <li><strong>+ Pipeline Outwards Hedges:</strong> Open retro/ILW placements in progress.</li>
           <li><strong>+ Underwriting Drift on Bound Deals:</strong> Actual bound rate/line/EL vs. planned assumptions on renewed deals.</li>
           <li><strong>+ Pipeline Gap:</strong> Expected vs. target signings on in-flight renewals.</li>
@@ -1361,7 +1361,7 @@ const MANUAL_SECTIONS: ManualSection[] = [
             <strong>Dual Vendor Evaluation &amp; Experience Mix beside Adjusted/Unadjusted Uplift:</strong> Ticking{' '}
             <code>RMS</code> and <code>AIR</code> runs on a programme&apos;s <code>LOSS_SOURCE</code> node evaluates each
             vendor cleanly in its own DAG pass (with optional per-vendor House Uplift scaling), displays side-by-side
-            Unadjusted and Adjusted ELs in Review Statistics (<em>Placed Share Basis</em>) and Experience Mix (
+            Unadjusted and Adjusted ELs in Review Statistics (<em>Our Share Basis</em>) and Experience Mix (
             <em>100% Market Basis</em>), and persists vendor-keyed blend weights that remain attached to their vendor
             even if the firm switches its Primary Portfolio Rollup Model.
           </li>

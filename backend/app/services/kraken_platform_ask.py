@@ -29,7 +29,7 @@ from app.services.kraken_ask_context import (
     render_platform_answer,
 )
 from app.services.kraken_calcs import calculation_request, run_platform_calculation
-from app.services.our_share import layer_share
+from app.services.our_share import _SIGNED_STATUSES, ShareAmount, programme_our_amount
 from app.services.kraken_ask import (
     AiSourceRef,
     AskKrakenRequest,
@@ -146,30 +146,40 @@ def _in_portfolio(programme: ContractFull) -> bool:
     return programme.status in _BOUND and programme.direction == ContractDirection.ASSUMED and not programme.is_hedge
 
 
-def _line_in_use(programme: ContractFull) -> tuple[float, str]:
-    """The line every page uses for this deal, and its name."""
-    line, _basis, label = layer_share(programme)
-    return float(line or 0.0), label.lower()
+def _zero_line(programme: ContractFull, ours: ShareAmount) -> str:
+    """Which lines are 0 when we hold nothing: only the ones the line rule looked at."""
+    if programme.status.value in _SIGNED_STATUSES:
+        return f"{ours.basis_label} is 0"
+    if ours.basis == "ESTIMATED_SIGNED":
+        return "Signed and estimated lines are 0"
+    return "Signed, estimated and written lines are 0"
+
+
+def _line_words(programme: ContractFull, ours: ShareAmount) -> tuple[str, str, str]:
+    """The line every page uses for this deal: its name, how it is applied, and a note when none is signed."""
+    name = ours.basis_label.lower()
+    signed = ours.basis == "SIGNED" or float(programme.signed_line or 0.0) > 0
+    return name, name if ours.uniform_share else f"{name} of each layer", "" if signed else ". Signed line is 0."
 
 
 def _line_size(programme: ContractFull) -> tuple[float | None, str]:
-    limit = float(programme.limit or 0.0)
-    if limit <= 0:
+    """Our limit, layer by layer, and how it was worked out."""
+    ours = programme_our_amount(programme)
+    if (ours.limit_100 or 0.0) <= 0:
         return None, "Limit is not stored, so line size was not calculated."
-    line, name = _line_in_use(programme)
-    if line > 0:
-        note = "" if name == "signed line" else ". Signed line is 0."
-        return round(limit * line, 4), f"{name} size (limit × {name}){note}"
-    return None, "Signed, estimated and written lines are 0, so line size was not calculated."
+    if ours.uniform_share and not ours.share:
+        return None, f"{_zero_line(programme, ours)}, so line size was not calculated."
+    name, line, note = _line_words(programme, ours)
+    return round(ours.our_limit or 0.0, 4), f"{name} size (limit × {line}){note}"
 
 
 def _our_premium(programme: ContractFull) -> tuple[float | None, str]:
-    deposit = float(programme.deposit_premium or 0.0)
-    line, name = _line_in_use(programme)
-    if line > 0:
-        note = "" if name == "signed line" else " Signed line is 0."
-        return round(deposit * line, 4), f"deposit × {name}{'.' + note if note else ''}"
-    return None, "Signed, estimated and written lines are 0, so our premium was not calculated."
+    """Our deposit premium, layer by layer, and how it was worked out."""
+    ours = programme_our_amount(programme)
+    if ours.uniform_share and not ours.share:
+        return None, f"{_zero_line(programme, ours)}, so our premium was not calculated."
+    _name, line, note = _line_words(programme, ours)
+    return round(ours.our_premium or 0.0, 4), f"deposit × {line}{note}"
 
 
 def _share(subject: float | None, total: float) -> float | None:
@@ -276,6 +286,8 @@ def _fact(programme: ContractFull, contracts: list[ContractFull]) -> dict[str, A
     premium, premium_basis = _our_premium(programme)
     portfolio = _portfolio_numbers(programme, contracts)
     rol = round(float(programme.rol or 0.0) * 100.0, 4)
+    estimated = programme.estimated_signed_line
+    in_use = programme_our_amount(programme)
     return {
         "programmeId": programme.programme_id,
         "cedentName": programme.cedent_name,
@@ -289,7 +301,11 @@ def _fact(programme: ContractFull, contracts: list[ContractFull]) -> dict[str, A
         "depositPremiumM": float(programme.deposit_premium),
         "rolPct": rol,
         "signedLinePct": round(float(programme.signed_line or 0.0) * 100.0, 4),
+        "estimatedSignedLinePct": None if estimated is None else round(float(estimated) * 100.0, 4),
         "writtenLinePct": round(float(programme.written_line or 0.0) * 100.0, 4),
+        # Empty when the layers have different lines.
+        "lineInUsePct": None if in_use.share is None else round(in_use.share * 100.0, 4),
+        "lineInUseBasis": in_use.basis_label,
         "lineSizeM": line,
         "lineSizeBasis": line_basis,
         "ourPremiumM": premium,
@@ -460,6 +476,7 @@ _LAYER_TERM_KEYS = (
     "aggLimit",
     "aggAttachment",
     "signedLine",
+    "estimatedSignedLine",
     "writtenLine",
     "placedShare",
     "rol",
@@ -484,7 +501,8 @@ _GROK_SYSTEM = (
     "The book is the current context: each programme's status, limit, signed line, and rate, "
     "plus any calculation results already stored. "
     "limitM and attachmentM are millions of the stated currency. "
-    "signedLine and writtenLine are shares from 0 to 1. rateOnLine is the stored rate fraction. "
+    "signedLine, estimatedSignedLine and writtenLine are shares from 0 to 1. lineInUse is our share of the deal "
+    "and lineInUseBasis names the line it comes from; it is null when the layers have different lines. rateOnLine is the stored rate fraction. "
     "storedCalcs and storedCalcResults are results already saved. "
     "Use only figures that appear in this context. If a figure is not in this context, do not invent it. "
     "When the figure is not stored, request one calculation the platform already runs. "
@@ -552,6 +570,7 @@ def _profile_calcs(programme: ContractFull) -> list[dict[str, Any]]:
 
 def _book_row(programme: ContractFull) -> dict[str, Any]:
     """Stored programme terms and saved calc scalars. Location nodes are left out."""
+    in_use = programme_our_amount(programme)
     row: dict[str, Any] = {
         "programmeId": programme.programme_id,
         "cedentName": programme.cedent_name,
@@ -563,7 +582,10 @@ def _book_row(programme: ContractFull) -> dict[str, Any]:
         "limitM": float(programme.limit),
         "attachmentM": float(programme.attachment),
         "signedLine": float(programme.signed_line or 0.0),
+        "estimatedSignedLine": programme.estimated_signed_line,
         "writtenLine": float(programme.written_line or 0.0),
+        "lineInUse": in_use.share,
+        "lineInUseBasis": in_use.basis_label,
         "rateOnLine": float(programme.rol or 0.0),
     }
     layers: list[dict[str, Any]] = []
@@ -760,7 +782,7 @@ def ask_platform_question(
         "platformRecords": records,
         "units": {
             "money": "limitM, attachmentM, depositPremiumM, lineSizeM, and ourPremiumM are millions of currency. Write USD 50m.",
-            "rates": "rolPct, signedLinePct, writtenLinePct, and portfolio shares are percentage points.",
+            "rates": "rolPct, signedLinePct, estimatedSignedLinePct, writtenLinePct, lineInUsePct, and portfolio shares are percentage points.",
         },
     }
     system_prompt = (

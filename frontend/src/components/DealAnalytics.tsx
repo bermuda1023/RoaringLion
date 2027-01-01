@@ -351,6 +351,8 @@ export function DealAnalytics({
       await qc.invalidateQueries({ queryKey: ['programmes'] });
       await qc.invalidateQueries({ queryKey: ['deal-analytics', programmeId] });
       await qc.invalidateQueries({ queryKey: ['contracts'] });
+      await qc.invalidateQueries({ queryKey: ['contractDossier', programmeId] });
+      await qc.invalidateQueries({ queryKey: ['contractLayers', programmeId] });
     },
   });
 

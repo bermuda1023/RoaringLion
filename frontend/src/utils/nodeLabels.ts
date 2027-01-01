@@ -57,6 +57,7 @@ function ordinal(n: number): string {
 
 function shareSuffix(p: Params): string {
   const placed = num(p.placedShare);
+  if (placed === 0) return ' · not signed';
   return placed != null && Math.abs(placed - 1) > 1e-9 ? ` · ${pct(placed)} share` : '';
 }
 

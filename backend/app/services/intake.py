@@ -70,7 +70,7 @@ from app.models.phase1 import (
     EltIngestRequest,
     LossFileRecord,
 )
-from app.services.contracts import ContractStore, ensure_layer_codes, relabel_graph
+from app.services.contracts import ContractStore, ensure_layer_codes, relabel_graph, unsigned_beside_signed
 from app.services.intake_parsers import (
     EXCEL_INTAKE_EXTS,
     IMAGE_INTAKE_EXTS,
@@ -102,6 +102,7 @@ from app.services.intake_parsers import (
 from app.services.currency import is_stated_currency, resolve_loss_file_currency, shown_currency
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.loss_catalogue import resolve_loss_unit
+from app.services.our_share import signed_line_only
 from app.services.pcs_catalog import PcsEventMatch, PcsMatchInputRow, match_pcs_events
 from app.services.programme_files import (
     classify_contract_stage,
@@ -3184,6 +3185,8 @@ class SubmissionIntakeService:
                         )
                         for i, lyr in enumerate(extracted.layers)
                     ]
+                    if signed_line_only(contract):
+                        layer_specs = unsigned_beside_signed(layer_specs, 1.0, signed=True, unstated=(0.0,))
                     updated = self.contract_store.add_layers(contract.programme_id, layer_specs)
                     if updated is None:
                         raise KeyError(f"Programme not found: {contract.programme_id}")
@@ -3229,7 +3232,7 @@ class SubmissionIntakeService:
                     min_att = 0.0
                     total_prem = 0.0
                     eff_rol = 0.0
-                    signed_line = 1.0
+                    signed_line = 0.0
                     written_line = 1.0
 
                 payload = ContractCreate(

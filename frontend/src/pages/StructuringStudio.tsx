@@ -2688,9 +2688,9 @@ export function StructuringStudio({
             <span
               className="badge"
               style={{ fontSize: 10.5, fontWeight: 500 }}
-              title="Layer rows display at their configured Placed Share (e.g. 50% share). Experience Mix below displays on a 100% Market Basis."
+              title="Layer rows show our share: the signed line, and before a deal is bound the estimated signed line, else the written line, when there is no signed line. Experience Mix below shows 100% of the market."
             >
-              Placed Share Basis
+              Our Share Basis
             </span>
             {statsLoading && (
               <span className="studio-calc-pill" role="status" aria-live="polite" data-testid="review-stats-calculating">

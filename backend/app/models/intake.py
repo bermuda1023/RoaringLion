@@ -54,7 +54,8 @@ class IntakeLayerDraft(CamelModel):
     deposit_premium: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     rol: float | None = Field(default=None, ge=0, le=5)
     written_line: float = Field(default=1.0, ge=0, le=1)
-    signed_line: float = Field(default=1.0, ge=0, le=1)
+    # 0 = not signed yet: a file that states no line did not say "signed 100%".
+    signed_line: float = Field(default=0.0, ge=0, le=1)
     reinstatements: float = Field(default=1.0, ge=0)
     confidence: float = Field(default=0.7, ge=0, le=1)
 

@@ -4,7 +4,7 @@
  * `compute_programme_loss_ratio` in `backend/app/services/contracts.py`.
  */
 
-import { layersCountedInDealTotal, type ShareDeal, type ShareNode } from './ourShare';
+import { contractSignedLine, contractWrittenLine, layersCountedInDealTotal, type ShareDeal, type ShareNode } from './ourShare';
 
 export const NO_LOSS_FILE_NOTE = 'No loss file. Expected loss is unknown, not zero.';
 
@@ -98,11 +98,11 @@ function countingLayerWritten(node: ShareNode, dealWritten: number | null | unde
 export function displayedProgrammeRarc(contract: ShareDeal | null | undefined): number | null {
   if (!contract) return null;
   const layers = layersCountedInDealTotal(contract).map((node) => {
-    const signed = countingLayerSigned(node, contract.signedLine);
+    const signed = countingLayerSigned(node, contractSignedLine(contract));
     return {
       limit: countingLayerLimit(node),
       signedLine: signed,
-      writtenLine: countingLayerWritten(node, contract.writtenLine, signed),
+      writtenLine: countingLayerWritten(node, contractWrittenLine(contract), signed),
       rarcPct: optNum(node.params?.rarcPct),
     };
   });

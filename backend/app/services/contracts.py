@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.db.database import get_session
 from app.db.models import ContractNoteRecord, ContractRecord, DeskPreferenceRecord, IssuedProgrammeIdRecord, SimSetRecord
-from app.engine.pricing_link import _node_brokerage_pct, deployed_capital_m, validate_layer_brokerage
+from app.engine.pricing_link import _node_brokerage_pct, cascade_participation, deployed_capital_m, validate_layer_brokerage
 from app.services.our_share import (
     _placed_share,
     _written_share,
@@ -27,6 +27,7 @@ from app.services.our_share import (
     layer_our_amount,
     layer_share,
     programme_our_amount,
+    signed_line_only,
 )
 from app.models.domain import (
     MAX_BROKERAGE_PCT,
@@ -359,6 +360,24 @@ def ensure_layer_codes(graph: GraphSpec, *, strict: bool = True) -> GraphSpec:
     return graph
 
 
+def unsigned_beside_signed(
+    specs: list[ContractLayerSpec], written: float, *, signed: bool = False, unstated: tuple[float | None, ...] = (None,)
+) -> list[ContractLayerSpec]:
+    """New layers with no signed line stated and no estimate, beside a signed layer.
+
+    There a 0 counts as 0 and the written line never stands in (`our_share`), so the written line
+    is filed as the signed one and the layer keeps its money. `signed` says the deal is signed
+    already; `unstated` is how the caller writes "no line stated"."""
+    if not signed and not any(s.signed_line for s in specs):
+        return specs
+    return [
+        s
+        if s.signed_line not in unstated or s.estimated_signed_line is not None
+        else s.model_copy(update={"signed_line": written if s.written_line is None else s.written_line})
+        for s in specs
+    ]
+
+
 def _layer_node(
     spec: ContractLayerSpec,
     node_id: str,
@@ -371,7 +390,7 @@ def _layer_node(
     signed_line = spec.signed_line if spec.signed_line is not None else signed
     if spec.written_line is not None:
         written_line = spec.written_line
-    elif spec.signed_line is not None:
+    elif spec.signed_line:
         written_line = spec.signed_line
     else:
         written_line = max(written, signed_line)
@@ -1507,6 +1526,8 @@ def graph_layers(
             premium = sum(_opt_float(l.get("depositPremium")) or 0.0 for l in subs)
             sub_signed = _opt_float(subs[0].get("placedShare")) if subs else None
             signed = default_signed if sub_signed is None else sub_signed
+            if not signed_line_only(deal_view):
+                signed = cascade_participation(node, default_signed)[0]  # the tranches' average, by limit
             editable = [f for f in editable if f != "depositPremium"]
         else:
             limit = _opt_float(p.get(limit_key)) if limit_key else None
@@ -2116,17 +2137,34 @@ def _assert_reads_back(rec: ContractRecord) -> None:
         raise ValueError("Not saved: a value in this deal cannot be stored as text or a number.") from exc
 
 
-def _layers_collateral(rec: ContractRecord, layers: list[ContractLayer]) -> float:
-    """Our share of limit less premium, layer by layer. A hedge posts none."""
+def _deal_collateral(deal: Any) -> float:
+    """Our share of the contract's own limit less premium, on the line in use. A hedge posts none."""
+    if is_hedge_direction(deal.direction):
+        return 0.0
+    share = layer_share(deal)[0] or 0.0
+    return round(deployed_capital_m(deal.limit * share, deal.deposit_premium * share, is_hedge=False), 6)
+
+
+def _layers_collateral(rec: ContractRecord, layers: list[ContractLayer], graph: GraphSpec) -> float:
+    """Our share of limit less premium, layer by layer, on the line in use. A hedge posts none."""
     if is_hedge_direction(rec.direction):
         return 0.0
-    return round(
-        sum(
-            deployed_capital_m((l.limit or 0.0) * l.signed_line, l.deposit_premium * l.signed_line, is_hedge=False)
-            for l in layers
-        ),
-        6,
+    written, signed = contract_lines(rec)
+    deal = SimpleNamespace(
+        status=rec.status,
+        signed_line=rec.signed_line,
+        estimated_signed_line=rec.estimated_signed_line,
+        written_line=rec.written_line,
+        contract_signed_line=signed,
+        contract_written_line=written,
+        graph=graph,
     )
+    nodes = {n.node_id: n for n in graph.nodes}
+    total = 0.0
+    for l in layers:
+        share = layer_share(deal, nodes[l.node_id])[0] or 0.0
+        total += deployed_capital_m((l.limit or 0.0) * share, l.deposit_premium * share, is_hedge=False)
+    return round(total, 6)
 
 
 # Last blended rate per programme, with everything it was worked out from. Reading the book
@@ -2253,7 +2291,7 @@ def _roll_up_layers(rec: ContractRecord, graph: GraphSpec, *, clear_rarc_if_empt
     attachments = [l.attachment for l in layers if l.attachment is not None]
     if attachments:
         rec.attachment = min(attachments)
-    rec.collateral_required = _layers_collateral(rec, layers)
+    rec.collateral_required = _layers_collateral(rec, layers, graph)
     _sync_profile_rarc_from_layers(rec, layers, clear_if_empty=clear_rarc_if_empty)
 
 
@@ -2843,6 +2881,8 @@ class ContractStore:
                 inception_date="2027-01-01",
                 expiry_date="2027-12-31",
                 portfolio_snapshot_date="2027-01-01",
+                written_line=1.0,
+                signed_line=1.0,
                 limit=35.0,
                 attachment=45.0,
                 deposit_premium=3.5,
@@ -3330,8 +3370,14 @@ class ContractStore:
 
             existing_rows = db.query(ContractRecord.programme_id, ContractRecord.graph_json).all()
 
+            # Nobody stated a signed line: on an open deal that is "not signed yet", not 100%.
+            unsigned = "signed_line" not in payload.model_fields_set and not signed_line_only(payload)
+            layer_specs = payload.layers
+            if unsigned and payload.estimated_signed_line is None:
+                layer_specs = unsigned_beside_signed(layer_specs, payload.written_line)
             normalized_payload = payload.model_copy(
                 update={
+                    "layers": layer_specs,
                     "direction": direction,
                     "is_hedge": is_hedge_direction(direction),
                     "structure": structure,
@@ -3340,6 +3386,7 @@ class ContractStore:
                     "portfolio_snapshot_date": snapshot_date,
                     "profile": profile,
                     "broker": resolved_broker or payload.broker,
+                    **({"signed_line": 0.0} if unsigned else {}),
                 }
             )
 
@@ -3414,19 +3461,10 @@ class ContractStore:
                     f"Cannot create programme '{prog_id}' as Bound: no layer has a Pricing Output "
                     "that prices that same layer on this deal."
                 )
+            if unsigned and line_s:
+                normalized_payload = normalized_payload.model_copy(update={"signed_line": line_s})
             collateral = (
-                (
-                    0.0
-                    if is_hedge_direction(direction)
-                    else round(
-                        deployed_capital_m(
-                            normalized_payload.limit * normalized_payload.signed_line,
-                            normalized_payload.deposit_premium * normalized_payload.signed_line,
-                            is_hedge=False,
-                        ),
-                        6,
-                    )
-                )
+                _deal_collateral(normalized_payload)
                 if "collateral_required" not in payload.model_fields_set
                 else normalized_payload.collateral_required
             )
@@ -3911,28 +3949,15 @@ class ContractStore:
             by_layer = has_layers and not any(k in data for k in ("limit", "deposit_premium"))
             if (lines_moved or (by_layer and any(k in data for k in ("direction", "signed_line")))) and "collateral_required" not in data:
                 # Layers can be at different lines: their own figures, not the contract's average.
+                graph = _graph_from_stored_json(rec.graph_json, rec.programme_id, rec.programme_name)
                 rec.collateral_required = _layers_collateral(
-                    rec,
-                    _active_rollup_layers(
-                        rec, _graph_from_stored_json(rec.graph_json, rec.programme_id, rec.programme_name), check_loss_data=False
-                    ),
+                    rec, _active_rollup_layers(rec, graph, check_loss_data=False), graph
                 )
             elif (
                 any(k in data for k in ("direction", "limit", "deposit_premium", "signed_line"))
                 and "collateral_required" not in data
             ):
-                rec.collateral_required = (
-                    0.0
-                    if is_hedge_direction(cur_dir)
-                    else round(
-                        deployed_capital_m(
-                            rec.limit * rec.signed_line,
-                            rec.deposit_premium * rec.signed_line,
-                            is_hedge=False,
-                        ),
-                        6,
-                    )
-                )
+                rec.collateral_required = _deal_collateral(rec)
 
             graph_changed = False
             if rewire_needed:
@@ -5030,7 +5055,8 @@ class ContractStore:
                 expiry_date=next_expiry,
                 portfolio_snapshot_date=(next_inception if src.portfolio_snapshot_date else None),
                 hours_clause=src.hours_clause,
-                written_line=new_signed,
+                # A deal that was never signed keeps its written line.
+                written_line=src.written_line if req.signed_line is None and not new_signed else new_signed,
                 signed_line=new_signed,
                 limit=new_limit,
                 attachment=new_att,
@@ -5038,18 +5064,6 @@ class ContractStore:
                 rol=new_rol,
                 brokerage_pct=src.brokerage_pct,
                 fronting_fee_pct=src.fronting_fee_pct,
-                collateral_required=(
-                    0.0
-                    if is_hedge_direction(src.direction)
-                    else round(
-                        deployed_capital_m(
-                            new_limit * new_signed,
-                            new_prem * new_signed,
-                            is_hedge=False,
-                        ),
-                        6,
-                    )
-                ),
                 currency=src.currency,
                 sim_set_id=src.sim_set_id,
                 exposure_eclipse_programme_id=src.exposure_eclipse_programme_id,
@@ -5063,11 +5077,12 @@ class ContractStore:
                 version=1,
                 content_hash=canonical_hash({"id": new_id, "prior": src.programme_id, "year": next_year}),
             )
+            rec.collateral_required = _deal_collateral(rec)
             # New terms asked for on the renewal are on the contract only, so its own figures count then.
             new_terms = (req.limit, req.attachment, req.rol, req.signed_line)
             renewed_layers = [] if any(v is not None for v in new_terms) else _active_rollup_layers(rec, src_graph, check_loss_data=False)
             if renewed_layers:
-                rec.collateral_required = _layers_collateral(rec, renewed_layers)
+                rec.collateral_required = _layers_collateral(rec, renewed_layers, src_graph)
             db.add(rec)
             from app.services.audit_trail import note_renewal
 

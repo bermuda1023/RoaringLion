@@ -42,6 +42,7 @@ class PricingLink:
     rolls_up: bool = False
     warnings: list[str] = field(default_factory=list)
     currency: str = ""  # currency of the contract that owns the layer; blank means the modelling programme's
+    our_premium: float | None = None  # set for a tower whose tranches have their own lines; else premium x line
 
 
 @dataclass(slots=True)
@@ -526,7 +527,7 @@ def compute_pricing_economics(
     if upstream_premium and upstream_premium > 0:
         rip_scale = scale * (link.premium / upstream_premium)
 
-    our_premium = link.premium * link.signed_line
+    our_premium = link.premium * link.signed_line if link.our_premium is None else link.our_premium
     model_loss = float(np.mean(ann)) * scale
     exp_loss = model_loss
     raw_exp_rip = float(np.mean(rip)) * rip_scale

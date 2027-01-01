@@ -53,6 +53,8 @@ def _ordinal(n: float) -> str:
 
 def _share_suffix(p: dict) -> str:
     placed = _num(p.get("placedShare"))
+    if placed == 0:
+        return " · not signed"
     return f" · {_pct(placed)} share" if placed is not None and abs(placed - 1.0) > 1e-9 else ""
 
 

@@ -18,6 +18,7 @@ from pydantic import Field
 
 from app.db.database import get_session
 from app.db.models import BusinessPlanRecord
+from app.engine.pricing_link import cascade_participation
 from app.engine.sim_generator import YeltTable
 from app.engine.slice_runner import evaluate_portfolio_rollup
 from app.services.calc_cache import mark_results_stale
@@ -44,7 +45,14 @@ from app.services.contracts import (
     smart_label,
 )
 from app.services.node_labels import node_terms
-from app.services.our_share import layer_our_amount, layer_share, programme_our_amount
+from app.services.our_share import (
+    layer_hundred,
+    layer_our_amount,
+    layer_share,
+    programme_our_amount,
+    state_layer_line,
+    tranche_node,
+)
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.portfolio_snapshot import PortfolioUnlResolver
 
@@ -297,6 +305,15 @@ def _layer_param_keys(node_type: NodeType) -> tuple[str | None, str | None]:
     return _LAYER_TYPES.get(node_type, (None, None))
 
 
+def _scale_tranche_lines(base_deal: ProgrammeDeal, node: Any, scale: float) -> None:
+    """Put each tranche of a tower at its own line in use times the plan's scale."""
+    tranches = []
+    for tranche in node.params.get("layers") or []:
+        line = layer_share(base_deal, tranche_node(node, tranche))[0] if isinstance(tranche, dict) else None
+        tranches.append(tranche if line is None else {**tranche, "placedShare": min(1.0, max(0.0, line * scale))})
+    node.params = {**node.params, "layers": tranches}
+
+
 def _project_existing_deal(
     base_deal: ProgrammeDeal,
     *,
@@ -358,6 +375,8 @@ def _project_existing_deal(
         if override.line_scale_factor is not None:
             eff_line_scale = override.line_scale_factor
 
+    # A planned deal in the pipeline uses its signed line only, like a bound one.
+    is_open = is_pipeline and base_deal.status != ProgrammeStatus.PLANNED
     base_signed = float((layer_share(base_deal)[0] if is_pipeline else base_deal.signed_line) or 0.0)
 
     if override is not None and override.target_signed_line is not None:
@@ -402,21 +421,26 @@ def _project_existing_deal(
             continue
         lim_key, att_key = _layer_param_keys(node.node_type)
         p = dict(node.params)
-        b_lim = _opt_float(p.get(lim_key)) if lim_key else None
+        # A tower or a surplus has no single limit field: its own 100% figures, not the whole deal's.
+        own_limit, own_premium = layer_hundred(node) if lim_key is None else (None, None)
+        b_lim = _opt_float(p.get(lim_key)) if lim_key else own_limit
         b_lim_val = b_lim if b_lim is not None else float(base_deal.limit)
         b_att = _opt_float(p.get(att_key)) if att_key else None
-        b_prem_1x = _opt_float(p.get("depositPremium"))
+        b_prem_1x = own_premium if own_premium is not None else _opt_float(p.get("depositPremium"))
         if b_prem_1x is None:
             b_prem_1x = float(base_deal.deposit_premium)
         b_rol_pct = (b_prem_1x / b_lim_val * 100.0) if b_lim_val > 1e-9 else 0.0
         # The baseline line follows the one share rule, so the plan starts from the line every
         # other screen shows for this deal.
-        b_share = _opt_float(p.get("placedShare"))
-        if node.node_type != NodeType.CASCADING_TOWER:
-            b_share = layer_share(base_deal, node)[0]
+        is_tower = node.node_type == NodeType.CASCADING_TOWER
+        b_share = _opt_float(p.get("placedShare")) if is_tower else layer_share(base_deal, node)[0]
         b_share_val = b_share if b_share is not None else base_signed
-        if is_pipeline and b_share_val <= 1e-9 and base_signed > 0:
-            b_share_val = base_signed
+        # Share of the premium. It differs from the share of the limit only on an open tower
+        # whose tranches have different lines.
+        b_prem_share = b_share_val
+        if is_tower and is_open:
+            b_share_val, prem_100, prem_ours, _, _ = cascade_participation(node, base_signed, base_deal)
+            b_prem_share = prem_ours / prem_100 if prem_100 > 1e-9 else b_share_val
 
         lo = layer_ov_map.get(node.node_id)
         is_excluded = disposition == "NON_RENEWED" or bool(lo and lo.excluded)
@@ -436,6 +460,7 @@ def _project_existing_deal(
 
         p_prem_1x = round(p_lim_val * (p_rol_pct / 100.0), 6) if p_lim_val > 0 else round(b_prem_1x * (1.0 + eff_rate_pct / 100.0), 6)
 
+        stated_line = bool(lo and lo.placed_share is not None) or bool(override and override.target_signed_line is not None)
         if is_excluded:
             p_share_val = 0.0
         elif lo and lo.placed_share is not None:
@@ -444,6 +469,7 @@ def _project_existing_deal(
             p_share_val = proj_deal_signed
         else:
             p_share_val = min(1.0, max(0.0, b_share_val * eff_line_scale))
+        p_prem_share = p_share_val
 
         if lim_key and p_lim_val is not None:
             p[lim_key] = p_lim_val
@@ -458,6 +484,18 @@ def _project_existing_deal(
         p["depositPremium"] = p_prem_1x
         p["placedShare"] = p_share_val
         node.params = p
+        # The loss of a tower is priced tranche by tranche, so the line must be on each of them.
+        # A bound or planned tower whose line the plan does not change stays as stored.
+        if is_tower and not is_excluded:
+            if stated_line:
+                state_layer_line(node, p_share_val)
+            elif is_open or eff_line_scale != 1.0:
+                _scale_tranche_lines(base_deal, node, eff_line_scale)
+            p = node.params
+            if is_open and not stated_line:
+                p_share_val, prem_100, prem_ours, _, _ = cascade_participation(node, p_share_val)
+                p_prem_share = prem_ours / prem_100 if prem_100 > 1e-9 else p_share_val
+                p["placedShare"] = p_share_val
         node.label = smart_label(node.node_type, p, str(p.get("labelName") or node.label))
 
         if is_excluded:
@@ -465,8 +503,8 @@ def _project_existing_deal(
 
         b_our_l = b_lim_val * b_share_val
         p_our_l = 0.0 if is_excluded else (p_lim_val * p_share_val)
-        b_our_p = b_prem_1x * b_share_val
-        p_our_p = 0.0 if is_excluded else (p_prem_1x * p_share_val)
+        b_our_p = b_prem_1x * b_prem_share
+        p_our_p = 0.0 if is_excluded else (p_prem_1x * p_prem_share)
 
         base_our_limit += b_our_l
         proj_our_limit += p_our_l
@@ -542,6 +580,9 @@ def _project_existing_deal(
         )
         projected_out = projected
 
+    if is_open and layer_rows:
+        # Same average as the projected line, so a deal the plan does not change shows one line.
+        base_signed = sum(lr.baseline_share for lr in layer_rows) / len(layer_rows)
     b_rol_deal = (base_our_prem / base_our_limit * 100.0) if base_our_limit > 1e-9 else float(base_deal.rol * 100.0)
     p_rol_deal = (proj_our_prem / proj_our_limit * 100.0) if proj_our_limit > 1e-9 else 0.0
 
@@ -1237,7 +1278,8 @@ def _layer_structure(node_type: Any, params: dict[str, Any] | None, fallback: st
 
 
 def build_variance_layers(deal: ProgrammeDeal | None, planned: ProjectedDealRow | None) -> list[PlanDealLayerRow]:
-    """Layer rows on one our-share basis: signed line when bound, otherwise estimated signed line."""
+    """Layer rows on the one line rule (`our_share.layer_share`): the signed line when bound or planned,
+    otherwise the signed line, else the estimated one, else the written one."""
     hedge = is_hedge_direction(deal.direction) if deal is not None else bool(planned and planned.is_hedge)
     is_bound = deal is not None and deal.status in _BOUND_STATUSES
     plan_layers = list(planned.layers) if planned is not None else []
