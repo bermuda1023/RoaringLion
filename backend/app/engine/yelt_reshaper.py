@@ -11,8 +11,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Literal
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Literal
 import uuid
 
 import numpy as np
@@ -21,9 +21,10 @@ from pydantic import Field
 
 from app.engine.occurrences import OccurrenceIndex, build_occurrence_index, occurrence_index
 from app.engine.sim_generator import REGION_PERILS, YeltTable, rp_keys_for
-from app.engine.uplift_frequency import frequency_keep_mask, thin_losses_for_rules
+from app.engine.uplift_frequency import frequency_keep_mask
 from app.models.common import CamelModel
-from app.models.domain import CurvePoint, GraphSpec, UpliftRule
+from app.models.domain import CurvePoint, GraphSpec, UpliftRule, UpliftSet
+from app.models.enums import ViewOfRisk
 from app.services.lineage import canonical_hash
 
 
@@ -32,7 +33,7 @@ RESHA_RPS: tuple[int, ...] = (2, 5, 10, 25, 50, 100, 250, 500)
 
 class OepTargetPoint(CamelModel):
     return_period: float = Field(gt=1.0, le=10000.0)
-    target_loss: float = Field(ge=0.0)
+    target_loss: float = Field(ge=0.0, allow_inf_nan=False)
 
 
 class ReshapeCurveRow(CamelModel):
@@ -94,10 +95,10 @@ class YeltReshapeResponse(CamelModel):
 class LayerElTarget(CamelModel):
     """One occurrence layer the layer-EL fit should match, in $M."""
 
-    attachment: float = Field(ge=0.0)
-    limit: float = Field(gt=0.0)
+    attachment: float = Field(ge=0.0, allow_inf_nan=False)
+    limit: float = Field(gt=0.0, allow_inf_nan=False)
     reinstatements: float | None = None
-    target_el: float = Field(ge=0.0)
+    target_el: float = Field(ge=0.0, allow_inf_nan=False)
 
 
 class CalibrateUpliftRequest(CamelModel):
@@ -128,6 +129,18 @@ class CalibrateEpRow(CamelModel):
     proposed_adjusted_aep: float
 
 
+class CalibrateLayerRow(CamelModel):
+    """Expected loss of one requested layer, at 100%, before and after the proposed uplift."""
+
+    attachment: float
+    limit: float
+    reinstatements: float | None = None
+    unadjusted_el: float
+    # The requested target after the blend weight, which is what the fit aims for.
+    target_el: float
+    proposed_el: float
+
+
 class CalibrateUpliftResponse(CamelModel):
     programme_id: str
     peril: str
@@ -142,6 +155,11 @@ class CalibrateUpliftResponse(CamelModel):
     note: str = ""
     frequency_factor: float | None = None
     calibration_mode: Literal["OEP", "LAYER_EL"] = "OEP"
+    layer_preview: list[CalibrateLayerRow] = Field(default_factory=list)
+    # Amounts in the preview are in `currency` (the deal's). Curve thresholds are in
+    # `curve_currency` (the loss table's), because that is how an uplift rule is read.
+    currency: str | None = None
+    curve_currency: str | None = None
 
 
 def _matching_rp_ids(
@@ -163,7 +181,43 @@ def _matching_rp_ids(
         if str(rp).strip().upper().endswith(f"-{key}")
         or str(rp).strip().upper().startswith(f"{key}-")
     }
+    if matched:
+        return matched
+    # A client-defined region: a pair ("GULF-WS") or the region alone ("GULF") stands for the
+    # table keys the firm region map puts there, the same way a structure filter reads it.
+    from app.engine.slice_runner import _allowed_rp_keys_for_filter
+
+    for params in ({"regionPerils": [key]}, {"zones": [key]}):
+        named = _allowed_rp_keys_for_filter(params, {str(k) for k in keys})
+        if named:
+            return {idx for idx, rp in enumerate(keys) if str(rp) in named}
     return matched
+
+
+class ReshapeScopeError(ValueError):
+    """The reshape names a region-peril that has no losses on the table."""
+
+
+def _require_reshape_scope(yelt: YeltTable, region_peril_key: str) -> None:
+    """Refuse a reshape of a region-peril the table has no losses for.
+
+    Without this the reshape changes nothing and still saves a copy that looks reshaped.
+    """
+    keys = [str(k) for k in rp_keys_for(yelt)]
+    wanted = _matching_rp_ids(region_peril_key, rp_keys=keys)
+    if wanted is None:
+        return
+    present = {int(i) for i in np.unique(np.asarray(yelt.rp_ids))}
+    if wanted & present:
+        return
+    names = sorted(keys[i] for i in present if 0 <= i < len(keys))
+    shown = ", ".join(names[:30]) or "none"
+    if len(names) > 30:
+        shown += f" and {len(names) - 30} more"
+    raise ReshapeScopeError(
+        f"The loss table has no losses for {str(region_peril_key).strip()[:80]}, so there is nothing to reshape. "
+        f"Region-perils on this table: {shown}."
+    )
 
 
 def _oep_aep_by_trial(
@@ -319,6 +373,67 @@ def _occurrence_tag(t: np.ndarray, e: np.ndarray, d: np.ndarray) -> np.ndarray:
     return (e.astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) ^ (year_day * np.uint64(0xC2B2AE3D27D4EB4F))
 
 
+def _holds(blocks: list[np.ndarray], tags: np.ndarray) -> np.ndarray:
+    """True where a tag is in one of the sorted tag arrays."""
+    found = np.zeros(tags.size, dtype=bool)
+    for block in blocks:
+        if block.size:
+            found |= block[np.minimum(np.searchsorted(block, tags), block.size - 1)] == tags
+    return found
+
+
+def _free_slots(blocks: list[np.ndarray], tags: np.ndarray) -> np.ndarray:
+    """True where a clone may stay: its slot is free and no earlier clone in the list claims it."""
+    _, first_pos = np.unique(tags, return_index=True)
+    free = np.zeros(tags.size, dtype=bool)
+    free[first_pos] = True
+    return free & ~_holds(blocks, tags)
+
+
+def _move_to_free_days(
+    trials: np.ndarray,
+    events: np.ndarray,
+    clone_days: np.ndarray,
+    blocks: list[np.ndarray],
+) -> np.ndarray:
+    """Keep each clone's year and move it to the next day on which that year does not hold its event.
+
+    ``blocks`` are the sorted tags of the occurrences already there.
+    """
+    new_days = clone_days.astype(np.uint16).copy()
+    blocks = list(blocks)
+    pending = np.arange(int(trials.size))
+    for _ in range(366):
+        tags = _occurrence_tag(trials[pending], events[pending], new_days[pending])
+        free = _free_slots(blocks, tags)
+        blocks.append(np.sort(tags[free]))
+        pending = pending[~free]
+        if pending.size == 0:
+            break
+        new_days[pending] = new_days[pending] % 365 + 1
+    return new_days
+
+
+def _free_days_in_years(
+    trials: np.ndarray,
+    events: np.ndarray,
+    clone_days: np.ndarray,
+    t_ids: np.ndarray,
+    e_ids: np.ndarray,
+    days: np.ndarray,
+) -> np.ndarray:
+    """`_move_to_free_days` against a loss table: only the rows of the clones' own years matter."""
+    if trials.size == 0:
+        return clone_days.astype(np.uint16)
+    top = int(max(int(trials.max()), int(t_ids.max()) if t_ids.size else 0))
+    wanted = np.zeros(top + 1, dtype=bool)
+    wanted[trials] = True
+    near = wanted[t_ids]
+    return _move_to_free_days(
+        trials, events, clone_days, [np.sort(_occurrence_tag(t_ids[near], e_ids[near], days[near]))]
+    )
+
+
 def _place_clones(
     new_trials: np.ndarray,
     clone_events: np.ndarray,
@@ -332,50 +447,43 @@ def _place_clones(
 
     A clone that fell into a year which already holds the same event on the same day
     would be read as one bigger event, not as one more event. Such a clone gets a new
-    year from ``draw_years``. If a free year cannot be found (very few years), the clone
-    moves to the next free day, which makes it a separate occurrence by definition.
+    year from ``draw_years``. If a free year cannot be found (the event already sits on that
+    day in nearly every year), the clone moves to the next free day, which makes it a
+    separate occurrence by definition.
     """
     new_trials = new_trials.copy()
     new_days = clone_days.astype(np.uint16).copy()
-    n_clones = int(new_trials.size)
-    taken = np.sort(_occurrence_tag(t_ids, e_ids, days))
-    last = max(int(taken.size) - 1, 0)
-    tags = _occurrence_tag(new_trials, clone_events, new_days)
-    settled = np.zeros(n_clones, dtype=bool)
-    pending = np.arange(n_clones)
+    # Sorted tags of every slot in use: the table first, then the clones settled in each round.
+    blocks = [np.sort(_occurrence_tag(t_ids, e_ids, days))]
+    pending = np.arange(int(new_trials.size))
     for _ in range(40):
-        p_tags = tags[pending]
-        if taken.size:
-            clash = taken[np.minimum(np.searchsorted(taken, p_tags), last)] == p_tags
-        else:
-            clash = np.zeros(pending.size, dtype=bool)
-        if settled.any():
-            clash |= np.isin(p_tags, tags[settled])
-        # Among the clones still looking for a year, the first to claim a slot keeps it.
-        _, first_pos = np.unique(p_tags, return_index=True)
-        repeat = np.ones(pending.size, dtype=bool)
-        repeat[first_pos] = False
-        clash |= repeat
-        settled[pending[~clash]] = True
-        pending = pending[clash]
+        tags = _occurrence_tag(new_trials[pending], clone_events[pending], new_days[pending])
+        free = _free_slots(blocks, tags)
+        blocks.append(np.sort(tags[free]))
+        n_before = int(pending.size)
+        pending = pending[~free]
         if pending.size == 0:
             return new_trials, new_days
         new_trials[pending] = draw_years(int(pending.size))
-        tags[pending] = _occurrence_tag(new_trials[pending], clone_events[pending], new_days[pending])
-    # Not enough free years. Check exactly and move what still collides to a free day.
-    used = set(zip(t_ids.tolist(), e_ids.tolist(), days.tolist()))
-    used.update(
-        zip(new_trials[settled].tolist(), clone_events[settled].tolist(), new_days[settled].tolist())
+        if n_before > 1000 and n_before - int(pending.size) < 0.02 * n_before:
+            break  # Almost no free year is left for these events.
+    # Not enough free years: keep the year just drawn and move to a free day in it.
+    new_days[pending] = _move_to_free_days(
+        new_trials[pending], clone_events[pending], new_days[pending], blocks
     )
-    for pos in pending.tolist():
-        key = (int(new_trials[pos]), int(clone_events[pos]), int(new_days[pos]))
-        tries = 0
-        while key in used and tries < 365:
-            key = (key[0], key[1], key[2] % 365 + 1)
-            tries += 1
-        used.add(key)
-        new_days[pos] = key[2]
     return new_trials, new_days
+
+
+def _rows_of_groups(
+    occ_rows: np.ndarray,
+    occ_starts: np.ndarray,
+    occ_counts: np.ndarray,
+    picked: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(rows of the picked occurrences, one occurrence after the other; rows per occurrence)``."""
+    cnt = occ_counts[picked]
+    within = np.arange(int(cnt.sum()), dtype=np.int64) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+    return occ_rows[np.repeat(occ_starts[picked], cnt) + within], cnt
 
 
 def reshape_yelt_curve(
@@ -388,6 +496,7 @@ def reshape_yelt_curve(
     rng = np.random.default_rng(int(req.seed))
     n_trials = max(1, int(yelt.num_trials))
     yelt_keys = rp_keys_for(yelt)
+    _require_reshape_scope(yelt, req.region_peril_key)
     rp_filter = _matching_rp_ids(req.region_peril_key, rp_keys=yelt_keys)
 
     t_ids = np.asarray(yelt.trial_ids, dtype=np.uint32).copy()
@@ -519,9 +628,7 @@ def reshape_yelt_curve(
                     new_trials, new_days = _place_clones(
                         _draw_years(n_add), e_ids[first_row], days[first_row], t_ids, e_ids, days, _draw_years
                     )
-                    cnt = occ_counts[picked]
-                    within = np.arange(int(cnt.sum()), dtype=np.int64) - np.repeat(np.cumsum(cnt) - cnt, cnt)
-                    chosen = occ_rows[np.repeat(occ_starts[picked], cnt) + within]
+                    chosen, cnt = _rows_of_groups(occ_rows, occ_starts, occ_counts, picked)
                     t_ids = np.concatenate([t_ids, np.repeat(new_trials, cnt)])
                     e_ids = np.concatenate([e_ids, e_ids[chosen]])
                     days = np.concatenate([days, np.repeat(new_days, cnt)])
@@ -548,6 +655,8 @@ def reshape_yelt_curve(
                 notes.append(f"Thinned {n_drop:,} events ({req.frequency_factor:.2f}× frequency).")
 
     # 3. Two-way top-down OEP curve-shaping (handles both frequency injection AND thinning)
+    #    The unit is the occurrence (trial, event, day): its size is the total of its matching
+    #    rows, and all of those rows are cloned or dropped together.
     if req.oep_targets:
         ordered = sorted(req.oep_targets, key=lambda p: p.target_loss, reverse=True)
         window_high = float("inf")
@@ -555,31 +664,47 @@ def reshape_yelt_curve(
             window_low = float(pt.target_loss)
             target_prob = 1.0 / float(pt.return_period)
             m = _mask(rp_ids)
-            cur_oep, _ = _oep_aep_by_trial(
-                t_ids[m], losses[m], n_trials, event_ids=e_ids[m], day_of_year=days[m]
+            occ_rows, occ_starts, occ_counts = _occurrence_groups(t_ids, e_ids, days, np.flatnonzero(m))
+            occ_total = (
+                np.add.reduceat(losses[occ_rows], occ_starts) if occ_rows.size else np.zeros(0, dtype=np.float64)
             )
+            occ_first = occ_rows[occ_starts]
+            occ_trial = t_ids[occ_first].astype(np.int64)
+            cur_oep = np.zeros(n_trials, dtype=np.float64)
+            np.maximum.at(cur_oep, occ_trial - 1, occ_total)
             cur_count = int(np.sum(cur_oep > window_low))
             target_count = int(round(target_prob * n_trials))
             delta = target_count - cur_count
 
             if delta > 0:
                 # Inject real in-band events into quiet years (OEP < window_low)
-                band_idx = np.flatnonzero(m & (losses > window_low) & (losses <= window_high))
-                if band_idx.size == 0:
+                band_occ = np.flatnonzero((occ_total > window_low) & (occ_total <= window_high))
+                if band_occ.size == 0:
                     # Fallback: allow events >= window_low if upper band was sparse
-                    band_idx = np.flatnonzero(m & (losses > window_low))
+                    band_occ = np.flatnonzero(occ_total > window_low)
                 quiet_years = np.flatnonzero(cur_oep <= window_low) + 1  # 1-based trial_ids
-                if band_idx.size > 0 and quiet_years.size > 0:
-                    n_inj = min(delta, int(quiet_years.size))
+                n_inj = min(delta, int(quiet_years.size)) if band_occ.size else 0
+                if n_inj > 0:
                     picked_years = rng.choice(quiet_years, size=n_inj, replace=False).astype(np.uint32)
-                    picked_ev = rng.choice(band_idx, size=n_inj, replace=(n_inj > band_idx.size))
-                    t_ids = np.concatenate([t_ids, picked_years])
-                    e_ids = np.concatenate([e_ids, e_ids[picked_ev]])
-                    days = np.concatenate([days, days[picked_ev]])
-                    rp_ids = np.concatenate([rp_ids, rp_ids[picked_ev]])
-                    losses = np.concatenate([losses, losses[picked_ev]])
+                    picked_occ = rng.choice(band_occ, size=n_inj, replace=(n_inj > band_occ.size))
+                    first_row = occ_first[picked_occ]
+                    # The year may already hold this event on this day: then it goes on the next free day.
+                    new_days = _free_days_in_years(
+                        picked_years, e_ids[first_row], days[first_row], t_ids, e_ids, days
+                    )
+                    chosen, cnt = _rows_of_groups(occ_rows, occ_starts, occ_counts, picked_occ)
+                    t_ids = np.concatenate([t_ids, np.repeat(picked_years, cnt)])
+                    e_ids = np.concatenate([e_ids, e_ids[chosen]])
+                    days = np.concatenate([days, np.repeat(new_days, cnt)])
+                    rp_ids = np.concatenate([rp_ids, rp_ids[chosen]])
+                    losses = np.concatenate([losses, losses[chosen]])
                     notes.append(
                         f"1-in-{pt.return_period:g}yr ({window_low:g}): injected {n_inj:,} in-band events."
+                    )
+                if n_inj < delta:
+                    notes.append(
+                        f"1-in-{pt.return_period:g}yr ({window_low:g}): target not reached. "
+                        f"{cur_count + n_inj:,} of {target_count:,} years are above it; the table has no event to add."
                     )
             elif delta < 0:
                 # Thin excess in-band events from years whose OEP sits in (window_low, window_high]
@@ -587,10 +712,13 @@ def reshape_yelt_curve(
                 cand_years = np.flatnonzero((cur_oep > window_low) & (cur_oep <= window_high)) + 1
                 if cand_years.size > 0:
                     n_rm_yrs = min(n_thin, int(cand_years.size))
-                    rm_years = set(rng.choice(cand_years, size=n_rm_yrs, replace=False).tolist())
-                    keep_mask = ~(
-                        m & (losses > window_low) & (losses <= window_high) & np.isin(t_ids, list(rm_years))
-                    )
+                    drop_year = np.zeros(n_trials + 1, dtype=bool)
+                    drop_year[rng.choice(cand_years, size=n_rm_yrs, replace=False)] = True
+                    # The largest event of these years is at most window_high, so this drops every
+                    # event above window_low and each of these years ends at or below it.
+                    drop_occ = (occ_total > window_low) & drop_year[occ_trial]
+                    keep_mask = np.ones(losses.shape[0], dtype=bool)
+                    keep_mask[occ_rows[np.repeat(drop_occ, occ_counts)]] = False
                     t_ids, e_ids, days, rp_ids, losses = (
                         t_ids[keep_mask],
                         e_ids[keep_mask],
@@ -631,10 +759,11 @@ def reshape_yelt_curve(
                 n_inj = min(delta, int(cand_yrs.size))
                 if n_inj > 0:
                     picked_yrs = cand_yrs[:n_inj]
-                    m_losses = losses[m_idx]
-                    s_ord = np.argsort(m_losses)
-                    s_idx = m_idx[s_ord]
-                    s_vals = m_losses[s_ord]
+                    # The pool is the matching occurrences, by total size.
+                    occ_rows, occ_starts, occ_counts = _occurrence_groups(t_ids, e_ids, days, m_idx)
+                    occ_total = np.add.reduceat(losses[occ_rows], occ_starts)
+                    s_idx = np.argsort(occ_total)
+                    s_vals = occ_total[s_idx]
                     n_pool = int(s_vals.size)
                     top_start = max(0, int(n_pool * 0.75))
 
@@ -661,17 +790,22 @@ def reshape_yelt_curve(
                                 pick = int(s_idx[rng.integers(top_start, n_pool)])
                                 inj_t.append(int(yr))
                                 inj_ev.append(pick)
-                                acc += float(losses[pick])
+                                acc += float(occ_total[pick])
                                 if acc > aep_low:
                                     break
                     if inj_ev:
                         ev_arr = np.asarray(inj_ev, dtype=np.int64)
                         t_arr = np.asarray(inj_t, dtype=np.uint32)
-                        t_ids = np.concatenate([t_ids, t_arr])
-                        e_ids = np.concatenate([e_ids, e_ids[ev_arr]])
-                        days = np.concatenate([days, days[ev_arr]])
-                        rp_ids = np.concatenate([rp_ids, rp_ids[ev_arr]])
-                        losses = np.concatenate([losses, losses[ev_arr]])
+                        first_row = occ_rows[occ_starts[ev_arr]]
+                        new_days = _free_days_in_years(
+                            t_arr, e_ids[first_row], days[first_row], t_ids, e_ids, days
+                        )
+                        chosen, cnt = _rows_of_groups(occ_rows, occ_starts, occ_counts, ev_arr)
+                        t_ids = np.concatenate([t_ids, np.repeat(t_arr, cnt)])
+                        e_ids = np.concatenate([e_ids, e_ids[chosen]])
+                        days = np.concatenate([days, np.repeat(new_days, cnt)])
+                        rp_ids = np.concatenate([rp_ids, rp_ids[chosen]])
+                        losses = np.concatenate([losses, losses[chosen]])
                         notes.append(
                             f"AEP 1-in-{pt.return_period:g}yr ({aep_low:g}): boosted {n_inj:,} years (+{ev_arr.size:,} events)."
                         )
@@ -791,39 +925,69 @@ def reshape_yelt_curve(
     return new_table, resp
 
 
-def _interpolate_curve_vec(losses: np.ndarray, pts: list[CurvePoint]) -> np.ndarray:
-    if not pts or losses.size == 0:
-        return np.ones_like(losses, dtype=np.float64)
-    xs = np.array([float(p.loss_threshold) for p in pts], dtype=np.float64)
-    ys = np.array([float(p.factor) for p in pts], dtype=np.float64)
-    return np.interp(losses, xs, ys)
+def table_to_deal_rate(programme: Any, yelt: YeltTable) -> float:
+    """Number that turns an amount of the loss table into the currency the layers are written in.
+
+    It is the rate pricing uses: the automatic plan rate, or the rate of the graph's own FX
+    nodes when those do the whole conversion.
+    """
+    from app.engine.slice_runner import _fx_explicit_only, _fx_node_plans, _programme_fx_rate, _table_currency
+    from app.services.currency import CurrencyError, fx_rate_between
+
+    rate, _tag = _programme_fx_rate(programme, yelt)
+    if not _fx_explicit_only(programme.graph):
+        return float(rate)
+    node_rates = {float(plan["multiplier"]) for plan in _fx_node_plans(programme, yelt).values() if plan["wired"]}
+    if len(node_rates) == 1:
+        return node_rates.pop()
+    try:
+        return float(fx_rate_between(_table_currency(yelt), programme.currency))
+    except ValueError as exc:
+        raise CurrencyError(str(exc)) from exc
 
 
-def _apply_rules_preview(
-    losses: np.ndarray,
-    rp_ids: np.ndarray,
-    rules: list[Any],
-    event_ids: np.ndarray | None = None,
-    rp_keys: list[str] | tuple[str, ...] | None = None,
-) -> np.ndarray:
-    out = losses.astype(np.float64).copy()
-    for r in rules:
-        key = str(getattr(r, "region_peril_key", "ALL") or "ALL").upper()
-        if key == "ALL":
-            mask = out > 0
-        else:
-            rp_set = _matching_rp_ids(key, rp_keys=rp_keys)
-            mask = (out > 0) & np.isin(rp_ids, list(rp_set or set()))
-        if not np.any(mask):
-            continue
-        flat = float(getattr(r, "flat_severity_factor", 1.0) or 1.0)
-        add = float(getattr(r, "additive_load", 0.0) or 0.0)
-        c_pts = list(getattr(r, "curve_points", None) or [])
-        cf = _interpolate_curve_vec(out[mask], c_pts)
-        out[mask] = np.maximum(0.0, out[mask] * flat * cf + add)
-    if event_ids is not None:
-        out = thin_losses_for_rules(out, event_ids, rp_ids, rules, rp_keys=rp_keys)
-    return out
+def _priced_rows(yelt: YeltTable, rules: list[Any], model_vendor: str | None) -> np.ndarray:
+    """Losses of the ADJUSTED view under these rules, from the same code that prices a deal."""
+    from app.engine.slice_runner import apply_deal_view
+
+    if not rules:
+        return np.asarray(yelt.losses, dtype=np.float64)
+    uplift = UpliftSet(uplift_set_id="calibration", name="calibration", rules=list(rules))
+    return np.asarray(
+        apply_deal_view(yelt, uplift, ViewOfRisk.ADJUSTED, model_vendor=model_vendor), dtype=np.float64
+    )
+
+
+def _rows_before_curve(
+    yelt: YeltTable,
+    rules: list[UpliftRule],
+    new_rules: list[UpliftRule],
+    model_vendor: str | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """What the calibrated curve will work on, per loss row: ``(amount, size)``.
+
+    ``rules`` is the set that will be saved and ``new_rules`` the calibrated ones in it.
+    ``amount`` is the row under every other rule of the set. ``size`` is the total of the
+    row's occurrence, across all region-perils, as it stands before any curve rule of the set
+    is applied. Every curve rule of one set reads that same size, so they do not compound.
+    The adjusted row is ``amount * curve(size)``.
+    """
+    from app.engine.slice_runner import _rules_for_vendor
+
+    fresh = {id(rule) for rule in new_rules}
+    effective = _rules_for_vendor(rules, model_vendor)
+    others = [rule for rule in effective if id(rule) not in fresh]
+    amount = np.maximum(_priced_rows(yelt, others, model_vendor), 0.0)
+    before: list[UpliftRule] = []
+    for rule in effective:
+        if rule.curve_points:
+            break
+        # Frequency thinning comes after the rules, so it does not change a size.
+        before.append(rule.model_copy(update={"frequency_factor": None}))
+    one_vendor = replace(yelt, peril_vendor_map=None)
+    sized = np.maximum(_priced_rows(one_vendor, before, model_vendor), 0.0)
+    occ = occurrence_index(yelt.trial_ids, yelt.event_ids, yelt.day_of_year)
+    return amount, occ.per_row(occ.totals(sized))
 
 
 def structure_in_scope_keys(graph: GraphSpec, source_pairs: set[str]) -> set[str] | None:
@@ -1031,8 +1195,12 @@ def _occurrence_layer_el(
     return float(annual.sum()) / float(num_trials)
 
 
+_MIN_FACTOR, _MAX_FACTOR = 0.2, 5.0
+_MAX_THRESHOLD = 1_000_000.0  # CurvePoint's own limit
+
+
 def _calibration_knots(layers: list[LayerElTarget]) -> list[float]:
-    knots = sorted({round(max(0.0, float(layer.attachment)), 3) for layer in layers})
+    knots = sorted({min(round(max(0.0, float(layer.attachment)), 3), _MAX_THRESHOLD) for layer in layers})
     if not knots:
         return [0.0]
     if len(knots) <= 8:
@@ -1043,12 +1211,176 @@ def _calibration_knots(layers: list[LayerElTarget]) -> list[float]:
     return [knots[i] for i in sorted(keep)]
 
 
+def _knots_on_size(knots: list[float], amount: np.ndarray, size: np.ndarray) -> list[float]:
+    """Where the knots sit on the size the curve is read at.
+
+    The knots start as layer attachments, which are amounts of the fitted rows. When those rows
+    are the whole occurrence the two are the same. When they are a part of it (one state of a
+    wide event), the curve is read at the larger total, so each knot moves to the size that as
+    many occurrences exceed as exceed the attachment.
+    """
+    lossy = amount > 0.0
+    if not lossy.any() or np.allclose(amount[lossy], size[lossy], rtol=1e-9, atol=0.0):
+        return knots
+    by_amount = np.sort(amount[lossy])
+    by_size = np.sort(size[lossy])
+    out: list[float] = []
+    for knot in knots:
+        at = int(np.searchsorted(by_amount, knot, side="right"))
+        if at == 0:
+            moved = 0.0 if knot <= 0.0 else float(by_size[0])
+        elif at >= by_amount.size:
+            moved = float(by_size[-1]) * knot / float(by_amount[-1])
+        else:
+            moved = float(by_size[at])
+        moved = round(moved, 3)
+        if out and moved <= out[-1]:
+            moved = round(out[-1] + 0.001, 3)
+        out.append(min(moved, _MAX_THRESHOLD))
+    return out
+
+
 def _knot_index(knots: list[float], attachment: float) -> int:
     chosen = 0
     for index, threshold in enumerate(knots):
-        if threshold <= attachment + 1e-6:
+        # A knot is its attachment rounded to three decimals, so it can sit just above it.
+        if threshold <= attachment + 1e-3:
             chosen = index
     return chosen
+
+
+def _solve_knot_factors(
+    start: np.ndarray,
+    results: Callable[[np.ndarray], np.ndarray],
+    targets: np.ndarray,
+) -> np.ndarray:
+    """Factors, one per knot, for which ``results(factors)`` meets ``targets`` (one per knot).
+
+    The knots act on each other: an event between two knots reads both factors, and a raised
+    event can climb into the next layer. So all factors are solved together (damped
+    Gauss-Newton on the relative misses, in log factors, inside the allowed range). Where the
+    results do not react to a small change (every event above the layer, say) that has no
+    direction to follow, so each knot is then bisected in turn and the joint solve runs again.
+    A target that is out of reach leaves its factor at the limit, and the rest are solved
+    without it.
+    """
+    lo, hi = float(np.log(_MIN_FACTOR)), float(np.log(_MAX_FACTOR))
+    scale = np.maximum(np.abs(targets), 1e-9)
+
+    def miss(x: np.ndarray) -> np.ndarray:
+        return (results(np.exp(x)) - targets) / scale
+
+    def solve(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        x = np.where(too_high, hi, np.where(too_low, lo, x))
+        r = miss(x)
+        live = ~(too_high | too_low)
+        while live.any() and _worst(r, live) > 1e-3:
+            x, r = _joint_solve(x, r, live, miss, lo, hi)
+            at_limit = (x <= lo + 1e-9) | (x >= hi - 1e-9)
+            stuck = live & at_limit & (np.abs(r) > 1e-3)
+            if not stuck.any() or not (live & ~stuck).any():
+                break
+            live &= ~stuck
+        return x, r, live
+
+    x = np.clip(np.log(start), lo, hi)
+    too_high = too_low = np.zeros(x.size, dtype=bool)
+    x, r, live = solve(x)
+    if _worst(r, np.ones(x.size, dtype=bool)) > 1e-3:
+        # No result can be above what every factor at its largest gives, or below the smallest.
+        too_high = miss(np.full(x.size, hi)) < -1e-3
+        too_low = miss(np.full(x.size, lo)) > 1e-3
+        if (too_high | too_low).any():
+            x, r, live = solve(np.clip(np.log(start), lo, hi))
+    if live.any() and _worst(r, live) > 1e-3:
+        x2, r2, _live = solve(_bisect_each(x, miss, lo, hi))
+        if float(np.sum(r2**2)) < float(np.sum(r**2)):
+            x = x2
+    return np.exp(x)
+
+
+def _worst(r: np.ndarray, live: np.ndarray) -> float:
+    return float(np.max(np.abs(r[live])))
+
+
+def _bisect_each(x: np.ndarray, miss: Callable[[np.ndarray], np.ndarray], lo: float, hi: float) -> np.ndarray:
+    """One knot at a time, largest first. A result never falls when its factor rises.
+
+    With one knot this is the answer. With several it is a better place to start from.
+    """
+    x = x.copy()
+    for k in range(x.size - 1, -1, -1):
+        a, b = lo, hi
+        for _step in range(18 if x.size == 1 else 10):
+            x[k] = (a + b) / 2.0
+            gap = float(miss(x)[k])
+            if abs(gap) <= 1e-6:
+                break
+            if gap > 0:
+                b = float(x[k])
+            else:
+                a = float(x[k])
+    return x
+
+
+def _joint_solve(
+    x: np.ndarray,
+    r: np.ndarray,
+    live: np.ndarray,
+    miss: Callable[[np.ndarray], np.ndarray],
+    lo: float,
+    hi: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Damped Gauss-Newton on the live knots. Never returns a worse fit than it was given."""
+    damping = 1e-3
+    for _step in range(30):
+        if _worst(r, live) <= 1e-5:
+            break
+        slope = np.zeros((x.size, x.size), dtype=np.float64)
+        for k in np.flatnonzero(live):
+            h = 1e-3 if x[k] + 1e-3 <= hi else -1e-3
+            probe = x.copy()
+            probe[k] += h
+            slope[:, k] = (miss(probe) - r) / h
+        part = slope[live]
+        grad = part.T @ r[live]
+        # A factor at its limit that would only be pushed further out does not take part.
+        free = live & ~(((x <= lo + 1e-9) & (grad > 0)) | ((x >= hi - 1e-9) & (grad < 0)))
+        if not free.any() or float(np.max(np.abs(grad[free]))) <= 1e-12:
+            break
+        part = part[:, free]
+        normal = part.T @ part
+        diag = np.diag(normal) + 1e-9
+        improved = False
+        while damping <= 1e6:
+            step = np.linalg.solve(normal + damping * np.diag(diag), -grad[free])
+            trial = x.copy()
+            trial[free] = np.clip(x[free] + np.clip(step, -1.0, 1.0), lo, hi)
+            r_trial = miss(trial)
+            if float(np.sum(r_trial[live] ** 2)) < float(np.sum(r[live] ** 2)) * (1.0 - 1e-3):
+                x, r, improved = trial, r_trial, True
+                damping = max(damping / 5.0, 1e-9)
+                break
+            damping *= 5.0
+        if not improved:
+            break
+    return x, r
+
+
+def _curve_from_knots(knots: list[float], factors: np.ndarray) -> list[CurvePoint]:
+    points: list[CurvePoint] = []
+    seen: set[float] = set()
+    for threshold, factor in zip(knots, factors):
+        thr = round(float(threshold), 3)
+        if thr in seen:
+            continue
+        seen.add(thr)
+        points.append(
+            CurvePoint(
+                loss_threshold=thr, factor=round(max(_MIN_FACTOR, min(_MAX_FACTOR, float(factor))), 4)
+            )
+        )
+    return points
 
 
 def _fit_layer_el_curve(
@@ -1061,8 +1393,17 @@ def _fit_layer_el_curve(
     annual_frequency_lambda: float | None,
     threshold_m: float | None,
     day_of_year: np.ndarray | None = None,
+    *,
+    amounts: np.ndarray | None = None,
+    sizes: np.ndarray | None = None,
 ) -> tuple[list[CurvePoint], float | None]:
     """Fit a short severity curve so layer expected loss meets the blended target.
+
+    Everything is per occurrence (trial, event, day), the way the priced view reads a curve:
+    the factor is read once at the occurrence's size and applies to all of its rows.
+    ``losses`` are the unadjusted rows (the blend starts from their layer expected loss).
+    ``amounts`` and ``sizes`` come from `_rows_before_curve`; left out, they are the losses
+    themselves and the occurrence totals of ``losses``.
 
     When a layer attaches below the Pareto threshold, event frequency is thinned
     toward the fitted lambda. The factor cannot exceed 1, because an uplift
@@ -1073,24 +1414,45 @@ def _fit_layer_el_curve(
         return [], None
 
     knots = _calibration_knots(usable)
-    factors = np.ones(len(knots), dtype=np.float64)
     w = max(0.0, min(1.0, float(blend_weight)))
+
+    # One entry per occurrence from here on, so each search step is cheap.
+    occ = occurrence_index(trial_ids, event_ids, day_of_year)
+    base_occ = occ.totals(losses)
+    amount_occ = base_occ if amounts is None else occ.totals(amounts)
+    amount_occ = np.maximum(amount_occ, 0.0)
+    if occ.is_plain:
+        occ_event = event_ids
+        size_occ = amount_occ if sizes is None else np.asarray(sizes, dtype=np.float64)
+    else:
+        occ_event = np.empty(occ.n_occ, dtype=event_ids.dtype)
+        occ_event[occ.row_occ] = event_ids
+        if sizes is None:
+            size_occ = np.maximum(base_occ, 0.0)
+        else:
+            # Every row of an occurrence carries the same size.
+            size_occ = np.empty(occ.n_occ, dtype=np.float64)
+            size_occ[occ.row_occ] = sizes
+    occ_trials = occ.occ_trial + 1
+
     freq = 1.0
     below_threshold = threshold_m is not None and any(float(layer.attachment) + 1e-9 < float(threshold_m) for layer in usable)
     if below_threshold and annual_frequency_lambda is not None and float(annual_frequency_lambda) > 0 and num_trials > 0:
-        rate = float(losses.shape[0]) / float(num_trials)
+        # Events a year: occurrences with a loss, not loss-table rows.
+        rate = float(np.count_nonzero(base_occ > 0.0)) / float(num_trials)
         if rate > 1e-12:
-            raw = max(0.05, min(1.0, float(annual_frequency_lambda) / rate))
-            freq = 1.0 + w * (raw - 1.0)
+            raw_freq = max(0.05, min(1.0, float(annual_frequency_lambda) / rate))
+            freq = 1.0 + w * (raw_freq - 1.0)
+    if freq < 0.999:
+        amount_occ = np.where(frequency_keep_mask(occ_event, freq), amount_occ, 0.0)
 
-    keep = frequency_keep_mask(event_ids, freq) if freq < 0.999 else None
-    # Group the table into occurrences once; every layer and every search step reuses it.
-    occ = (
-        occurrence_index(trial_ids, event_ids, day_of_year)
-        if event_ids is not None and event_ids.size == losses.size and losses.size > 1
-        else None
-    )
-    n_events = int(losses.shape[0]) if occ is None or occ.is_plain else occ.n_occ
+    # An occurrence that cannot reach the lowest layer even at the largest factor adds nothing.
+    lowest = min(float(layer.attachment) for layer in usable)
+    curve_at = _knots_on_size(knots, amount_occ, size_occ)
+    near = (amount_occ * _MAX_FACTOR > lowest) | (base_occ > lowest)
+    base_occ, amount_occ, size_occ, occ_trials = base_occ[near], amount_occ[near], size_occ[near], occ_trials[near]
+
+    n_events = int(amount_occ.shape[0])
     raw = np.empty(n_events, dtype=np.float64)
     annual = np.empty(num_trials, dtype=np.float64)
     idx = np.empty(n_events, dtype=np.int64)
@@ -1100,13 +1462,11 @@ def _fit_layer_el_curve(
     def el_of(source: np.ndarray, layer: LayerElTarget) -> float:
         return _occurrence_layer_el(
             source,
-            trial_ids,
+            occ_trials,
             num_trials,
             layer.attachment,
             layer.limit,
             layer.reinstatements,
-            event_ids=event_ids,
-            occ=occ,
             raw=raw,
             annual=annual,
             idx=idx,
@@ -1114,52 +1474,94 @@ def _fit_layer_el_curve(
             valid_hi=valid_hi,
         )
 
-    base = [el_of(losses, layer) for layer in usable]
+    base = [el_of(base_occ, layer) for layer in usable]
     targets = [(1.0 - w) * base_el + w * float(layer.target_el) for base_el, layer in zip(base, usable)]
     owners: list[list[int]] = [[] for _ in knots]
     for index, layer in enumerate(usable):
         owners[_knot_index(knots, float(layer.attachment))].append(index)
 
-    work = np.empty_like(losses)
+    def layer_el_by_knot(values: np.ndarray) -> np.ndarray:
+        work = amount_occ * np.interp(size_occ, curve_at, values)
+        return np.array([sum(el_of(work, usable[i]) for i in owned) for owned in owners], dtype=np.float64)
 
-    def el_at(layer: LayerElTarget) -> float:
-        return el_of(work, layer)
-
-    def paint(values: np.ndarray) -> None:
-        np.multiply(losses, np.interp(losses, knots, values), out=work)
-        np.maximum(work, 0.0, out=work)
-        if keep is not None:
-            work[~keep] = 0.0
-
-    for _ in range(2):
-        for knot_i in range(len(knots) - 1, -1, -1):
-            controlled = owners[knot_i]
-            if not controlled:
-                continue
-            lo, hi = 0.2, 5.0
-            for _step in range(10):
-                mid = (lo + hi) / 2.0
-                factors[knot_i] = mid
-                paint(factors)
-                error = 0.0
-                for layer_i in controlled:
-                    error += el_at(usable[layer_i]) - targets[layer_i]
-                if error > 0:
-                    hi = mid
-                else:
-                    lo = mid
-            factors[knot_i] = (lo + hi) / 2.0
-
-    points: list[CurvePoint] = []
-    seen: set[float] = set()
-    for threshold, factor in zip(knots, factors):
-        thr = round(float(threshold), 3)
-        if thr in seen:
-            continue
-        seen.add(thr)
-        points.append(CurvePoint(loss_threshold=thr, factor=round(max(0.2, min(5.0, float(factor))), 4)))
+    wanted = np.array([sum(targets[i] for i in owned) for owned in owners], dtype=np.float64)
+    factors = _solve_knot_factors(np.ones(len(knots), dtype=np.float64), layer_el_by_knot, wanted)
     stored_freq = round(freq, 4) if freq < 0.999 else None
-    return points, stored_freq
+    return _curve_from_knots(curve_at, factors), stored_freq
+
+
+def _fit_oep_curve(
+    trial_ids: np.ndarray,
+    event_ids: np.ndarray,
+    day_of_year: np.ndarray,
+    num_trials: int,
+    targets: list[OepTargetPoint],
+    blend_weight: float,
+    unadjusted_oep: np.ndarray,
+    amounts: np.ndarray,
+    sizes: np.ndarray,
+) -> list[CurvePoint]:
+    """Severity curve that moves the OEP of the fitted rows to the blended targets.
+
+    One knot per return period, at the occurrence size found there. When the fitted rows are
+    whole occurrences and no other rule moves them, target / model is already the answer. When
+    they are part of an occurrence, the factor is read at a larger size than the amount it
+    multiplies, and the factors are solved for.
+    """
+    occ = occurrence_index(trial_ids, event_ids, day_of_year)
+    amount_occ = occ.totals(amounts)
+    size_occ = np.empty(occ.n_occ, dtype=np.float64)
+    if occ.is_plain:
+        size_occ[:] = sizes
+    else:
+        size_occ[occ.row_occ] = sizes
+    occ_t = occ.occ_trial
+
+    def oep_by_trial(values: np.ndarray) -> np.ndarray:
+        out = np.zeros(num_trials, dtype=np.float64)
+        if values.size:
+            np.maximum.at(out, occ_t, values)
+        return out
+
+    amount_oep = oep_by_trial(amount_occ)
+    size_oep = oep_by_trial(np.where(amount_occ > 0.0, size_occ, 0.0))
+    knots: list[float] = []
+    wanted: list[float] = []
+    periods: list[float] = []
+    start: list[float] = []
+    for pt in sorted(targets, key=lambda p: p.return_period):
+        model_val = _rp_value(amount_oep, pt.return_period)
+        if model_val <= 1e-4:
+            continue
+        thr = min(round(_rp_value(size_oep, pt.return_period), 3), _MAX_THRESHOLD)
+        if knots and thr <= knots[-1]:
+            continue
+        target = (1.0 - blend_weight) * _rp_value(unadjusted_oep, pt.return_period) + blend_weight * float(
+            pt.target_loss
+        )
+        knots.append(thr)
+        wanted.append(target)
+        periods.append(float(pt.return_period))
+        start.append(round(max(_MIN_FACTOR, min(_MAX_FACTOR, target / model_val)), 4))
+    if not knots:
+        return []
+    factors = np.array(start, dtype=np.float64)
+
+    # The year at the shortest return period never falls below its amount at the smallest factor,
+    # so an occurrence below that even at the largest factor never matters.
+    near = amount_occ * _MAX_FACTOR >= _MIN_FACTOR * _rp_value(amount_oep, min(periods))
+    amount_occ, size_occ, occ_t = amount_occ[near], size_occ[near], occ_t[near]
+    # Position of each return period in the sorted years, as in `_rp_value`.
+    at = [num_trials - max(1, min(num_trials, int(round(num_trials / rp)))) for rp in periods]
+
+    def oep_at_knots(values: np.ndarray) -> np.ndarray:
+        by_trial = oep_by_trial(amount_occ * np.interp(size_occ, knots, values))
+        return np.partition(by_trial, sorted(set(at)))[at]
+
+    goal = np.array(wanted, dtype=np.float64)
+    if np.any(np.abs(oep_at_knots(factors) - goal) > 1e-3 * np.maximum(goal, 1e-9)):
+        factors = _solve_knot_factors(factors, oep_at_knots, goal)
+    return _curve_from_knots(knots, factors)
 
 
 @dataclass
@@ -1172,6 +1574,7 @@ class CalibrationFit:
     proposed_adjusted_aal: float
     frequency_factor: float | None
     calibration_mode: Literal["OEP", "LAYER_EL"]
+    layer_preview: list[CalibrateLayerRow] = field(default_factory=list)
 
 
 def calibrate_uplift_curve(
@@ -1187,12 +1590,40 @@ def calibrate_uplift_curve(
     layers: list[LayerElTarget] | None = None,
     annual_frequency_lambda: float | None = None,
     threshold_m: float | None = None,
+    model_vendor: str | None = None,
+    rule_vendor: str | None = None,
+    fx_rate: float = 1.0,
 ) -> CalibrationFit:
     """Piecewise severity curve and an EP preview, scoped to the given region-perils.
 
     ``region_peril_keys`` limits the events that are fitted. None keeps the
     peril-wide match used before structure filters were applied.
+
+    The preview is the priced ADJUSTED view itself: the rules that would be saved
+    (``current_rules`` with the calibrated keys replaced) run through `apply_deal_view`.
+    ``model_vendor`` is the vendor the deal is priced under and ``rule_vendor`` the vendor the
+    new rules are saved for (None = all).
+
+    Targets, layers, threshold and the preview are in the deal's currency. ``fx_rate`` turns a
+    loss-table amount into it. The curve is fitted and returned in the table's currency,
+    because that is how an uplift rule is read.
     """
+    fx = float(fx_rate)
+    asked_targets = list(target_rp_curve)
+    asked_layers = list(layers or [])
+    if abs(fx - 1.0) > 1e-12:
+        target_rp_curve = [p.model_copy(update={"target_loss": p.target_loss / fx}) for p in asked_targets]
+        layers = [
+            layer.model_copy(
+                update={
+                    "attachment": layer.attachment / fx,
+                    "limit": layer.limit / fx,
+                    "target_el": layer.target_el / fx,
+                }
+            )
+            for layer in asked_layers
+        ]
+        threshold_m = None if threshold_m is None else threshold_m / fx
     yelt_keys = rp_keys_for(yelt)
     key_to_id = {str(k).strip().upper(): idx for idx, k in enumerate(yelt_keys)}
     if region_peril_keys is not None:
@@ -1210,7 +1641,6 @@ def calibrate_uplift_curve(
 
     n_trials = max(1, int(yelt.num_trials))
     t_sub = yelt.trial_ids[mask]
-    rp_sub = yelt.rp_ids[mask]
     e_sub = yelt.event_ids[mask]
     d_sub = yelt.day_of_year[mask]
     l_unadj = np.asarray(yelt.losses[mask], dtype=np.float64)
@@ -1218,59 +1648,57 @@ def calibrate_uplift_curve(
     unadj_oep_vec, unadj_aep_vec = _oep_aep_by_trial(t_sub, l_unadj, n_trials, event_ids=e_sub, day_of_year=d_sub)
     unadj_aal = float(np.sum(l_unadj)) / float(n_trials)
 
-    l_cur = _apply_rules_preview(l_unadj, rp_sub, list(current_rules or []), e_sub, rp_keys=yelt_keys)
+    rules_now = list(current_rules or [])
+    l_cur = _priced_rows(yelt, rules_now, model_vendor)[mask]
     cur_oep_vec, cur_aep_vec = _oep_aep_by_trial(t_sub, l_cur, n_trials, event_ids=e_sub, day_of_year=d_sub)
     cur_aal = float(np.sum(l_cur)) / float(n_trials)
 
     w = max(0.0, min(1.0, float(blend_weight_pct) / 100.0))
-    target_by_rp = {int(round(p.return_period)): float(p.target_loss) for p in target_rp_curve}
+    target_by_rp = {int(round(p.return_period)): float(p.target_loss) for p in asked_targets}
     layer_targets = list(layers or [])
     mode_used: Literal["OEP", "LAYER_EL"] = "OEP"
     freq_factor: float | None = None
     dedup: list[CurvePoint] = []
 
-    if reset_to_unadjusted:
-        l_prop = l_unadj.copy()
-    elif calibration_mode == "LAYER_EL" and layer_targets:
-        mode_used = "LAYER_EL"
-        dedup, freq_factor = _fit_layer_el_curve(
-            l_unadj,
-            t_sub,
-            e_sub,
-            n_trials,
-            layer_targets,
-            w,
-            annual_frequency_lambda,
-            threshold_m,
-            day_of_year=d_sub,
+    def rules_with(points: list[CurvePoint]) -> list[UpliftRule]:
+        return uplift_rules_for_calibration(
+            rules_now,
+            matched_rps,
+            points,
+            reset=reset_to_unadjusted,
+            calibration_source="PARETO",
+            calibration_mode=mode_used,
+            frequency_factor=freq_factor,
+            model_vendor=rule_vendor,
         )
-        if dedup:
-            l_prop = np.maximum(0.0, l_unadj * _interpolate_curve_vec(l_unadj, dedup))
-            if freq_factor is not None and freq_factor < 0.999:
-                keep = frequency_keep_mask(e_sub, freq_factor)
-                l_prop = l_prop.copy()
-                l_prop[~keep] = 0.0
-        else:
-            l_prop = l_unadj.copy()
-    else:
-        raw_pts: list[tuple[float, float]] = []
-        for pt in sorted(target_rp_curve, key=lambda p: p.return_period):
-            model_val = _rp_value(unadj_oep_vec, pt.return_period)
-            if model_val <= 1e-4:
-                continue
-            target_val = (1.0 - w) * model_val + w * float(pt.target_loss)
-            factor = max(0.2, min(5.0, target_val / model_val))
-            raw_pts.append((round(model_val, 3), round(factor, 4)))
 
-        seen_thr: set[float] = set()
-        for thr, fac in sorted(raw_pts, key=lambda x: x[0]):
-            if thr not in seen_thr:
-                seen_thr.add(thr)
-                dedup.append(CurvePoint(loss_threshold=thr, factor=fac))
-        if dedup:
-            l_prop = np.maximum(0.0, l_unadj * _interpolate_curve_vec(l_unadj, dedup))
+    if not reset_to_unadjusted and l_unadj.size:
+        # A flat curve stands in for the one to fit, to see what the rest of the set does.
+        trial_set = rules_with([CurvePoint(loss_threshold=0.0, factor=1.0)])
+        amount_all, size_all = _rows_before_curve(
+            yelt, trial_set, trial_set[len(trial_set) - len(matched_rps) :], model_vendor
+        )
+        amounts, sizes = amount_all[mask], size_all[mask]
+        if calibration_mode == "LAYER_EL" and layer_targets:
+            mode_used = "LAYER_EL"
+            dedup, freq_factor = _fit_layer_el_curve(
+                l_unadj,
+                t_sub,
+                e_sub,
+                n_trials,
+                layer_targets,
+                w,
+                annual_frequency_lambda,
+                threshold_m,
+                day_of_year=d_sub,
+                amounts=amounts,
+                sizes=sizes,
+            )
         else:
-            l_prop = l_unadj.copy()
+            dedup = _fit_oep_curve(
+                t_sub, e_sub, d_sub, n_trials, target_rp_curve, w, unadj_oep_vec, amounts, sizes
+            )
+    l_prop = _priced_rows(yelt, rules_with(dedup), model_vendor)[mask]
 
     prop_oep_vec, prop_aep_vec = _oep_aep_by_trial(t_sub, l_prop, n_trials, event_ids=e_sub, day_of_year=d_sub)
     prop_aal = float(np.sum(l_prop)) / float(n_trials)
@@ -1278,23 +1706,45 @@ def calibrate_uplift_curve(
     ep_rows = [
         CalibrateEpRow(
             return_period=rp,
-            unadjusted_oep=round(_rp_value(unadj_oep_vec, rp), 3),
-            current_adjusted_oep=round(_rp_value(cur_oep_vec, rp), 3),
-            proposed_adjusted_oep=round(_rp_value(prop_oep_vec, rp), 3),
+            unadjusted_oep=round(_rp_value(unadj_oep_vec, rp) * fx, 3),
+            current_adjusted_oep=round(_rp_value(cur_oep_vec, rp) * fx, 3),
+            proposed_adjusted_oep=round(_rp_value(prop_oep_vec, rp) * fx, 3),
             target_oep=round(target_by_rp[rp], 3) if rp in target_by_rp else None,
-            unadjusted_aep=round(_rp_value(unadj_aep_vec, rp), 3),
-            current_adjusted_aep=round(_rp_value(cur_aep_vec, rp), 3),
-            proposed_adjusted_aep=round(_rp_value(prop_aep_vec, rp), 3),
+            unadjusted_aep=round(_rp_value(unadj_aep_vec, rp) * fx, 3),
+            current_adjusted_aep=round(_rp_value(cur_aep_vec, rp) * fx, 3),
+            proposed_adjusted_aep=round(_rp_value(prop_aep_vec, rp) * fx, 3),
         )
         for rp in RESHA_RPS
     ]
+    layer_rows: list[CalibrateLayerRow] = []
+    if mode_used == "LAYER_EL":
+        for asked, layer in zip(asked_layers, layer_targets):
+            before_el, after_el = (
+                _occurrence_layer_el(
+                    rows, t_sub, n_trials, layer.attachment, layer.limit, layer.reinstatements,
+                    event_ids=e_sub, day_of_year=d_sub,
+                )
+                * fx
+                for rows in (l_unadj, l_prop)
+            )
+            layer_rows.append(
+                CalibrateLayerRow(
+                    attachment=asked.attachment,
+                    limit=asked.limit,
+                    reinstatements=asked.reinstatements,
+                    unadjusted_el=round(before_el, 6),
+                    target_el=round((1.0 - w) * before_el + w * asked.target_el, 6),
+                    proposed_el=round(after_el, 6),
+                )
+            )
     return CalibrationFit(
         matched_region_perils=matched_rps,
         curve_points=dedup,
         ep_preview=ep_rows,
-        unadjusted_aal=round(unadj_aal, 4),
-        current_adjusted_aal=round(cur_aal, 4),
-        proposed_adjusted_aal=round(prop_aal, 4),
+        unadjusted_aal=round(unadj_aal * fx, 4),
+        current_adjusted_aal=round(cur_aal * fx, 4),
+        proposed_adjusted_aal=round(prop_aal * fx, 4),
         frequency_factor=freq_factor,
         calibration_mode=mode_used,
+        layer_preview=layer_rows,
     )

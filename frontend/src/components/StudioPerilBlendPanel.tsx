@@ -86,6 +86,9 @@ interface CalibrateUpliftResponse {
   note: string;
   frequencyFactor?: number | null;
   calibrationMode?: CalibrationMode;
+  /** Currency of the amounts above, and of the curve thresholds (the loss table's). */
+  currency?: string | null;
+  curveCurrency?: string | null;
 }
 
 type SkewMimicMode = 'PARETO' | 'BURN' | 'CUSTOM';
@@ -1316,8 +1319,10 @@ export function StudioPerilBlendPanel({
                       {previewData.curvePoints.length > 0 && (
                         <span style={{ color: 'var(--text-muted)' }}>
                           Factors: {previewData.curvePoints.map((c) => `${fmtMoneyM(c.lossThreshold, 0)}→${c.factor.toFixed(2)}×`).join(', ')}
+                          {previewData.curveCurrency && previewData.curveCurrency !== previewData.currency ? ` (thresholds in ${previewData.curveCurrency})` : ''}
                         </span>
                       )}
+                      {/target not met/i.test(previewData.note ?? '') && <span>{previewData.note}</span>}
                     </>
                   ) : null}
                 </div>
