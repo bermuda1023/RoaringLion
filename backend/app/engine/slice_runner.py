@@ -36,6 +36,7 @@ from app.engine.pricing_link import (
     graph_uses_explicit_pricing_links,
 )
 from app.engine.sim_generator import REGION_PERILS, RP_TO_ID, YeltTable, rp_keys_for
+from app.engine.snapshot_table import align_snapshot_inputs, event_table, with_event_table
 from app.services.loss_files import filter_pair_universes
 from app.models.domain import (
     BreadcrumbStep,
@@ -577,6 +578,10 @@ def _unconverted_deal_view(
     if abs(rate - 1.0) <= 1e-12:
         return base_losses
     return apply_deal_view(yelt, programme.uplift_set, view, model_vendor=eval_vendor)
+
+
+# The manifest keys `_fx_manifest_entries` can write.
+_FX_MANIFEST_KEYS = ("fx_", "loss_table_currency", "industry_index_currency", "portfolio_snapshot_currency", "portfolio_snapshot_fx")
 
 
 def _fx_manifest_entries(
@@ -1684,6 +1689,17 @@ def evaluate_programme_dag(
             keep_event_ids = {n.node_id for n in programme.graph.nodes if n.node_type in LAYER_NODE_TYPES}
 
     topo = validate_dag_acyclic(programme.graph)
+    snapshot_rows: YeltTable | None = None
+    if portfolio_unl_resolver is not None and any(
+        n.node_type == NodeType.PORTFOLIO_ROLLUP for n in programme.graph.nodes
+    ):
+        # A programme fed by the book snapshot is priced on the snapshot's rows, which can
+        # differ from its own loss table. The caller finds those rows with `event_table`.
+        aligned_yelt, industry_yelt, portfolio_unl_resolver = align_snapshot_inputs(
+            programme, yelt, target_views, industry_yelt, portfolio_unl_resolver
+        )
+        if aligned_yelt is not yelt:
+            yelt = snapshot_rows = aligned_yelt
     filter_universe = filter_pair_universes(programme.graph, programme.sim_set_id, sim_files)
     _PASS_THROUGH_TYPES = (
         NodeType.COMBINATION,
@@ -2540,6 +2556,8 @@ def evaluate_programme_dag(
         manifest=manifest,
         warnings=fx_warnings,
     )
+    if snapshot_rows is not None:
+        event_vectors = {k: with_event_table(v, snapshot_rows) for k, v in event_vectors.items()}
     out: dict[str, Any] = {"annual": annual_vectors, "rip": rip_vectors, "events": event_vectors}
     if need_occurrence:
         out["occurrence"] = occurrence_vectors
@@ -2808,8 +2826,12 @@ def evaluate_portfolio_rollup(
     management_fee_pct: float = 0.0,
     performance_fee_pct: float = 0.0,
     performance_hurdle_pct: float = 0.0,
+    target_currency: str | None = None,
 ) -> PortfolioRollupResponse:
     """Roll up bound programmes/layers into a fund portfolio with ROC/IRR CDF and Euler Co-TVaR.
+
+    `total_capital` is in the reporting currency; the response states it in the book currency.
+    `target_currency` fixes the book currency, for a caller that compares several books.
 
     Long (assumed) layers contribute positive loss, premium, RIP, and collateral.
     Hedge (ceded/retro) layers contribute negative loss (recoveries), negative premium (cost),
@@ -2824,6 +2846,7 @@ def evaluate_portfolio_rollup(
             "portfolio_id": portfolio_id,
             "view": view.value,
             "total_capital": total_capital,
+            "target_currency": target_currency or "",
             "include_hedges": include_hedges,
             "programmes": deal_stamp(programmes),
             "book": deal_stamp((all_programmes or {}).values()),
@@ -2843,14 +2866,16 @@ def evaluate_portfolio_rollup(
     # is converted, programme by programme, to the reporting currency at the plan rate. A
     # currency the rate table does not hold raises CurrencyError: nothing is added one-for-one.
     from app.services.currency import (
+        REPORTING_CURRENCY,
         book_currency,
         book_fx_manifest_entries,
         book_fx_rates,
+        capital_in_currency,
         convert_rollup_entries,
         shown_currency,
     )
 
-    portfolio_currency = book_currency(
+    portfolio_currency = target_currency or book_currency(
         (p.currency for p in active_progs), fallback=shown_currency(yelt.currency)
     )
     book_fx_rates(active_progs, portfolio_currency)  # fail early, naming the programme
@@ -2993,6 +3018,36 @@ def evaluate_portfolio_rollup(
         (prog, _resolve_prog_yelt(prog, yelt, yelt_by_sim_id, industry_yelt), view, industry_yelt)
         for prog in long_progs
     ]
+    warnings: list[str] = []
+    # Programmes that name a loss table nobody could load. They run on an empty table.
+    missing_tables = {
+        p.programme_id
+        for p in active_progs
+        if (p.sim_set_id or "").strip()
+        and (p.sim_set_id or "").strip() not in (yelt_by_sim_id or {})
+        and _resolve_prog_yelt(p, yelt, yelt_by_sim_id, industry_yelt).content_hash == "blank-yelt"
+    }
+    # Hedges priced on the book snapshot. Their loss is known whatever their own table is.
+    on_snapshot: set[str] = set()
+
+    def _record_programme_fx(
+        prog: ProgrammeDeal, hashes: dict[str, str], steps: list[BreadcrumbStep], notes: list[str]
+    ) -> None:
+        """Every conversion and every guess about currency made for one programme, by name."""
+        if prog.programme_id in missing_tables:
+            notes = [
+                f"its loss table '{prog.sim_set_id}' could not be loaded, so its expected loss is not known "
+                "and no loss is in the totals."
+            ]
+            hashes, steps = {}, []
+        for fx_key, fx_value in hashes.items():
+            input_hashes[f"{prog.programme_id}:{fx_key}"] = fx_value
+        breadcrumbs.extend(steps)
+        for note in notes:
+            line = f"{prog.programme_name or prog.programme_id}: {note}"
+            if line not in warnings:
+                warnings.append(line)
+
     for job_idx, ann_m, rip_m, ev_m, _occ_m in evaluate_programmes_batch_rust(
         long_jobs,
         need_events=False,
@@ -3010,6 +3065,15 @@ def evaluate_portfolio_rollup(
             )
         )
         input_hashes[prog.programme_id] = prog.graph.content_hash
+        _record_programme_fx(
+            prog,
+            *_fx_manifest_entries(
+                prog,
+                prog_yelt,
+                industry_yelt=industry_yelt,
+                used_industry=any(n.node_type == NodeType.INDUSTRY_INDEX_SOURCE for n in prog.graph.nodes),
+            ),
+        )
 
     fallback_unl_cache: dict[str, tuple[np.ndarray, str]] = {}
 
@@ -3054,7 +3118,17 @@ def evaluate_portfolio_rollup(
             need_events=False,
             need_rollup_events=True,
         )
-        _collect_prog(prog, vecs["annual"][view.value], vecs["rip"][view.value], vecs["events"][view.value], prog_yelt)
+        hedge_events = vecs["events"][view.value]
+        if event_table(hedge_events, prog_yelt) is not prog_yelt:
+            on_snapshot.add(prog.programme_id)
+            missing_tables.discard(prog.programme_id)
+        _collect_prog(
+            prog,
+            vecs["annual"][view.value],
+            vecs["rip"][view.value],
+            hedge_events,
+            event_table(hedge_events, prog_yelt),
+        )
         del vecs
         for k, h in dag_resp.manifest.input_hashes.items():
             if k.startswith("portfolio_snapshot:"):
@@ -3069,6 +3143,16 @@ def evaluate_portfolio_rollup(
             )
         )
         input_hashes[prog.programme_id] = prog.graph.content_hash
+        _record_programme_fx(
+            prog,
+            {
+                k: h
+                for k, h in dag_resp.manifest.input_hashes.items()
+                if k.startswith(_FX_MANIFEST_KEYS)
+            },
+            [s for s in dag_resp.manifest.breadcrumb if s.entity_type in ("FX_CONVERSION", "FX_WARNING")],
+            dag_resp.warnings,
+        )
 
     entries = streamed_entries
     fallback_unl_cache.clear()
@@ -3096,7 +3180,8 @@ def evaluate_portfolio_rollup(
         p.programme_id
         for p in blank_pool
         if not str(getattr(p, "sim_set_id", "") or "").strip()
-    }
+    } | missing_tables
+    blank_loss -= on_snapshot
     for entry in entries:
         if entry is None:
             continue
@@ -3206,6 +3291,9 @@ def evaluate_portfolio_rollup(
     deployed_collateral = sum(
         deployed_capital_m(r["limit"], r["premium"], is_hedge=r["is_hedge"]) for r in layer_rows_meta
     )
+    # Fund capital is typed in the reporting currency. Measure it in the book's currency.
+    stated_capital = total_capital
+    total_capital = capital_in_currency(stated_capital, portfolio_currency)
     capital_utilization_pct = (deployed_collateral / total_capital) * 100.0 if total_capital > 0 else 0.0
     capital_headroom_m = total_capital - deployed_collateral
     capital_exceeded = deployed_collateral > total_capital + 1e-6
@@ -3369,7 +3457,8 @@ def evaluate_portfolio_rollup(
         parameters={
             "portfolio_id": portfolio_id,
             "view": view.value,
-            "total_capital": total_capital,
+            "total_capital": stated_capital,
+            "total_capital_currency": REPORTING_CURRENCY,
             "include_hedges": include_hedges,
         },
         output_payload={
@@ -3432,6 +3521,7 @@ def evaluate_portfolio_rollup(
         ep_by_region_peril=ep_by_region_peril,
         layer_allocations=alloc_rows,
         manifest=manifest,
+        warnings=warnings,
     )
     remember_result(cache_key, response, built_revision=built_revision)
     return response
@@ -3457,12 +3547,16 @@ def evaluate_portfolio_hedge_comparison(
 ) -> PortfolioHedgeComparisonResponse:
     """Compare portfolio metrics with hedges (net) vs without hedges (long-only) and evaluate accretion."""
     from app.services.calc_cache import suppress_routine_records
+    from app.services.currency import book_currency, money_prefix, shown_currency
 
     rate_kwargs = dict(
         collateral_yield_pct=collateral_yield_pct,
         management_fee_pct=management_fee_pct,
         performance_fee_pct=performance_fee_pct,
         performance_hurdle_pct=performance_hurdle_pct,
+        # One currency for both sides. A dollar hedge on a sterling book makes the net book a
+        # dollar book, and the gross book must then be in dollars too.
+        target_currency=book_currency((p.currency for p in programmes), fallback=shown_currency(yelt.currency)),
     )
     with suppress_routine_records():
         without_hedges = evaluate_portfolio_rollup(
@@ -3496,6 +3590,7 @@ def evaluate_portfolio_hedge_comparison(
             **rate_kwargs,
         )
 
+    money = money_prefix(with_hedges.currency)
     has_hedges = with_hedges.hedge_count > 0
     net_hedge_cost = with_hedges.hedge_premium - with_hedges.expected_hedge_recovery
     delta_profit = with_hedges.expected_profit - without_hedges.expected_profit
@@ -3522,12 +3617,12 @@ def evaluate_portfolio_hedge_comparison(
         if delta_rotvar > 0:
             reason = (
                 f"Hedges lift Return on 1-in-250 TVaR by {delta_rotvar:+.2f} pts "
-                f"({gross_rotvar:.2f}% → {net_rotvar:.2f}%) and save ${tvar_saved:.2f}m of tail TVaR."
+                f"({gross_rotvar:.2f}% → {net_rotvar:.2f}%) and save {money}{tvar_saved:.2f}m of tail TVaR."
             )
         else:
             reason = (
                 f"Hedges resolve {breaches_without - breaches_with} risk-appetite breach(es) "
-                f"and save ${tvar_saved:.2f}m of 1-in-250 TVaR."
+                f"and save {money}{tvar_saved:.2f}m of 1-in-250 TVaR."
             )
     else:
         is_accretive = False
@@ -3688,8 +3783,12 @@ def evaluate_portfolio_comparison(
     management_fee_pct: float = 0.0,
     performance_fee_pct: float = 0.0,
     performance_hurdle_pct: float = 0.0,
+    target_currency: str | None = None,
 ) -> PortfolioCompareResponse:
-    """Compare any two portfolio slices (e.g., YoY 2027 vs 2026, Plan vs Current, Net vs Gross) sequentially."""
+    """Compare any two portfolio slices (e.g., YoY 2027 vs 2026, Plan vs Current, Net vs Gross) sequentially.
+
+    `target_currency` states both sides in one currency, for a caller that knows both books.
+    """
     from app.services.calc_cache import suppress_routine_records
 
     with suppress_routine_records():
@@ -3706,6 +3805,7 @@ def evaluate_portfolio_comparison(
             portfolio_unl_resolver=portfolio_unl_resolver,
             include_hedges=include_hedges_a,
             yelt_by_sim_id=yelt_by_sim_id,
+            target_currency=target_currency,
             collateral_yield_pct=collateral_yield_pct,
             management_fee_pct=management_fee_pct,
             performance_fee_pct=performance_fee_pct,
@@ -3724,6 +3824,7 @@ def evaluate_portfolio_comparison(
             portfolio_unl_resolver=portfolio_unl_resolver,
             include_hedges=include_hedges_b,
             yelt_by_sim_id=yelt_by_sim_id,
+            target_currency=target_currency,
             collateral_yield_pct=collateral_yield_pct,
             management_fee_pct=management_fee_pct,
             performance_fee_pct=performance_fee_pct,
@@ -3732,8 +3833,8 @@ def evaluate_portfolio_comparison(
 
     if rollup_a.currency != rollup_b.currency:
         raise ValueError(
-            f"Cannot compare portfolios with different currencies without FX_CONVERSION: "
-            f"{rollup_a.currency} vs {rollup_b.currency}"
+            f"These two portfolios are in different currencies ({rollup_a.currency} and "
+            f"{rollup_b.currency}), so they cannot be compared. Pick deals in one currency on both sides."
         )
 
     ep_deltas: list[EpDeltaPoint] = []

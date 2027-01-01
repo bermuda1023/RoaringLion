@@ -445,6 +445,8 @@ class ContractUpdate(CamelModel):
     chain_id: str | None = None
     workflow_stage: str | None = None
     profile: ProgrammeProfile | None = None
+    # The currency cannot be changed on a saved deal. Sending the deal's own currency is fine.
+    currency: str | None = None
     expected_version: int | None = None
     # Name typed for the audit event. It is not a field on the deal.
     audit_name: str | None = None

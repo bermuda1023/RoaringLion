@@ -101,6 +101,7 @@ interface BusinessPlanVarianceResponse {
   bridge?: VarianceBridge;
   epCurve: PlanEpDriftPoint[];
   dealRows: PlanDealDriftRow[];
+  currency?: string;
 }
 
 function bookCountLabel(pack: PlanPortfolioKpiPack): string | null {
@@ -115,8 +116,8 @@ function programmeHref(row: PlanDealDriftRow): string | null {
   return buildAppPath({ tab: 'cms', programmeId: row.programmeId, subView: null });
 }
 
-function signedMoney(value: number): string {
-  return fmtMoneyM(value, 2, { signed: true });
+function signedMoney(value: number, currency?: string): string {
+  return fmtMoneyM(value, 2, { signed: true, currency });
 }
 
 function bridgeTone(kind: 'premium' | 'loss' | 'profit', value: number): string | undefined {
@@ -334,14 +335,14 @@ export function PlanVarianceTrackerCard({
               <div className="kpi-label">GWP Progress to Plan</div>
               <div className="kpi-val">{fmtPct(v.gwpAchievedPct, 1)}</div>
               <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                {fmtMoneyM(v.currentBound.grossPremiumM, 1)} Bound / {fmtMoneyM(v.plannedTarget.grossPremiumM, 1)} Plan
+                {fmtMoneyM(v.currentBound.grossPremiumM, 1, { currency: v.currency })} Bound / {fmtMoneyM(v.plannedTarget.grossPremiumM, 1, { currency: v.currency })} Plan
               </div>
             </div>
             <div className="kpi" title="Current Bound Expected Net Profit vs. Planned Target Net Profit.">
               <div className="kpi-label">Expected Profit vs. Plan</div>
               <div className="kpi-val">{fmtPct(v.profitAchievedPct, 1)}</div>
               <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                {fmtMoneyM(v.currentBound.expectedProfitM, 1)} Bound / {fmtMoneyM(v.plannedTarget.expectedProfitM, 1)} Plan
+                {fmtMoneyM(v.currentBound.expectedProfitM, 1, { currency: v.currency })} Bound / {fmtMoneyM(v.plannedTarget.expectedProfitM, 1, { currency: v.currency })} Plan
               </div>
             </div>
             <div className="kpi" title="1-in-250 AEP TVaR tail consumption vs. Planned Target TVaR.">
@@ -350,7 +351,7 @@ export function PlanVarianceTrackerCard({
                 {fmtPct(v.tvarUtilizationVsPlanPct, 1)}
               </div>
               <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                {fmtMoneyM(v.currentBound.tvar250M, 1)} Bound / {fmtMoneyM(v.plannedTarget.tvar250M, 1)} Plan
+                {fmtMoneyM(v.currentBound.tvar250M, 1, { currency: v.currency })} Bound / {fmtMoneyM(v.plannedTarget.tvar250M, 1, { currency: v.currency })} Plan
               </div>
             </div>
             <div className="kpi">
@@ -446,12 +447,12 @@ export function PlanVarianceTrackerCard({
                   return (
                     <tr key={row.lbl}>
                       <td><strong>{row.lbl}</strong></td>
-                      <td className="num">{fmtMoneyM(row.b, 2)}</td>
-                      <td className="num" style={{ color: 'var(--text-muted)' }}>{fmtMoneyM(row.pipe, 2)}</td>
-                      <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(row.p, 2)}</td>
+                      <td className="num">{fmtMoneyM(row.b, 2, { currency: v.currency })}</td>
+                      <td className="num" style={{ color: 'var(--text-muted)' }}>{fmtMoneyM(row.pipe, 2, { currency: v.currency })}</td>
+                      <td className="num" style={{ fontWeight: 600 }}>{fmtMoneyM(row.p, 2, { currency: v.currency })}</td>
                       <td className="num" style={{ color: Math.abs(diff) < 0.05 ? 'var(--text-muted)' : diff >= 0 ? 'var(--teal)' : 'var(--warning)' }}>
                         {diff >= 0 ? '+' : ''}
-                        {fmtMoneyM(diff, 2)}
+                        {fmtMoneyM(diff, 2, { currency: v.currency })}
                       </td>
                     </tr>
                   );
@@ -506,11 +507,11 @@ export function PlanVarianceTrackerCard({
                           </div>
                           <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{step.detail}</div>
                         </td>
-                        <td className="num" style={{ color: bridgeTone('premium', step.grossPremiumM) }}>{signedMoney(step.grossPremiumM)}</td>
-                        <td className="num" style={{ color: bridgeTone('loss', step.expectedLossM) }}>{signedMoney(step.expectedLossM)}</td>
-                        <td className="num" style={{ color: bridgeTone('profit', step.expectedProfitM) }}>{signedMoney(step.expectedProfitM)}</td>
-                        <td className="num" style={{ color: bridgeTone('loss', step.aep100M) }}>{signedMoney(step.aep100M)}</td>
-                        <td className="num" style={{ color: bridgeTone('loss', step.tvar250M) }}>{signedMoney(step.tvar250M)}</td>
+                        <td className="num" style={{ color: bridgeTone('premium', step.grossPremiumM) }}>{signedMoney(step.grossPremiumM, v.currency)}</td>
+                        <td className="num" style={{ color: bridgeTone('loss', step.expectedLossM) }}>{signedMoney(step.expectedLossM, v.currency)}</td>
+                        <td className="num" style={{ color: bridgeTone('profit', step.expectedProfitM) }}>{signedMoney(step.expectedProfitM, v.currency)}</td>
+                        <td className="num" style={{ color: bridgeTone('loss', step.aep100M) }}>{signedMoney(step.aep100M, v.currency)}</td>
+                        <td className="num" style={{ color: bridgeTone('loss', step.tvar250M) }}>{signedMoney(step.tvar250M, v.currency)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -617,12 +618,12 @@ export function PlanVarianceTrackerCard({
                       <td><DriftBadge tag={r.driftTag} /></td>
                       <td className="num">{r.currentSignedPct.toFixed(1)}%</td>
                       <td className="num">{r.plannedSignedPct.toFixed(1)}%</td>
-                      <td className="num">{fmtMoneyM(r.currentOurGwpM, 2)}</td>
-                      <td className="num">{fmtMoneyM(r.plannedOurGwpM, 2)}</td>
+                      <td className="num">{fmtMoneyM(r.currentOurGwpM, 2, { currency: v.currency })}</td>
+                      <td className="num">{fmtMoneyM(r.plannedOurGwpM, 2, { currency: v.currency })}</td>
                       <td className="num" style={{ color: r.deltaGwpM >= 0 ? 'var(--teal)' : 'var(--warning)' }}>
-                        {signedMoney(r.deltaGwpM)}
+                        {signedMoney(r.deltaGwpM, v.currency)}
                       </td>
-                      <td className="num">{r.currentOurLimitM == null ? '—' : fmtMoneyM(r.currentOurLimitM, 2)}</td>
+                      <td className="num">{r.currentOurLimitM == null ? '—' : fmtMoneyM(r.currentOurLimitM, 2, { currency: v.currency })}</td>
                       <td className="num">
                         {r.currentRolPct.toFixed(1)}% / {r.plannedRolPct.toFixed(1)}%
                       </td>
@@ -645,12 +646,12 @@ export function PlanVarianceTrackerCard({
                           <td><DriftBadge tag={layer.driftTag} /></td>
                           <td className="num">{layer.currentSharePct.toFixed(1)}%</td>
                           <td className="num">{layer.plannedSharePct.toFixed(1)}%</td>
-                          <td className="num">{fmtMoneyM(layer.ourPremiumM, 2)}</td>
-                          <td className="num">{fmtMoneyM(layer.plannedOurPremiumM, 2)}</td>
-                          <td className="num">{signedMoney(layer.ourPremiumM - layer.plannedOurPremiumM)}</td>
-                          <td className="num">{fmtMoneyM(layer.ourLimitM, 2)}</td>
+                          <td className="num">{fmtMoneyM(layer.ourPremiumM, 2, { currency: v.currency })}</td>
+                          <td className="num">{fmtMoneyM(layer.plannedOurPremiumM, 2, { currency: v.currency })}</td>
+                          <td className="num">{signedMoney(layer.ourPremiumM - layer.plannedOurPremiumM, v.currency)}</td>
+                          <td className="num">{fmtMoneyM(layer.ourLimitM, 2, { currency: v.currency })}</td>
                           <td className="num" style={{ color: 'var(--text-muted)' }}>
-                            Plan limit {fmtMoneyM(layer.plannedOurLimitM, 2)}
+                            Plan limit {fmtMoneyM(layer.plannedOurLimitM, 2, { currency: v.currency })}
                           </td>
                         </tr>
                       ))

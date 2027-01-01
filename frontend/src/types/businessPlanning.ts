@@ -148,6 +148,10 @@ export interface ProjectedDealRow {
   baselineRolPct: number;
   projectedRolPct: number;
   layers: ProjectedLayerRow[];
+  /** Currency of the amounts on this row: the plan currency. */
+  currency?: string;
+  /** The deal's own currency. Its layer rows and typed terms are in it. */
+  dealCurrency?: string;
 }
 
 export interface BusinessPlanCounts {

@@ -131,6 +131,9 @@ from app.services.cat_model_recipes import (
     upsert_exposure_database,
 )
 from app.engine.sim_generator import REGION_PERILS
+from app.engine.snapshot_table import event_table
+from app.services.book_tables import active_master_yelt, book_yelts_for_deals
+from app.services.currency import book_currency, book_fx_rates
 from app.services.as_if_burn import load_as_if_burn_events, save_as_if_burn_events
 from app.services.burn_year_window import (
     BurnYearWindowDocument,
@@ -405,38 +408,23 @@ def create_extended_router(
         return deals, status
 
     def _master_yelt():
-        from app.services.master_catalog import resolve_master_sim_set_id
-
-        mid = resolve_master_sim_set_id(base_sim_id)
-        try:
-            return sim_store.get_yelt(mid)
-        except KeyError:
-            return sim_store.get_yelt(base_sim_id)
+        return active_master_yelt(sim_store, base_sim_id)
 
     def _yelts_for(deals: list) -> dict:
-        """100k master-aligned book views for these programmes."""
-        from app.services.master_catalog import get_master_catalog_settings
-        from app.services.vendor_yelts import has_explicit_loss_source
+        """Master-aligned book view of each programme's own loss table."""
+        return book_yelts_for_deals(
+            sim_store, deals, master_sim_id=_master_yelt().sim_set_id, base_sim_id=base_sim_id
+        )
 
-        settings = get_master_catalog_settings()
-        master_id = _master_yelt().sim_set_id
-        source_by_sid: dict = {}
-        for deal in deals:
-            sid = (getattr(deal, "sim_set_id", "") or "").strip()
-            if not sid or sid in source_by_sid:
-                continue
-            source_id = sid
-            if not has_explicit_loss_source(getattr(deal, "graph", None)):
-                for view in getattr(deal, "model_views", None) or []:
-                    if view.vendor == settings.master_catalog_vendor and view.native_sim_set_id:
-                        source_id = view.native_sim_set_id
-                        break
-            if source_id == master_id and sid == master_id:
-                continue
-            source_by_sid[sid] = source_id
-        # One call for all views, so tables on one vendor catalogue sit on the same year map.
-        tables = sim_store.get_book_yelts(list(source_by_sid.values()), fallback_master_id=base_sim_id)
-        return {sid: tables[src] for sid, src in source_by_sid.items() if src in tables}
+    def _plan_yelts(contracts: list) -> dict:
+        """Book views for a plan: every live deal's table, and the base table its new deals use."""
+        return book_yelts_for_deals(
+            sim_store,
+            contracts,
+            master_sim_id=_master_yelt().sim_set_id,
+            base_sim_id=base_sim_id,
+            extra_sim_ids=(base_sim_id,),
+        )
 
     def _eval_yoy_rate_change_pair(
         cur_c: Any,
@@ -586,6 +574,7 @@ def create_extended_router(
         view: ViewOfRisk,
         *,
         search: str | None = None,
+        currency: str | None = None,
     ) -> list[OptimizerLayerCatalogItem]:
         """In-force retro (UNL and ILW) for the selected statuses. Not a second solver item."""
         statuses = [
@@ -614,13 +603,15 @@ def create_extended_router(
         try:
             layers = list_optimizable_layers(
                 programmes=deals,
-                yelt=sim_store.get_yelt(base_sim_id),
+                yelt=_master_yelt(),
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
                 view=view,
                 mode=mode,
                 included_statuses=statuses,
                 all_programmes=lookup,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+                yelt_by_sim_id=_yelts_for([*deals, *lookup.values()]) or None,
+                target_currency=currency,
             )
         except ValueError:
             return []
@@ -640,6 +631,7 @@ def create_extended_router(
         view: ViewOfRisk,
         *,
         search: str | None = None,
+        currency: str | None = None,
     ) -> list[OptimizerLayerCatalogItem]:
         """Quoted and other selected hedges that are not already in force.
 
@@ -673,13 +665,15 @@ def create_extended_router(
         try:
             layers = list_optimizable_layers(
                 programmes=deals,
-                yelt=sim_store.get_yelt(base_sim_id),
+                yelt=_master_yelt(),
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
                 view=view,
                 mode=mode,
                 included_statuses=statuses,
                 all_programmes=lookup,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+                yelt_by_sim_id=_yelts_for([*deals, *lookup.values()]) or None,
+                target_currency=currency,
             )
         except ValueError:
             return []
@@ -1294,15 +1288,17 @@ def create_extended_router(
 
     @router.post("/api/business-plans/evaluate", response_model=BusinessPlanEvaluateResponse)
     def evaluate_business_plan_route(spec: BusinessPlanSpec) -> BusinessPlanEvaluateResponse:
+        contracts = contract_store.list_contracts()
         try:
             return evaluate_business_plan(
                 spec,
-                all_contracts=contract_store.list_contracts(),
-                yelt=sim_store.get_yelt(base_sim_id),
+                all_contracts=contracts,
+                yelt=_master_yelt(),
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
                 lineage=lineage,
                 base_sim_id=base_sim_id,
                 ind_sim_id=ind_sim_id,
+                yelt_by_sim_id=_plan_yelts(contracts) or None,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
                 unl_snapshot_loader=_load_optimizer_unl_deals,
             )
@@ -1340,13 +1336,14 @@ def create_extended_router(
         try:
             return list_optimizable_layers(
                 programmes=deals,
-                yelt=sim_store.get_yelt(base_sim_id),
+                yelt=_master_yelt(),
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
                 view=view,
                 mode=mode,
                 included_statuses=eff_statuses,
                 all_programmes=lookup,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+                yelt_by_sim_id=_yelts_for([*deals, *lookup.values()]) or None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1370,20 +1367,29 @@ def create_extended_router(
                 offset=offset,
             )
             all_statuses = list(ProgrammeStatus)
+            # Same book as the solver: the plan's deals and the ILW hedges it holds.
+            plan_currencies = {d.currency for d in all_plan_non_ilw}
+            if len(plan_currencies) <= 1:
+                plan_book, _, _, _ = _plan_optimizer_universe(business_plan_id, with_ilw_hedges=True)
+                plan_currencies.update(d.currency for d in plan_book)
+            plan_ccy = book_currency(plan_currencies)
             try:
                 layers = list_optimizable_layers(
                     programmes=deals,
-                    yelt=sim_store.get_yelt(base_sim_id),
+                    yelt=_master_yelt(),
                     ind_yelt=sim_store.get_yelt(ind_sim_id),
                     view=view,
                     mode=mode,
                     included_statuses=all_statuses,
                     all_programmes=lookup,
                     portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+                    yelt_by_sim_id=_yelts_for([*deals, *lookup.values()]) or None,
+                    target_currency=plan_ccy,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+            plan_fx = book_fx_rates(all_plan_non_ilw, plan_ccy)
             plan_counts: dict[ProgrammeStatus, int] = {}
             deployed_cap = 0.0
             max_layer_lim = 0.0
@@ -1391,8 +1397,9 @@ def create_extended_router(
             cedent_lim: dict[str, float] = {}
             for d in all_plan_non_ilw:
                 plan_counts[d.status] = plan_counts.get(d.status, 0) + 1
-                deployed_cap += float(d.collateral_required)
-                lim_1x = (d.limit / d.signed_line) if d.signed_line > 1e-6 else d.limit
+                to_plan = plan_fx[d.programme_id]
+                deployed_cap += float(d.collateral_required) * to_plan
+                lim_1x = ((d.limit / d.signed_line) if d.signed_line > 1e-6 else d.limit) * to_plan
                 if not d.is_hedge:
                     cedent_lim[d.cedent_name] = cedent_lim.get(d.cedent_name, 0.0) + lim_1x
                     if lim_1x > max_layer_lim:
@@ -1432,22 +1439,26 @@ def create_extended_router(
                 universe_max_layer_label=max_layer_lbl,
                 universe_max_cedent_limit_1x_m=round(max_ced_val, 4),
                 universe_max_cedent_name=max_ced_name,
+                currency=plan_ccy,
             )
         chosen = included_statuses or None
         statuses = resolve_optimizer_statuses(mode, chosen)
         defaults = default_optimizer_statuses(mode)
         counts = contract_store.count_by_status(exclude_structures=[StructureType.ILW])
+        page_ccy = contract_store.optimizer_universe_currency(statuses)
         deals, lookup, matched = _optimizer_universe(mode, chosen, search=search, limit=limit, offset=offset)
         try:
             layers = list_optimizable_layers(
                 programmes=deals,
-                yelt=sim_store.get_yelt(base_sim_id),
+                yelt=_master_yelt(),
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
                 view=view,
                 mode=mode,
                 included_statuses=chosen,
                 all_programmes=lookup,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+                yelt_by_sim_id=_yelts_for([*deals, *lookup.values()]) or None,
+                target_currency=page_ccy,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1457,6 +1468,7 @@ def create_extended_router(
             statuses=statuses,
             link_target_statuses=optimizer_link_target_statuses(chosen),
             exclude_structures=[StructureType.ILW],
+            target_currency=page_ccy,
         )
 
         return OptimizerCandidatesPage(
@@ -1481,14 +1493,15 @@ def create_extended_router(
             offset=offset,
             programme_ids=[d.programme_id for d in deals],
             layers=[l for l in layers if l.layer_key != "cand-retro-ilw-fl" and l.direction == "ASSUMED"],
-            in_force_hedge_layers=_catalog_in_force_hedges(mode, chosen, view, search=search.strip() or None),
-            open_hedge_layers=_catalog_open_hedges(mode, chosen, view, search=search.strip() or None),
+            in_force_hedge_layers=_catalog_in_force_hedges(mode, chosen, view, search=search.strip() or None, currency=page_ccy),
+            open_hedge_layers=_catalog_open_hedges(mode, chosen, view, search=search.strip() or None, currency=page_ccy),
             retro_candidate=next((l for l in layers if l.layer_key == "cand-retro-ilw-fl"), None),
             universe_deployed_capital_m=float(summary["deployed_capital_m"]),
             universe_max_layer_limit_1x_m=float(summary["max_layer_limit_1x_m"]),
             universe_max_layer_label=str(summary["max_layer_label"]),
             universe_max_cedent_limit_1x_m=float(summary["max_cedent_limit_1x_m"]),
             universe_max_cedent_name=str(summary["max_cedent_name"]),
+            currency=page_ccy,
         )
 
     @router.post("/api/optimizer/explore", response_model=FrontierExplorerResponse)
@@ -1520,10 +1533,11 @@ def create_extended_router(
             return compute_optimizer_baseline(
                 req=eff_req,
                 programmes=deals,
-                yelt=sim_store.get_yelt(base_sim_id),
+                yelt=_master_yelt(),
                 ind_yelt=sim_store.get_yelt(ind_sim_id),
                 all_programmes=lookup,
                 portfolio_unl_resolver=_make_optimizer_unl_resolver(),
+                yelt_by_sim_id=_yelts_for([*deals, *lookup.values()]) or None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1544,15 +1558,17 @@ def create_extended_router(
         snap = select_unl_snapshot_contracts(candidates, as_of_date=clean or None)
         resolver = _make_optimizer_unl_resolver()
         try:
-            events, _snap_hash = resolver(scope_from_params({"asOfDate": clean or None}), req.view)
+            snapshot = resolver(scope_from_params({"asOfDate": clean or None}), req.view)
+            events = snapshot[0]
             in_force_rec, in_force = (
                 _in_force_hedge_recovery(clean or None, req.view, resolver)
                 if req.include_in_force_hedges
                 else (None, [])
             )
-            # The snapshot is one value per row of the master loss table. Use that table's own
-            # trial, event and day columns so rows of one occurrence are priced as one event.
-            subject_yelt = _master_yelt()
+            # The snapshot is one value per row of its own loss table: the master's rows, then
+            # the rows of programmes on other tables. Use that table's trial, event and day
+            # columns so rows of one occurrence are priced as one event.
+            subject_yelt = getattr(snapshot, "table", None) or _master_yelt()
             if len(subject_yelt.trial_ids) != len(events):
                 raise ValueError(
                     "The portfolio snapshot does not line up with the master loss table "
@@ -1896,32 +1912,40 @@ def create_extended_router(
 
     # ── Phase 6 / 9: Excel CSV & Printable PDF Tear-Sheet Exports (Screen = Export via same runners) ──
 
+    def _portfolio_export_rollup(view: ViewOfRisk, total_capital: float, include_hedges: bool):
+        """The same rollup the portfolio page shows: master table, each deal on its own book view."""
+        from app.services.calc_cache import calculation
+
+        all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
+        yelt = _master_yelt()
+        try:
+            with calculation("Portfolio export"):
+                return dispatch_portfolio_rollup(
+                    portfolio_id="fund-main-j27",
+                    portfolio_name="RoaringLion Collateralized Cat Fund — J27",
+                    programmes=_bound_all_deals(),
+                    yelt=yelt,
+                    view=view,
+                    total_capital=total_capital,
+                    lineage=lineage,
+                    all_programmes=all_deals,
+                    industry_yelt=sim_store.get_yelt(ind_sim_id),
+                    portfolio_unl_resolver=_make_unl_resolver(),
+                    include_hedges=include_hedges,
+                    unl_snapshot_loader=_load_book_deals,
+                    unl_yelt=yelt,
+                    yelt_by_sim_id=_yelts_for(list(all_deals.values())) or None,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @router.get("/api/exports/portfolio-csv")
     def export_portfolio_csv(
         view: ViewOfRisk = Query(default=ViewOfRisk.ADJUSTED),
         total_capital: float = Query(default=160.0, alias="totalCapital", gt=0),
         include_hedges: bool = Query(default=True, alias="includeHedges"),
     ) -> PlainTextResponse:
-        from app.services.calc_cache import calculation
-
-        all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
-        yelt = sim_store.get_yelt(base_sim_id)
-        with calculation("Portfolio export"):
-            rollup = dispatch_portfolio_rollup(
-                portfolio_id="fund-main-j27",
-                portfolio_name="RoaringLion Collateralized Cat Fund — J27",
-                programmes=_bound_all_deals(),
-                yelt=yelt,
-                view=view,
-                total_capital=total_capital,
-                lineage=lineage,
-                all_programmes=all_deals,
-                industry_yelt=sim_store.get_yelt(ind_sim_id),
-                portfolio_unl_resolver=_make_unl_resolver(),
-                include_hedges=include_hedges,
-                unl_snapshot_loader=_load_book_deals,
-                unl_yelt=yelt,
-            )
+        rollup = _portfolio_export_rollup(view, total_capital, include_hedges)
         csv_body = build_portfolio_csv(rollup)
         return PlainTextResponse(
             content=csv_body,
@@ -1935,26 +1959,7 @@ def create_extended_router(
         total_capital: float = Query(default=160.0, alias="totalCapital", gt=0),
         include_hedges: bool = Query(default=True, alias="includeHedges"),
     ) -> HTMLResponse:
-        from app.services.calc_cache import calculation
-
-        all_deals = {c.programme_id: contract_to_programme_deal(c) for c in contract_store.list_contracts()}
-        yelt = sim_store.get_yelt(base_sim_id)
-        with calculation("Portfolio export"):
-            rollup = dispatch_portfolio_rollup(
-                portfolio_id="fund-main-j27",
-                portfolio_name="RoaringLion Collateralized Cat Fund — J27",
-                programmes=_bound_all_deals(),
-                yelt=yelt,
-                view=view,
-                total_capital=total_capital,
-                lineage=lineage,
-                all_programmes=all_deals,
-                industry_yelt=sim_store.get_yelt(ind_sim_id),
-                portfolio_unl_resolver=_make_unl_resolver(),
-                include_hedges=include_hedges,
-                unl_snapshot_loader=_load_book_deals,
-                unl_yelt=yelt,
-            )
+        rollup = _portfolio_export_rollup(view, total_capital, include_hedges)
         return HTMLResponse(content=build_portfolio_tearsheet_html(rollup))
 
     def _programme_tearsheet_bundle(
@@ -1975,7 +1980,7 @@ def create_extended_router(
             pricing_links=links,
             portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
             unl_snapshot_loader=_load_book_deals,
-            unl_yelt=sim_store.get_yelt(base_sim_id),
+            unl_yelt=_master_yelt(),
             exclude_programme_id=c.programme_id,
             return_vectors=False,
         )
@@ -2011,7 +2016,15 @@ def create_extended_router(
             all_contracts = contract_store.list_contracts()
             all_deals = {row.programme_id: contract_to_programme_deal(row) for row in all_contracts}
             master_yelt = _master_yelt()
-            custom_yelts = _yelts_for(list(all_deals.values()))
+            book_yelts = _yelts_for(list(all_deals.values()))
+            # The deal's own figures come from its table as it was loaded, like the pricing page.
+            native_yelts = {}
+            own_sid = (all_deals[programme_id].sim_set_id or "").strip()
+            if own_sid and own_sid != master_yelt.sim_set_id:
+                try:
+                    native_yelts[own_sid] = sim_store.get_yelt(own_sid)
+                except KeyError:
+                    pass
             deal_analytics = dispatch_deal_analytics(
                 subject=all_deals[programme_id],
                 book=list(all_deals.values()),
@@ -2022,8 +2035,8 @@ def create_extended_router(
                 unl_snapshot_loader=_load_book_deals,
                 unl_yelt=master_yelt,
                 exclude_programme_id=programme_id,
-                yelt_by_sim_id=custom_yelts or None,
-                book_yelt_by_sim_id=custom_yelts or None,
+                yelt_by_sim_id=native_yelts or None,
+                book_yelt_by_sim_id=book_yelts or None,
             )
             layer_types = {
                 NodeType.OCC_XL,
@@ -2167,7 +2180,7 @@ def create_extended_router(
             pricing_links=pricing_links,
             portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
             unl_snapshot_loader=_load_book_deals,
-            unl_yelt=sim_store.get_yelt(base_sim_id),
+            unl_yelt=_master_yelt(),
             exclude_programme_id=c.programme_id,
             return_vectors=False,
         )
@@ -2425,7 +2438,7 @@ def create_extended_router(
                 portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
                 need_events=False,
                 unl_snapshot_loader=_load_book_deals,
-                unl_yelt=sim_store.get_yelt(base_sim_id),
+                unl_yelt=_master_yelt(),
                 exclude_programme_id=c.programme_id,
                 return_vectors=False,
             )
@@ -2579,13 +2592,14 @@ def create_extended_router(
             portfolio_unl_resolver=_make_unl_resolver(exclude_programme_id=c.programme_id),
             need_events=True,
             unl_snapshot_loader=_load_book_deals,
-            unl_yelt=sim_store.get_yelt(base_sim_id),
+            unl_yelt=_master_yelt(),
             exclude_programme_id=c.programme_id,
             return_vectors=True,
         )
         events = (vectors or {}).get("events", {})
         ev_adj = events.get(ViewOfRisk.ADJUSTED.value, {})
         ev_unadj = events.get(ViewOfRisk.UNADJUSTED.value, {})
+        yelt = event_table(ev_adj, yelt)
         num_trials = max(1, int(yelt.num_trials))
         rp_ids = yelt.rp_ids
         from app.engine.sim_generator import rp_keys_for
@@ -3109,8 +3123,7 @@ def create_extended_router(
     ) -> BusinessPlanVarianceResponse:
         base_yelt = _master_yelt()
         ind_yelt = sim_store.get_yelt(ind_sim_id)
-        live_deals = [contract_to_programme_deal(c) for c in contract_store.list_contracts()]
-        custom_yelts = _yelts_for(live_deals)
+        custom_yelts = _plan_yelts(contract_store.list_contracts())
         return evaluate_current_vs_planned_variance(
             plan_store=plan_store,
             contract_store=contract_store,

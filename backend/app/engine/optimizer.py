@@ -517,6 +517,8 @@ class OptimizerLayerCatalogItem(CamelModel):
     standalone_roc_pct: float = 0.0
     default_min_share: float
     default_max_share: float
+    # Every amount on the row is in this currency: the currency of the whole optimizer book.
+    currency: str = "USD"
 
 
 class OptimizerStatusCount(CamelModel):
@@ -550,6 +552,8 @@ class OptimizerCandidatesPage(CamelModel):
     universe_max_layer_label: str = ""
     universe_max_cedent_limit_1x_m: float = 0.0
     universe_max_cedent_name: str = ""
+    # Currency of every amount on the page. It comes from the whole book, not from the page.
+    currency: str = "USD"
 
 
 class ConflictLayerDetail(CamelModel):
@@ -1177,7 +1181,10 @@ def _stack_market_retro(
 
 
 def optimizer_book_fx(
-    programmes: list[ProgrammeDeal], req: OptimizerRequest, yelt: YeltTable
+    programmes: list[ProgrammeDeal],
+    req: OptimizerRequest,
+    yelt: YeltTable,
+    target_currency: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Currency the optimizer states its book in, and what it did to get each programme there.
 
@@ -1185,12 +1192,17 @@ def optimizer_book_fx(
     converted to the reporting currency at the plan rate. The second value is ready for a
     manifest: `book_currency`, `fx_profile` and one `fx_conversion:<CCY>` per converted
     currency. It is empty when nothing was converted. An unknown currency raises CurrencyError.
+
+    `target_currency` is the book currency worked out by a caller that holds the whole book,
+    for when `programmes` is only one page of it.
     """
     from app.services.currency import book_currency, book_fx_manifest_entries, book_fx_rates, shown_currency
 
     allowed = set(resolve_optimizer_statuses(req.mode, req.included_statuses))
     active = [p for p in programmes if p.status in allowed]
-    target = book_currency((p.currency for p in active), fallback=shown_currency(yelt.currency))
+    target = target_currency or book_currency(
+        (p.currency for p in active), fallback=shown_currency(yelt.currency)
+    )
     rates = book_fx_rates(active, target)
     if all(abs(rate - 1.0) <= 1e-15 for rate in rates.values()):
         return target, {}
@@ -1209,6 +1221,7 @@ def _build_vectors(
     build_matrix: bool = True,
     occurrence_holder: list[np.ndarray] | None = None,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    target_currency: str | None = None,
 ) -> tuple[list[dict[str, Any]], np.ndarray]:
     """Build 100%-share annual loss vectors (M x N) at either DEAL or LAYER granularity + optional retro ILW.
 
@@ -1221,7 +1234,7 @@ def _build_vectors(
     allowed = set(resolve_optimizer_statuses(req.mode, req.included_statuses))
     active_progs = [p for p in programmes if p.status in allowed]
     # Refuse a currency the rate table does not hold before any pricing, naming the programme.
-    optimizer_book_fx(programmes, req, yelt)
+    optimizer_book_fx(programmes, req, yelt, target_currency)
     link_allowed = optimizer_link_target_statuses(req.included_statuses)
     link_source = all_programmes if all_programmes is not None else {p.programme_id: p for p in programmes}
     link_targets = {pid: p for pid, p in link_source.items() if p.status in link_allowed}
@@ -1375,7 +1388,7 @@ def _build_vectors(
     # State every layer in the book currency before anything is summed or compared.
     from app.services.currency import book_fx_rates as _book_fx_rates, convert_rollup_entries as _convert_entries
 
-    book_ccy, _fx_lineage = optimizer_book_fx(programmes, req, yelt)
+    book_ccy, _fx_lineage = optimizer_book_fx(programmes, req, yelt, target_currency)
     ccy_by_pid = {pid: p.currency for pid, p in link_source.items()}
     ccy_by_pid.update({p.programme_id: p.currency for p in active_progs})
     entry_fx = _convert_entries(rollup_entries, ccy_by_pid, book_ccy)
@@ -1746,8 +1759,13 @@ def list_optimizable_layers(
     all_programmes: dict[str, ProgrammeDeal] | None = None,
     portfolio_unl_resolver: PortfolioUnlResolver | None = None,
     yelt_by_sim_id: dict[str, YeltTable] | None = None,
+    target_currency: str | None = None,
 ) -> list[OptimizerLayerCatalogItem]:
-    """Return every layer-level decision variable with 1x economics and default participation bounds."""
+    """Return every layer-level decision variable with 1x economics and default participation bounds.
+
+    Money is in the book currency. Pass `target_currency` when `programmes` is one page of a
+    bigger book, so a layer shows the same money whatever else is on the page.
+    """
     req = OptimizerRequest(
         mode=mode,
         granularity="LAYER",
@@ -1764,7 +1782,9 @@ def list_optimizable_layers(
         portfolio_unl_resolver=portfolio_unl_resolver,
         build_matrix=False,
         yelt_by_sim_id=yelt_by_sim_id,
+        target_currency=target_currency,
     )
+    currency, _ = optimizer_book_fx(programmes, req, yelt, target_currency)
     out: list[OptimizerLayerCatalogItem] = []
     for it in items:
         display_lim = float(it.get("contract_limit_1x", it["limit_1x"]))
@@ -1801,6 +1821,7 @@ def list_optimizable_layers(
                 standalone_roc_pct=round(float(sa_roc), 2),
                 default_min_share=0.0,
                 default_max_share=1.0,
+                currency=currency,
             )
         )
     del items

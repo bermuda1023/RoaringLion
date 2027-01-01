@@ -19,7 +19,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.db.database import init_engine
 from app.exposure.stored_exposure import purge_synthetic_exposure_databases
-from app.engine.ilw import UnknownRegionPerilError, evaluate_ilw_trial_payouts, price_ilw_with_portfolio_hedge
+from app.engine.ilw import evaluate_ilw_trial_payouts, price_ilw_with_portfolio_hedge
+from app.engine.snapshot_table import event_table
+from app.services.book_tables import active_master_yelt, book_yelts_for_deals
 from app.engine.slice_runner import (
     evaluate_deterministic_run,
     validate_dag_acyclic,
@@ -93,7 +95,8 @@ from app.services.intake_gate import run_exclusive
 from app.services.layer_loss_data import layer_no_loss_data
 from app.services.lineage import LineageRegistry
 from app.services.secret_redaction import scrub_response_body, scrub_text
-from app.services.node_outputs import node_yelt_table, resolve_pricing_links, yelt_export_bytes, yelt_summary
+from app.services.currency import CURRENCY_NOT_STATED
+from app.services.node_outputs import node_currency_is_guess, node_yelt_table, resolve_pricing_links, yelt_export_bytes, yelt_summary
 from app.services.portfolio_snapshot import (
     candidates_for_scope,
     default_included,
@@ -897,8 +900,15 @@ def _compute_bound_gross_loss_vector(
         for c in all_contracts
         if c.status == ProgrammeStatus.BOUND and c.direction == ContractDirection.ASSUMED and c.structure != StructureType.ILW
     ]
-    yelt = SIM_STORE.get_yelt(_base_yelt.sim_set_id)
-    vec = dispatch_bound_gross_loss(bound=bound, yelt=yelt, view=view, all_deals=all_deals)
+    yelt = _active_master_yelt()
+    vec = dispatch_bound_gross_loss(
+        bound=bound,
+        yelt=yelt,
+        view=view,
+        all_deals=all_deals,
+        yelt_by_sim_id=_book_yelts_for_deals(list(all_deals.values()), yelt.sim_set_id) or None,
+        industry_yelt=SIM_STORE.get_yelt(_ind_yelt.sim_set_id),
+    )
     if currency is not None:
         # The vector comes back in the book currency. A hedge quoted in another currency
         # is compared with the book in the hedge's own currency.
@@ -1512,43 +1522,14 @@ def _custom_yelts_for_deals(deals: list[ProgrammeDeal], base_sim_id: str) -> dic
 
 
 def _active_master_yelt() -> YeltTable:
-    from app.services.master_catalog import resolve_master_sim_set_id
-
-    master_id = resolve_master_sim_set_id(_base_yelt.sim_set_id)
-    try:
-        return SIM_STORE.get_yelt(master_id)
-    except KeyError:
-        return SIM_STORE.get_yelt(_base_yelt.sim_set_id)
+    return active_master_yelt(SIM_STORE, _base_yelt.sim_set_id)
 
 
 def _book_yelts_for_deals(deals: list[ProgrammeDeal], master_sim_id: str) -> dict[str, YeltTable]:
-    """Load the 100k master-aligned book view for each programme, keyed by active sim_set_id."""
-    from app.services.master_catalog import get_master_catalog_settings
-    from app.services.vendor_yelts import has_explicit_loss_source
-
-    settings = get_master_catalog_settings()
-    source_by_sid: dict[str, str] = {}
-    for d in deals:
-        sid = (d.sim_set_id or "").strip()
-        if not sid or sid in source_by_sid:
-            continue
-        source_id = sid
-        if not has_explicit_loss_source(getattr(d, "graph", None)):
-            for view in getattr(d, "model_views", None) or []:
-                if view.vendor == settings.master_catalog_vendor and view.native_sim_set_id:
-                    source_id = view.native_sim_set_id
-                    break
-        if source_id == master_sim_id and sid == master_sim_id:
-            continue
-        source_by_sid[sid] = source_id
-    # Resolve all views in one call: tables on one vendor catalogue must all sit on the
-    # same catalogue year map, also when that map is rebuilt while the views are loaded.
-    tables = SIM_STORE.get_book_yelts(list(source_by_sid.values()), fallback_master_id=_base_yelt.sim_set_id)
-    out: dict[str, YeltTable] = {}
-    for sid, source_id in source_by_sid.items():
-        if source_id in tables:
-            out[sid] = tables[source_id]
-    return out
+    """Master-aligned book view of each programme's own loss table, keyed by active sim_set_id."""
+    return book_yelts_for_deals(
+        SIM_STORE, deals, master_sim_id=master_sim_id, base_sim_id=_base_yelt.sim_set_id
+    )
 
 
 @app.get("/api/programmes/{programme_id}/deal-analytics", response_model=DealAnalyticsResponse)
@@ -1765,7 +1746,15 @@ def _evaluate_contract(
     return resp, vecs, yelt
 
 
-def _node_yelt(programme_id: str, node_id: str, view: ViewOfRisk, *, sim_set_id: str = "", name: str = ""):
+def _node_yelt(
+    programme_id: str,
+    node_id: str,
+    view: ViewOfRisk,
+    *,
+    sim_set_id: str = "",
+    name: str = "",
+    for_save: bool = False,
+):
     c = CONTRACT_STORE.get_contract(programme_id)
     if not c:
         raise HTTPException(status_code=404, detail="Programme not found")
@@ -1778,15 +1767,19 @@ def _node_yelt(programme_id: str, node_id: str, view: ViewOfRisk, *, sim_set_id:
         views=[view],
         event_node_ids=[node_id],
     )
+    yelt = event_table(vecs["events"][view.value], yelt)
+    # A saved table is priced again by other deals. When its currency was only guessed, it is
+    # saved as not stated, so the guess and its warning go with it.
+    guessed = for_save and node_currency_is_guess(c.graph, node_id, yelt)
     table = node_yelt_table(
         yelt,
         vecs["events"][view.value][node_id],
         sim_set_id=sim_set_id or f"node-{node_id}",
         name=name or f"{c.cedent_name} — {node.label}",
         lineage_key={"graph": c.graph.content_hash, "node": node_id, "view": view.value, "sim_set": yelt.content_hash},
-        currency=c.currency,
+        currency=CURRENCY_NOT_STATED if guessed else c.currency,
     )
-    return c, node, yelt, table
+    return c, node, getattr(yelt, "base", None) or yelt, table
 
 
 def _yelt_view(params: dict, override: ViewOfRisk | None) -> ViewOfRisk:
@@ -1842,7 +1835,7 @@ def node_yelt_save(programme_id: str, node_id: str, req: YeltFromNodeRequest) ->
     node = next((n for n in c.graph.nodes if n.node_id == node_id), None) if c else None
     v = _yelt_view(node.params if node else {}, req.view)
     sim_id = f"sim-node-{uuid.uuid4().hex[:10]}"
-    c, node, yelt, table = _node_yelt(programme_id, node_id, v, sim_set_id=sim_id, name=(req.name or "").strip())
+    c, node, yelt, table = _node_yelt(programme_id, node_id, v, sim_set_id=sim_id, name=(req.name or "").strip(), for_save=True)
     if not len(table.losses):
         raise HTTPException(status_code=422, detail="This node produces no losses, so there is no YELT to save")
     detail = SIM_STORE.register_derived(
@@ -1861,6 +1854,11 @@ def node_yelt_save(programme_id: str, node_id: str, req: YeltFromNodeRequest) ->
         ],
         parameters={"programme_id": programme_id, "node_id": node_id, "view": v.value},
     )
+    if table.currency == CURRENCY_NOT_STATED:
+        detail.warnings.append(
+            f"The loss table '{yelt.name}' does not state its currency, so this copy does not either. It is "
+            "read as the currency of each programme that uses it, with no conversion."
+        )
     SIM_SETS[detail.sim_set_id] = table
     return detail
 
@@ -1966,8 +1964,8 @@ def price_ilw(req: IlwPriceRequest) -> IlwPriceResponse:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     portfolio_fx: dict[str, str] = {}
-    gross_vec = _compute_bound_gross_loss_vector(req.portfolio_view, req.currency, portfolio_fx)
     try:
+        gross_vec = _compute_bound_gross_loss_vector(req.portfolio_view, req.currency, portfolio_fx)
         return price_ilw_with_portfolio_hedge(
             req=req,
             ind_yelt=ind_yelt,
@@ -1975,8 +1973,9 @@ def price_ilw(req: IlwPriceRequest) -> IlwPriceResponse:
             lineage=LINEAGE,
             portfolio_fx=portfolio_fx,
         )
-    except UnknownRegionPerilError as exc:
-        # A region-peril the industry table does not have is a bad request, not a server fault.
+    except ValueError as exc:
+        # A region-peril the industry table does not have, tables with different numbers of
+        # years, or a book that cannot be priced. A bad request, not a server fault.
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 

@@ -85,6 +85,9 @@ class RollupLayerEntry:
     max_rip_1x: float | None = 0.0
     # Pro-rata RIP earned per $1M of layer loss (`ripRate * prem_1x / limit_1x`) when `model_el == 0`.
     rip_rate_per_loss: float = 0.0
+    # True when the reinstatement amounts were restated on the owner's premium, so they are in
+    # the currency of the programme that owns the layer and not of the one that models it.
+    rip_in_owner_currency: bool = False
 
 
 def node_rip_cap_terms(node: Any, limit_1x: float, prem_1x: float) -> tuple[float | None, float]:
@@ -693,6 +696,7 @@ def extract_rollup_layers(
                 raw_occ = (occ_by_prog.get(prog.programme_id) or {}).get(px.node_id)
 
             layer_inputs: list[Any] = []
+            rip_on_owner_premium = False
             if not in_edges:
                 inv_up = 0.0
                 rip_mult = 1.0
@@ -708,6 +712,7 @@ def extract_rollup_layers(
                     share, upstream_premium = _layer_share_and_premium(nodes_by_id[e.source], programme=prog)
                     upstream_share = share * e.sign * e.weight
                 inv_up = (1.0 / upstream_share) if upstream_share > 1e-12 else 0.0
+                rip_on_owner_premium = bool(upstream_premium and upstream_premium > 0)
                 rip_mult = (target_prem_1x / upstream_premium) if (upstream_premium and upstream_premium > 0) else 1.0
                 loss_scale_placed = inv_up * target_signed
                 rip_scale_placed = inv_up * rip_mult * target_signed
@@ -765,6 +770,13 @@ def extract_rollup_layers(
                 else target_layer
             )
             max_rip_1x, rip_per_loss = node_rip_cap_terms(rip_cap_node, target_limit_1x, target_prem_1x)
+            if (
+                max_rip_1x is not None
+                and rip_cap_node is not target_layer
+                and rip_cap_node.node_type == NodeType.CASCADING_TOWER
+            ):
+                # A tower states its cap on its own premiums. Restate it like the paid amounts.
+                max_rip_1x *= rip_mult
             entries.append(
                 RollupLayerEntry(
                     programme_id=target_prog.programme_id,
@@ -804,6 +816,7 @@ def extract_rollup_layers(
                     ),
                     max_rip_1x=max_rip_1x,
                     rip_rate_per_loss=rip_per_loss,
+                    rip_in_owner_currency=rip_on_owner_premium,
                 )
             )
 
