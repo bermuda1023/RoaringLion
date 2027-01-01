@@ -120,7 +120,7 @@ def test_fix1_per_event_aggregation_across_multi_region_rows():
             node_id="occ",
             node_type=NodeType.OCC_XL,
             label="50 xs 100",
-            params={"occLimit": 50.0, "occAttachment": 100.0, "placedShare": 1.0, "depositPremium": 5.0},
+            params={"occLimit": 50.0, "occAttachment": 100.0, "reinstatements": 1, "placedShare": 1.0, "depositPremium": 5.0},
         ),
         GraphNodeSpec(
             node_id="qs",
@@ -146,7 +146,7 @@ def test_fix1_per_event_aggregation_across_multi_region_rows():
             label="Tower",
             params={
                 "layers": [
-                    {"occLimit": 50.0, "occAttachment": 100.0, "placedShare": 1.0, "depositPremium": 5.0},
+                    {"occLimit": 50.0, "occAttachment": 100.0, "reinstatements": 1, "placedShare": 1.0, "depositPremium": 5.0},
                 ]
             },
         ),
@@ -484,7 +484,7 @@ def test_fix5_currency_conversion_auto_and_explicit_fx_node():
                 node_id="xl",
                 node_type=NodeType.OCC_XL,
                 label="50 xs 80 EUR",
-                params={"occLimit": 50.0, "occAttachment": 80.0, "placedShare": 1.0, "depositPremium": 5.0},
+                params={"occLimit": 50.0, "occAttachment": 80.0, "reinstatements": 1, "placedShare": 1.0, "depositPremium": 5.0},
             ),
         ],
         edges=[GraphEdgeSpec(edge_id="e1", source="src", target="xl")],
@@ -519,7 +519,7 @@ def test_fix5_currency_conversion_auto_and_explicit_fx_node():
                 node_id="xl",
                 node_type=NodeType.OCC_XL,
                 label="50 xs 40 EUR",
-                params={"occLimit": 50.0, "occAttachment": 40.0, "placedShare": 1.0, "depositPremium": 5.0},
+                params={"occLimit": 50.0, "occAttachment": 40.0, "reinstatements": 1, "placedShare": 1.0, "depositPremium": 5.0},
             ),
         ],
         edges=[

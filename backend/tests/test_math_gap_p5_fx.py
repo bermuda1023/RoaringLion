@@ -165,26 +165,25 @@ def _annual(deal, table, node: str, view: ViewOfRisk = ViewOfRisk.UNADJUSTED, **
 # ---------------------------------------------------------------------------
 
 
-def _ref_occurrences(rows: list[Row], rate: float = 1.0, row_fn=None) -> dict[tuple[int, int, int], float]:
-    """Occurrence totals. A row is first adjusted in table currency, then converted."""
+def _ref_occurrences(rows: list[Row], rate: float = 1.0, total_fn=None) -> dict[tuple[int, int, int], float]:
+    """Occurrence totals. The total is first adjusted in table currency, then converted."""
     occ: dict[tuple[int, int, int], float] = {}
     for trial, day, event, _rp, loss in rows:
-        adjusted = row_fn(loss) if row_fn else loss
-        occ[(trial, day, event)] = occ.get((trial, day, event), 0.0) + adjusted * rate
-    return occ
+        occ[(trial, day, event)] = occ.get((trial, day, event), 0.0) + loss
+    return {key: (total_fn(total) if total_fn else total) * rate for key, total in occ.items()}
 
 
-def _ref_occ_xl(rows: list[Row], num_trials: int, limit: float, attachment: float, rate: float = 1.0, row_fn=None) -> list[float]:
+def _ref_occ_xl(rows: list[Row], num_trials: int, limit: float, attachment: float, rate: float = 1.0, total_fn=None) -> list[float]:
     """Annual recovery of `limit xs attachment` per occurrence, unlimited reinstatements."""
     annual = [0.0] * num_trials
-    for (trial, _day, _event), total in _ref_occurrences(rows, rate, row_fn).items():
+    for (trial, _day, _event), total in _ref_occurrences(rows, rate, total_fn).items():
         annual[trial - 1] += min(max(total - attachment, 0.0), limit)
     return annual
 
 
-def _ref_source(rows: list[Row], num_trials: int, rate: float = 1.0, row_fn=None) -> list[float]:
+def _ref_source(rows: list[Row], num_trials: int, rate: float = 1.0, total_fn=None) -> list[float]:
     annual = [0.0] * num_trials
-    for (trial, _day, _event), total in _ref_occurrences(rows, rate, row_fn).items():
+    for (trial, _day, _event), total in _ref_occurrences(rows, rate, total_fn).items():
         annual[trial - 1] += total
     return annual
 
@@ -305,7 +304,7 @@ UPLIFT_CASES = {
 @pytest.mark.parametrize("case", sorted(UPLIFT_CASES))
 @pytest.mark.parametrize("currency", ["USD", "EUR", "GBP", "JPY"])
 def test_house_view_is_applied_in_table_currency_then_converted(case, currency):
-    rule, row_fn = UPLIFT_CASES[case]
+    rule, total_fn = UPLIFT_CASES[case]
     uplift = UpliftSet(uplift_set_id=f"u-{case}", name=case, content_hash=f"h-{case}", rules=[rule])
     table = _table(BASE_ROWS, 4)
     rate = _rate("USD", currency)
@@ -318,7 +317,7 @@ def test_house_view_is_applied_in_table_currency_then_converted(case, currency):
         currency,
         uplift=uplift,
     )
-    for view, fn in ((ViewOfRisk.ADJUSTED, row_fn), (ViewOfRisk.UNADJUSTED, None)):
+    for view, fn in ((ViewOfRisk.ADJUSTED, total_fn), (ViewOfRisk.UNADJUSTED, None)):
         want_src = _ref_source(BASE_ROWS, 4, rate, fn)
         want_xl = _ref_occ_xl(BASE_ROWS, 4, limit, attachment, rate, fn)
         for got in _annual(deal, table, "src", view):

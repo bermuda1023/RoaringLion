@@ -147,7 +147,9 @@ def test_event_rate_upload_refuses_ids_that_are_not_plain_file_names(bad_id: str
     assert not _target_of(bad_id).exists()
     assert _rate_files() == before
     with get_session() as db:
-        assert db.get(EventRateTableRecord, bad_id.strip()) is None
+        # Compared here, not in the query: Postgres refuses a query that holds a NUL character.
+        stored = {row[0] for row in db.query(EventRateTableRecord.catalog_id).all()}
+    assert bad_id.strip() not in stored
 
 
 def test_event_rate_upload_cannot_overwrite_a_file_outside_the_rate_folder(tmp_path: Path):
