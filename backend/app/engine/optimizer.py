@@ -2032,6 +2032,7 @@ def _adjusted_mean_el(
             share,
             fits,
             active_vendor=active_vendor,
+            rates={entry.programme_id: entry.owner_mix_rate},
         )
         * fx
     )

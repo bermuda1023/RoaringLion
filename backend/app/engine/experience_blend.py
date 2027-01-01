@@ -405,8 +405,12 @@ def economics_from_candidates(
     share: float,
     fits_by_programme: dict[str, Sequence[Any]] | None = None,
     active_vendor: str | None = None,
+    rates: dict[str, float] | None = None,
 ) -> float:
     """Use the first programme and layer whose saved mix applies.
+
+    A mix is saved in the currency of the programme it is saved under. `rates` gives the
+    rate from that programme's currency to the currency of `model_el` (1.0 when left out).
 
     Structuring saves the mix on the graph being edited. A pricing link can point at
     another contract's layer id, so both keys are tried. A mix that happens to equal
@@ -421,7 +425,7 @@ def economics_from_candidates(
         fits = None if fits_by_programme is None else fits_by_programme.get(programme_id)
         delta = _experience_delta(programme_id, layer_id, share, fits, active_vendor=active_vendor)
         if delta is not None:
-            return max(0.0, model_el + delta)
+            return max(0.0, model_el + delta * (rates or {}).get(programme_id, 1.0))
     return model_el
 
 

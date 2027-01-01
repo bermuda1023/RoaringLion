@@ -491,6 +491,53 @@ def test_analytics_of_a_layer_priced_elsewhere_shows_it_and_says_where(linked):
     assert not any("also priced by" in x for x in analytics(linked.model)["limitations"])
 
 
+def test_a_mix_saved_on_the_owners_layer_is_in_the_owners_currency(linked):
+    """Half model, half burn at twice the model loss: 1.5 times the model loss, in pounds."""
+    el, _rip = _ref_in_pounds()
+    layer = next(n["nodeId"] for n in graph(linked.owner)["nodes"] if n["nodeType"] == "OCC_XL")
+    fit = {
+        "layerId": layer, "peril": "WS", "catModelEl100M": el, "unadjustedEl100M": el, "histBurnEl100M": 2 * el,
+        "catModelWeight": 0.5, "histBurnWeight": 0.5,
+    }
+    ok(client.put(f"/api/programmes/{linked.owner}/peril-el-fits", json={"fits": [fit]}))
+    want = 1.5 * el * 0.25
+    assert block_money(evaluate(linked.model), "ADJUSTED")[0] == pytest.approx(want, abs=5e-4)
+    assert analytics(linked.owner)["views"]["ADJUSTED"]["programmeLine"]["expectedLoss"] == pytest.approx(want, abs=5e-4)
+    row = next(
+        x for x in ok(client.get("/api/optimizer/layers", params={"view": "ADJUSTED", "includedStatuses": "QUOTED"}))
+        if x["programmeId"] == linked.owner
+    )
+    assert row["el1xM"] * row["currentShare"] == pytest.approx(want * {"GBP": 1.0, "USD": GBP}[row["currency"]], abs=5e-4)
+
+
+def test_the_book_keeps_a_linked_layer_when_the_owner_prices_another_one(make):
+    """Layer A keeps its own price. Layer B is priced only by a second programme."""
+    owner = make("N4 two layers", line=0.4)
+    model = make("N4 host", line=0.5, layers=(("M", B),))
+    g = graph(owner)
+    layer_b = [n["nodeId"] for n in g["nodes"] if n["nodeType"] == "OCC_XL"][1]
+    gone = {
+        n["nodeId"] for n in g["nodes"]
+        if n["nodeType"] == "PRICING_OUTPUT" and any(e["source"] == layer_b and e["target"] == n["nodeId"] for e in g["edges"])
+    }
+    assert len(gone) == 1
+    g["nodes"] = [n for n in g["nodes"] if n["nodeId"] not in gone]
+    g["edges"] = [e for e in g["edges"] if e["target"] not in gone]
+    save_graph(owner, g)
+    g = graph(model)
+    for node in g["nodes"]:
+        if node["nodeType"] == "PRICING_OUTPUT":
+            node["params"] = {"contractId": owner, "layerNodeId": layer_b}
+    save_graph(model, g)
+    # The planned book with this deal is the same on the owner's page and on the model's page.
+    planned = [
+        analytics(pid)["views"]["UNADJUSTED"]["planned"]["netLine"]["withProfit"] for pid in (owner, model)
+    ]
+    assert planned[0] == pytest.approx(planned[1], abs=5e-4)
+    assert line_money(analytics(owner)["views"]["UNADJUSTED"]["programmeLine"]) == pytest.approx(ref_money(A, 0.4), abs=3e-4)
+    assert any("not priced on this deal's own graph" in x for x in analytics(owner)["limitations"])
+
+
 def test_tear_sheet_prints_the_technical_price_in_its_own_currency(linked):
     block = blocks(evaluate(linked.model), "ADJUSTED")[0]
     book = openpyxl.load_workbook(io.BytesIO(client.get(f"/api/exports/programme-tearsheet/{linked.model}/excel").content))

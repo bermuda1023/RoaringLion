@@ -244,6 +244,7 @@ def compute_gross_net_retro_allocation(
                     share,
                     fits_by_programme,
                     active_vendor=getattr(entry_prog, "active_model_view", None),
+                    rates={entry.programme_id: entry.owner_mix_rate},
                 )
                 * entry_fx
             )

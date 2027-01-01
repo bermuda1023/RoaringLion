@@ -1136,8 +1136,9 @@ def _priced_elsewhere_note(subject: ProgrammeDeal, layer_id: str, host: Programm
             "optimizer use the loss modelled on that programme, so they can differ."
         )
     return (
-        f"{where} It is not priced on this deal's own graph, so its loss, premium and profit are not in the "
-        "figures here. Open that programme to see them."
+        f"{where} It is not priced on this deal's own graph, so its loss, premium and profit are not in this "
+        "deal's figures here. The portfolio lines carry it on that programme, with and without this deal. "
+        "Open that programme to see them."
     )
 
 
@@ -1293,7 +1294,16 @@ def build_deal_analytics(
         for (target, layer_id), owner in claims.items()
         if target == subject.programme_id and owner != subject.programme_id
     }
-    claims.update({(subject.programme_id, layer_id): subject.programme_id for layer_id in priced_elsewhere})
+    # That holds only for a layer the deal's own graph really prices. When its Pricing Outputs
+    # name other layers, the host programme keeps this one, so the book still carries it.
+    own_links = _pricing_claims([subject]) if graph_uses_explicit_pricing_links(subject.graph) else None
+    claims.update(
+        {
+            key: subject.programme_id
+            for key in ((subject.programme_id, layer_id) for layer_id in priced_elsewhere)
+            if own_links is None or key in own_links
+        }
+    )
 
     # The book lines use the deal's book view. It differs from the deal's own table when that
     # table has another number of years or another vendor's catalogue.
@@ -1478,6 +1488,7 @@ def build_deal_analytics(
                     layer_model,
                     1.0,
                     active_vendor=subject.active_model_view,
+                    rates={entry.programme_id: entry.owner_mix_rate},
                 )
                 if key == ViewOfRisk.ADJUSTED.value
                 else layer_model

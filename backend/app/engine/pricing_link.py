@@ -89,6 +89,8 @@ class RollupLayerEntry:
     # True when the reinstatement amounts were restated on the owner's premium, so they are in
     # the currency of the programme that owns the layer and not of the one that models it.
     rip_in_owner_currency: bool = False
+    # Rate from the owner's currency to the modelling programme's. Set when the entry is converted.
+    owner_mix_rate: float = 1.0
 
 
 def node_rip_cap_terms(node: Any, limit_1x: float, prem_1x: float) -> tuple[float | None, float]:
@@ -559,6 +561,8 @@ def compute_pricing_economics(
             model_loss,
             float(link.signed_line),
             active_vendor=getattr(programme, "active_model_view", None),
+            # A mix saved under the owner's layer is already in the owner's currency.
+            rates={link.contract_id: 1.0 / to_owner} if link.contract_id else None,
         ) * to_owner
         model_loss *= to_owner
         max_rip_1x, per_loss = node_rip_cap_terms(feeder_src, float(link.limit or 0.0), float(link.premium or 0.0))

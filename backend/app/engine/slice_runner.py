@@ -3577,6 +3577,7 @@ def evaluate_portfolio_rollup(
                 share,
                 fits_by_programme,
                 active_vendor=entry_vendor,
+                rates={entry.programme_id: entry.owner_mix_rate},
             ) * entry_fx
             blend_delta = float(blended) - model_el
             max_rip_1x = getattr(entry, "max_rip_1x", None)
