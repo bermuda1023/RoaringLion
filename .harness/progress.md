@@ -36,3 +36,8 @@ Harness installed in observe mode. Features start failing until verify.py proves
 - Did: the book-view repair; a new contract line now reaches its layers, their names and the money; every page follows a saved deal, blend or plan; a saved blend follows new layer terms; a save the book could not read back is refused.
 - Broke: nothing. Full runs: 2,262 backend and 613 frontend tests passed. The reviewer confirmed the maths but has not passed step 3: a quoted deal with both a signed and an estimated line still shows two losses, which waits for the owner.
 - Next: the owner's answer on that line, then changing a deal to or from ILW (`docs/KNOWN_ISSUES.md`), then F-001.
+
+## 2027-01-01 - F-026: leftovers from the last review
+- Did: a saved blend follows a hedge's new terms and a new loss table; a page that asked before a save was done asks again; graph, layer, uplift and renewal saves also refuse what the deal list cannot read; plain renewals hold collateral layer by layer.
+- Broke: the first version ignored new terms asked for on a renewal; an existing test caught it and it was put right before `main`. Full runs: 2,267 backend and 619 frontend tests passed.
+- Next: the owner's answer on quoted deals with a signed and an estimated line, then changing a deal to or from ILW, then F-001.
