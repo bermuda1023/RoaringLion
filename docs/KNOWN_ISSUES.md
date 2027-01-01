@@ -17,7 +17,7 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Claims typed before this update on a deal not in dollars | They were stored as dollars | Type them again |
 | Aggregate layers in the layer-loss calibration | Always | The fit does not reach its target. The note on screen says so |
 | Reverse stress and backtest | The book holds outwards covers | Cover amounts are added with the same sign as inwards business |
-| Cascading tower whose tranches have different own lines | Bound, planned or closed deals; an open deal uses each tranche's line for all four | The layer row's premium and limit are at the first tranche's line, while the loss and the price use each tranche's own. Read from the code and checked on one made-up tower |
+| Cascading tower whose tranches have different own lines | Bound, planned or closed deals. An open deal uses each tranche's line everywhere | The layer row, dossier and price use the first tranche's line for loss, premium and limit, while the optimizer and the book use each tranche's own loss. On one made-up tower at 40% and 0% the loss was 1.62 and 0.61. Give every tranche one line before it is bound |
 | `limit`, `attachment`, `depositPremium` or `rol` changed on the contract | Only a direct API call to `PUT /api/contracts/{id}`; no screen sends them | The contract shows the new terms and the layers keep the old ones, so loss and premium do not move. Change the terms on the layers |
 | A renewal that asks for a new limit, attachment, rate on line or signed line | Only a direct API call to `/renew`; the Renew button sends no terms | The new contract shows the new terms and its layers keep last year's. Change the terms on the layers |
 | A layer's own line is lost when the contract line passes through it | Direct API call only: a layer typed at 35%, the contract set to 35% and then to 20% | The layer ends at 20%. A layer at the contract's line follows it, and the platform cannot tell a typed 35% from an inherited one. Set the layer's line again |
@@ -35,6 +35,10 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | The average rate change of an open deal leaves out estimated lines | A deal with no signed line and an estimate | It weighs the layers by written line |
 | Optimizer run by deal instead of by layer, bound deal with one layer signed at 0% | Direct API call only; the screen runs by layer. Read from the code | Our premium too low for the loss |
 | Collateral stored on a deal does not follow a new estimate | An estimate typed on a deal that is not signed | It is worked out again at the next change of a layer, limit or line |
+| A slip with no line stated, added to a bound deal, is filed as signed 100% | The layer can then be bound without a warning | Enter the signed line before binding |
+| A sheet that states signed 0% and written 0% is filed at written 100% | Always | Correct the written line on the review card |
+| Quota share rows in the Excel tear sheet show a limit of 0 | The quota share has only an event cap or no cap. Seen by the reviewer on a test deal | Read the limit on the layer page |
+| Optimizer run by deal, open surplus deal with two layers that state no limit | Direct API call only; the screen runs by layer | The deal's limit is counted once per layer, 160 where 80 is right |
 
 ## 2. Can block a page
 

@@ -1457,6 +1457,11 @@ def _build_vectors(
             rollup_entries[i] = None
             loss_1x = entry.loss_vec_1x
             raw_model_el_1x = float(np.mean(loss_1x))
+            if entry.signed_line > _UNPLACED_SHARE and not signed_line_only(programmes_by_id.get(entry.programme_id) or entry):
+                # Tranches of an open tower on different lines: the premium goes on the line that
+                # the loss and limit are on. Any other layer has premium = prem_1x x line already.
+                if abs(entry.premium - entry.prem_1x * entry.signed_line) > 1e-9:
+                    entry.prem_1x = entry.premium / entry.signed_line
             entry_prog = programmes_by_id.get(getattr(entry, "source_programme_id", "") or "") or programmes_by_id.get(entry.programme_id)
             el_1x = _adjusted_mean_el(
                 entry,

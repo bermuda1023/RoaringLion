@@ -19,6 +19,7 @@ export interface IntakeLayerDraft {
   rol?: number | null;
   writtenLine: number;
   signedLine: number;
+  estimatedSignedLine?: number | null;
   reinstatements: number;
   confidence: number;
 }

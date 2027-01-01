@@ -158,10 +158,11 @@ def layer_label(node) -> str:
 
 
 def has_signed_line(node) -> bool:
-    """A bound layer is held at its signed line only, so a layer at 0% would bind at nothing."""
+    """A bound layer is held at its signed line only, so a layer at 0% would bind at nothing.
+    On a tower every step needs one."""
     tranches = node.params.get("layers") if node.node_type == NodeType.CASCADING_TOWER else None
     lines = [t for t in tranches if isinstance(t, dict)] if isinstance(tranches, list) and tranches else [node.params]
-    return any(float(line.get("placedShare") or 0.0) > 1e-9 for line in lines)
+    return all(float(line.get("placedShare") or 0.0) > 1e-9 for line in lines)
 
 
 def bind_block_reason(

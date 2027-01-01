@@ -95,6 +95,8 @@ function confidenceTone(score: number): { bg: string; color: string; label: stri
   return { bg: 'var(--negative-bg)', color: 'var(--negative)', label: 'Review' };
 }
 
+const LINE_NAMES = { writtenLine: 'Written line', estimatedSignedLine: 'Estimated signed line', signedLine: 'Signed line' };
+
 export function SubmissionReviewCard({
   draft,
   groupDrafts,
@@ -149,8 +151,12 @@ export function SubmissionReviewCard({
           return lyr.attachment;
         case 'premium':
           return lyr.depositPremium;
+        case 'written':
+          return lyr.writtenLine;
+        case 'estimated':
+          return lyr.estimatedSignedLine ?? null;
         case 'line':
-          return Math.round(lyr.signedLine * 100);
+          return lyr.signedLine;
         default:
           return null;
       }
@@ -569,7 +575,9 @@ export function SubmissionReviewCard({
                   <SortableTh column="limit" sort={layerSort} onSort={onLayerSort} className="num">Limit ({unitM})</SortableTh>
                   <SortableTh column="attachment" sort={layerSort} onSort={onLayerSort} className="num">Attachment ({unitM})</SortableTh>
                   <SortableTh column="premium" sort={layerSort} onSort={onLayerSort} className="num">Premium ({unitM})</SortableTh>
-                  <SortableTh column="line" sort={layerSort} onSort={onLayerSort} className="num">Line (%)</SortableTh>
+                  <SortableTh column="written" sort={layerSort} onSort={onLayerSort} className="num">Written (%)</SortableTh>
+                  <SortableTh column="estimated" sort={layerSort} onSort={onLayerSort} className="num" title="Used while the layer is not signed.">Est. signed (%)</SortableTh>
+                  <SortableTh column="line" sort={layerSort} onSort={onLayerSort} className="num" title="0 = not signed yet: the estimated line counts, else the written line.">Signed (%)</SortableTh>
                 </tr>
               </thead>
               <tbody>
@@ -607,21 +615,24 @@ export function SubmissionReviewCard({
                         onChange={(e) => updateLayer(idx, { depositPremium: Number(e.target.value) || 0 })}
                       />
                     </td>
-                    <td className="num">
-                      <input
-                        type="number"
-                        step="1"
-                        min="0"
-                        max="100"
-                        disabled={!isPending}
-                        value={Math.round(lyr.signedLine * 100)}
-                        style={{ width: 70, textAlign: 'right' }}
-                        onChange={(e) => {
-                          const frac = Math.min(1, Math.max(0, (Number(e.target.value) || 0) / 100));
-                          updateLayer(idx, { signedLine: frac, writtenLine: frac });
-                        }}
-                      />
-                    </td>
+                    {(['writtenLine', 'estimatedSignedLine', 'signedLine'] as const).map((key) => (
+                      <td className="num" key={key}>
+                        <input
+                          type="number"
+                          step="1"
+                          min="0"
+                          max="100"
+                          aria-label={`${LINE_NAMES[key]} for ${lyr.layerCode}`}
+                          disabled={!isPending}
+                          value={lyr[key] == null ? '' : Number((lyr[key] * 100).toFixed(4))}
+                          style={{ width: 70, textAlign: 'right' }}
+                          onChange={(e) => {
+                            const blank = key === 'estimatedSignedLine' && e.target.value === '';
+                            updateLayer(idx, { [key]: blank ? null : Math.min(1, Math.max(0, (Number(e.target.value) || 0) / 100)) });
+                          }}
+                        />
+                      </td>
+                    ))}
                   </tr>
                 ))}
               </tbody>

@@ -439,6 +439,7 @@ def _layer_spec_from_draft(
             reinstatements=lyr.reinstatements,
             written_line=lyr.written_line,
             signed_line=lyr.signed_line,
+            estimated_signed_line=lyr.estimated_signed_line,
         )
     return ContractLayerSpec(
         layer_code=layer_code,
@@ -451,6 +452,7 @@ def _layer_spec_from_draft(
         reinstatements=lyr.reinstatements,
         written_line=lyr.written_line,
         signed_line=lyr.signed_line,
+        estimated_signed_line=lyr.estimated_signed_line,
     )
 
 

@@ -28,6 +28,7 @@ from app.services.our_share import (
     layer_share,
     programme_our_amount,
     signed_line_only,
+    tower_amounts,
 )
 from app.models.domain import (
     MAX_BROKERAGE_PCT,
@@ -2162,6 +2163,10 @@ def _layers_collateral(rec: ContractRecord, layers: list[ContractLayer], graph: 
     nodes = {n.node_id: n for n in graph.nodes}
     total = 0.0
     for l in layers:
+        tower = tower_amounts(deal, nodes[l.node_id])
+        if tower is not None:
+            total += deployed_capital_m(tower[4], tower[2], is_hedge=False)
+            continue
         share = layer_share(deal, nodes[l.node_id])[0] or 0.0
         total += deployed_capital_m((l.limit or 0.0) * share, l.deposit_premium * share, is_hedge=False)
     return round(total, 6)
@@ -5058,6 +5063,7 @@ class ContractStore:
                 # A deal that was never signed keeps its written line.
                 written_line=src.written_line if req.signed_line is None and not new_signed else new_signed,
                 signed_line=new_signed,
+                estimated_signed_line=src.estimated_signed_line,
                 limit=new_limit,
                 attachment=new_att,
                 deposit_premium=new_prem,

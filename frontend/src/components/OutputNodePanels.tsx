@@ -589,7 +589,7 @@ export function PricingOutputPanel({
         <div className="econ-grid" style={{ marginTop: 2 }}>
           <Kv k="100% Prem" v={fmtLayerM(pricing.premium, 2)} />
           <Kv k="Written" v={fmtPct((pricing.writtenLine ?? 0) * 100, 1)} />
-          <Kv k="Signed" v={fmtPct((pricing.signedLine ?? 0) * 100, 1)} />
+          <Kv k="Our line" v={fmtPct((pricing.signedLine ?? 0) * 100, 1)} />
           <Kv k="Brokerage" v={fmtPct((pricing.brokeragePct ?? 0) * 100, 1)} />
           <Kv k="Our Prem" v={fmtLayerM(pricing.ourPremium, 2)} />
           <Kv k="Exp Profit" v={fmtLayerM(pricing.expectedProfit, 2)} tone={pricing.expectedProfit >= 0 ? 'pos' : 'neg'} />

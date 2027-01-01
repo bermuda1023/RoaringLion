@@ -13,6 +13,7 @@ from openpyxl import load_workbook
 from app.engine.optimizer import OptimizerRequest, _build_vectors
 from app.exposure.layer_calc import layers_from_contract
 from app.main import CONTRACT_STORE, SIM_STORE, app
+from app.models.domain import GraphNodeSpec
 from app.models.enums import NodeType, ProgrammeStatus, ViewOfRisk
 from app.services.contracts import contract_to_programme_deal
 
@@ -170,3 +171,31 @@ def test_a_tower_on_one_line_and_a_bound_tower_read_as_before():
     pid, _ = _make_tower("BOUND", 0.4, 0.1, signedLine=0.4, writtenLine=0.5)
     (row,) = client.get(f"/api/contracts/{pid}/layers").json()
     assert (row["signedLine"], row["ourPremium"], row["ourLimit"]) == pytest.approx((0.4, 11.2, 48.0))
+
+
+@pytest.mark.parametrize("first, second, lines", [
+    (0.4, 0.0, {"signedLine": 0.0, "estimatedSignedLine": 0.2, "writtenLine": 0.5}),
+    (0.0, 0.3, {"signedLine": 0.0, "writtenLine": 0.5}),
+])
+def test_an_open_mixed_tower_has_one_premium_in_the_optimizer_and_in_collateral(first, second, lines):
+    pid, _ = _make_tower("QUOTED", first, second, **lines)
+    (row,) = client.get(f"/api/contracts/{pid}/layers").json()
+    (item,), _mat, _occ = _vectors(pid, "LAYER")
+    share = item["current_share"]
+    assert item["prem_1x"] * share == pytest.approx(row["ourPremium"], abs=1e-4)
+    assert item["contract_limit_1x"] * share == pytest.approx(row["ourLimit"], abs=1e-4)
+    assert item["profit_1x"] * share == pytest.approx(row["expectedProfit"], abs=2e-3)
+    res = client.put(f"/api/contracts/{pid}/layers", json={"layers": [{"nodeId": row["nodeId"], "name": "Tower"}]})
+    assert res.status_code == 200, res.text
+    stored = CONTRACT_STORE.get_contract(pid).collateral_required
+    assert stored == pytest.approx(row["ourLimit"] - row["ourPremium"], abs=1e-4)
+
+
+def test_a_tower_with_an_unsigned_step_cannot_be_bound():
+    from app.services.layer_bind import has_signed_line
+
+    tower = lambda *shares: GraphNodeSpec(
+        node_id="t", node_type=NodeType.CASCADING_TOWER, label="T", params={"layers": [{"placedShare": s} for s in shares]}
+    )
+    assert has_signed_line(tower(0.4, 0.3))
+    assert not has_signed_line(tower(0.0, 0.3)) and not has_signed_line(tower(0.4, 0.0))

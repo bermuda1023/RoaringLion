@@ -844,7 +844,13 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
 
         prem_m = re.search(r"(?:prem(?:ium)?|deposit)\s*[:=@]?\s*\$?(\d+(?:\.\d+)?)\s*(?:m|mm|mn|million)?", raw_line, re.I)
         rol_m = re.search(r"(?:rol\s*[:=@]?\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*rol)", raw_line, re.I)
-        line_m = re.search(r"(?:signed\s*line|written\s*line|line|share)\s*[:=@]?\s*(\d+(?:\.\d+)?)\s*%", raw_line, re.I)
+        pct = r"\s*[:=@]?\s*(\d+(?:\.\d+)?)\s*%"
+        est_m = re.search(r"est(?:imated|\.)?\s*signed\s*(?:line|share)?" + pct, raw_line, re.I)
+        lines_text = raw_line.replace(est_m.group(0), " ") if est_m else raw_line
+        writ_m = re.search(r"written\s*(?:line|share)" + pct, lines_text, re.I)
+        if writ_m:
+            lines_text = lines_text.replace(writ_m.group(0), " ")
+        sign_m = re.search(r"(?:line|share)" + pct, lines_text, re.I)
         agg_m = re.search(r"\b(?:agg|aggregate)\b", raw_line, re.I)
 
         rol: float | None = None
@@ -856,9 +862,12 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
             prem = round(limit * rol, 4)
         elif rol is None and prem > 0.0 and limit > 0:
             rol = round(prem / limit, 4)
-        share = round(min(1.0, float(line_m.group(1)) / 100.0), 4) if line_m else 1.0
-        # No line, or only a written one, is not a signed line.
-        signed = share if line_m and not line_m.group(0).lower().startswith("written") else 0.0
+        # No line, or only a written or estimated one, is not a signed line.
+        written, estimated, signed = (
+            round(min(1.0, float(m_.group(1)) / 100.0), 4) if m_ else None for m_ in (writ_m, est_m, sign_m)
+        )
+        if written is None:
+            written = 1.0 if signed is None else signed
 
         layers.append(
             IntakeLayerDraft(
@@ -869,8 +878,9 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
                 attachment=round(att, 4),
                 deposit_premium=round(prem, 4),
                 rol=rol,
-                written_line=share,
-                signed_line=signed,
+                written_line=written,
+                estimated_signed_line=estimated,
+                signed_line=signed or 0.0,
                 confidence=0.88 if (prem > 0 or rol is not None) else 0.72,
             )
         )

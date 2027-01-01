@@ -277,3 +277,30 @@ def test_a_layer_with_no_signed_line_cannot_be_bound():
     assert [r["ourShare"] for r in rows] == [0.3, 0.4]  # signing one layer leaves the other on its written line
     preview = client.get(f"/api/programmes/{pid}/bind-preview").json()
     assert [r["canBind"] for r in preview] == [True, False]
+
+
+def test_a_renewal_keeps_the_estimated_line():
+    pid = _make("QUOTED", writtenLine=0.4, estimatedSignedLine=0.2)["programmeId"]
+    before = client.get(f"/api/contracts/{pid}/layers").json()[0]
+    res = client.post(f"/api/contracts/{pid}/renew", json={})
+    assert res.status_code == 200, res.text
+    MADE.append(res.json()["programmeId"])
+    after = client.get(f"/api/contracts/{MADE[-1]}/layers").json()[0]
+    assert res.json()["estimatedSignedLine"] == 0.2
+    assert (after["ourShare"], after["ourPremium"]) == (before["ourShare"], before["ourPremium"])
+
+
+@pytest.mark.parametrize("words, want", [
+    ("written line 40% signed line 20%", (0.4, None, 0.2)),
+    ("signed line 20% written line 40%", (0.4, None, 0.2)),
+    ("estimated signed line 20%", (1.0, 0.2, 0.0)),
+    ("est. signed 20% written line 40%", (0.4, 0.2, 0.0)),
+    ("share 15%", (0.15, None, 0.15)),
+])
+def test_each_line_named_in_a_slip_is_read_as_itself(words, want):
+    body = _confirmed(
+        "Cedent: Named Line Re\nProgramme: Named Line 2027\nInception: 2027-01-01\nRegion: US-FL-WS\n"
+        f"Layer 1: $25M xs $50M premium $5M {words}\n"
+    )
+    (params,) = _layer_params(body)
+    assert (params["writtenLine"], params.get("estimatedSignedLine"), params["placedShare"]) == want
