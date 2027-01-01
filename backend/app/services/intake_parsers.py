@@ -830,6 +830,9 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
         re.I,
     )
     for raw_line in text.splitlines():
+        # One space at most between words and no endless numbers, so a broken or hostile slip
+        # cannot slow the searches down.
+        raw_line = re.sub(r"\d{16,}", " ", re.sub(r"\s+", " ", raw_line))
         m = line_pat.search(raw_line)
         if not m:
             continue
@@ -844,10 +847,14 @@ def _extract_layers_from_text(text: str) -> list[IntakeLayerDraft]:
 
         prem_m = re.search(r"(?:prem(?:ium)?|deposit)\s*[:=@]?\s*\$?(\d+(?:\.\d+)?)\s*(?:m|mm|mn|million)?", raw_line, re.I)
         rol_m = re.search(r"(?:rol\s*[:=@]?\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*rol)", raw_line, re.I)
-        pct = r"\s*[:=@]?\s*(\d+(?:\.\d+)?)\s*%"
-        est_m = re.search(r"est(?:imated|\.)?\s*signed\s*(?:line|share)?" + pct, raw_line, re.I)
-        lines_text = raw_line.replace(est_m.group(0), " ") if est_m else raw_line
-        writ_m = re.search(r"written\s*(?:line|share)" + pct, lines_text, re.I)
+        lines_text = raw_line
+        pct = r" ?[:=@]? ?(\d{1,6}(?:\.\d{1,9})?) ?%"
+        est_m = re.search(
+            r"\b(?:est\.?|estimated|expected) ?(?:signed(?: ?line| ?share)?|line|share)" + pct, lines_text, re.I
+        )
+        if est_m:
+            lines_text = lines_text.replace(est_m.group(0), " ")
+        writ_m = re.search(r"written ?(?:line|share)" + pct, lines_text, re.I)
         if writ_m:
             lines_text = lines_text.replace(writ_m.group(0), " ")
         sign_m = re.search(r"(?:line|share)" + pct, lines_text, re.I)

@@ -199,7 +199,8 @@ def bind_block_reason(
             "on this same deal."
         )
     if not has_signed_line(node):
-        return f"{name} cannot be bound: its signed line is 0%. Enter the signed line first."
+        what = "a step of the tower has no signed line" if node.node_type == NodeType.CASCADING_TOWER else "its signed line is 0%"
+        return f"{name} cannot be bound: {what}. Enter the signed line first."
     return None
 
 

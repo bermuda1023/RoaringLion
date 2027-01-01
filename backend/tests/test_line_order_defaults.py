@@ -296,6 +296,10 @@ def test_a_renewal_keeps_the_estimated_line():
     ("estimated signed line 20%", (1.0, 0.2, 0.0)),
     ("est. signed 20% written line 40%", (0.4, 0.2, 0.0)),
     ("share 15%", (0.15, None, 0.15)),
+    ("signed   line :  12.5 %", (0.125, None, 0.125)),
+    ("estimated line 20%", (1.0, 0.2, 0.0)),
+    ("expected signed line 20%", (1.0, 0.2, 0.0)),
+    ("interest signed line 20%", (0.2, None, 0.2)),
 ])
 def test_each_line_named_in_a_slip_is_read_as_itself(words, want):
     body = _confirmed(
@@ -304,3 +308,13 @@ def test_each_line_named_in_a_slip_is_read_as_itself(words, want):
     )
     (params,) = _layer_params(body)
     assert (params["writtenLine"], params.get("estimatedSignedLine"), params["placedShare"]) == want
+
+
+@pytest.mark.parametrize("words", ["est signed", "written", "signed line", "est signed line 1", "premium"])
+def test_a_slip_full_of_spaces_or_digits_is_read_quickly(words):
+    from time import process_time
+
+    start = process_time()
+    for filler in (" ", "9"):
+        _extract_layers_from_text(f"Layer 1: $25M xs $50M premium $5M {words} {filler * 100_000}x")
+    assert process_time() - start < 2.0
