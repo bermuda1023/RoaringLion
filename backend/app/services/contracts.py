@@ -5064,7 +5064,9 @@ class ContractStore:
                 version=1,
                 content_hash=canonical_hash({"id": new_id, "prior": src.programme_id, "year": next_year}),
             )
-            renewed_layers = _active_rollup_layers(rec, src_graph, check_loss_data=False)
+            # New terms asked for on the renewal are on the contract only, so its own figures count then.
+            new_terms = (req.limit, req.attachment, req.rol, req.signed_line)
+            renewed_layers = [] if any(v is not None for v in new_terms) else _active_rollup_layers(rec, src_graph, check_loss_data=False)
             if renewed_layers:
                 rec.collateral_required = _layers_collateral(rec, renewed_layers)
             db.add(rec)
