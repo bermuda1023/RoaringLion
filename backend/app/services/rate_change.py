@@ -267,7 +267,7 @@ def _layer_el_100(
             priced_limit = _finite(layer.limit)
         if priced_limit is not None and priced_limit > _MONEY_EPS:
             return float(pricing.loss_on_line) * priced_limit, "PRICING_OUTPUT"
-    share = _finite(layer.signed_line) or 0.0
+    share = _finite(layer.signed_line if layer.our_share is None else layer.our_share) or 0.0
     node = by_id.get(layer.node_id)
     if node is not None and share > _EL_EPS:
         el = _finite(node.el)

@@ -358,13 +358,7 @@ def _project_existing_deal(
         if override.line_scale_factor is not None:
             eff_line_scale = override.line_scale_factor
 
-    base_signed = float(
-        base_deal.estimated_signed_line
-        if (is_pipeline and base_deal.estimated_signed_line is not None)
-        else base_deal.signed_line
-    )
-    if base_signed <= 1e-9 and is_pipeline and base_deal.written_line > 0:
-        base_signed = float(base_deal.written_line)
+    base_signed = float((layer_share(base_deal)[0] if is_pipeline else base_deal.signed_line) or 0.0)
 
     if override is not None and override.target_signed_line is not None:
         proj_deal_signed = min(1.0, max(0.0, float(override.target_signed_line)))

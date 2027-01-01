@@ -163,17 +163,19 @@ def _blank_share(raw: Any) -> bool:
     return raw is None or (isinstance(raw, str) and raw.strip() == "")
 
 
-def cascade_participation(node: Any, default_share: float) -> tuple[float, float, float, float, float]:
+def cascade_participation(node: Any, default_share: float, programme: Any = None) -> tuple[float, float, float, float, float]:
     """Per-tranche placed share of a cascading tower.
 
     Returns `(share, premium_100, premium_placed, limit_100, limit_placed)`.
 
-    Each tranche uses its own `placedShare`. A blank tranche uses `default_share`
-    (1.0 where the kernel does, the programme line where the book does). When every
+    With a programme, each tranche uses the line the kernel prices it at (the one share rule).
+    Without one it uses its own `placedShare`, and a blank tranche `default_share`. When every
     tranche resolves to the same share, that share is returned. When they differ,
     `share` is the limit-weighted average, and the placed premium and limit keep
     each tranche's own share.
     """
+    from app.services.our_share import layer_share, tranche_node
+
     subs = node.params.get("layers") or []
     layers = [layer for layer in subs if isinstance(layer, dict)] if isinstance(subs, list) else []
     if not layers:
@@ -182,7 +184,11 @@ def cascade_participation(node: Any, default_share: float) -> tuple[float, float
     prem_100 = prem_placed = lim_100 = lim_placed = 0.0
     for layer in layers:
         raw = layer.get("placedShare")
-        share = default_share if _blank_share(raw) else float(raw)
+        ruled = None if programme is None else layer_share(programme, tranche_node(node, layer))[0]
+        if ruled is not None:
+            share = float(ruled)
+        else:
+            share = default_share if _blank_share(raw) else float(raw)
         dep = _safe_float(layer.get("depositPremium"), 0.0)
         lim = _safe_float(layer.get("occLimit"), 0.0)
         shares.append(share)
@@ -207,21 +213,10 @@ def _kernel_share(node: Any, programme: Any = None, default_signed: float = 1.0)
     if programme is not None and node.node_type != NodeType.CASCADING_TOWER:
         from app.services.our_share import layer_share
 
-        share, basis, _label = layer_share(programme, node)
-        # A layer with no line of its own was priced at the programme's line, not at 100%.
-        if share is not None and (explicit is None or (basis == "ESTIMATED_SIGNED" and explicit <= 1e-12)):
+        share, _basis, _label = layer_share(programme, node)
+        if share is not None:
             return float(share)
     return default_signed if explicit is None else explicit
-
-
-def _blank_line(programme: Any, default: float) -> float:
-    """The line the programme gives a layer or tower tranche that has none of its own."""
-    from types import SimpleNamespace
-
-    from app.services.our_share import layer_share
-
-    share, _basis, _label = layer_share(programme, SimpleNamespace(params={}, node_type="OCC_XL"))
-    return default if share is None else float(share)
 
 
 def _has_no_line(node: Any, programme: Any) -> bool:
@@ -239,13 +234,9 @@ def book_participation(node: Any, programme: Any) -> tuple[float, float, float, 
     """
     from app.services.our_share import layer_share
 
-    share, basis, _label = layer_share(programme, node)
     if node.node_type == NodeType.CASCADING_TOWER:
-        placed = cascade_participation(node, _blank_line(programme, 1.0))
-        if basis != "ESTIMATED_SIGNED" or share is None:
-            return placed
-        line = float(share)
-        return line, placed[1], placed[1] * line, placed[3], placed[3] * line
+        return cascade_participation(node, 1.0, programme)
+    share, _basis, _label = layer_share(programme, node)
     prem_100 = _safe_float(node.params.get("depositPremium"), 0.0)
     line = float(share) if share is not None else _kernel_share(node, programme)
     return line, prem_100, prem_100 * line, None, None
@@ -258,14 +249,12 @@ def _layer_share_and_premium(
 ) -> tuple[float, float]:
     """Share the kernel applied, and deposit at 100% of limit.
 
-    A missing placed share is the caller's booked share. A quote whose placed
-    share is zero is priced at its estimated line, which is the share the kernel
-    used. A cascading tower uses each tranche's own placed share.
+    With a programme it is the line from the one share rule. Without one, a missing placed
+    share is the caller's booked share. A cascading tower uses each tranche's own line.
     """
     p = node.params
     if node.node_type == NodeType.CASCADING_TOWER:
-        default = default_signed if programme is None else _blank_line(programme, default_signed)
-        share, prem_100, _, _, _ = cascade_participation(node, default)
+        share, prem_100, _, _, _ = cascade_participation(node, default_signed, programme)
         return share, prem_100
     return _kernel_share(node, programme, default_signed), _safe_float(p.get("depositPremium"), 0.0)
 

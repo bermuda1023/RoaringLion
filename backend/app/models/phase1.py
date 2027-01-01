@@ -186,8 +186,8 @@ class ContractLayer(CamelModel):
     signed_line: float
     our_limit: float | None = None
     our_premium: float = 0.0
-    # Our share of this row over the share its loss was priced at. Not sent to the client.
-    loss_scale: float = Field(default=1.0, exclude=True)
+    # The line every figure of this row is at: signed, else estimated, else written.
+    our_share: float | None = None
     brokerage_pct: float = 0.10
     our_net_premium: float = 0.0
     rarc_pct: float | None = None

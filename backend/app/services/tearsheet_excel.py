@@ -29,7 +29,7 @@ from app.models.enums import NodeType
 from app.services.currency import fx_rate
 from app.services.layer_bind import layer_counts_in_bound_totals, layer_status
 from app.services.model_yoy_ep import ModelYoyEpResponse, ModelYoyEpSlice, ModelYoyVendorComparison
-from app.services.our_share import _placed_share, layer_share
+from app.services.our_share import layer_share
 from app.services.spreadsheet_safety import excel_text_cell
 
 _LAYER_NODE_TYPES = {
@@ -224,25 +224,12 @@ def _effective_layer_share(
 
 
 def _metrics_at_row_line(programme: ProgrammeDeal, node: GraphNodeSpec | None, m: Any) -> Any:
-    """A node's figures at the share its row shows, in the programme's currency.
+    """A node's figures in the programme's currency.
 
-    A quoted layer with a signed and an estimated line is priced at the signed one and shown at
-    the estimated one, so its loss comes down to that line. A Pricing Output linked to a deal
-    in another currency states its technical price in that currency."""
+    A Pricing Output linked to a deal in another currency states its technical price in that
+    currency."""
     if node is not None and node.node_type in _LAYER_NODE_TYPES:
-        share, basis, _ = layer_share(programme, node)
-        own = _placed_share(node)
-        if basis != "ESTIMATED_SIGNED" or own is None or own <= 1e-12:
-            return m
-        k = float(share or 0.0) / own
-        return m.model_copy(
-            update={
-                "el": m.el * k,
-                "sd": m.sd * k,
-                "expected_rip": m.expected_rip * k,
-                "ep_points": [pt.model_copy(update={"var": pt.var * k, "tvar": pt.tvar * k}) for pt in m.ep_points],
-            }
-        )
+        return m
     px = m.pricing
     if px is not None and px.technical_price is not None and px.currency and px.currency != programme.currency:
         rate = fx_rate(px.currency, programme.currency)

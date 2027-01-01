@@ -17,7 +17,7 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Claims typed before this update on a deal not in dollars | They were stored as dollars | Type them again |
 | Aggregate layers in the layer-loss calibration | Always | The fit does not reach its target. The note on screen says so |
 | Reverse stress and backtest | The book holds outwards covers | Cover amounts are added with the same sign as inwards business |
-| Cascading tower whose tranches have different own lines | A quoted deal that also has an estimated line | The layer row's loss uses the first tranche's line. Found by reading the code, not tested |
+| Cascading tower whose tranches have different own lines | Any deal | The layer row's premium and limit are at the first tranche's line, while the loss and the price use each tranche's own. Read from the code and checked on one made-up tower |
 | `limit`, `attachment`, `depositPremium` or `rol` changed on the contract | Only a direct API call to `PUT /api/contracts/{id}`; no screen sends them | The contract shows the new terms and the layers keep the old ones, so loss and premium do not move. Change the terms on the layers |
 | A renewal that asks for a new limit, attachment, rate on line or signed line | Only a direct API call to `/renew`; the Renew button sends no terms | The new contract shows the new terms and its layers keep last year's. Change the terms on the layers |
 | A layer's own line is lost when the contract line passes through it | Direct API call only: a layer typed at 35%, the contract set to 35% and then to 20% | The layer ends at 20%. A layer at the contract's line follows it, and the platform cannot tell a typed 35% from an inherited one. Set the layer's line again |
@@ -26,6 +26,7 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 | Structure changed to ILW on a bound deal with one layer | Programs page | The deal stays bound but its layer goes back to quoted, and its estimated line and rate change are lost |
 | A layer changed on a deal whose saved mix uses a Pareto or burn loss | Layers & Lines | The model part of the mix is updated at once. The Pareto and burn parts are for the old terms until the mix panel in the Studio is opened, because only the screen works them out |
 | A model view sent with a loss table that does not exist | Direct API call only | It is accepted |
+| A frontier point can buy more retro layers than the cap | The server is very busy. Seen once in a test run with the cap at 2 and 3 layers bought; the same test passed on a quieter machine | The solve probably ran out of its time limit and kept an answer worked out without the cap. Count the layers, or run it again |
 
 ## 2. Can block a page
 
@@ -59,6 +60,5 @@ Each item was seen in a test, unless it says otherwise. Written rules are in `do
 ## 5. Waiting for a decision
 
 - **Fund capital.** The optimizer and the gross-to-net card read it in the book's currency. Every other page reads it in dollars. The optimizer page says so.
-- **A quoted layer with both a signed and an estimated line.** The signed line is used on the pricing page and the canvas, and the estimated line everywhere else, so one quoted deal shows two expected losses. This is not rare: every layer made on the new deal form stores a signed line, so it happens as soon as an estimated line is typed on the contract list. A test holds it in place.
 - **Two loss ratios for one deal.** The contract page divides the loss by premium plus expected reinstatement premium, as the user manual says. Deal analytics and the Excel tear sheet divide by premium alone. One test deal shows 32.7% and 34.1%. Loss, premium and profit are the same.
 - **Screens that still print `$` for any currency:** the gross-to-net card, revaluation, saved optimizer runs and optimizer conflicts.

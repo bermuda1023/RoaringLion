@@ -33,6 +33,7 @@ from app.services.as_if_burn import load_as_if_burn_events
 from app.services.business_planning import BusinessPlanStore
 from app.services.cat_model_recipes import get_or_init_programme_recipe
 from app.services.contracts import ContractStore, contract_layers
+from app.services.our_share import layer_share
 from app.services.lineage import LineageRegistry
 from app.services.outbound_urls import OutboundUrlError, check_outbound_url
 from app.services.secret_redaction import looks_masked, mask_secret
@@ -1392,7 +1393,7 @@ def _gather_agent_context(
             if c.status in (ProgrammeStatus.BOUND, ProgrammeStatus.BOUND_FOR_OPS) and not is_hedge_direction(c.direction)
         )
         pipe_gwp = sum(
-            float(c.deposit_premium) * float(c.written_line or c.signed_line or 0.1)
+            float(c.deposit_premium) * float(layer_share(c)[0] or 0.0)
             for c in all_contracts
             if c.status in (ProgrammeStatus.QUOTED, ProgrammeStatus.FIRM_ORDER) and not is_hedge_direction(c.direction)
         )

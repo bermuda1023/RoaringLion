@@ -68,7 +68,7 @@ from app.models.enums import NodeType, ViewOfRisk, is_hedge_direction
 from app.services.lineage import LineageRegistry, canonical_hash
 from app.services.currency import CurrencyError
 from app.services.loss_files import RegionFilterError
-from app.services.our_share import layer_share, programme_our_amount
+from app.services.our_share import layer_share, programme_our_amount, state_layer_line
 from app.services.portfolio_snapshot import (
     is_ilw_programme,
     is_unl_retro_hedge,
@@ -127,21 +127,13 @@ def _programme_line_share(prog: ProgrammeDeal) -> float:
     return float(share or 0.0)
 
 
-def _set_placed(node, share: float) -> None:
-    node.params = {**node.params, "placedShare": share}
-    if node.node_type == NodeType.CASCADING_TOWER:
-        node.params["layers"] = [
-            {**sub, "placedShare": share} for sub in (node.params.get("layers") or [])
-        ]
-
-
 def _retarget(prog: ProgrammeDeal, share_of) -> ProgrammeDeal:
     clone = prog.model_copy(deep=True)
     for node in clone.graph.nodes:
         if node.node_type in LAYER_NODE_TYPES:
-            if node.node_type == NodeType.CASCADING_TOWER and layer_share(prog, node)[1] != "ESTIMATED_SIGNED":
-                continue  # each tranche already carries, or is given by the kernel, its own line
-            _set_placed(node, float(share_of(node)))
+            if node.node_type == NodeType.CASCADING_TOWER:
+                continue  # the kernel gives each tranche its own line
+            state_layer_line(node, float(share_of(node)))
     return clone
 
 
@@ -1984,7 +1976,7 @@ def tail_basis_view(
         touched.add(pid)
         for node in prog.graph.nodes:
             if node.node_id == lid and node.node_type in LAYER_NODE_TYPES:
-                _set_placed(node, share)
+                state_layer_line(node, float(share))
     if include_in_force_hedges:
         for prog in clones.values():
             if is_hedge_direction(prog.direction) and _status(prog) in _BOUND:

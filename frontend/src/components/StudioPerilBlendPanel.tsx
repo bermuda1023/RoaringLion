@@ -10,6 +10,7 @@ import { LAYER_NODE_TYPES } from '../utils/nodeLabels';
 import { loadProgrammePerilModels, type FittedPerilModel } from '../utils/paretoMath';
 import { LayerElBlendMatrix, type BlendModelViewColumn } from './LayerElBlendMatrix';
 import { SortableTh } from './SortableTh';
+import { shareOfLosses } from '../utils/ourShare';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   individualPerils,
@@ -817,13 +818,7 @@ export function StudioPerilBlendPanel({
     () =>
       graphLayers.map((node) => {
         const p = node.params ?? {};
-        const rawShare = Number(p.placedShare);
-        const placedShare =
-          Number.isFinite(rawShare) && rawShare > 1e-6
-            ? rawShare > 1 + 1e-6
-              ? rawShare / 100
-              : rawShare
-            : 1;
+        const placedShare = shareOfLosses(programme, node);
         return {
           layerId: node.nodeId,
           code: String(p.layerCode ?? ''),
@@ -835,7 +830,7 @@ export function StudioPerilBlendPanel({
           placedShare,
         };
       }),
-    [graphLayers],
+    [graphLayers, programme],
   );
 
   if (graphLayers.length === 0) return null;

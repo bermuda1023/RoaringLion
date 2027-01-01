@@ -501,13 +501,6 @@ def _blank_param(raw: Any) -> bool:
     return raw is None or (isinstance(raw, str) and not raw.strip())
 
 
-def _kernel_placed_share(raw: Any, *, where: str = "layer") -> float:
-    """Share the deterministic kernel applies. A blank share is an error, not 100%."""
-    from app.services.layer_terms import placed_share_or_error
-
-    return placed_share_or_error({"placedShare": raw}, where=where)
-
-
 def _node_limit_100(node: Any) -> float:
     params = node.params or {}
     if node.node_type == NodeType.CASCADING_TOWER:
@@ -527,12 +520,13 @@ def _node_limit_100(node: Any) -> float:
 
 
 def _placed_limit_m(programme: ProgrammeDeal, wired: set[str] | None) -> float:
-    """Limit on the same placed share the deterministic run cedes.
+    """Limit on the same share the deterministic run cedes (`_priced_placed_share`).
 
-    A stored placed share, including 1.0, is the cession the rate uses. A blank share is
-    an error. A fractional placed share uses that fraction of the 100% limit. Hypotheticals
-    store ``ProgrammeDeal.limit`` on the 100% treaty, the same as a real deal.
+    With no share stored anywhere it is an error, not 100%. Hypotheticals store
+    ``ProgrammeDeal.limit`` on the 100% treaty, the same as a real deal.
     """
+    from app.engine.slice_runner import _priced_placed_share
+
     chosen = [
         node
         for node in programme.graph.nodes
@@ -550,10 +544,9 @@ def _placed_limit_m(programme: ProgrammeDeal, wired: set[str] | None) -> float:
                 if not isinstance(sub, dict):
                     continue
                 limit = 0.0 if _blank_param(sub.get("occLimit")) else float(sub.get("occLimit") or 0.0)
-                raw_share = sub.get("placedShare") if "placedShare" in sub else None
-                total += limit * _kernel_placed_share(raw_share)
+                total += limit * _priced_placed_share(node, params=sub, programme=programme)
             continue
-        total += _node_limit_100(node) * _kernel_placed_share(params.get("placedShare"))
+        total += _node_limit_100(node) * _priced_placed_share(node, programme=programme)
     return total
 
 
@@ -876,7 +869,7 @@ def evaluate_burning_cost(
                     source_ref=e.get("sourceRef") or None,
                 )
             )
-        # Ceded is on each priced layer's placedShare. A share of 1.0 is the 100% limit.
+        # Ceded is at our line on each priced layer, so the limit is too.
         eff_limit_m = _placed_limit_m(programme, pricing_wired_layer_ids(programme.graph, programme.programme_id))
         bc_rate = (year_ceded / eff_limit_m) * 100.0 if eff_limit_m > 0 else 0.0
         yearly_rows.append(

@@ -29,6 +29,7 @@ from app.services.kraken_ask_context import (
     render_platform_answer,
 )
 from app.services.kraken_calcs import calculation_request, run_platform_calculation
+from app.services.our_share import layer_share
 from app.services.kraken_ask import (
     AiSourceRef,
     AskKrakenRequest,
@@ -145,28 +146,30 @@ def _in_portfolio(programme: ContractFull) -> bool:
     return programme.status in _BOUND and programme.direction == ContractDirection.ASSUMED and not programme.is_hedge
 
 
+def _line_in_use(programme: ContractFull) -> tuple[float, str]:
+    """The line every page uses for this deal, and its name."""
+    line, _basis, label = layer_share(programme)
+    return float(line or 0.0), label.lower()
+
+
 def _line_size(programme: ContractFull) -> tuple[float | None, str]:
     limit = float(programme.limit or 0.0)
-    signed = float(programme.signed_line or 0.0)
-    written = float(programme.written_line or 0.0)
     if limit <= 0:
         return None, "Limit is not stored, so line size was not calculated."
-    if signed > 0:
-        return round(limit * signed, 4), "signed line size (limit × signed line)"
-    if written > 0:
-        return round(limit * written, 4), "written line size (limit × written line). Signed line is 0."
-    return None, "Signed and written lines are 0, so line size was not calculated."
+    line, name = _line_in_use(programme)
+    if line > 0:
+        note = "" if name == "signed line" else ". Signed line is 0."
+        return round(limit * line, 4), f"{name} size (limit × {name}){note}"
+    return None, "Signed, estimated and written lines are 0, so line size was not calculated."
 
 
 def _our_premium(programme: ContractFull) -> tuple[float | None, str]:
     deposit = float(programme.deposit_premium or 0.0)
-    signed = float(programme.signed_line or 0.0)
-    written = float(programme.written_line or 0.0)
-    if signed > 0:
-        return round(deposit * signed, 4), "deposit × signed line"
-    if written > 0:
-        return round(deposit * written, 4), "deposit × written line. Signed line is 0."
-    return None, "Signed and written lines are 0, so our premium was not calculated."
+    line, name = _line_in_use(programme)
+    if line > 0:
+        note = "" if name == "signed line" else " Signed line is 0."
+        return round(deposit * line, 4), f"deposit × {name}{'.' + note if note else ''}"
+    return None, "Signed, estimated and written lines are 0, so our premium was not calculated."
 
 
 def _share(subject: float | None, total: float) -> float | None:

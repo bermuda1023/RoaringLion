@@ -78,8 +78,9 @@ MODAL_FUNCTION_NAME = "run_optimizer_job"
 # a retro recovery can leave a signed net, a missing reinstatement count or
 # cession is an error, a missing share is not replaced with 100%, and a layer
 # with no loss file has an unknown expected loss. The bound-layer deal total
-# from rev 6 stays in this revision.
-SOLVER_ENGINE_REV = 8
+# from rev 6 stays in this revision. Rev 9 prices an open deal at its signed
+# line first, then the estimated one, then the written one.
+SOLVER_ENGINE_REV = 9
 # After a stale worker is seen, skip it for this long so the next run does not pay for
 # the old solve and then the real one. A later deploy is tried again after that.
 _RETRO_WORKER_STALE_FOR_S = 600.0

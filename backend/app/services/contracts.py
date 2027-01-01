@@ -1345,27 +1345,22 @@ def enrich_layers_with_loss_ratio(
             continue
         p = pricing_by_layer.get(l.node_id)
         if p is not None:
-            l.expected_loss = round(float(p.expected_loss) * l.loss_scale, 6)
-            l.expected_rip = round(float(p.expected_rip) * l.loss_scale, 6)
-            l.expected_profit = round(float(p.expected_profit) * l.loss_scale, 6)
+            l.expected_loss = round(float(p.expected_loss), 6)
+            l.expected_rip = round(float(p.expected_rip), 6)
+            l.expected_profit = round(float(p.expected_profit), 6)
             l.loss_ratio = p.loss_ratio
             l.technical_price = getattr(p, "technical_price", None)
             l.rate_adequacy_pct = getattr(p, "rate_adequacy_pct", None)
             l.technical_assumptions = getattr(p, "technical_assumptions", None)
             l.technical_components = getattr(p, "technical_components", None)
-            if l.loss_scale != 1.0:
-                if l.technical_price is not None:
-                    l.technical_price = round(l.technical_price * l.loss_scale, 6)
-                if l.technical_components:
-                    l.technical_components = {k: round(v * l.loss_scale, 6) for k, v in l.technical_components.items()}
             l.technical_assumptions_unset = bool(getattr(p, "technical_assumptions_unset", False))
             l.technical_price_note = getattr(p, "technical_price_note", None)
             l.margin_pct = getattr(p, "margin_pct", None)
             continue
         m = node_by_id.get(l.node_id)
         if m is not None:
-            l.expected_loss = round(float(m.el) * l.loss_scale, 6)
-            l.expected_rip = round(float(m.expected_rip) * l.loss_scale, 6)
+            l.expected_loss = round(float(m.el), 6)
+            l.expected_rip = round(float(m.expected_rip), 6)
             if m.elr is not None:
                 l.loss_ratio = m.elr
             elif l.our_premium > 0:
@@ -1411,6 +1406,7 @@ def graph_layers(
     sim_set_id: str | None = None,
     contracts: list | None = None,
     estimated_signed_line: float | None = None,
+    deal_signed_line: float | None = None,
     is_hedge: bool = False,
 ) -> list[ContractLayer]:
     """Financial-terms nodes of a programme graph presented as contract layers (limits at 100%).
@@ -1486,8 +1482,10 @@ def graph_layers(
 
     deal_view = SimpleNamespace(
         status=deal_status or ProgrammeStatus.QUOTED,
-        signed_line=default_signed,
+        signed_line=default_signed if deal_signed_line is None else deal_signed_line,
         written_line=default_written,
+        contract_signed_line=default_signed,
+        contract_written_line=default_written,
         estimated_signed_line=estimated_signed_line,
         programme_id=programme_id or "",
         graph=graph,
@@ -1539,12 +1537,6 @@ def graph_layers(
         if node.node_type != NodeType.CASCADING_TOWER and hundred_premium is not None:
             premium = hundred_premium
         amount = layer_our_amount(deal_view, node)
-        # A quoted layer with a signed and an estimated line is priced at the signed one and
-        # shown here at the estimated one: its loss has to come down to the line of the row.
-        own_line = _placed_share(node)
-        loss_scale = 1.0
-        if amount.basis == "ESTIMATED_SIGNED" and own_line is not None and own_line > 1e-12:
-            loss_scale = float(layer_share(deal_view, node)[0]) / own_line
         rol = premium / limit if limit else None
         our_premium = amount.our_premium if amount.our_premium is not None else premium * signed
         our_limit = amount.our_limit if amount.our_limit is not None else (round(limit * signed, 6) if limit else None)
@@ -1568,7 +1560,7 @@ def graph_layers(
                 signed_line=signed,
                 our_limit=round(our_limit, 6) if our_limit is not None else None,
                 our_premium=round(our_premium, 6),
-                loss_scale=loss_scale,
+                our_share=amount.share,
                 brokerage_pct=brokerage,
                 our_net_premium=round(our_premium * (1 - brokerage), 6),
                 rarc_pct=rarc_pct,
@@ -1629,6 +1621,7 @@ def contract_layers(c: ContractFull, *, all_contracts: list[ContractFull] | None
         sim_set_id=c.sim_set_id,
         contracts=all_contracts,
         estimated_signed_line=c.estimated_signed_line,
+        deal_signed_line=c.signed_line,
         is_hedge=is_hedge_direction(c.direction),
     )
 
@@ -3065,15 +3058,13 @@ class ContractStore:
                 if _ntype(n) in layer_type_vals
             }
 
-        def _node_terms_1x(node: dict, fallback_limit: float, fallback_signed: float) -> tuple[float, float, float, str]:
+        def _node_terms_1x(node: dict, fallback_limit: float, lines: SimpleNamespace) -> tuple[float, float, float, str]:
             ntype = _ntype(node)
             p = node.get("params") or {}
             if ntype == NodeType.CASCADING_TOWER.value:
                 subs = p.get("layers") or []
                 lim1x = sum(_opt_float(l.get("occLimit")) or 0.0 for l in subs) or fallback_limit
                 prem1x = sum(_opt_float(l.get("depositPremium")) or 0.0 for l in subs)
-                sub_s = _opt_float(subs[0].get("placedShare")) if subs else None
-                share = fallback_signed if sub_s is None else sub_s
             else:
                 lim1x = fallback_limit
                 for key in ("occLimit", "aggLimit", "limit", "aggCap"):
@@ -3082,8 +3073,7 @@ class ContractStore:
                         lim1x = v
                         break
                 prem1x = _opt_float(p.get("depositPremium")) or 0.0
-                sv = _opt_float(p.get("placedShare"))
-                share = fallback_signed if sv is None else sv
+            share = layer_share(lines, SimpleNamespace(params=p, node_type=ntype))[0] or 0.0
             return float(lim1x), float(prem1x), max(0.0, float(share)), str(node.get("label") or "")
 
         with get_session() as db:
@@ -3093,19 +3083,28 @@ class ContractStore:
                 ContractRecord.direction,
                 ContractRecord.currency,
                 ContractRecord.signed_line,
+                ContractRecord.estimated_signed_line,
+                ContractRecord.written_line,
+                ContractRecord.status,
                 ContractRecord.limit,
                 ContractRecord.graph_json,
             )
+
+            def _lines(signed: float | None, estimated: float | None, written: float | None, status: str) -> SimpleNamespace:
+                return SimpleNamespace(
+                    signed_line=float(signed or 0.0), estimated_signed_line=estimated, written_line=written, status=status
+                )
+
             q = db.query(*cols).filter(ContractRecord.status.in_(status_vals))
             if excluded:
                 q = q.filter(ContractRecord.structure.notin_(excluded))
             rows = q.all()
 
-            parsed: dict[str, tuple[str, str, str, float, float, dict]] = {}
+            parsed: dict[str, tuple[str, str, str, SimpleNamespace, float, dict]] = {}
             linked_ids: set[str] = set()
-            for pid, ced, direction, currency, signed, limit, gjson in rows:
+            for pid, ced, direction, currency, signed, est, written, status, limit, gjson in rows:
                 gdict = json.loads(gjson) if gjson else {}
-                parsed[pid] = (ced, direction, currency, float(signed or 0.0), float(limit or 0.0), gdict)
+                parsed[pid] = (ced, direction, currency, _lines(signed, est, written, status), float(limit or 0.0), gdict)
                 for n in gdict.get("nodes") or []:
                     if _ntype(n) == NodeType.PRICING_OUTPUT.value:
                         cid = str((n.get("params") or {}).get("contractId") or "").strip()
@@ -3121,12 +3120,12 @@ class ContractStore:
                     tq = tq.filter(ContractRecord.status.in_(lt_vals))
                 if excluded:
                     tq = tq.filter(ContractRecord.structure.notin_(excluded))
-                for pid, ced, direction, currency, signed, limit, gjson in tq.all():
+                for pid, ced, direction, currency, signed, est, written, status, limit, gjson in tq.all():
                     target_map[pid] = (
                         ced,
                         direction,
                         currency,
-                        float(signed or 0.0),
+                        _lines(signed, est, written, status),
                         float(limit or 0.0),
                         json.loads(gjson) if gjson else {},
                     )
@@ -3153,7 +3152,7 @@ class ContractStore:
                 cid = str(p.get("contractId") or "").strip()
                 if not cid or cid not in target_map:
                     continue
-                t_ced, t_dir, t_cur, t_signed, t_lim, t_graph = target_map[cid]
+                t_ced, t_dir, t_cur, t_lines, t_lim, t_graph = target_map[cid]
                 t_layers = _extract_layer_nodes(t_graph)
                 if not t_layers:
                     continue
@@ -3163,16 +3162,16 @@ class ContractStore:
                 if key in claimed:
                     continue
                 claimed.add(key)
-                lim1x, prem1x, share, lbl = _node_terms_1x(t_node, t_lim, t_signed)
+                lim1x, prem1x, share, lbl = _node_terms_1x(t_node, t_lim, t_lines)
                 rolled_layers.append((t_ced, lbl, t_cur, lim1x, prem1x, share, is_hedge_direction(t_dir)))
 
         for pid in legacy_pids:
-            ced, direction, cur, signed, lim, gdict = parsed[pid]
+            ced, direction, cur, lines, lim, gdict = parsed[pid]
             h_flag = is_hedge_direction(direction)
             for lid, node in _extract_layer_nodes(gdict).items():
                 if (pid, lid) in claimed:
                     continue
-                lim1x, prem1x, share, lbl = _node_terms_1x(node, lim, signed)
+                lim1x, prem1x, share, lbl = _node_terms_1x(node, lim, lines)
                 rolled_layers.append((ced, lbl, cur, lim1x, prem1x, share, h_flag))
 
         # Never add two currencies one-for-one: each layer is converted to the book currency first.

@@ -10,11 +10,12 @@ once per layer and used for both figures.
 * "The programme line" for a layer with no line of its own is the contract line as
   typed (``contract_signed_line``, ``contract_written_line``). The average of the
   layers' lines is never a fallback: it moves each time a layer is edited.
-* Any other status uses the estimated signed line when the layer or the
-  programme stores one. Otherwise a positive signed line is used. Otherwise
-  the written line (layer ``writtenLine`` or ``authorizedLine``, then the
-  programme written line). An explicit zero signed line is kept when nothing
-  else is stored.
+* Any other status uses the signed line when there is one, otherwise the estimated
+  signed line, otherwise the written line (layer ``writtenLine`` or
+  ``authorizedLine``). For each of the three the layer's own value comes before
+  the programme's. A signed line of zero means "not signed yet" until the deal has a
+  signed line; from then on a layer at zero was signed at nothing, unless it has an
+  estimate of its own. An estimated line of zero is an estimate of zero.
 
 A programme total is the sum of its layers. When the programme has no layer
 limit (or no layer premium), the programme 100% figure is scaled by the same
@@ -24,6 +25,7 @@ rule. Nothing is invented when both the layer and the programme lack the figure.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 _LAYER_LIMIT_KEYS = {
@@ -256,20 +258,33 @@ def layer_share(deal: Any, node: Any | None = None) -> tuple[float | None, str, 
     if status in _SIGNED_STATUSES:
         label = "Planned line" if status == "PLANNED" else "Signed line"
         return placed, "SIGNED", label
-    if estimated is not None:
-        return estimated, "ESTIMATED_SIGNED", "Estimated signed line"
-    # An explicit layer share of zero is that layer's line. A missing layer share
-    # falls through a zero programme signed line to the written line.
-    explicit = _placed_share(node) if node is not None else None
-    if explicit is not None:
-        return explicit, "SIGNED", "Signed line"
     if placed is not None and placed > _DUST:
         return placed, "SIGNED", "Signed line"
+    own = _placed_share(node) if node is not None else None
+    if own is not None and layer_est is None and (_opt(getattr(deal, "signed_line", None)) or 0.0) > _DUST:
+        return own, "SIGNED", "Signed line"
+    if estimated is not None:
+        return estimated, "ESTIMATED_SIGNED", "Estimated signed line"
     if written is not None:
         return written, "WRITTEN", "Written line"
     if placed is not None:
         return placed, "SIGNED", "Signed line"
     return None, "SIGNED", "Signed line"
+
+
+def tranche_node(node: Any, tranche: dict[str, Any]) -> Any:
+    """One tranche of a tower, for ``layer_share``: its own lines, else those typed on the tower."""
+    shared = {k: v for k, v in _params(node).items() if k in ("estimatedSignedLine", "writtenLine", "authorizedLine")}
+    return SimpleNamespace(params={**shared, **tranche}, node_type="OCC_XL")
+
+
+def state_layer_line(node: Any, line: float) -> None:
+    """Put a what-if line on a layer, on every tranche of a tower. Zero means zero here, so the
+    estimate is set too: on an open deal a signed line of zero alone can mean "not signed yet"."""
+    lines = {"placedShare": line, "estimatedSignedLine": line}
+    node.params = {**_params(node), **lines}
+    if _node_type(node) == "CASCADING_TOWER":
+        node.params["layers"] = [{**t, **lines} if isinstance(t, dict) else t for t in node.params.get("layers") or []]
 
 
 def _amount(limit_100: float | None, premium_100: float | None, share: float | None, basis: str, label: str) -> ShareAmount:

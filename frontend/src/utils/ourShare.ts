@@ -5,9 +5,12 @@
  * whose own status is Bound. Before that, the deal counts every open layer and
  * leaves out Declined, NTU, and Expired layers. Bound, planned, declined, NTU,
  * and expired deals use the signed line (a planned book's target is already on
- * the placed share). A stored zero stays zero. Other statuses use an estimated
- * signed line when one is stored, otherwise a positive signed line, otherwise
- * the written line. A missing share is not replaced with 100%.
+ * the placed share). A stored zero stays zero. Other statuses use the signed
+ * line when there is one, otherwise the estimated signed line, otherwise the
+ * written line. A signed line of zero means "not signed yet" until the deal has
+ * a signed line; from then on a layer at zero was signed at nothing, unless it
+ * has an estimate of its own.
+ * A missing share is not replaced with 100%.
  */
 
 import { currencyMark } from './format';
@@ -296,20 +299,26 @@ export function layersLeftOutOfDealTotal(deal: ShareDeal): LeftOutLayer[] {
 export function layerShare(deal: ShareDeal, node: ShareNode | null = null): { share: number | null; basis: ShareBasis; basisLabel: string } {
   const status = String(deal.status ?? '');
   const params = paramsOf(node);
-  const explicit = placedShare(node);
-  const placed = explicit ?? opt(deal.signedLine);
-  const estimated = (node ? opt(params.estimatedSignedLine) : null) ?? opt(deal.estimatedSignedLine);
+  const placed = placedShare(node) ?? opt(deal.signedLine);
+  const layerEstimate = node ? opt(params.estimatedSignedLine) : null;
+  const signedAtNothing = placedShare(node) != null && (opt(deal.signedLine) ?? 0) > DUST && layerEstimate == null;
+  const estimated = layerEstimate ?? opt(deal.estimatedSignedLine);
   const written = writtenShare(node) ?? opt(deal.writtenLine);
 
   if (SIGNED_STATUSES.has(status)) {
     return { share: placed, basis: 'SIGNED', basisLabel: status === 'PLANNED' ? 'Planned line' : 'Signed line' };
   }
+  if (placed != null && (placed > DUST || signedAtNothing)) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
   if (estimated != null) return { share: estimated, basis: 'ESTIMATED_SIGNED', basisLabel: 'Estimated signed line' };
-  if (explicit != null) return { share: explicit, basis: 'SIGNED', basisLabel: 'Signed line' };
-  if (placed != null && placed > DUST) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
   if (written != null) return { share: written, basis: 'WRITTEN', basisLabel: 'Written line' };
   if (placed != null) return { share: placed, basis: 'SIGNED', basisLabel: 'Signed line' };
   return { share: null, basis: 'SIGNED', basisLabel: 'Signed line' };
+}
+
+/** The line a layer's losses are priced at, to bring them back to 100%. 1 where there is none to divide by. */
+export function shareOfLosses(deal: ShareDeal, node: ShareNode): number {
+  const share = layerShare(deal, node).share;
+  return share != null && share > 1e-6 ? share : 1;
 }
 
 function amount(

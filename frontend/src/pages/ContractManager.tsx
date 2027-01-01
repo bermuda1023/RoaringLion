@@ -137,7 +137,7 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
   {
     key: 'estimated',
     label: 'Estimated signed',
-    title: 'Estimated signed line, percent. Empty means unset: a deal that is not bound uses the written line, and a bound deal keeps the signed line.',
+    title: 'Estimated signed line, percent. Used while a deal is not bound and has no signed line yet. With no estimate either, the written line is used.',
     kind: 'num',
     get: (c) => (c.estimatedSignedLine == null ? null : c.estimatedSignedLine * 100),
   },
@@ -147,7 +147,7 @@ const LEDGER_COLUMNS: LedgerColumn[] = [
   {
     key: 'limit',
     label: 'Our Limit',
-    title: 'Our limit in millions, in the deal’s own currency. Each layer’s 100% limit times our share (signed line when the deal is bound, planned, or closed; otherwise the estimated signed line, then a positive signed line, then the written line), summed.',
+    title: 'Our limit in millions, in the deal’s own currency. Each layer’s 100% limit times our share (signed line when the deal is bound, planned, or closed; otherwise the signed line, then the estimated signed line, then the written line), summed.',
     kind: 'num',
     get: (c) => programmeOurAmount(c).ourLimit,
   },
@@ -1529,10 +1529,14 @@ export function ContractManager({
                                 placeholder="—"
                                 title={
                                   c.estimatedSignedLine != null
-                                    ? 'Estimated signed line saved on this contract'
+                                    ? c.signedLine > 0
+                                      ? 'Estimated signed line saved on this contract. The signed line is used.'
+                                      : 'Estimated signed line saved on this contract'
                                     : isBoundDeal(String(c.status))
                                       ? 'Unset. This bound deal keeps the signed line.'
-                                      : 'Unset. This deal uses the written line until an estimated signed line is saved.'
+                                      : c.signedLine > 0
+                                        ? 'Unset. This deal uses its signed line. Without one it uses the written line.'
+                                        : 'Unset. This deal uses the written line until an estimated signed line is saved.'
                                 }
                                 value={estimatedDrafts[c.programmeId] ?? linePercentText(c.estimatedSignedLine)}
                                 disabled={saveEstimatedMut.isPending && saveEstimatedMut.variables?.id === c.programmeId}
@@ -1875,6 +1879,8 @@ export function ContractManager({
               programmeId={d.contract.programmeId}
               currency={d.contract.currency}
               dealStatus={d.contract.status}
+              dealSignedLine={d.contract.signedLine}
+              dealEstimatedLine={d.contract.estimatedSignedLine}
               onOpenStudio={() => onSelectProgramme(d.contract.programmeId)}
               onSaved={() => {
                 qc.invalidateQueries({ queryKey: ['contracts'] });

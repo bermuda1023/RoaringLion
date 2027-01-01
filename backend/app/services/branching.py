@@ -12,6 +12,7 @@ from pydantic import model_validator
 
 from app.db.database import get_session
 from app.db.models import PortfolioBranchRecord
+from app.engine.pricing_link import LAYER_NODE_TYPES
 from app.engine.sim_generator import YeltTable
 from app.services.calc_dispatch import dispatch_portfolio_rollup
 from app.models.common import CamelModel
@@ -19,6 +20,7 @@ from app.models.domain import ProgrammeDeal
 from app.models.enums import LinkType, ViewOfRisk
 from app.services.currency import book_currency, shown_currency
 from app.services.lineage import LineageRegistry, canonical_hash
+from app.services.our_share import state_layer_line
 
 
 class BranchCreate(CamelModel):
@@ -94,9 +96,11 @@ def apply_branch_overrides(programmes: list[ProgrammeDeal], branch: BranchOut) -
             p_copy.signed_line = new_line
             # A layer with no line of its own takes the contract line, so the branch moves that too.
             p_copy.contract_signed_line = new_line
+            # The branch states the line, also at zero, so no estimate stands in for it.
+            p_copy.estimated_signed_line = new_line
             for node in p_copy.graph.nodes:
-                if "placedShare" in node.params:
-                    node.params["placedShare"] = new_line
+                if node.node_type in LAYER_NODE_TYPES:
+                    state_layer_line(node, new_line)
             graph_touched = True
         if p.programme_id in branch.sim_set_overrides:
             shadow_sim_id = str(branch.sim_set_overrides[p.programme_id]).strip()

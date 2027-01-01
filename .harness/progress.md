@@ -46,3 +46,8 @@ Harness installed in observe mode. Features start failing until verify.py proves
 - Did: a late answer is now kept and asked for once more instead of dropped, and the deal-count check in the header acts once per difference (`frontend/src/utils/bookCountSync.ts`).
 - Broke: the version before this left the Optimizer on "Loading deals" for up to 30 seconds after a renewal; the reviewer found it. In a real browser it now takes 3.3 seconds with one request.
 - Next: the owner's answer on quoted deals with a signed and an estimated line, then changing a deal to or from ILW, then F-001.
+
+## 2027-01-01 - F-026: one order for our line
+- Did: an open deal uses its signed line, else the estimated one, else the written one (the owner's rule), in one function for every page. A 0% signed line counts as "not signed" until the deal is signed somewhere. New tests: `backend/tests/test_line_order.py`, `frontend/src/utils/ourShare.lineOrder.test.ts`.
+- Broke: eight existing tests hold the old order or the old solver revision (8) and fail until the owner agrees to edit them: one in `test_variance_bridge.py`, five in `test_math_round3_n4.py`, one each in `test_technical_fund_settings.py` and `test_math_audit_batch2.py`. So this is on the working branch, not on `main`. With the proposed edits 2,289 backend tests passed; one solver test failed once on a busy machine and passes alone.
+- Next: the owner's yes on those edits and the reviewer's verdict, then `main`, then changing a deal to or from ILW.

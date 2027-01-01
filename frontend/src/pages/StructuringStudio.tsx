@@ -38,7 +38,7 @@ import { filterChoices, filterSelectionAfterRemove, offeredFilterChoices, progra
 import { upliftRowsFromSource, upliftRulesFromRows, type UpliftDraftRow } from '../utils/upliftRows';
 import { fmtNum, fmtRatioPct, moneyIn, NODE_PARAM_META } from '../utils/format';
 import { canvasLossIsUnknown } from '../utils/layerRollup';
-import { layersLeftOutOfDealTotal, ourShareTitle, programmeOurAmount } from '../utils/ourShare';
+import { layersLeftOutOfDealTotal, ourShareTitle, programmeOurAmount, shareOfLosses } from '../utils/ourShare';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import { filterStudioRows, type StudioNodeScope } from '../utils/studioNodeRows';
 import { cleanGraphForSave } from '../utils/graphSerialize';
@@ -669,9 +669,7 @@ export function StructuringStudio({
 
       const shareByNodeId = new Map<string, number>();
       for (const dn of draftGraph.nodes) {
-        const raw = Number(dn.params?.placedShare);
-        const eff = Number.isFinite(raw) && raw > 1e-6 ? (raw > 1 + 1e-6 ? raw / 100 : raw) : 1;
-        shareByNodeId.set(dn.nodeId, eff);
+        shareByNodeId.set(dn.nodeId, selectedProg ? shareOfLosses(selectedProg, dn) : 1);
       }
 
       const byNodeId: NonNullable<ReviewModelColumn['byNodeId']> = {};

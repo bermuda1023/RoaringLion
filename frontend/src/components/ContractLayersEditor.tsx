@@ -31,6 +31,7 @@ import {
   type LayerLossRatioInput,
 } from '../utils/layerRollup';
 import { composeLabel, distinctTermsLine, nodeTerms } from '../utils/nodeLabels';
+import { layerShare } from '../utils/ourShare';
 import { sortBy, toggleSort, type TableSort } from '../utils/tableSort';
 import {
   TechnicalPriceNotice,
@@ -57,6 +58,8 @@ export interface ContractLayer {
   signedLine: number;
   ourLimit: number | null;
   ourPremium: number;
+  /** The line this row is at: signed, else estimated, else written. */
+  ourShare?: number | null;
   brokeragePct: number;
   ourNetPremium: number;
   rarcPct: number | null;
@@ -230,12 +233,17 @@ export function ContractLayersEditor({
   programmeId,
   currency,
   dealStatus,
+  dealSignedLine,
+  dealEstimatedLine,
   onSaved,
   onOpenStudio,
 }: {
   programmeId: string;
   currency: string;
   dealStatus?: string | null;
+  /** The deal's signed and estimated lines: a layer with none of its own follows them. */
+  dealSignedLine?: number | null;
+  dealEstimatedLine?: number | null;
   onSaved: () => void;
   onOpenStudio?: () => void;
 }) {
@@ -400,20 +408,25 @@ export function ContractLayersEditor({
     };
     const terms = liveParams[layer.nodeType] ? nodeTerms(layer.nodeType, liveParams[layer.nodeType]) ?? layer.terms : layer.terms;
     const rol = limit ? premium / limit : null;
-    const ourPremium = signed != null ? premium * signed : null;
+    const savedLine = layer.ourShare ?? layer.signedLine;
+    const line = layerShare(
+      { status: dealStatus, signedLine: dealSignedLine, estimatedSignedLine: dealEstimatedLine },
+      { params: { placedShare: signed, estimatedSignedLine: estimated, writtenLine: written } },
+    ).share;
+    const ourPremium = line != null ? premium * line : null;
     const lossRatioInput: LayerLossRatioInput = {
       savedExpectedLoss: layer.expectedLoss,
       savedExpectedRip: layer.expectedRip,
       savedLossRatio: layer.lossRatio,
       savedDepositPremium: layer.depositPremium,
-      savedSignedLine: layer.signedLine,
+      savedSignedLine: savedLine,
       liveDepositPremium: premium,
-      liveSignedLine: signed,
+      liveSignedLine: line,
     };
     const lossRatio = computeLayerLossRatio(lossRatioInput);
     const expectedLoss =
-      layer.expectedLoss != null && layer.signedLine > 0 && signed != null
-        ? (layer.expectedLoss / layer.signedLine) * signed
+      layer.expectedLoss != null && savedLine > 0 && line != null
+        ? (layer.expectedLoss / savedLine) * line
         : layer.expectedLoss ?? null;
     return {
       terms,
@@ -428,7 +441,7 @@ export function ContractLayersEditor({
       lossRatio,
       lossRatioInput,
       expectedLoss,
-      ourLimit: limit != null && signed != null ? limit * signed : null,
+      ourLimit: limit != null && line != null ? limit * line : null,
       ourPremium,
       ourNet: ourPremium != null ? ourPremium * (1 - brokerage) : null,
     };

@@ -1174,25 +1174,15 @@ def region_peril_reaches_layer(
 def _priced_placed_share(node: Any, params: dict | None = None, programme: Any = None) -> float:
     """Share the kernel prices.
 
-    A share stored on the layer is that share, including zero and a 100%
-    restatement. A quote with no placed line uses its estimated line. A layer
-    with no share of its own uses the programme signed line when one is stored.
-    Nothing is replaced with 100%. When no share is stored anywhere, pricing stops.
+    The one share rule (`our_share.layer_share`), the same line every page shows. `params` is
+    one tranche of a tower. Nothing is replaced with 100%. When no share is stored anywhere,
+    pricing stops.
     """
-    source = params if params is not None else (getattr(node, "params", None) or {})
-    stored = source.get("placedShare") if isinstance(source, dict) else None
-    blank = stored is None or (isinstance(stored, str) and not str(stored).strip())
     if programme is not None:
-        from types import SimpleNamespace
+        from app.services.our_share import layer_share, tranche_node
 
-        from app.services.our_share import layer_share
-
-        subject = node if params is None else SimpleNamespace(params=source, node_type="OCC_XL")
-        share, basis, _label = layer_share(programme, subject)
-        stored_num = None if blank else float(stored)
-        if basis == "ESTIMATED_SIGNED" and share is not None and (blank or stored_num <= 1e-12):
-            return float(share)
-        if blank and share is not None:
+        share, _basis, _label = layer_share(programme, node if params is None else tranche_node(node, params))
+        if share is not None:
             return float(share)
     from app.services.layer_terms import placed_share_or_error, priced_placed_share
 

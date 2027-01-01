@@ -99,6 +99,8 @@ interface ContractLayerBrief {
   reinstatements?: number | null;
   depositPremium?: number;
   signedLine?: number;
+  /** The line the losses of this layer are at. */
+  ourShare?: number | null;
   expectedLoss?: number | null;
 }
 
@@ -465,7 +467,8 @@ function fitParetoLocal(
     }
     const empHistBurn = Number((empTotal / Math.max(1, numYears)).toFixed(4));
     const dep = l.depositPremium ?? 0;
-    const share = l.signedLine && l.signedLine > 1e-6 ? l.signedLine : 1;
+    const line = l.ourShare ?? l.signedLine;
+    const share = line && line > 1e-6 ? line : 1;
     const catEl100 = l.expectedLoss != null ? Number((l.expectedLoss / share).toFixed(4)) : null;
     return {
       layerId: l.nodeId,
@@ -532,7 +535,8 @@ function fitParetoLocal(
       return row.totalCatEl100M;
     }
     if (l.expectedLoss == null) return null;
-    const share = l.signedLine && l.signedLine > 1e-6 ? l.signedLine : 1;
+    const line = l.ourShare ?? l.signedLine;
+    const share = line && line > 1e-6 ? line : 1;
     return Number((l.expectedLoss / share).toFixed(4));
   };
 
