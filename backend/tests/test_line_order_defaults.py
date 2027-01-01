@@ -303,8 +303,8 @@ def test_a_renewal_keeps_the_estimated_line():
     ("signed line 33.3333333333%", (0.3333, None, 0.3333)),
     ("written line 12.5000000000000000%", (0.125, None, 0.0)),
     ("estimated signed line 33.33333333333333333333%", (1.0, 0.3333, 0.0)),
-    ("signed 12.5%", (0.125, None, 0.125)),
-    ("written 40% signed 12.5%", (0.4, None, 0.125)),
+    ("slip signed 100%, our line 10%", (0.1, None, 0.1)),  # the whole placement, then our line
+    ("underwritten line 30%", (0.3, None, 0.0)),
 ])
 def test_each_line_named_in_a_slip_is_read_as_itself(words, want):
     body = _confirmed(
