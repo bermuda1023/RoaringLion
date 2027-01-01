@@ -2255,7 +2255,7 @@ def same_losses(a: LossSample, b: LossSample) -> bool:
     events anyway (all 1, or a limit) do not count: only events whose loss changes when the
     losses are swapped between years are looked at, and the swapped losses say what chance gives.
     """
-    cut = min([_U64_MAX, *(s.keys[-1] for s in (a, b) if s.keys.size and not s.complete)])
+    cut = min([_U64_MAX] + [s.keys[-1] for s in (a, b) if s.keys.size and not s.complete])
     _keys, ia, ib = np.intersect1d(a.keys[a.keys <= cut], b.keys[b.keys <= cut], assume_unique=True, return_indices=True)
     if ia.size < 4:
         return False
