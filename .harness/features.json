@@ -330,6 +330,6 @@
       "read docs/KNOWN_ISSUES.md for what is still open"
     ],
     "verify": "cd backend && PYTHONPATH=. ../.venv/bin/pytest -q tests/test_math_audit_six_fixes.py tests/test_math_round2_*.py tests/test_math_round3_*.py tests/test_startup_write_lock.py",
-    "passes": false
+    "passes": true
   }
 ]

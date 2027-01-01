@@ -26,3 +26,8 @@ Harness installed in observe mode. Features start failing until verify.py proves
 - Did: the whole site (marketing page and workbench) now sits behind one password box; password 1023, text "Ask James for password", remembered in the browser after the first entry. Owner asked for this as a courtesy gate, not as security: the password is in the public source.
 - Broke: nothing; 579 frontend tests and the type check pass, and the box was tried in a real browser (wrong password stays shut, right one opens and stays open after reload).
 - Next: finish the gaps in the six math fixes (F-026, in progress on side branches), then F-001.
+
+## 2027-01-01 - F-026: gaps in the six math fixes
+- Did: closed the confirmed gaps in layer terms, calibration, region filters, currency, brokerage and cached results; fixed a start-up step that locked its own SQLite file; corrected 20 existing tests with the owner's OK; wrote `docs/KNOWN_ISSUES.md`.
+- Broke: nothing found. Full backend run 2,171 passed, 3 failed: one test asks about "last year" and fails from 2027, two fail only after certain other tests leave deals behind (same on the earlier main).
+- Next: the book-view repair (tails for deals with small side regions, catalogues with the year in the event id, slow uploads of regional deals) is on a side branch; then F-001.
