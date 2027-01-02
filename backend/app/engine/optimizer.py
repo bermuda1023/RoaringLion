@@ -1030,7 +1030,8 @@ def _highest_line(entry: Any, programme: Any, node: Any) -> float:
     from app.services.our_share import tranche_node
 
     subs = [t for t in (node.params.get("layers") or []) if isinstance(t, dict)]
-    return max([line, *(float(layer_share(programme, tranche_node(node, t))[0] or 0.0) for t in subs)])
+    # No `[line, *(...)]` here: Cython cannot compile a starred generator.
+    return max([line] + [float(layer_share(programme, tranche_node(node, t))[0] or 0.0) for t in subs])
 
 
 def _is_unplaced(node: GraphNodeSpec, programme_signed_line: float, programme: Any = None) -> bool:

@@ -76,3 +76,8 @@ Harness installed in observe mode. Features start failing until verify.py proves
 - Did: the owner approved it; 16 test files now expect one storm per (year, event id), the new tie rule, the deal line over all layers and "not signed". Storm tests compare with plain references again instead of stopping early. `docs/CONTRACTS.md` no longer says two days are two storms.
 - Broke: two updated tests were too weak at first (premium of an unsigned layer, reverse stress without premium); the reviewer found both and they now catch those faults.
 - Next: `main` when the owner says so, then F-001. Reverse stress still counts no premium when it is typed only on the contract (`docs/KNOWN_ISSUES.md`).
+
+## 2027-01-01 - F-026: closed-source build compiles again
+- Did: rewrote one line in `backend/app/engine/optimizer.py` (`_highest_line`) that Cython cannot compile; same result. The reviewer passed it, with the last test fixes of the note above.
+- Broke: that line, from the "not signed" change, made the closed-source build on `main` fail. The normal test suites cannot see this; run `backend/scripts/compile_appliance.py` on a copy before a push to `main`.
+- Next: `main` when the owner says so, then reverse stress premium or F-001. Some code comments still say a storm is one day.
